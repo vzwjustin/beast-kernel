@@ -8,7 +8,7 @@ mod mission;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use beast_kernel::ExecutionProfile;
@@ -83,7 +83,7 @@ enum Commands {
     Fork { session: String },
     /// Export a session as JSON.
     Export { session: String },
-    /// Create or restore a file checkpoint.
+    /// Create, diff, or restore a file checkpoint.
     Checkpoint {
         #[command(subcommand)]
         action: CheckpointAction,
@@ -146,6 +146,11 @@ enum Commands {
         #[arg(long)]
         needle: String,
     },
+    /// Print test functions that contain no assertion.
+    Gaps {
+        /// Source file inside the workspace.
+        file: PathBuf,
+    },
     /// Check declared crate boundaries.
     Contracts,
     /// Propose a file outside protected policy paths.
@@ -196,8 +201,19 @@ enum ModelAction {
 
 #[derive(Subcommand)]
 enum CheckpointAction {
-    Create { session: String, path: String },
-    Restore { session: String, checkpoint: String },
+    Create {
+        session: String,
+        path: String,
+    },
+    Restore {
+        session: String,
+        checkpoint: String,
+    },
+    /// Paths stored on only one side.
+    Diff {
+        left: String,
+        right: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -408,6 +424,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 print_value(cli.json, &files);
                 Ok(0)
             }
+            CheckpointAction::Diff { left, right } => checkpoint_diff(&workspace, &left, &right),
         },
         Commands::Rewind { session, checkpoint } => {
             let application = App::open(&workspace)?;
@@ -501,6 +518,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Search { query } => search_workspace(&workspace, &query),
         Commands::Callers { name } => callers_command(&workspace, &name),
         Commands::Reduce { needle } => reduce_command(&needle),
+        Commands::Gaps { file } => gaps_command(&workspace, &file),
         Commands::Contracts => {
             let violations = beast_runtime::check_architecture(&workspace)?;
             print_value(cli.json, &violations);
@@ -581,6 +599,73 @@ fn callers_command(workspace: &Path, name: &str) -> beast_kernel::Result<u8> {
     }
     for hit in hits {
         println!("{hit}");
+    }
+    Ok(0)
+}
+
+/// Print `tests_without_assertions` names, one per line.
+///
+/// A path that contains `..`, or an absolute path outside the workspace, is
+/// refused before the file is read. No gaps prints `(none)`.
+fn gaps_command(workspace: &Path, file: &Path) -> beast_kernel::Result<u8> {
+    let path = file_in_workspace(workspace, file)?;
+    let source = fs::read_to_string(path)?;
+    let names = beast_verify::tests_without_assertions(&source);
+    if names.is_empty() {
+        println!("(none)");
+        return Ok(0);
+    }
+    for name in names {
+        println!("{name}");
+    }
+    Ok(0)
+}
+
+/// Jail `file` to `workspace` before it is read.
+///
+/// A `..` component is refused with no filesystem access to that path. An
+/// absolute path outside the workspace is refused the same way.
+fn file_in_workspace(workspace: &Path, file: &Path) -> beast_kernel::Result<PathBuf> {
+    if path_has_parent(file) || (file.is_absolute() && !file.starts_with(workspace)) {
+        return Err(outside_workspace());
+    }
+    let candidate = if file.is_absolute() { file.to_path_buf() } else { workspace.join(file) };
+    let resolved = canonicalize_existing(&candidate)?;
+    if resolved.starts_with(workspace) {
+        Ok(resolved)
+    } else {
+        Err(outside_workspace())
+    }
+}
+
+fn path_has_parent(path: &Path) -> bool {
+    path.components().any(|component| matches!(component, Component::ParentDir))
+}
+
+fn canonicalize_existing(path: &Path) -> beast_kernel::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(resolved) => Ok(resolved),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn outside_workspace() -> beast_kernel::BeastError {
+    beast_kernel::BeastError::Invalid("path is outside the workspace".into())
+}
+
+/// Print paths stored on only one checkpoint.
+///
+/// The database is opened with [`App::open`], the same way as the other session
+/// commands. A missing id is an error. This does not restore files.
+fn checkpoint_diff(workspace: &Path, left: &str, right: &str) -> beast_kernel::Result<u8> {
+    let application = App::open(workspace)?;
+    let (only_left, only_right) = application.store.checkpoint_path_diff(left, right)?;
+    for path in only_left {
+        println!("only left: {path}");
+    }
+    for path in only_right {
+        println!("only right: {path}");
     }
     Ok(0)
 }
