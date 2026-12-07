@@ -52,4 +52,4 @@ A Finder launch does not inherit a shell `PATH`. Set `BEAST_BIN`, or install `be
 
 `BEAST.entitlements` is an empty property list. It does not enable the App Sandbox and it does not request the network client entitlement. Spawning a local process does not need that entitlement. `build-app.sh` ad-hoc signs the bundle when `codesign` is present.
 
-The current `beast` CLI may not implement `subscriptions` or `connect` yet. The window shows that process output. It does not pretend those commands succeeded.
+If the `beast` binary you found has no `subscriptions` command, the sidebar shows that process stderr and the status `subscriptions command unavailable`. A binary that has the command prints JSON for Claude Code, Codex, Gemini CLI, and Cursor Agent. The app does not pretend a missing command succeeded.

@@ -160,8 +160,8 @@ private struct WorkspaceView: View {
                 }
                 TextField("Task", text: $model.taskText, prompt: Text("Task passed to beast run --task"))
                 Picker("Provider", selection: $model.selectedProvider) {
-                    ForEach(MissionModel.catalog) { item in
-                        Text("\(item.name) (\(item.id))").tag(item.id)
+                    ForEach(model.rows) { row in
+                        Text("\(row.name) (\(row.id))").tag(row.id)
                     }
                     Text("mock (mock)").tag(MissionModel.mockProviderID)
                 }

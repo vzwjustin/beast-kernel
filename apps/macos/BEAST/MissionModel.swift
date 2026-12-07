@@ -303,6 +303,9 @@ final class MissionModel: ObservableObject {
         } else {
             lines.append("beast says the official CLI does not read token files. This app does not either.")
         }
+        if let binary = record.binary {
+            lines.append("binary: \(binary)")
+        }
         if let docs = record.docsURL {
             lines.append("docs_url: \(docs)")
         }
@@ -550,6 +553,7 @@ private struct SubscriptionRecord: Equatable {
     let canRun: Bool
     let readsTokenFiles: Bool
     let docsURL: String?
+    let binary: String?
 }
 
 private struct SubscriptionParseError: LocalizedError {
@@ -601,7 +605,8 @@ private enum SubscriptionJSON {
             loginCommand: try requireStringArray(object, "login_command", index),
             canRun: try requireBool(object, "can_run", index),
             readsTokenFiles: try requireBool(object, "reads_token_files", index),
-            docsURL: try optionalString(object, "docs_url", index)
+            docsURL: try optionalString(object, "docs_url", index),
+            binary: try optionalString(object, "binary", index)
         )
     }
 
