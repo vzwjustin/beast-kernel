@@ -11,6 +11,9 @@ pub use worktree::{
 mod sandbox;
 pub use sandbox::{probe_filesystem_sandbox, run_sandboxed, SandboxProbe};
 
+mod hooks;
+pub use hooks::{load_hooks, run_hook, Hook};
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
