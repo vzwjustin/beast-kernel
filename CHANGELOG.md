@@ -108,4 +108,11 @@ Also in this tree:
 - Document highlight returns the indexed name, kind, and line. It does not invent a column. DAP `disconnect` and `restart` stay unsupported. MCP `resources/subscribe` is denied. ACP `terminal/create` does not spawn. SSH plans that contain `DynamicForward` or `RemoteForward` are refused. Experiment programs named `curl`, `wget`, `nc`, `ncat`, or `socat` are refused before a worktree is created.
 - Ctrl-d and Ctrl-u page the mission scroll when search is closed. A diff scan lists added tests that contain no assertion. A loop-turn stop records `loop turn limit`. A failed budget check records that check's own error. PHPUnit success lines can be filtered without hiding `FAILURES`. The word `assertions` in a count is not treated as an assertion failure. `assert_eq`, `panic`, and `FAILED` stay protected.
 
+Also in this tree:
+
+- `definitions_named` lists indexed definitions and skips call symbols. Home and End move the mission scroll when search is closed. `assertion_count` counts `assert!`, `assert_eq!`, and `assert_ne!` and does not count the word `assertions`. An npm token is redacted. DAP `setExceptionBreakpoints` and `breakpointLocations` stay unsupported.
+- `beast session list` prints sessions for the command workspace only. `event_kind_counts` groups one session's events by kind.
+- `shutdown`, `reboot`, and `poweroff` are refused before a shell starts. A card with a zero context window is rejected and does not change `verified_limits`. CTest start lines can be filtered without hiding `Failed`.
+- LSP rename is refused and does not write a file. MCP `resources/unsubscribe` is denied. ACP `fs/readDirectory` does not list a directory. SSH plans that contain `GatewayPorts` or `PermitLocalCommand` are refused. Experiment programs named `ssh`, `scp`, `sftp`, or `rsync` are refused before a worktree is created. A tool-call stop records `tool call limit N reached`.
+
 Not in this version: a live model-limit probe, a signed-in subscription CLI run, a compiled Mac app, a worker fleet, an official benchmark score, and a formal proof.
