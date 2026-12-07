@@ -517,6 +517,26 @@ pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
     hits
 }
 
+/// `from` paths of inferred import edges whose target contains `target_file`.
+///
+/// Only [`Relationship::Inferred`] edges are read. Each path is returned once,
+/// in the order of the first matching edge, including a direct self-import.
+/// A file that no such edge imports returns an empty vector. Import edges stay
+/// inferred; this does not relabel them as [`Relationship::Parsed`].
+#[must_use]
+pub fn importers_of(index: &CodeIndex, target_file: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    for edge in &index.imports {
+        if edge.relationship != Relationship::Inferred {
+            continue;
+        }
+        if edge.target.contains(target_file) && !hits.contains(&edge.from) {
+            hits.push(edge.from.clone());
+        }
+    }
+    hits
+}
+
 #[must_use]
 pub fn import_cycles(index: &CodeIndex) -> Vec<Vec<String>> {
     let mut graph = DiGraph::<String, ()>::new();
@@ -605,9 +625,9 @@ pub fn relative_manifest(root: &Path, crate_name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_workspace_boundaries, impact, index_path, parse_go_lines, parse_python_lines,
-        parse_rust_lines, parse_typescript_lines, search_content, Boundary, CodeIndex, ContentHit,
-        ParserKind, Relationship,
+        check_workspace_boundaries, impact, importers_of, index_path, parse_go_lines,
+        parse_python_lines, parse_rust_lines, parse_typescript_lines, search_content, Boundary,
+        CodeIndex, ContentHit, ImportEdge, ParserKind, Relationship,
     };
     use std::fs;
     #[cfg(unix)]
@@ -950,6 +970,87 @@ func (c Crate) Method() {}
         assert!(index.symbols.iter().any(|symbol| {
             symbol.name == "documented" && symbol.parser == ParserKind::TreeSitter
         }));
+    }
+
+    #[test]
+    fn importers_of_includes_rust_use_and_keeps_tree_sitter_symbol() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.rs"), "use crate::b;\n").unwrap();
+        fs::write(dir.path().join("b.rs"), "fn documented() {}\n").unwrap();
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(importers_of(&index, "b"), vec!["a.rs".to_string()]);
+        let documented = index
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "documented" && symbol.kind == "fn")
+            .expect("fn documented");
+        assert_eq!(documented.path, "b.rs");
+        assert_eq!(documented.parser, ParserKind::TreeSitter);
+        assert_eq!(documented.relationship, Relationship::Parsed);
+        assert!(index.imports.iter().all(|edge| edge.relationship == Relationship::Inferred));
+    }
+
+    #[test]
+    fn importers_of_includes_direct_self_import_once() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.rs"), "use crate::a;\nuse crate::a;\n").unwrap();
+        let index = index_path(dir.path()).unwrap();
+        assert!(index.imports.len() >= 2);
+        assert!(index.imports.iter().all(|edge| edge.relationship == Relationship::Inferred));
+        assert_eq!(importers_of(&index, "a"), vec!["a.rs".to_string()]);
+    }
+
+    #[test]
+    fn importers_of_returns_empty_when_file_is_not_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.rs"), "use crate::b;\n").unwrap();
+        fs::write(dir.path().join("lonely.rs"), "fn unused() {}\n").unwrap();
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(importers_of(&index, "lonely"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn importers_of_keeps_first_seen_order_without_duplicates() {
+        let index = CodeIndex {
+            imports: vec![
+                ImportEdge {
+                    from: "c.rs".into(),
+                    target: "crate::b".into(),
+                    relationship: Relationship::Inferred,
+                },
+                ImportEdge {
+                    from: "a.rs".into(),
+                    target: "mod b".into(),
+                    relationship: Relationship::Inferred,
+                },
+                ImportEdge {
+                    from: "c.rs".into(),
+                    target: "b::again".into(),
+                    relationship: Relationship::Inferred,
+                },
+                ImportEdge {
+                    from: "b.rs".into(),
+                    target: "crate::b".into(),
+                    relationship: Relationship::Inferred,
+                },
+                ImportEdge {
+                    from: "parsed.rs".into(),
+                    target: "crate::b".into(),
+                    relationship: Relationship::Parsed,
+                },
+                ImportEdge {
+                    from: "other.rs".into(),
+                    target: "crate::z".into(),
+                    relationship: Relationship::Inferred,
+                },
+            ],
+            ..CodeIndex::default()
+        };
+        assert_eq!(
+            importers_of(&index, "b"),
+            vec!["c.rs".to_string(), "a.rs".to_string(), "b.rs".to_string()]
+        );
+        assert_eq!(importers_of(&index, "not-imported"), Vec::<String>::new());
     }
 
     #[test]
