@@ -251,6 +251,78 @@ pub fn compact(
     (next, summary)
 }
 
+/// Estimated tokens of one message, tool-call arguments included.
+#[must_use]
+pub fn message_tokens(message: &Message) -> u32 {
+    message
+        .blocks
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text { text } | ContentBlock::ToolResult { output: text, .. } => {
+                estimate_tokens(text)
+            }
+            ContentBlock::ToolCall { name, arguments, .. } => {
+                estimate_tokens(name).saturating_add(estimate_tokens(&arguments.to_string()))
+            }
+        })
+        .fold(0u32, u32::saturating_add)
+}
+
+/// What [`compact_transcript`] removed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Compaction {
+    pub messages: Vec<Message>,
+    pub dropped_messages: usize,
+    pub tokens_before: u32,
+    pub tokens_after: u32,
+}
+
+/// Drop the oldest turns of a running transcript when it is over `token_budget`.
+///
+/// The first two messages (system and the user's task) are always kept. The
+/// cut lands only where an assistant turn starts, so a kept tool result always
+/// has the tool call it answers. Turns are dropped until the rest fits in
+/// half the budget, which leaves room before the next compaction. The dropped
+/// turns are replaced by one user message that repeats every `mandatory` line
+/// verbatim. The last assistant turn is never dropped.
+///
+/// Returns `None` when the transcript fits or there is no turn to drop.
+#[must_use]
+pub fn compact_transcript(
+    messages: &[Message],
+    mandatory: &[String],
+    token_budget: u32,
+) -> Option<Compaction> {
+    const HEAD: usize = 2;
+    let tokens =
+        |slice: &[Message]| slice.iter().map(message_tokens).fold(0u32, u32::saturating_add);
+    let tokens_before = tokens(messages);
+    if messages.len() <= HEAD || tokens(&messages[HEAD..]) <= token_budget {
+        return None;
+    }
+    let starts: Vec<usize> = (HEAD + 1..messages.len())
+        .filter(|index| messages[*index].role == Role::Assistant)
+        .collect();
+    let cut = starts
+        .iter()
+        .copied()
+        .find(|index| tokens(&messages[*index..]) <= token_budget / 2)
+        .or_else(|| starts.last().copied())?;
+    let mut note = format!(
+        "[compacted] {} earlier messages were removed to fit the context budget. Their tool results are in the session event log.",
+        cut - HEAD
+    );
+    for item in mandatory {
+        note.push_str("\nMUST PRESERVE: ");
+        note.push_str(item);
+    }
+    let mut next = messages[..HEAD].to_vec();
+    next.push(Message::text(Role::User, note));
+    next.extend_from_slice(&messages[cut..]);
+    let tokens_after = tokens(&next);
+    Some(Compaction { messages: next, dropped_messages: cut - HEAD, tokens_before, tokens_after })
+}
+
 pub fn lint(components: &[Component]) -> Vec<String> {
     let mut diagnostics = Vec::new();
     let mut bodies = std::collections::HashMap::<String, String>::new();
@@ -346,7 +418,7 @@ mod tests {
     use super::{
         active_memories, compact, compile, component_from_text, explain, lint, mark_stale, Trust,
     };
-    use beast_kernel::{MemoryClass, MemoryRecord, Message, Role, VerificationState};
+    use beast_kernel::{ContentBlock, MemoryClass, MemoryRecord, Message, Role, VerificationState};
 
     #[test]
     fn mandatory_requirement_survives_a_tiny_budget() {
@@ -383,6 +455,69 @@ mod tests {
         assert!(compiled.system.contains("network is denied"));
         assert!(!compiled.system.contains("please enable network"));
         assert!(compiled.dropped.iter().any(|item| item.reason.contains("higher trust")));
+    }
+
+    fn tool_turn(id: &str, size: usize) -> [Message; 2] {
+        [
+            Message {
+                role: Role::Assistant,
+                blocks: vec![ContentBlock::ToolCall {
+                    id: id.into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": id}),
+                }],
+            },
+            Message {
+                role: Role::Tool,
+                blocks: vec![ContentBlock::ToolResult {
+                    id: id.into(),
+                    name: "read_file".into(),
+                    output: "x".repeat(size),
+                    is_error: false,
+                }],
+            },
+        ]
+    }
+
+    #[test]
+    fn transcript_compaction_keeps_the_head_mandatory_text_and_whole_tool_turns() {
+        let mut messages =
+            vec![Message::text(Role::System, "policy"), Message::text(Role::User, "the task")];
+        for id in ["a", "b", "c", "d"] {
+            messages.extend(tool_turn(id, 400));
+        }
+        let mandatory = vec!["MUST keep the database migration".to_string()];
+        // Each turn is about 100 tokens. Under budget: nothing happens.
+        assert!(super::compact_transcript(&messages, &mandatory, 10_000).is_none());
+
+        let compacted = super::compact_transcript(&messages, &mandatory, 300).unwrap();
+        assert_eq!(compacted.messages[0], messages[0]);
+        assert_eq!(compacted.messages[1], messages[1]);
+        let note = compacted.messages[2].plain_text();
+        assert!(note.contains("MUST PRESERVE: MUST keep the database migration"), "{note}");
+        assert!(note.contains("6 earlier messages"), "{note}");
+        // Half of 300 tokens holds one turn: the last call and its result survive together.
+        assert_eq!(&compacted.messages[3..], &messages[8..]);
+        assert_eq!(compacted.dropped_messages, 6);
+        assert!(compacted.tokens_after < compacted.tokens_before);
+
+        // Every kept tool result still has its call before it.
+        for (index, message) in compacted.messages.iter().enumerate() {
+            if let Some(ContentBlock::ToolResult { id, .. }) = message.blocks.first() {
+                let calls = compacted.messages[index - 1].tool_calls();
+                assert!(calls.iter().any(|call| call.id == id), "orphan result {id}");
+            }
+        }
+
+        // A single oversized turn cannot be dropped: there is nothing older to cut.
+        let mut one = messages[..2].to_vec();
+        one.extend(tool_turn("big", 40_000));
+        assert!(super::compact_transcript(&one, &mandatory, 10).is_none());
+        // The newest turn is kept even when it alone is over the budget.
+        let mut two = one.clone();
+        two.extend(tool_turn("big2", 40_000));
+        let kept = super::compact_transcript(&two, &mandatory, 10).unwrap();
+        assert_eq!(&kept.messages[3..], &two[4..]);
     }
 
     #[test]

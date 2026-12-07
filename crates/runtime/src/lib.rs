@@ -59,10 +59,18 @@ pub struct BeastConfig {
     pub require_os_network_isolation: bool,
     #[serde(default = "yes")]
     pub fail_closed: bool,
+    /// Estimated tokens the running transcript may hold before its oldest
+    /// turns are dropped. The system message and the task are not counted.
+    #[serde(default = "default_transcript_budget")]
+    pub transcript_token_budget: u32,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn default_transcript_budget() -> u32 {
+    60_000
 }
 
 impl BeastConfig {
@@ -78,6 +86,7 @@ impl BeastConfig {
             profile: None,
             require_os_network_isolation: true,
             fail_closed: true,
+            transcript_token_budget: default_transcript_budget(),
         }
     }
 

@@ -36,6 +36,8 @@ pub struct RunRequest {
     pub budget: Option<Budget>,
     pub policy_override: Option<Policy>,
     pub workspace_override: Option<PathBuf>,
+    /// A new user message for a resumed session. `execute` ignores it.
+    pub follow_up: Option<String>,
 }
 
 impl RunRequest {
@@ -53,6 +55,7 @@ impl RunRequest {
             budget: None,
             policy_override: None,
             workspace_override: None,
+            follow_up: None,
         }
     }
 }
@@ -193,6 +196,9 @@ pub async fn execute(
 /// Request, tool-call, token, and cost counts continue from the recorded
 /// usage. The wall clock and the loop-turn count start again for this call.
 ///
+/// `request.follow_up` adds a user message and a mandatory instruction. With
+/// it, a verified session can be continued and is verified again at the end.
+///
 /// `request.task` is replaced with the stored objective. The contract the
 /// session was started with is used again. A different contract is refused.
 ///
@@ -316,9 +322,13 @@ fn prepare_resume(
     let session_id = session.id.as_str();
     // Read the status under the lease. The row the caller read may be older.
     let status = store.session(session_id)?.status;
-    if status == "verified" {
+    let follow_up = request.follow_up.as_deref().map(redact).filter(|text| !text.trim().is_empty());
+    if request.follow_up.is_some() && follow_up.is_none() {
+        return Err(BeastError::Invalid("the follow-up message is empty".into()));
+    }
+    if status == "verified" && follow_up.is_none() {
         return Err(BeastError::Invalid(format!(
-            "session {session_id} is verified; there is nothing to resume"
+            "session {session_id} is verified; there is nothing to resume without a new message"
         )));
     }
     store.verify_chain(session_id)?;
@@ -332,8 +342,25 @@ fn prepare_resume(
 
     let ends_with_assistant =
         recorded.messages.last().is_none_or(|message| message.role == Role::Assistant);
-    let continuation = ends_with_assistant
-        .then(|| format!("Continue the task. The previous run ended with status {status}."));
+    let continuation = follow_up.clone().or_else(|| {
+        ends_with_assistant
+            .then(|| format!("Continue the task. The previous run ended with status {status}."))
+    });
+    if let Some(text) = &follow_up {
+        // The new message is a requirement of the session from here on.
+        store.append_event(
+            session_id,
+            "user_instruction",
+            serde_json::json!({"text": text, "mandatory": true, "amends": true}),
+        )?;
+        store.put_memory(&memory(
+            session_id,
+            MemoryClass::UserInstruction,
+            text,
+            true,
+            &now_rfc3339(),
+        ))?;
+    }
     let mut transcript = vec![
         Message::text(Role::System, String::new()),
         Message::text(Role::User, redact(&task.objective)),
@@ -632,6 +659,24 @@ async fn drive_leased(
             transcript.push(Message::text(Role::User, redact(&request.task)));
         } else {
             transcript[0] = Message::text(Role::System, compiled.system.clone());
+        }
+        let mandatory = mandatory_lines(store, &session_id)?;
+        if let Some(compaction) = beast_context::compact_transcript(
+            &transcript,
+            &mandatory,
+            config.transcript_token_budget,
+        ) {
+            store.append_event(
+                &session_id,
+                "context_compacted",
+                serde_json::json!({
+                    "dropped_messages": compaction.dropped_messages,
+                    "estimated_tokens_before": compaction.tokens_before,
+                    "estimated_tokens_after": compaction.tokens_after,
+                    "mandatory_kept": mandatory.len(),
+                }),
+            )?;
+            transcript = compaction.messages;
         }
         turns += 1;
         usage.requests += 1;
@@ -1083,13 +1128,11 @@ fn compile_context(
             MemoryClass::Fact | MemoryClass::Observation => Trust::Repository,
             MemoryClass::Hypothesis | MemoryClass::Assumption => Trust::Model,
         };
-        let mut component = component_from_text(
-            &record.id,
-            &format!("{:?}", record.class),
-            trust,
-            record.mandatory,
-            &record.body,
-        );
+        // The topic is the record itself. Two memories of one class are not
+        // rivals, so a second user instruction must not displace the first.
+        let mut component =
+            component_from_text(&record.id, &record.id, trust, record.mandatory, &record.body);
+        component.kind = format!("{:?}", record.class);
         component.provenance = record.source.clone();
         components.push(component);
     }
@@ -1100,6 +1143,16 @@ fn compile_context(
         .collect::<Vec<_>>();
     components.extend(beast_context::lesson_components(&lesson_pairs));
     Ok(compile(&components, 8_000))
+}
+
+/// Bodies of the session's mandatory memories that are still in force.
+fn mandatory_lines(store: &Store, session_id: &str) -> Result<Vec<String>> {
+    Ok(store
+        .memories(session_id, false)?
+        .into_iter()
+        .filter(|record| record.mandatory && record.verification != VerificationState::Contradicted)
+        .map(|record| record.body)
+        .collect())
 }
 
 /// Exact `lessons_by_signature` hits for whitespace-separated task tokens.

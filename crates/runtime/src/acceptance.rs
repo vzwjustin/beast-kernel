@@ -1029,3 +1029,96 @@ async fn resume_sends_the_recorded_tool_call_and_result_in_the_openai_wire_forma
     assert_eq!(messages[3]["tool_call_id"], "call-1");
     assert!(messages[3]["content"].as_str().unwrap().contains("return a - b"));
 }
+
+#[tokio::test]
+async fn a_long_run_compacts_old_turns_and_keeps_the_mandatory_instruction() {
+    let dir = workspace();
+    let names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+    for name in names {
+        fs::write(dir.path().join(name), "filler line\n".repeat(200)).unwrap();
+    }
+    let mut application = app(dir.path());
+    // Each read result is about 600 estimated tokens.
+    application.config.transcript_token_budget = 1_500;
+    let mut request = RunRequest::task("read every file and never delete the migration");
+    request.script = Some(
+        names
+            .iter()
+            .map(|name| ScriptStep::Tool {
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": name}),
+            })
+            .collect(),
+    );
+    let report = application.run(request).await.unwrap();
+    let session = report.session_id;
+
+    let compactions = events_of(&application, &session, "context_compacted");
+    assert!(!compactions.is_empty(), "the transcript was never compacted");
+    for event in &compactions {
+        assert!(event["dropped_messages"].as_u64().unwrap() >= 2);
+        assert!(
+            event["estimated_tokens_after"].as_u64() < event["estimated_tokens_before"].as_u64()
+        );
+        assert!(event["mandatory_kept"].as_u64().unwrap() >= 1);
+    }
+    // Without compaction the request sizes are 2, 4, 6, 8, 10, 12 messages.
+    let sizes: Vec<u64> = events_of(&application, &session, "model_request")
+        .iter()
+        .map(|event| event["messages"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sizes.len(), 6);
+    assert!(sizes.iter().max().unwrap() < &12, "{sizes:?}");
+    // Every tool result is still in the event log.
+    assert_eq!(events_of(&application, &session, "tool_result").len(), 5);
+    let context = explain_session(&application.store, &session).unwrap();
+    assert!(context.contains("never delete the migration"));
+
+    // A resume rebuilds the full history and compacts it again before the request.
+    let mut next = RunRequest::task("");
+    next.script = Some(vec![ScriptStep::Text { text: "done reading".into() }]);
+    application.resume(&session, next).await.unwrap();
+    let sizes: Vec<u64> = events_of(&application, &session, "model_request")
+        .iter()
+        .map(|event| event["messages"].as_u64().unwrap())
+        .collect();
+    assert!(sizes[6] < 12, "{sizes:?}");
+}
+
+#[tokio::test]
+async fn a_follow_up_message_reopens_a_verified_session_and_becomes_mandatory() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let session = stopped_sum_session(&application, dir.path()).await;
+    let mut fixing = RunRequest::task("");
+    fixing.script = Some(fix_script());
+    assert_eq!(application.resume(&session, fixing).await.unwrap().verdict, Verdict::Verified);
+
+    // A blank message is not a message.
+    let mut blank = RunRequest::task("");
+    blank.follow_up = Some("   ".into());
+    assert!(application.resume(&session, blank).await.is_err());
+
+    // The follow-up breaks the file, so the bound contract rejects the session again.
+    let mut follow = RunRequest::task("");
+    follow.follow_up = Some("also keep the docstring, token sk-abcdefghij1234".into());
+    follow.script = Some(vec![
+        ScriptStep::Tool {
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path": "demo.py", "content": "def add(a, b):\n    pass\n"}),
+        },
+        ScriptStep::Text { text: "rewrote it".into() },
+    ]);
+    let report = application.resume(&session, follow).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Rejected, "{report:?}");
+    assert_eq!(application.store.session(&session).unwrap().status, "rejected");
+
+    let resumes = events_of(&application, &session, "session_resumed");
+    let continuation = resumes.last().unwrap()["continuation"].as_str().unwrap();
+    assert!(continuation.contains("also keep the docstring"));
+    assert!(!continuation.contains("sk-abcdefghij1234"));
+    let context = explain_session(&application.store, &session).unwrap();
+    assert!(context.contains("also keep the docstring"), "{context}");
+    assert!(context.contains("fix add so it returns a sum"), "{context}");
+    application.store.verify_chain(&session).unwrap();
+}
