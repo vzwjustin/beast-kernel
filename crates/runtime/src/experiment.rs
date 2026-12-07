@@ -46,7 +46,6 @@ pub fn commit_experiment_result(
 /// the program name and the exit code, along with the revision recorded when
 /// the worktree was created. A primary checkout that moves before that commit
 /// leaves the summary unstored.
-#[allow(dead_code, reason = "library root does not re-export this; tests cover it")]
 pub fn run_checked_experiment(
     store: &Store,
     session_id: &str,

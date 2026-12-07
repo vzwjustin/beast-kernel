@@ -125,7 +125,11 @@ enum Commands {
         interactive: bool,
     },
     /// Index the workspace and print symbol counts.
-    Graph,
+    Graph {
+        /// Print files whose inferred imports reference this path.
+        #[arg(long)]
+        importers: Option<String>,
+    },
     /// Check declared crate boundaries.
     Contracts,
     /// Propose a file outside protected policy paths.
@@ -199,6 +203,24 @@ enum ExperimentAction {
         /// Summary stored when the revision matches.
         #[arg(long)]
         summary: String,
+    },
+    /// Run one program in a detached worktree and store its exit when the base still matches.
+    Run {
+        /// Session that stores the event.
+        #[arg(long)]
+        session: String,
+        /// Primary git checkout.
+        #[arg(long)]
+        repo: PathBuf,
+        /// Experiment worktree name.
+        #[arg(long)]
+        name: String,
+        /// Program file name. Shells are refused.
+        #[arg(long)]
+        program: String,
+        /// Argument forwarded to the program. Repeat for each argument.
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 
@@ -443,17 +465,21 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             println!("{}", cockpit_text(&cockpit));
             Ok(0)
         }
-        Commands::Graph => {
+        Commands::Graph { importers } => {
             let index =
                 beast_index::index_path(&workspace).map_err(beast_kernel::BeastError::Invalid)?;
-            print_value(
-                cli.json,
-                &serde_json::json!({
-                    "symbols": index.symbols.len(),
-                    "imports": index.imports.len(),
-                    "relationships": "symbols are parsed; imports are inferred",
-                }),
-            );
+            if let Some(target) = importers {
+                print_value(cli.json, &beast_index::importers_of(&index, &target));
+            } else {
+                print_value(
+                    cli.json,
+                    &serde_json::json!({
+                        "symbols": index.symbols.len(),
+                        "imports": index.imports.len(),
+                        "relationships": "symbols are parsed; imports are inferred",
+                    }),
+                );
+            }
             Ok(0)
         }
         Commands::Contracts => {
@@ -474,7 +500,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             let policy = mcp_serve::load_policy(&workspace)?;
             mcp_serve::serve_stdio(&policy)
         }
-        Commands::Experiment { action } => commit_experiment(&workspace, cli.json, action),
+        Commands::Experiment { action } => experiment_command(&workspace, cli.json, action),
         Commands::Lsp => {
             serve_stdio_lines(|line| beast_runtime::handle_lsp_request(line, &workspace))
         }
@@ -497,30 +523,53 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
     }
 }
 
-fn commit_experiment(
+fn experiment_command(
     workspace: &Path,
     json: bool,
     action: ExperimentAction,
 ) -> beast_kernel::Result<u8> {
-    let ExperimentAction::Commit { session, repo, worktree, revision, summary } = action;
     let application = App::open(workspace)?;
-    beast_runtime::commit_experiment_result(
-        &application.store,
-        &session,
-        &repo,
-        &worktree,
-        &revision,
-        &summary,
-    )?;
-    print_value(
-        json,
-        &serde_json::json!({
-            "session": session,
-            "revision": revision,
-            "summary": summary,
-        }),
-    );
-    Ok(0)
+    match action {
+        ExperimentAction::Commit { session, repo, worktree, revision, summary } => {
+            beast_runtime::commit_experiment_result(
+                &application.store,
+                &session,
+                &repo,
+                &worktree,
+                &revision,
+                &summary,
+            )?;
+            print_value(
+                json,
+                &serde_json::json!({
+                    "session": session,
+                    "revision": revision,
+                    "summary": summary,
+                }),
+            );
+            Ok(0)
+        }
+        ExperimentAction::Run { session, repo, name, program, args } => {
+            let forwarded: Vec<&str> = args.iter().map(String::as_str).collect();
+            beast_runtime::run_checked_experiment(
+                &application.store,
+                &session,
+                &repo,
+                &name,
+                &program,
+                &forwarded,
+            )?;
+            print_value(
+                json,
+                &serde_json::json!({
+                    "session": session,
+                    "name": name,
+                    "program": program,
+                }),
+            );
+            Ok(0)
+        }
+    }
 }
 
 /// Read one JSON-RPC request per line and write that request's response line.
