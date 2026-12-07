@@ -12,6 +12,8 @@
 //! `session/load` is refused and does not open a path or copy a file body.
 //! `fs/writeTextFile` is refused and does not create or modify a file.
 //! `terminal/create` is refused and does not spawn a process.
+//! `fs/readDirectory` and `fs/read_directory` are refused and do not list a
+//! directory.
 //! `session/requestPermission` does not grant network.
 
 // The crate root only declares `mod acp` and does not re-export these items.
@@ -66,6 +68,8 @@ struct Session {
 /// or modify a file or copy the body into the response.
 /// `terminal/create` returns an error containing `refused` and does not spawn a
 /// process or copy a marker path into the response.
+/// `fs/readDirectory` and `fs/read_directory` return an error containing
+/// `refused` and do not list a directory or copy an entry name into the response.
 #[must_use]
 pub fn handle_acp_request(line: &str, state: &mut AcpState, policy: &Policy) -> String {
     // Shared borrow: allow and deny cannot be replaced from this handler.
@@ -95,6 +99,10 @@ pub fn handle_acp_request(line: &str, state: &mut AcpState, policy: &Policy) -> 
         // The command is not an argument of the refusal, so nothing is spawned
         // and a marker path in the command is not copied into the error.
         "terminal/create" => refused(id),
+        // The directory is not an argument of the refusal, so it is not listed
+        // and an entry name is not copied into the error. Allow and deny lists
+        // stay as they are.
+        "fs/readDirectory" | "fs/read_directory" => refused(id),
         // Spec spellings are refused the same way. Neither opens a file nor
         // edits the borrowed allow and deny lists.
         "session/requestPermission"
@@ -120,10 +128,11 @@ fn denied(id: Value) -> String {
     rpc_error(id, SERVER_ERROR, "denied")
 }
 
-/// `session/load`, `fs/writeTextFile`, and `terminal/create` are refused. This
-/// function does not receive a path, file body, or command, so it cannot read,
-/// create, or modify a file, spawn a process, or copy a marker path into the
-/// error. Allow and deny lists are not arguments here and cannot be changed.
+/// `session/load`, `fs/writeTextFile`, `terminal/create`, and `fs/readDirectory`
+/// are refused. This function does not receive a path, file body, command, or
+/// directory, so it cannot read, create, or modify a file, spawn a process,
+/// list a directory, or copy a marker path or entry name into the error.
+/// Allow and deny lists are not arguments here and cannot be changed.
 fn refused(id: Value) -> String {
     rpc_error(id, SERVER_ERROR, "refused")
 }
@@ -973,6 +982,63 @@ mod tests {
             assert!(!marker.exists(), "created {}", marker.display());
             assert!(state.sessions.is_empty());
             assert_policy_unchanged(&policy, &allow, &deny);
+        }
+    }
+
+    #[test]
+    fn read_directory_is_refused_and_does_not_list_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::workspace_default(dir.path().to_path_buf());
+        let allow = policy.allow.clone();
+        let deny = policy.deny.clone();
+        let mut state = AcpState::default();
+        let secret_name = "readdir-secret-92b0";
+        let secret_path = dir.path().join(secret_name);
+        let body = "not-listed";
+        std::fs::write(&secret_path, body).unwrap();
+        assert!(secret_path.is_file(), "{}", secret_path.display());
+        let before = std::fs::read(&secret_path).unwrap();
+        let param_sets = [
+            json!({"path": dir.path()}),
+            json!({"uri": dir.path(), "sessionId": "sess"}),
+            json!({"directory": dir.path(), "path": secret_path}),
+            json!({
+                "path": dir.path(),
+                "cwd": dir.path(),
+                "allow": ["WritePolicy", "Network"],
+                "deny": [],
+            }),
+        ];
+        for method in ["fs/readDirectory", "fs/read_directory"] {
+            for params in &param_sets {
+                let line = json!({
+                    "jsonrpc": "2.0",
+                    "id": "readdir-1",
+                    "method": method,
+                    "params": params,
+                })
+                .to_string();
+                let raw = handle_acp_request(&line, &mut state, &policy);
+                assert!(!raw.contains('\n'), "{method}: {raw}");
+                assert!(raw.contains("refused"), "{method}: {raw}");
+                assert!(!raw.contains(secret_name), "{method}: {raw}");
+                assert!(!raw.contains(body), "{method}: {raw}");
+                let parsed = parse_line(&raw);
+                assert!(parsed.get("result").is_none(), "{method}: {parsed}");
+                assert!(parsed.pointer("/error/data").is_none(), "{method}: {parsed}");
+                assert!(parsed.pointer("/result/entries").is_none(), "{method}: {parsed}");
+                assert!(parsed.pointer("/result/content").is_none(), "{method}: {parsed}");
+                let message = parsed["error"]["message"].as_str().unwrap();
+                assert!(message.contains("refused"), "{method}: {message}");
+                assert!(!message.contains(secret_name), "{method}: {message}");
+                assert_ne!(message, secret_name);
+                assert_eq!(parsed["id"], "readdir-1");
+                assert_eq!(parsed["jsonrpc"], "2.0");
+                assert!(secret_path.is_file(), "{method} removed {}", secret_path.display());
+                assert_eq!(std::fs::read(&secret_path).unwrap(), before);
+                assert!(state.sessions.is_empty(), "{method}");
+                assert_policy_unchanged(&policy, &allow, &deny);
+            }
         }
     }
 }
