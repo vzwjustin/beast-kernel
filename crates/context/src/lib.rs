@@ -18,8 +18,10 @@ mod skills;
 pub use skills::{grant_skill, load_skills, Skill};
 
 mod lesson_prompt;
+mod budget_report;
 
 pub use lesson_prompt::lesson_components;
+pub use budget_report::budget_report;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trust {
