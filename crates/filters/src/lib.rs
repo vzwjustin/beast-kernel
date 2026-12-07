@@ -205,6 +205,18 @@ pub fn builtin_packs() -> Vec<FilterPack> {
                 drop_line_if_kept(r"^Diff in ", "error"),
             ],
         ),
+        pack(
+            "make",
+            Some(r"(^|\s)make(\s|$)"),
+            vec![
+                keep_line(r"error:"),
+                keep_line(r"Error"),
+                keep_line(r"FAILED"),
+                keep_line(r"Stop\."),
+                drop_line(r"^make: Entering directory\b"),
+                drop_line(r"^make: Leaving directory\b"),
+            ],
+        ),
     ]
 }
 
@@ -737,6 +749,17 @@ error: could not compile `beast` (lib) due to 1 previous error
         "Spent 1.104s in the formatting phase\n",
     );
 
+    const MAKE_FAIL: &str = concat!(
+        "make: Entering directory '/src/quiet'\n",
+        "cc -I. -c main.c\n",
+        "make: Entering directory '/src/gen' error: generated header missing\n",
+        "src/main.c:4: error: undefined reference to `missing`\n",
+        "make: *** [Makefile:8: all] Error 1\n",
+        "recipe status FAILED\n",
+        "make: *** [Makefile:12: all] Stop.\n",
+        "make: Leaving directory '/src/quiet'\n",
+    );
+
     const HOSTILE_RAW: &str = concat!(
         "routine heartbeat ok\n",
         "thread 'main' panicked at src/lib.rs:3:1:\n",
@@ -911,6 +934,7 @@ regex = "^make: Entering"
             "cmake",
             "clippy",
             "rustfmt",
+            "make",
         ] {
             let pack =
                 packs.iter().find(|pack| pack.id == id).unwrap_or_else(|| panic!("missing {id}"));
@@ -1153,6 +1177,22 @@ regex = "^make: Entering"
             RUSTFMT_DIFF,
             &["Diff in src/lib.rs at line 10:", "Diff in src/widget.rs at line 2:"],
             &["Spent 0.008s in the parsing phase", "Spent 1.104s in the formatting phase"],
+        );
+    }
+
+    #[test]
+    fn make_pack_golden() {
+        assert_pack_golden(
+            "make -C src all",
+            MAKE_FAIL,
+            &[
+                "make: Entering directory '/src/gen' error: generated header missing",
+                "error: undefined reference to `missing`",
+                "Error 1",
+                "recipe status FAILED",
+                "Stop.",
+            ],
+            &["make: Entering directory '/src/quiet'", "make: Leaving directory '/src/quiet'"],
         );
     }
 
