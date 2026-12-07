@@ -371,15 +371,33 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     }
     let sandbox = beast_tools::probe_filesystem_sandbox("bwrap");
     reports.push(report("filesystem_sandbox", sandbox.available, &sandbox.detail));
+    reports.push(report(
+        "landlock",
+        false,
+        "doctor does not restrict this process. beast-landlock-probe enforces a write ruleset in a child when the kernel allows it",
+    ));
+    reports.push(report(
+        "perf",
+        beast_tools::optional_tool_available("perf"),
+        "perf --version; no profile was captured",
+    ));
+    reports.push(report(
+        "rr",
+        beast_tools::optional_tool_available("rr"),
+        "rr --version; no recording was captured",
+    ));
     for (name, detail) in [
         ("postgresql", "optional and not bundled"),
         ("ebpf", "no probe is wired"),
         ("wasmtime", "plugin sandbox is not bundled"),
         (
             "ssh_workers",
-            "one SSH command is refused when the base revision moved. No remote fleet is bundled",
+            "up to four SSH commands. A moved revision is not spawned. No fleet is bundled",
         ),
-        ("language_server", "LSP client is not bundled"),
+        (
+            "language_server",
+            "stdio documentSymbol subset. Hover, completion, and diagnostics are refused. No editor was attached",
+        ),
         ("tantivy", "full-text index is not bundled"),
         (
             "tree_sitter",
@@ -388,7 +406,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         ("formal_verification", "certificates are empirical, not proofs"),
         ("browser_automation", "no browser driver is bundled"),
     ] {
-        let available = name == "tree_sitter";
+        let available = matches!(name, "tree_sitter" | "language_server");
         reports.push(report(name, available, detail));
     }
     let _ = workspace;

@@ -1,13 +1,13 @@
 # Next tasks
 
 1. Run the CLI test and the full workspace suite after any doc-only change only if code also changed. Code changes need `cargo test` and clippy.
-2. The mission loop is tested with injected events. A person at a terminal has not used `--interactive`.
-3. `beast mcp` serves JSON-RPC on stdin. Next would be resources and prompts, still denied unless the policy allows them.
-4. Bubblewrap 0.9.0 ran `run_sandboxed` and left the host parent untouched. Landlock is still absent; do not add it if the only API is `unsafe`.
-5. Tree-sitter covers Rust, Python, TypeScript, TSX, and Go. Full-text search is still absent. Do not add Tantivy unless a test shows a query the symbol index cannot answer.
-6. Gemini, Bedrock, and Hugging Face fixtures parse. Do not set `implemented` or `verified_limits` until a live probe records the window and price.
+2. `beast mission --interactive` exited 0 on a pseudoterminal after `q`. A person has not sat at that session.
+3. MCP resources and prompts are served and do not grant tools. A resource URI with `..` or `file://` is denied.
+4. Bubblewrap confines a command, and `beast-landlock-probe` enforced a write ruleset in a child. `doctor` does not call `restrict_self`.
+5. `search_content` finds lines the symbol index misses. Do not add Tantivy unless a test shows a query that scan cannot answer.
+6. Localhost fetches parse Gemini, Bedrock, and Hugging Face fixtures. Do not set `implemented` or `verified_limits` until a live probe records the window and price. `parse_limit_snapshot` cannot mark a row live.
 7. `commit_experiment_result` stores a summary only after `accept_experiment` accepts the revision. The normal `run` loop does not create a worktree by itself.
-8. `apply_improvement` uses `self_improvement_block_reason`, including scorer paths. `verify` also rejects those diffs. Specification mining does not turn a failing contract into a pass.
+8. `apply_improvement` uses `self_improvement_block_reason`. A counterfactual class of `not_a_fix` does not verify the contract. `eval_gate` does not emit a SWE-bench or Terminal-Bench score.
 9. Leave the subscription adapters at Implemented until a machine with the official CLIs, already signed in, has exercised `beast subscriptions` and `beast connect <id>`. A missing binary is not a pass, and the row stays short of Verified until that run exists.
 10. Leave the macOS app at Implemented until `apps/macos/build-app.sh` has been run on a Mac and the app has been launched. Linux cannot compile the SwiftUI sources. Do not record a `.app` from a Linux tree.
 

@@ -53,4 +53,15 @@ Also in this tree, from the thirteen-agent pass:
 - Gemini, Bedrock, and Hugging Face fixtures parse `Hello`. Their live adapters stay off.
 - Skills intersect the policy. Watchpoints drop a stale hypothesis from the prompt. Lessons can be copied between stores without changing a session. Hooks do not run without Exec. Pip, Maven, and CMake filters keep failures. Mined assertions are not a verdict.
 
-Not in this version: a live model-limit probe, a signed-in subscription CLI run, a compiled Mac app, LSP, a remote worker fleet, SWE-bench, and a formal verifier.
+Also in this tree, from the roadmap pass:
+
+- `beast mission --interactive` quit on `q` when stdin was a pseudoterminal.
+- `search_content` finds a comment the symbol index does not, without Tantivy.
+- An LSP subset returns document symbols and rejects paths outside the workspace. A DAP subset refuses launch, attach, and breakpoints.
+- MCP resources and prompts do not grant tools. ACP refuses credentials, file reads, and network permission.
+- Up to four SSH workers run; a moved revision is not spawned.
+- Gemini, Bedrock, and Hugging Face text can be fetched from localhost only. Other hosts stay disabled. Parsed limit rows stay `live: false`.
+- Landlock ran in `beast-landlock-probe` and left the forbidden file unchanged. `perf` and `rr` are absent here.
+- Lessons can appear in a compiled prompt. A test-only diff that removes a failure is `not_a_fix`. SWE-bench and Terminal-Bench still have no score.
+
+Not in this version: a live model-limit probe, a signed-in subscription CLI run, a compiled Mac app, a worker fleet, an official benchmark score, and a formal proof.
