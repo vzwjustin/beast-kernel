@@ -266,6 +266,77 @@ fn mission_interactive_on_a_pty_quits_on_q() {
 }
 
 #[test]
+fn session_list_prints_sessions_in_the_command_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let init = beast(dir.path(), &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+
+    let empty = beast(dir.path(), &["session", "list"]);
+    assert!(empty.status.success(), "{}", String::from_utf8_lossy(&empty.stderr));
+    assert_eq!(String::from_utf8(empty.stdout).unwrap().trim(), "(none)");
+
+    let script = dir.path().join("script.json");
+    std::fs::write(&script, r#"[{"type":"text","text":"no code change"}]"#).unwrap();
+    let first = scripted_session(dir.path(), &script);
+    let second = scripted_session(dir.path(), &script);
+
+    let config_path = dir.path().join(".beast/config.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    let recorded = config
+        .lines()
+        .find(|line| line.starts_with("workspace "))
+        .unwrap_or_else(|| panic!("workspace missing in {config}"));
+    let recorded_path = recorded.split('"').nth(1).unwrap_or_else(|| panic!("{recorded}"));
+    let other_path = other.path().canonicalize().unwrap().display().to_string();
+    let updated = config.replacen(&format!("\"{recorded_path}\""), &format!("\"{other_path}\""), 1);
+    assert_ne!(updated, config, "failed to retarget workspace in {config}");
+    std::fs::write(&config_path, updated).unwrap();
+    let foreign = scripted_session(dir.path(), &script);
+
+    let listed = beast(dir.path(), &["session", "list"]);
+    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+    let text = String::from_utf8(listed.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_session_line(&text, &first);
+    assert_session_line(&text, &second);
+    assert!(!text.contains(&foreign), "{text}");
+
+    let json = beast(dir.path(), &["session", "list", "--json"]);
+    assert!(json.status.success(), "{}", String::from_utf8_lossy(&json.stderr));
+    let body = String::from_utf8(json.stdout).unwrap();
+    assert!(body.contains(&format!("\"id\":\"{first}\"")), "{body}");
+    assert!(body.contains(&format!("\"id\":\"{second}\"")), "{body}");
+    assert!(!body.contains(&foreign), "{body}");
+}
+
+fn scripted_session(dir: &std::path::Path, script: &std::path::Path) -> String {
+    let run = beast(
+        dir,
+        &["run", "--task", "record a session", "--script", script.to_str().unwrap(), "--json"],
+    );
+    let body = String::from_utf8(run.stdout).unwrap();
+    assert!(
+        body.contains("\"session_id\""),
+        "stdout {body}\nstderr {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    json_string_field(&body, "session_id")
+}
+
+fn assert_session_line(text: &str, id: &str) {
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(id))
+        .unwrap_or_else(|| panic!("missing {id} in {text}"));
+    let mut parts = line.split_whitespace();
+    assert_eq!(parts.next(), Some(id), "{line}");
+    assert!(parts.next().is_some(), "{line}");
+    assert!(parts.next().is_none(), "{line}");
+}
+
+#[test]
 fn mcp_stdio_denies_echo_names_beast_and_stops_at_eof() {
     use std::io::Write;
     use std::process::Stdio;
