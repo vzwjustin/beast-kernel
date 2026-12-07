@@ -251,6 +251,31 @@ pub fn find_events(cockpit: &Cockpit, query: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Render the events `find_events` would select, numbered from their original index.
+///
+/// Numbers start at 1. An empty query or no match renders `(none)`.
+/// Only events already on `cockpit` are drawn.
+pub fn draw_find(frame: &mut Frame, cockpit: &Cockpit, query: &str) {
+    let hits = find_events(cockpit, query);
+    let body = Paragraph::new(find_lines(cockpit, &hits))
+        .wrap(Wrap { trim: false })
+        .block(Block::default().title("find").borders(Borders::ALL));
+    frame.render_widget(body, frame.area());
+}
+
+fn find_lines(cockpit: &Cockpit, hits: &[usize]) -> Vec<Line<'static>> {
+    if hits.is_empty() {
+        return vec![Line::from("(none)")];
+    }
+    hits.iter()
+        .map(|index| {
+            let number = index + 1;
+            let event = &cockpit.events[*index];
+            Line::from(format!("{number}. {event}"))
+        })
+        .collect()
+}
+
 /// Index of an event the timeline can show. Empty stays 0. Past the end stays on the last event.
 fn shown_selection(len: usize, selected: usize) -> usize {
     if len == 0 {
@@ -282,7 +307,7 @@ fn timeline_lines(cockpit: &Cockpit, selected: usize) -> Vec<Line<'static>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        cockpit_text, draw, draw_mission, draw_timeline, find_events, handle_key,
+        cockpit_text, draw, draw_find, draw_mission, draw_timeline, find_events, handle_key,
         timeline_selection, MissionView, Pane,
     };
     use beast_runtime::Cockpit;
@@ -320,6 +345,14 @@ mod tests {
         let backend = TestBackend::new(80, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| draw_timeline(frame, cockpit, selected)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        buffer.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    fn render_find(cockpit: &Cockpit, query: &str) -> String {
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw_find(frame, cockpit, query)).unwrap();
         let buffer = terminal.backend().buffer().clone();
         buffer.content.iter().map(|cell| cell.symbol()).collect()
     }
@@ -525,5 +558,31 @@ mod tests {
         assert!(rendered.contains("second-event-fixture"), "{rendered}");
         assert!(!rendered.contains("third-event"), "{rendered}");
         assert!(!rendered.contains('%'), "{rendered}");
+    }
+
+    #[test]
+    fn find_draw_shows_the_matching_event_by_original_index() {
+        let cockpit = two_events();
+        let original = cockpit.events.clone();
+        let rendered = render_find(&cockpit, "second-event-fixture");
+        assert!(rendered.contains("second-event-fixture"), "{rendered}");
+        assert!(rendered.contains("2. second-event-fixture"), "{rendered}");
+        assert!(!rendered.contains("user_instruction"), "{rendered}");
+        assert!(!rendered.contains("(none)"), "{rendered}");
+        assert!(!rendered.contains('%'), "{rendered}");
+        assert_eq!(cockpit.events, original);
+
+        let missed = render_find(&cockpit, "third-event");
+        assert!(missed.contains("(none)"), "{missed}");
+        assert!(!missed.contains("second-event-fixture"), "{missed}");
+        assert!(!missed.contains("user_instruction"), "{missed}");
+        assert!(!missed.contains('%'), "{missed}");
+
+        let empty = render_find(&cockpit, "");
+        assert!(empty.contains("(none)"), "{empty}");
+        assert!(!empty.contains("second-event-fixture"), "{empty}");
+        assert!(!empty.contains('%'), "{empty}");
+        assert_eq!(cockpit.events, original);
+        assert_eq!(find_events(&cockpit, "second-event-fixture"), vec![1]);
     }
 }
