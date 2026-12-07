@@ -7,9 +7,13 @@
 //! 0-based line for `params.name` in the same jailed file.
 //! `textDocument/references` returns `beast_index::importers_of` for `params.file`
 //! or `params.name` after that same jail. Each item is a file URI and the string
-//! `inferred`, with no line. A path that contains `..` or resolves outside is
-//! refused before any file outside the workspace is read. Hover text, diagnostics,
-//! and completions are not produced.
+//! `inferred`, with no line. `workspace/symbol` indexes the workspace with
+//! `beast_index::index_path` and returns up to 20 symbols whose names contain
+//! `params.query` as a case-sensitive substring. Each item is that symbol's
+//! name, kind, relative path, and line from the index, with no range. An empty
+//! query, or a query that matches nothing, returns an empty list. A path that
+//! contains `..` or resolves outside is refused before any file outside the
+//! workspace is read. Hover text, diagnostics, and completions are not produced.
 
 // `handle_lsp_request` is re-exported from the crate root for the CLI.
 #![allow(dead_code)]
@@ -29,12 +33,13 @@ const INVALID_PARAMS: i64 = -32602;
 const SERVER_ERROR: i64 = -32000;
 
 const OUTSIDE_WORKSPACE: &str = "outside workspace";
+const WORKSPACE_SYMBOL_LIMIT: usize = 20;
 
 /// Answer one LSP JSON-RPC line.
 ///
 /// `workspace` is the jail for `textDocument/documentSymbol`,
-/// `textDocument/definition`, and `textDocument/references`. `initialize` and
-/// `shutdown` do not read it.
+/// `textDocument/definition`, and `textDocument/references`, and the tree
+/// `workspace/symbol` indexes. `initialize` and `shutdown` do not read it.
 #[must_use]
 pub fn handle_lsp_request(line: &str, workspace: &Path) -> String {
     let request = match serde_json::from_str::<Value>(line.trim()) {
@@ -54,6 +59,7 @@ pub fn handle_lsp_request(line: &str, workspace: &Path) -> String {
         "textDocument/documentSymbol" => document_symbol(&request, id, workspace),
         "textDocument/definition" => document_definition(&request, id, workspace),
         "textDocument/references" => document_references(&request, id, workspace),
+        "workspace/symbol" => workspace_symbol(&request, id, workspace),
         _ => rpc_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}")),
     }
 }
@@ -144,6 +150,53 @@ fn document_references(request: &Value, id: Value, workspace: &Path) -> String {
         Err(error) => return rpc_error(id, SERVER_ERROR, &error),
     };
     rpc_result(id, reference_locations(&root, &beast_index::importers_of(&indexed, target)))
+}
+
+/// `workspace/symbol` params: `{ "query": "substring" }`.
+///
+/// Indexes `workspace` with `beast_index::index_path`. The result is at most
+/// [`WORKSPACE_SYMBOL_LIMIT`] symbols whose names contain `query` as a
+/// case-sensitive substring, in index order. Each item copies `name`, `kind`,
+/// `path`, and `line` from that symbol. `path` is the index's relative path.
+/// There is no range, and no symbol is added that the index did not return.
+/// An empty `query`, or a query that matches nothing, returns `[]`.
+fn workspace_symbol(request: &Value, id: Value, workspace: &Path) -> String {
+    let Some(query) =
+        request.get("params").and_then(|value| value.get("query")).and_then(Value::as_str)
+    else {
+        return rpc_error(id, INVALID_PARAMS, "invalid params: workspace/symbol requires query");
+    };
+    if query.is_empty() {
+        return rpc_result(id, json!([]));
+    }
+    let root = match workspace.canonicalize() {
+        Ok(path) => path,
+        Err(error) => return rpc_error(id, SERVER_ERROR, &format!("workspace: {error}")),
+    };
+    let indexed = match beast_index::index_path(&root) {
+        Ok(index) => index,
+        Err(error) => return rpc_error(id, SERVER_ERROR, &error),
+    };
+    rpc_result(id, workspace_symbol_matches(&indexed, query))
+}
+
+fn workspace_symbol_matches(index: &beast_index::CodeIndex, query: &str) -> Value {
+    Value::Array(
+        index
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.name.contains(query))
+            .take(WORKSPACE_SYMBOL_LIMIT)
+            .map(|symbol| {
+                json!({
+                    "name": symbol.name,
+                    "kind": symbol.kind,
+                    "path": symbol.path,
+                    "line": symbol.line,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// `file` when it is a non-empty string, otherwise `name`.
@@ -966,6 +1019,133 @@ mod tests {
         let message = parsed["error"]["message"].as_str().unwrap_or("");
         assert!(message.contains("not a file"), "{parsed}");
         assert!(!message.contains("outside workspace"), "{parsed}");
+    }
+
+    fn assert_index_symbol(item: &Value, symbol: &beast_index::Symbol) {
+        assert_eq!(item["name"], symbol.name);
+        assert_eq!(item["kind"], symbol.kind);
+        assert_eq!(item["path"], symbol.path);
+        assert_eq!(item["line"], symbol.line);
+        assert!(item.get("range").is_none(), "{item}");
+        assert!(item.get("selectionRange").is_none(), "{item}");
+        assert!(item.get("uri").is_none(), "{item}");
+        assert_eq!(item.as_object().unwrap().len(), 4, "{item}");
+    }
+
+    #[test]
+    fn workspace_symbol_returns_matching_index_symbols_without_a_range() {
+        let workspace = tempfile::tempdir().unwrap();
+        let src = workspace.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.rs"), "fn documented() {}\nstruct Crate {}\n").unwrap();
+        fs::write(workspace.path().join("b.rs"), "fn Documented() {}\nfn other() {}\n").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.rs"), "fn documented_secret() {}\n").unwrap();
+
+        let root = workspace.path().canonicalize().unwrap();
+        let indexed = beast_index::index_path(&root).unwrap();
+        let query = "documented";
+        let expected: Vec<_> =
+            indexed.symbols.iter().filter(|symbol| symbol.name.contains(query)).collect();
+        assert!(expected.iter().any(|symbol| symbol.name == "documented"));
+        assert!(expected.iter().all(|symbol| symbol.name != "Documented"));
+        assert!(expected.iter().all(|symbol| symbol.name != "documented_secret"));
+        assert!(expected.len() <= 20);
+
+        let parsed =
+            call("workspace/symbol", json!(11), json!({ "query": query }), workspace.path());
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], 11);
+        assert!(parsed.get("error").is_none(), "{parsed}");
+        let found = parsed["result"].as_array().expect("symbol array");
+        assert_eq!(found.len(), expected.len());
+        for (symbol, item) in expected.iter().zip(found) {
+            assert_index_symbol(item, symbol);
+        }
+        assert!(found
+            .iter()
+            .any(|item| item["name"] == "documented" && item["path"] == "src/a.rs"));
+        assert!(!parsed.to_string().contains("documented_secret"), "{parsed}");
+        assert!(!parsed.to_string().contains("Documented"), "{parsed}");
+
+        let case_query = "Documented";
+        let case_expected: Vec<_> =
+            indexed.symbols.iter().filter(|symbol| symbol.name.contains(case_query)).collect();
+        assert!(case_expected.iter().any(|symbol| symbol.name == "Documented"));
+        assert!(case_expected.iter().all(|symbol| symbol.name != "documented"));
+        let case_parsed =
+            call("workspace/symbol", json!(12), json!({ "query": case_query }), workspace.path());
+        assert!(case_parsed.get("error").is_none(), "{case_parsed}");
+        let case_found = case_parsed["result"].as_array().expect("symbol array");
+        assert_eq!(case_found.len(), case_expected.len());
+        for (symbol, item) in case_expected.iter().zip(case_found) {
+            assert_index_symbol(item, symbol);
+        }
+
+        let path_only =
+            call("workspace/symbol", json!(13), json!({ "query": "src" }), workspace.path());
+        assert!(path_only.get("error").is_none(), "{path_only}");
+        assert_eq!(path_only["result"], json!([]));
+    }
+
+    #[test]
+    fn workspace_symbol_empty_or_unknown_query_returns_empty_list() {
+        let workspace = tempfile::tempdir().unwrap();
+        fs::write(workspace.path().join("lib.rs"), "fn documented() {}\n").unwrap();
+
+        let empty = call("workspace/symbol", json!(14), json!({ "query": "" }), workspace.path());
+        assert_eq!(empty["jsonrpc"], "2.0");
+        assert_eq!(empty["id"], 14);
+        assert!(empty.get("error").is_none(), "{empty}");
+        assert_eq!(empty["result"], json!([]));
+        assert!(!empty.to_string().contains("documented"), "{empty}");
+
+        let unknown = call(
+            "workspace/symbol",
+            json!(15),
+            json!({ "query": "not_in_workspace" }),
+            workspace.path(),
+        );
+        assert!(unknown.get("error").is_none(), "{unknown}");
+        assert_eq!(unknown["result"], json!([]));
+        assert!(!unknown.to_string().contains("documented"), "{unknown}");
+
+        let missing = call("workspace/symbol", json!(16), json!({}), workspace.path());
+        assert!(missing.get("result").is_none(), "{missing}");
+        assert_eq!(missing["error"]["code"].as_i64(), Some(-32602), "{missing}");
+        let message = missing["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("requires query"), "{missing}");
+        assert!(!missing.to_string().contains("documented"), "{missing}");
+    }
+
+    #[test]
+    fn workspace_symbol_returns_at_most_twenty_index_matches() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut source = String::new();
+        for index in 0..30 {
+            source.push_str(&format!("fn hit_{index:02}() {{}}\n"));
+        }
+        source.push_str("fn miss() {}\n");
+        fs::write(workspace.path().join("lib.rs"), source).unwrap();
+
+        let root = workspace.path().canonicalize().unwrap();
+        let indexed = beast_index::index_path(&root).unwrap();
+        let matches: Vec<_> =
+            indexed.symbols.iter().filter(|symbol| symbol.name.contains("hit_")).collect();
+        assert!(matches.len() > 20, "{matches:?}");
+        let expected = &matches[..20];
+
+        let parsed =
+            call("workspace/symbol", json!(17), json!({ "query": "hit_" }), workspace.path());
+        assert!(parsed.get("error").is_none(), "{parsed}");
+        let found = parsed["result"].as_array().expect("symbol array");
+        assert_eq!(found.len(), 20);
+        for (symbol, item) in expected.iter().zip(found) {
+            assert_index_symbol(item, symbol);
+        }
+        let omitted = &matches[20];
+        assert!(found.iter().all(|item| item["name"] != omitted.name), "{found:?}");
+        assert!(found.iter().all(|item| item["name"] != "miss"), "{found:?}");
     }
 
     #[test]
