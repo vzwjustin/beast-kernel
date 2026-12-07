@@ -150,6 +150,30 @@ exit 1
     assert!(!run_body.contains("sk-should-not-leak"), "{run_body}");
 }
 
+fn wait_for_child(
+    mut child: std::process::Child,
+    limit: std::time::Duration,
+) -> std::process::Output {
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().expect("wait"),
+            Ok(None) if start.elapsed() > limit => {
+                let _ = child.kill();
+                let output = child.wait_with_output().expect("wait");
+                panic!(
+                    "pty helper still running after {}s\nstdout {}\nstderr {}",
+                    limit.as_secs(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(error) => panic!("try_wait failed: {error}"),
+        }
+    }
+}
+
 fn beast_at(dir: &std::path::Path, path: &str, args: &[&str]) -> std::process::Output {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_beast"));
     command.env("PATH", path).arg("--workspace").arg(dir).args(args);
@@ -190,6 +214,55 @@ fn mission_without_keys_prints_the_objective() {
     assert!(replay.status.success(), "{}", String::from_utf8_lossy(&replay.stderr));
     let replay_text = String::from_utf8(replay.stdout).unwrap();
     assert!(replay_text.contains(&session), "{replay_text}");
+}
+
+#[test]
+fn mission_interactive_on_a_pty_quits_on_q() {
+    let master = std::fs::OpenOptions::new().read(true).write(true).open("/dev/ptmx");
+    let master = match master {
+        Ok(file) => file,
+        Err(error) => panic!("opening /dev/ptmx failed: {error}"),
+    };
+    drop(master);
+
+    let dir = tempfile::tempdir().unwrap();
+    let init = beast(dir.path(), &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+
+    let script = dir.path().join("script.json");
+    std::fs::write(&script, r#"[{"type":"text","text":"no code change"}]"#).unwrap();
+    let task = "paint the mission objective";
+    let run =
+        beast(dir.path(), &["run", "--task", task, "--script", script.to_str().unwrap(), "--json"]);
+    let body = String::from_utf8(run.stdout).unwrap();
+    assert!(
+        body.contains("\"session_id\""),
+        "stdout {body}\nstderr {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let session = json_string_field(&body, "session_id");
+
+    let helper = dir.path().join("mission_interactive_pty.py");
+    std::fs::write(&helper, include_str!("mission_interactive_pty.py")).unwrap();
+
+    let child = Command::new("python3")
+        .arg(&helper)
+        .arg(env!("CARGO_BIN_EXE_beast"))
+        .arg(dir.path())
+        .arg(&session)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("python pty helper");
+    // The helper kills beast at 5s. This bound only stops a stuck helper from hanging the test.
+    let output = wait_for_child(child, std::time::Duration::from_secs(8));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let beast_exit = stdout.trim().parse::<i32>().unwrap_or_else(|_| {
+        panic!("pty helper did not report the beast exit code\nstdout {stdout}\nstderr {stderr}")
+    });
+    assert_eq!(beast_exit, 0, "stderr {stderr}");
 }
 
 #[test]
