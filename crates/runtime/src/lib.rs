@@ -4,6 +4,7 @@
 //! delegation. Verification is a separate step from the model's last message.
 
 mod engine;
+mod mcp;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -27,6 +28,7 @@ pub use beast_provider::{ModelCard, RouteDecision, ScriptStep};
 pub use engine::{
     execute, explain_session, visible_tool_names, RunReport, RunRequest, StagnationDetector,
 };
+pub use mcp::{mcp_call_tool, McpCall};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BeastConfig {
