@@ -252,6 +252,17 @@ pub fn builtin_packs() -> Vec<FilterPack> {
                 drop_line(r"^OK \("),
             ],
         ),
+        pack(
+            "ctest",
+            Some(r"(^|\s)ctest(\s|$)"),
+            vec![
+                keep_line(r"Failed"),
+                keep_line(r"\*\*\*Failed"),
+                keep_line(r"Error"),
+                drop_line(r"^Start "),
+                drop_line(r"^Test project"),
+            ],
+        ),
     ]
 }
 
@@ -844,6 +855,19 @@ error: could not compile `beast` (lib) due to 1 previous error
         "Tests: 8, Assertions: 6, Failures: 1, Errors: 1.\n",
     );
 
+    const CTEST_FAIL: &str = concat!(
+        "Test project /tmp/build\n",
+        "Start 1: name\n",
+        "Start 2: quiet\n",
+        "1/3 Test #2: quiet ....................   Passed    0.01 sec\n",
+        "Start 3: overlap Failed\n",
+        "1/3 Test #3: overlap .................***Failed    0.02 sec\n",
+        "The following tests FAILED:\n",
+        "\t  3 - overlap (Failed)\n",
+        "Test project Error: missing test binary\n",
+        "Unable to find executable: Error\n",
+    );
+
     const HOSTILE_RAW: &str = concat!(
         "routine heartbeat ok\n",
         "thread 'main' panicked at src/lib.rs:3:1:\n",
@@ -1022,6 +1046,7 @@ regex = "^make: Entering"
             "vitest",
             "jest",
             "phpunit",
+            "ctest",
         ] {
             let pack =
                 packs.iter().find(|pack| pack.id == id).unwrap_or_else(|| panic!("missing {id}"));
@@ -1457,6 +1482,138 @@ regex = "^make: Entering"
                     );
                     assert!(
                         filtered.text.contains("FAILURES!"),
+                        "{command} {mode:?} {code}\n{}",
+                        filtered.text
+                    );
+                    assert!(filtered.text.contains(&format!("exit_status: {code}")));
+                    if code != 0 {
+                        assert!(!filtered.text.contains("exit_status: 0"));
+                    } else {
+                        assert!(!filtered.text.contains("failure_preserved"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ctest_pack_golden() {
+        assert_pack_golden(
+            "ctest --output-on-failure",
+            CTEST_FAIL,
+            &[
+                "Start 3: overlap Failed",
+                "***Failed    0.02 sec",
+                "The following tests FAILED:",
+                "3 - overlap (Failed)",
+                "Test project Error: missing test binary",
+                "Unable to find executable: Error",
+            ],
+            &["Test project /tmp/build", "Start 1: name", "Start 2: quiet"],
+        );
+    }
+
+    #[test]
+    fn ctest_pack_matches_only_its_own_word() {
+        let raw = "\
+Start 1: name
+\t  1 - name (Failed)
+Test project /tmp/build
+Error: test binary missing
+1/1 Test #1: name ......................***Failed    0.01 sec
+The following tests FAILED:
+";
+        let packs = builtin_packs();
+        let ctest =
+            packs.iter().find(|pack| pack.id == "ctest").unwrap_or_else(|| panic!("missing ctest"));
+        let pattern =
+            ctest.match_command.as_deref().unwrap_or_else(|| panic!("ctest missing command"));
+        let matched = regex::Regex::new(pattern).unwrap_or_else(|error| panic!("{error}"));
+        assert!(
+            ctest.rules.iter().any(|rule| rule.kind == "keep_line"),
+            "ctest must keep failures with keep_line"
+        );
+        for command in
+            ["myctest run", "cargo test", "ctest-ui", "notctest", "cmake", "cmake --build build"]
+        {
+            assert!(!matched.is_match(command), "{command}");
+            for code in [0, 1, 127] {
+                let raw_out = apply(command, raw, code, FilterMode::Raw, &[]);
+                assert_eq!(raw_out.exit_code, code, "{command} raw");
+                assert_eq!(raw_out.text, raw, "{command} raw");
+                for mode in [FilterMode::Compact, FilterMode::Adaptive] {
+                    let filtered = apply(command, raw, code, mode, &[]);
+                    assert_eq!(filtered.exit_code, code, "{command} {mode:?} {code}");
+                    assert!(
+                        filtered.text.contains("Start 1: name"),
+                        "{command} {mode:?} {code}\n{}",
+                        filtered.text
+                    );
+                    assert!(
+                        filtered.text.contains("Test project /tmp/build"),
+                        "{command} {mode:?} {code}\n{}",
+                        filtered.text
+                    );
+                    assert!(
+                        filtered.text.contains("(Failed)"),
+                        "{command} {mode:?} {code}\n{}",
+                        filtered.text
+                    );
+                    assert!(
+                        filtered.text.contains("***Failed"),
+                        "{command} {mode:?} {code}\n{}",
+                        filtered.text
+                    );
+                    assert!(
+                        filtered.text.contains("Error: test binary missing"),
+                        "{command} {mode:?} {code}\n{}",
+                        filtered.text
+                    );
+                    assert!(
+                        filtered.diagnostics.iter().all(|line| !line.contains(" in ctest ")),
+                        "{command} {mode:?} {code} {:?}",
+                        filtered.diagnostics
+                    );
+                    assert!(filtered.text.contains(&format!("exit_status: {code}")));
+                    if code != 0 {
+                        assert!(!filtered.text.contains("exit_status: 0"));
+                    } else {
+                        assert!(!filtered.text.contains("failure_preserved"));
+                    }
+                }
+            }
+        }
+        for command in ["ctest", "ctest --output-on-failure", "cmake --build build && ctest"] {
+            assert!(matched.is_match(command), "{command}");
+            for code in [0, 1, 127] {
+                let raw_out = apply(command, raw, code, FilterMode::Raw, &[]);
+                assert_eq!(raw_out.exit_code, code, "{command} raw");
+                assert_eq!(raw_out.text, raw, "{command} raw");
+                for mode in [FilterMode::Compact, FilterMode::Adaptive] {
+                    let filtered = apply(command, raw, code, mode, &[]);
+                    assert_eq!(filtered.exit_code, code, "{command} {mode:?} {code}");
+                    assert!(
+                        !filtered.text.contains("Start 1: name"),
+                        "{command} {mode:?} {code}\n{}",
+                        filtered.text
+                    );
+                    assert!(
+                        !filtered.text.contains("Test project /tmp/build"),
+                        "{command} {mode:?} {code}\n{}",
+                        filtered.text
+                    );
+                    assert!(
+                        filtered.text.contains("(Failed)"),
+                        "{command} {mode:?} {code}\n{}",
+                        filtered.text
+                    );
+                    assert!(
+                        filtered.text.contains("***Failed"),
+                        "{command} {mode:?} {code}\n{}",
+                        filtered.text
+                    );
+                    assert!(
+                        filtered.text.contains("Error: test binary missing"),
                         "{command} {mode:?} {code}\n{}",
                         filtered.text
                     );
