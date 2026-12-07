@@ -414,6 +414,91 @@ fn experiment_commit_records_the_summary_and_rejects_a_moved_base() {
 }
 
 #[test]
+fn experiment_run_records_true_and_replay_contains_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = beast(dir.path(), &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+
+    let repo = dir.path().join("repo");
+    init_repo(&repo);
+
+    let ran = beast(
+        dir.path(),
+        &[
+            "experiment",
+            "run",
+            "--session",
+            "exp-session",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--name",
+            "exp",
+            "--program",
+            "true",
+            "--arg",
+            "ignored",
+            "--arg",
+            "also-ignored",
+        ],
+    );
+    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+
+    let replay = beast(dir.path(), &["replay", "exp-session"]);
+    assert!(replay.status.success(), "{}", String::from_utf8_lossy(&replay.stderr));
+    let text = String::from_utf8(replay.stdout).unwrap();
+    assert!(text.contains("true"), "{text}");
+}
+
+#[test]
+fn experiment_run_refuses_sh_without_a_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = beast(dir.path(), &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+
+    let repo = dir.path().join("not-a-repo");
+    std::fs::create_dir(&repo).unwrap();
+    let failed = beast(
+        dir.path(),
+        &[
+            "experiment",
+            "run",
+            "--session",
+            "exp-session",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--name",
+            "exp",
+            "--program",
+            "sh",
+        ],
+    );
+    let failed_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&failed.stdout),
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert!(!failed.status.success(), "{failed_text}");
+    assert!(failed_text.contains("refused"), "{failed_text}");
+    assert!(!repo.join(".beast").exists(), "{failed_text}");
+}
+
+#[test]
+fn graph_importers_prints_a_rs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "use crate::b;\n").unwrap();
+
+    let listed = beast(dir.path(), &["graph", "--importers", "b"]);
+    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+    let text = String::from_utf8(listed.stdout).unwrap();
+    assert!(text.contains("a.rs"), "{text}");
+
+    let plain = beast(dir.path(), &["graph"]);
+    assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stderr));
+    let plain_text = String::from_utf8(plain.stdout).unwrap();
+    assert!(plain_text.contains("symbols are parsed; imports are inferred"), "{plain_text}");
+}
+
+#[test]
 fn lsp_initialize_names_beast_and_advertises_document_symbols() {
     use std::io::Write;
     use std::process::Stdio;

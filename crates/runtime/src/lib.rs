@@ -12,7 +12,7 @@ mod mcp;
 mod acp;
 mod mcp_server;
 mod experiment;
-pub use experiment::commit_experiment_result;
+pub use experiment::{commit_experiment_result, run_checked_experiment};
 mod lsp;
 pub use lsp::handle_lsp_request;
 
