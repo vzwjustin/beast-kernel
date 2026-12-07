@@ -954,6 +954,22 @@ impl Store {
             .collect())
     }
 
+    /// Lessons whose whole signature appears in `text`, ignoring case, in id
+    /// order. A signature shorter than five characters matches nothing, so a
+    /// word such as `err` cannot attach a lesson to every failure.
+    pub fn lessons_named_in(&self, text: &str) -> Result<Vec<Lesson>> {
+        let lower = text.to_lowercase();
+        Ok(self
+            .lesson_rows()?
+            .into_iter()
+            .map(|(lesson, _)| lesson)
+            .filter(|lesson| {
+                let signature = lesson.signature.trim().to_lowercase();
+                signature.chars().count() >= 5 && lower.contains(&signature)
+            })
+            .collect())
+    }
+
     pub fn lessons_by_signature(&self, signature: &str) -> Result<Vec<Lesson>> {
         if signature.is_empty() {
             return Ok(Vec::new());

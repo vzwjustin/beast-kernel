@@ -452,6 +452,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "beast run --test-command runs the tests before and after a run and verifies the contract with the two failure sets. A failure the baseline did not have is measured a second time, and one that does not repeat is named in a recheck event and still counts. Failing test names are read from cargo, pytest, and go output; any other failed command counts as one unnamed failure. The baseline is measured once",
     ));
     reports.push(report(
+        "lessons_on_failures",
+        true,
+        "when a tool result is an error and contains a stored lesson's whole signature, ignoring case, the lesson's invariant is added to that result, once per lesson per session, and a lesson_matched event is written. A signature under five characters never matches. Matching is substring only, nothing writes a lesson by itself, and a lesson is not checked for being right",
+    ));
+    reports.push(report(
         "daily_cost_limit",
         true,
         "a run stops with budget_exhausted when the estimated cost of every session in this workspace's database over the last 24 hours passes budget.max_cost_micros_per_day, 25 dollars by default; zero sets no limit. The cost is the harness's estimate from the model card, not a bill. A run that is live in another process is counted only after it has written a reply, and other workspaces are not counted",

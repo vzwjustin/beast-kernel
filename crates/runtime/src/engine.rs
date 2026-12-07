@@ -766,7 +766,7 @@ pub(crate) fn rebuild_transcript(events: &[beast_kernel::Event]) -> Result<Recor
                     }],
                 });
             }
-            "stagnation_warning" => {
+            "stagnation_warning" | "lesson_matched" => {
                 // The note the model saw is put back on the same tool result.
                 let target = messages.iter_mut().rev().find_map(|message| {
                     match message.blocks.first_mut() {
@@ -1188,6 +1188,11 @@ async fn drive_leased(
                     }
                     if signal == ErrorSignal::Warn {
                         output.push_str(ERROR_STREAK_NOTE);
+                    }
+                    if *is_error {
+                        for note in lesson_notes(store, &session_id, id, output)? {
+                            output.push_str(&note);
+                        }
                     }
                     signal
                 }
@@ -1680,6 +1685,46 @@ fn recheck_payload(
             "not_reproduced": [],
         }),
     }
+}
+
+/// The most characters of a lesson put on a tool result.
+const LESSON_NOTE_LIMIT: usize = 400;
+
+/// Notes for the stored lessons whose signature appears in a failed tool
+/// result. Each lesson is shown once per session, and each note is written as
+/// a `lesson_matched` event so a resume puts it back.
+fn lesson_notes(
+    store: &Store,
+    session_id: &str,
+    call_id: &str,
+    output: &str,
+) -> Result<Vec<String>> {
+    let matched = store.lessons_named_in(output)?;
+    if matched.is_empty() {
+        return Ok(Vec::new());
+    }
+    let shown: Vec<String> = store
+        .events(session_id)?
+        .iter()
+        .filter(|event| event.kind == "lesson_matched")
+        .filter_map(|event| event.payload.get("lesson").and_then(|id| id.as_str()))
+        .map(String::from)
+        .collect();
+    let mut notes = Vec::new();
+    for lesson in matched.into_iter().filter(|lesson| !shown.contains(&lesson.id)) {
+        let invariant: String = lesson.invariant_text.chars().take(LESSON_NOTE_LIMIT).collect();
+        let note = redact(&format!(
+            "\n[harness] This failure matches a lesson recorded from an earlier one ({}): {invariant}",
+            lesson.signature.trim()
+        ));
+        store.append_event(
+            session_id,
+            "lesson_matched",
+            serde_json::json!({"id": call_id, "lesson": lesson.id, "note": note}),
+        )?;
+        notes.push(note);
+    }
+    Ok(notes)
 }
 
 /// Why a run stopped at the workspace's daily cost limit.

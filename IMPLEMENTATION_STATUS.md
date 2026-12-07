@@ -111,7 +111,7 @@ The brief has 46 sections. This table is the honest state of each build section.
 | 21 Anti-cheating | Partial | Protected paths, weakened-test scan, and a scan for `todo!(` and `unimplemented!(` added to source, rejected under `protect_tests`. A scan for source that branches on a test's own values, recorded and never rejecting | Every scan is text only. The hardcoded-value scan cannot tell a cheat from a tested lookup table |
 | 22 Digital twin | Partial | Git worktree experiments with a base check | Containers, VMs, competing patches |
 | 23 Time travel | Partial | Replay, fork, checkpoint, resume, compare | Bisect, re-execution |
-| 24 Failure immunity | Partial | Lessons by signature in the prompt, `beast lessons` to add, find, and import them | Similarity warnings, regression test selection |
+| 24 Failure immunity | Partial | Lessons by signature in the prompt, `beast lessons` to add, find, and import them. A failed tool result that contains a lesson's signature carries the lesson | Matching past a substring, lessons written by a run, regression test selection |
 | 25 Behavioral fingerprinting | Unimplemented | | All of it |
 | 26 Tools | Partial | Files, patch, search, shell, git read, compose | PTY sessions, browser, databases, HTTPS |
 | 27 Intent tracking | Partial | Follow-up messages become mandatory instructions | Drift detection, requirement versions |

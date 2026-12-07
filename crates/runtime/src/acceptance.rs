@@ -2248,3 +2248,59 @@ async fn a_new_failure_that_does_not_fail_on_a_second_measurement_is_named_and_s
     let report = quiet.run(request).await.unwrap();
     assert_eq!(events_of(&quiet, &report.session_id, "tests_measured").len(), 2);
 }
+
+#[tokio::test]
+async fn a_failed_tool_result_that_names_a_lessons_signature_carries_the_lesson_once() {
+    let dir = workspace();
+    let application = app(dir.path());
+    for (id, signature, invariant) in [
+        ("l1", "E0499-double-borrow", "Split the borrow before the loop."),
+        ("l2", "err", "A signature this short must never match."),
+        ("l3", "unrelated-signature", "Not about this failure."),
+    ] {
+        application
+            .store
+            .put_lesson(&beast_store::Lesson {
+                id: id.into(),
+                root_cause: "seen before".into(),
+                invariant_text: invariant.into(),
+                signature: signature.into(),
+                test_name: None,
+            })
+            .unwrap();
+    }
+    let failing = serde_json::json!({"command": "echo 'err: e0499-DOUBLE-borrow in main'; exit 1"});
+    let mut request = RunRequest::task("build it");
+    request.script = Some(vec![
+        tool("shell", failing.clone()),
+        tool(
+            "shell",
+            serde_json::json!({"command": "echo 'E0499-double-borrow mentioned, exit 0'"}),
+        ),
+        tool("shell", serde_json::json!({"command": "echo 'again E0499-double-borrow'; exit 1"})),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let matched = events_of(&application, &report.session_id, "lesson_matched");
+    assert_eq!(matched.len(), 1, "{matched:?}");
+    assert_eq!(matched[0]["lesson"], "l1");
+    assert_eq!(matched[0]["id"], "call-1");
+    let note = matched[0]["note"].as_str().unwrap();
+    assert!(note.contains("Split the borrow before the loop."), "{note}");
+
+    // A resume rebuilds the transcript with the note on the first result only.
+    let events = application.store.events(&report.session_id).unwrap();
+    let recorded = crate::engine::rebuild_transcript(&events).unwrap();
+    let noted: Vec<usize> = recorded
+        .messages
+        .iter()
+        .filter_map(|message| match &message.blocks[0] {
+            beast_kernel::ContentBlock::ToolResult { output, .. } => {
+                assert!(!output.contains("must never match"), "{output}");
+                assert!(!output.contains("Not about this failure"), "{output}");
+                Some(output.matches("Split the borrow before the loop.").count())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(noted, [1, 0, 0]);
+}

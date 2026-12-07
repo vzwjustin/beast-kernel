@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A failed tool result that contains a stored lesson's signature carries that lesson's invariant, once per lesson per session, and a `lesson_matched` event records it. A resume puts the note back on the same result.
 - Fixed before release: a second test measurement that could not run ended the whole run. It is now recorded in the `recheck` event with its error, and the verdict keeps the first measurement.
 - When `--test-command` shows a failure the baseline did not have, the command runs a second time. A `tests_measured` event with phase `recheck` lists the new failures that did not fail again as `not_reproduced`. They still count as new failures and the verdict does not change.
 - A daily cost limit for the workspace. `budget.max_cost_micros_per_day`, 25 dollars by default, is compared with the estimated cost of every session in the workspace's database over the last 24 hours. A run over it stops with `budget_exhausted` before it asks the model again. Zero sets no limit.
