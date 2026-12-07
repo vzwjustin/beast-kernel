@@ -6,6 +6,9 @@
 mod worktree;
 pub use worktree::{base_still_matches, create_experiment_worktree, worktree_base, Worktree};
 
+mod sandbox;
+pub use sandbox::{probe_filesystem_sandbox, run_sandboxed, SandboxProbe};
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
