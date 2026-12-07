@@ -1725,3 +1725,40 @@ async fn a_patch_naming_a_file_another_live_run_holds_is_refused_whole_and_keeps
     assert_eq!(fs::read_to_string(dir.path().join("shared.txt")).unwrap(), "first\n");
     assert!(!during.contains_key("free.txt"), "the refused patch kept a claim: {during:?}");
 }
+
+#[tokio::test]
+async fn a_file_a_shell_call_wrote_is_claimed_so_another_live_run_cannot_overwrite_it() {
+    let dir = workspace();
+    let init = std::process::Command::new("git").arg("-C").arg(dir.path()).arg("init").output();
+    assert!(init.unwrap().status.success());
+    let first = app(dir.path());
+    let second = App::open(dir.path()).unwrap();
+    let mut holder = RunRequest::task("write through the shell then keep working");
+    holder.script = Some(vec![
+        tool("shell", serde_json::json!({"command": "printf first > shared.txt"})),
+        tool("shell", serde_json::json!({"command": "sleep 2"})),
+        done(),
+    ]);
+    let mut late = RunRequest::task("write the same file");
+    late.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "shared.txt", "content": "second"})),
+        done(),
+    ]);
+    let (held, refused) = tokio::join!(first.run(holder), async {
+        for _ in 0..200 {
+            if second.store.claims().unwrap().contains_key("shared.txt") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        second.run(late).await
+    });
+    let (held, refused) = (held.unwrap(), refused.unwrap());
+    let shell_result = &events_of(&first, &held.session_id, "tool_result")[0];
+    assert_eq!(shell_result["files"], serde_json::json!(["shared.txt"]), "{shell_result}");
+    let result = &events_of(&second, &refused.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true, "{result}");
+    assert_eq!(result["output"], format!("shared.txt is claimed by {}", held.session_id));
+    assert_eq!(fs::read_to_string(dir.path().join("shared.txt")).unwrap(), "first");
+    assert!(first.store.claims().unwrap().is_empty());
+}

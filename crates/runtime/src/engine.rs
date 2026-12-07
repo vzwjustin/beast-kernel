@@ -1524,6 +1524,7 @@ fn tool_definitions(names: &[&str]) -> Vec<ToolSpec> {
     let ledger_tool = serde_json::json!({
         "name": crate::hypotheses::HYPOTHESIS,
         "description": crate::hypotheses::DESCRIPTION,
+        "parameters": crate::hypotheses::schema(),
     });
     tool_specs(true)
         .into_iter()
@@ -1540,7 +1541,7 @@ fn tool_definitions(names: &[&str]) -> Vec<ToolSpec> {
                     .and_then(|value| value.as_str())
                     .unwrap_or("")
                     .to_string(),
-                parameters: serde_json::json!({"type": "object", "additionalProperties": true}),
+                parameters: spec.get("parameters")?.clone(),
             })
         })
         .collect()
@@ -1670,5 +1671,28 @@ mod tests {
         assert!(!reason.contains('%'));
         assert!(events.iter().any(|event| event.kind == "model_response"));
         assert!(!events.iter().any(|event| event.kind == "tool_result"));
+    }
+
+    #[test]
+    fn each_offered_tool_carries_its_own_argument_schema() {
+        let tools = super::tool_definitions(&["write_file", "shell", "hypothesis"]);
+        assert_eq!(tools.len(), 3);
+        for tool in &tools {
+            let required: Vec<&str> = tool.parameters["required"]
+                .as_array()
+                .expect("required")
+                .iter()
+                .filter_map(|value| value.as_str())
+                .collect();
+            let expected: &[&str] = match tool.name.as_str() {
+                "write_file" => &["path", "content"],
+                "shell" => &["command"],
+                _ => &["action", "id"],
+            };
+            assert_eq!(required, expected, "{}", tool.name);
+            for key in required {
+                assert_eq!(tool.parameters["properties"][key]["type"], "string");
+            }
+        }
     }
 }

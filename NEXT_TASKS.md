@@ -17,8 +17,8 @@
 15. `IMPLEMENTATION_STATUS.md` has a coverage table for the original brief. Pick the next item from it. The cheapest real gains are: use the hypothesis ledger and router escalation in the run loop, derive the transcript budget from the model card, and add `beast test` and `beast review` on top of `verify`.
 16. The `hypothesis` tool was driven by the scripted provider only. Run it against a real model and record whether the model uses it. This needs an API key and permission to spend on it.
 17. Decide whether a model card may carry a `base_url`. It would let `.beast/models.toml` select the endpoint, and it would also let a shell call that edits that file redirect where the API key is sent. `.beast/config.toml` has the same exposure today unless `filesystem_sandbox = true`. Do not add it without that decision.
-18. Every tool is offered with the same open schema. Give each tool a real JSON schema with its argument names and types, and send one request to a live provider to confirm it is accepted.
-19. Claim the files a `shell` call wrote. The shell tool would have to report them, for example by comparing `git status` before and after.
-20. `drive_leased` is 272 lines. The model-request and failover block is the next piece to pull out.
+18. Each tool now has a real JSON schema. Send one request to a live provider to confirm the schemas are accepted. This needs an API key and permission to spend on it.
+19. `drive_leased` is 272 lines. The model-request and failover block is the next piece to pull out.
+20. A shell write is claimed only after it ran. Refusing it ahead needs the filesystem sandbox to mount files held by other sessions read-only.
 
 Do not start a swarm, a vector database, or a Kubernetes runner for these tasks.

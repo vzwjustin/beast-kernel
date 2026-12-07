@@ -25,6 +25,21 @@ pub(crate) const DESCRIPTION: &str =
      propose takes id, statement, and an optional path the claim depends on. \
      reject takes id and reason. A change to the cited file rejects the hypothesis.";
 
+/// The arguments the tool takes, as sent to a provider and checked on a call.
+pub(crate) fn schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["propose", "support", "reject"]},
+            "id": {"type": "string"},
+            "statement": {"type": "string", "description": "For propose"},
+            "path": {"type": "string", "description": "For propose: a file the claim depends on"},
+            "reason": {"type": "string", "description": "For reject"},
+        },
+        "required": ["action", "id"],
+    })
+}
+
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("").trim()
 }
@@ -136,6 +151,9 @@ pub(crate) fn handle(
     workspace: &Path,
     arguments: &Value,
 ) -> Result<ToolOutput> {
+    if let Some(problem) = beast_tools::schema_error(HYPOTHESIS, &schema(), arguments) {
+        return Ok(ToolOutput::error(problem));
+    }
     let mut ledger = ledger_from_events(&store.events(session_id)?);
     let id = text(arguments, "id");
     if id.is_empty() {

@@ -430,7 +430,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "claim_before_write",
         true,
-        "write_file and apply_patch claim the files they name before writing, one SQL statement per file, so two live runs cannot both write one. shell writes are not claimed",
+        "write_file and apply_patch claim the files they name before writing, one SQL statement per file, so two live runs cannot both write one. A shell call cannot be claimed ahead: in a git workspace the files it changed are claimed after it ran, and a conflict is recorded but the write already happened. Outside git, shell writes are not claimed",
     ));
     reports.push(report(
         "hypothesis_ledger_in_run_loop",
