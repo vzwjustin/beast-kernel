@@ -7,9 +7,11 @@ use beast_kernel::{
     estimate_tokens, ContentBlock, MemoryClass, MemoryRecord, Message, Role, VerificationState,
 };
 
+mod watch;
 mod hypothesis;
 
 pub use hypothesis::{Hypothesis, HypothesisError, HypothesisLedger, HypothesisStatus};
+pub use watch::apply_watch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trust {
