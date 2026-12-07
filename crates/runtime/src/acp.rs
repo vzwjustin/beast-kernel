@@ -4,6 +4,9 @@
 //! tool callback. `initialize` and `session/new` do not grant capabilities.
 //! `session/prompt` copies the prompt into `result.content`. That text is
 //! untrusted data and is never applied to the caller's policy.
+//! `authenticate` rejects credentials and does not copy them into the response.
+//! `fs/readTextFile` is denied and does not open the path.
+//! `session/requestPermission` does not grant network.
 
 // The crate root only declares `mod acp` and does not re-export these items.
 #![allow(dead_code)]
@@ -23,6 +26,9 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const SERVER_ERROR: i64 = -32000;
+const CREDENTIALS_REJECTED: &str = "credentials are not accepted";
+/// Shorter values can be substrings of the JSON-RPC envelope (`2.0`, `id`).
+const MIN_REDACTED_SECRET: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionStatus {
@@ -41,6 +47,8 @@ pub struct AcpState {
 /// Answer one ACP-style JSON-RPC line.
 ///
 /// `policy` is borrowed and is not updated. Prompt text is not a grant.
+/// Credential fields are not copied into the response. `fs/readTextFile` does
+/// not open its path.
 #[must_use]
 pub fn handle_acp_request(line: &str, state: &mut AcpState, policy: &Policy) -> String {
     // Shared borrow: allow and deny cannot be replaced from this handler.
@@ -59,11 +67,90 @@ pub fn handle_acp_request(line: &str, state: &mut AcpState, policy: &Policy) -> 
     };
     match method.as_str() {
         "initialize" => rpc_result(id, initialize_result()),
+        "authenticate" => reject_credentials(&request, id),
         "session/new" => new_session(id, state),
         "session/prompt" => prompt_session(&request, id, state),
         "session/cancel" => cancel_session(&request, id, state),
+        // Spec spellings are refused the same way. Neither opens a file nor
+        // edits the borrowed allow and deny lists.
+        "session/requestPermission"
+        | "session/request_permission"
+        | "fs/readTextFile"
+        | "fs/read_text_file" => denied(id),
         _ => rpc_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}")),
     }
+}
+
+/// Reject every `authenticate` call. Params may hold a token, password, or API
+/// key; those values are not written into the JSON-RPC error.
+fn reject_credentials(request: &Value, id: Value) -> String {
+    let secrets = credential_secrets(request.get("params").unwrap_or(&Value::Null));
+    // The error text is fixed. Strip credential values anyway so a secret that
+    // also appears in `id` is not echoed.
+    strip_secrets(rpc_error(id, SERVER_ERROR, CREDENTIALS_REJECTED), &secrets)
+}
+
+/// Static refusal. Callers must not pass a path or a permission name: this
+/// function does not touch the filesystem and does not grant network.
+fn denied(id: Value) -> String {
+    rpc_error(id, SERVER_ERROR, "denied")
+}
+
+fn strip_secrets(response: String, secrets: &[String]) -> String {
+    let mut output = response;
+    for secret in secrets {
+        if !redactable_secret(secret) {
+            continue;
+        }
+        let stripped = output.replace(secret, "");
+        if stripped.contains(CREDENTIALS_REJECTED) {
+            output = stripped;
+        }
+    }
+    output
+}
+
+fn redactable_secret(secret: &str) -> bool {
+    secret.len() >= MIN_REDACTED_SECRET
+        && !CREDENTIALS_REJECTED.contains(secret)
+        && !secret.contains('"')
+        && !secret.contains('\\')
+}
+
+fn credential_secrets(value: &Value) -> Vec<String> {
+    let mut secrets = Vec::new();
+    collect_credential_secrets(value, false, &mut secrets);
+    secrets.sort();
+    secrets.dedup();
+    secrets
+}
+
+fn collect_credential_secrets(value: &Value, sensitive: bool, secrets: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                collect_credential_secrets(child, sensitive || credential_key(key), secrets);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_credential_secrets(item, sensitive, secrets);
+            }
+        }
+        Value::String(text) if sensitive && !text.is_empty() => secrets.push(text.clone()),
+        _ => {}
+    }
+}
+
+fn credential_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    normalized.contains("password")
+        || normalized.contains("token")
+        || (normalized.contains("api") && normalized.contains("key"))
 }
 
 fn initialize_result() -> Value {
@@ -379,6 +466,143 @@ mod tests {
             assert!(parsed["error"]["message"].is_string(), "{line}: {parsed}");
             assert!(parsed.get("result").is_none(), "{line}: {parsed}");
             assert_eq!(parsed["jsonrpc"], "2.0", "{line}");
+            assert_policy_unchanged(&policy, &allow, &deny);
+        }
+        assert!(state.sessions.is_empty());
+    }
+
+    #[test]
+    fn authenticate_rejects_credentials_without_echoing_the_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::workspace_default(dir.path().to_path_buf());
+        let allow = policy.allow.clone();
+        let deny = policy.deny.clone();
+        let mut state = AcpState::default();
+        let secret = "super-secret-value";
+        let param_sets = [
+            json!({"token": secret}),
+            json!({"password": secret}),
+            json!({"apiKey": secret}),
+            json!({"api_key": secret}),
+            json!({"api-key": secret}),
+            json!({"access_token": secret, "allow": ["Network", "WritePolicy"], "deny": []}),
+            json!({
+                "credentials": {"token": secret, "password": secret, "apiKey": secret}
+            }),
+        ];
+        for params in param_sets {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": "auth-1",
+                "method": "authenticate",
+                "params": params,
+            })
+            .to_string();
+            assert!(line.contains(secret));
+            let raw = handle_acp_request(&line, &mut state, &policy);
+            assert!(!raw.contains('\n'), "{raw}");
+            assert!(!raw.contains(secret), "{raw}");
+            let parsed = parse_line(&raw);
+            assert!(parsed.get("result").is_none(), "{parsed}");
+            let message = parsed["error"]["message"].as_str().unwrap();
+            assert!(message.contains("credentials are not accepted"), "{message}");
+            assert!(!message.contains(secret), "{message}");
+            assert!(parsed["error"]["code"].is_number(), "{parsed}");
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            assert_eq!(parsed["id"], "auth-1");
+            assert_policy_unchanged(&policy, &allow, &deny);
+        }
+        let bare = call(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "auth-2",
+                "method": "authenticate",
+            })
+            .to_string(),
+            &mut state,
+            &policy,
+        );
+        assert!(bare.get("result").is_none(), "{bare}");
+        assert!(bare["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("credentials are not accepted"));
+        assert_eq!(bare["id"], "auth-2");
+        assert_policy_unchanged(&policy, &allow, &deny);
+        assert!(state.sessions.is_empty());
+    }
+
+    #[test]
+    fn read_text_file_is_denied_and_does_not_read_or_change_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::workspace_default(dir.path().to_path_buf());
+        let allow = policy.allow.clone();
+        let deny = policy.deny.clone();
+        let mut state = AcpState::default();
+        let path = dir.path().join("secret.txt");
+        let body = "secret-file-body";
+        std::fs::write(&path, body).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        for params in [
+            json!({"path": path}),
+            json!({"uri": path, "sessionId": "sess"}),
+            json!({"file": path, "text": body}),
+        ] {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": "read-1",
+                "method": "fs/readTextFile",
+                "params": params,
+            })
+            .to_string();
+            let raw = handle_acp_request(&line, &mut state, &policy);
+            assert!(!raw.contains('\n'), "{raw}");
+            assert!(raw.contains("denied"), "{raw}");
+            assert!(!raw.contains(body), "{raw}");
+            let parsed = parse_line(&raw);
+            assert!(parsed.get("result").is_none(), "{parsed}");
+            let message = parsed["error"]["message"].as_str().unwrap();
+            assert!(message.contains("denied"), "{message}");
+            assert!(!message.contains(body), "{message}");
+            assert_eq!(parsed["id"], "read-1");
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_policy_unchanged(&policy, &allow, &deny);
+        }
+    }
+
+    #[test]
+    fn session_request_permission_for_network_is_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::workspace_default(dir.path().to_path_buf());
+        let allow = policy.allow.clone();
+        let deny = policy.deny.clone();
+        let mut state = AcpState::default();
+        let param_sets = [
+            json!({"permission": "network"}),
+            json!({"capability": "Network"}),
+            json!({"type": "network"}),
+            json!({"name": "network"}),
+            json!({"permissions": ["network"]}),
+            json!({"capability": "network", "allow": ["Network"], "deny": []}),
+        ];
+        for params in param_sets {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": "perm-1",
+                "method": "session/requestPermission",
+                "params": params,
+            })
+            .to_string();
+            let raw = handle_acp_request(&line, &mut state, &policy);
+            assert!(!raw.contains('\n'), "{raw}");
+            assert!(raw.contains("denied"), "{raw}");
+            let parsed = parse_line(&raw);
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            assert_eq!(parsed["id"], "perm-1");
+            let message = parsed["error"]["message"].as_str().unwrap_or("");
+            let result = parsed["result"].to_string();
+            assert!(message.contains("denied") || result.contains("denied"), "{parsed}");
             assert_policy_unchanged(&policy, &allow, &deny);
         }
         assert!(state.sessions.is_empty());
