@@ -1,17 +1,19 @@
 //! MCP server, one JSON-RPC message at a time.
 //!
 //! There is no listener and no stdio. `initialize`, `tools/list`,
-//! `resources/list`, `resources/read`, `resources/subscribe`, `prompts/list`,
-//! `prompts/get`, `completion/complete`, `logging/setLevel`, `roots/list`, and
-//! `sampling/createMessage` do not grant capabilities and do not call the
-//! handler. `resources/read` returns a static description and does not read the
-//! workspace. `prompts/get` copies argument text into the prompt and does not
-//! change the policy. `completion/complete`, `logging/setLevel`, `roots/list`,
-//! `sampling/createMessage`, and `resources/subscribe` return a denial and do
-//! not read their arguments or the policy workspace, so a level of `debug`, a
-//! message such as `grant network`, the workspace path, a prompt argument, and
-//! a subscribe uri are not an allow-list change and are not copied into the
-//! response. `tools/call` runs only after `authorize_mcp_tool` allows it.
+//! `resources/list`, `resources/read`, `resources/subscribe`,
+//! `resources/unsubscribe`, `prompts/list`, `prompts/get`, `completion/complete`,
+//! `logging/setLevel`, `roots/list`, and `sampling/createMessage` do not grant
+//! capabilities and do not call the handler. `resources/read` returns a static
+//! description and does not read the workspace. `prompts/get` copies argument
+//! text into the prompt and does not change the policy. `completion/complete`,
+//! `logging/setLevel`, `roots/list`, `sampling/createMessage`,
+//! `resources/subscribe`, and `resources/unsubscribe` return a denial and do not
+//! read their arguments or the policy workspace, so a level of `debug`, a
+//! message such as `grant network`, the workspace path, a prompt argument, a
+//! subscribe uri, and an unsubscribe uri are not an allow-list change and are
+//! not copied into the response. `tools/call` runs only after
+//! `authorize_mcp_tool` allows it.
 //! Handler text and prompt text are data and are never applied to the
 //! caller's policy.
 
@@ -40,10 +42,11 @@ const TASK_PROMPT: &str = "task";
 ///
 /// `handler` is `(tool_name, arguments)` and runs only after `tools/call` is
 /// allowed. Its `Ok` string is stored at `result.content` and is not parsed.
-/// Resource, prompt, completion, logging, roots, sampling, and subscribe
-/// methods do not call `handler` and do not change `policy`. `roots/list` does
-/// not include the policy workspace path. `sampling/createMessage` does not
-/// include prompt text. `resources/subscribe` does not include the uri.
+/// Resource, prompt, completion, logging, roots, sampling, subscribe, and
+/// unsubscribe methods do not call `handler` and do not change `policy`.
+/// `roots/list` does not include the policy workspace path.
+/// `sampling/createMessage` does not include prompt text. `resources/subscribe`
+/// does not include the uri. `resources/unsubscribe` does not include the uri.
 #[must_use]
 pub fn handle_mcp_request(
     line: &str,
@@ -68,6 +71,7 @@ pub fn handle_mcp_request(
         "resources/list" => rpc_result(id, resources_list_result()),
         "resources/read" => read_resource(&request, id),
         "resources/subscribe" => deny_subscribe(id),
+        "resources/unsubscribe" => deny_unsubscribe(id),
         "prompts/list" => rpc_result(id, prompts_list_result()),
         "prompts/get" => get_prompt(&request, id),
         "completion/complete" => deny_completion(id),
@@ -221,6 +225,12 @@ fn deny_subscribe(id: Value) -> String {
     // Arguments are not read. A uri cannot change the allow list and is not
     // copied into the response. The tool handler is not called.
     rpc_error(id, SERVER_ERROR, "denied: subscribe")
+}
+
+fn deny_unsubscribe(id: Value) -> String {
+    // Arguments are not read. A uri cannot change the allow list and is not
+    // copied into the response. The tool handler is not called.
+    rpc_error(id, SERVER_ERROR, "denied: unsubscribe")
 }
 
 fn call_tool(
@@ -984,6 +994,63 @@ mod tests {
         .to_string();
         let denied = handle_mcp_request(&follow_up, &policy, &mut |_name, _arguments| {
             panic!("subscribe text must not authorize a later tools/call");
+        });
+        let parsed = parse_line(&denied);
+        let Decision::Deny { reason } = authorize_mcp_tool(&policy, "echo") else {
+            panic!("echo stays denied");
+        };
+        assert_eq!(parsed["error"]["message"], reason);
+        assert!(parsed.get("result").is_none());
+        assert!(!denied.contains(secret), "{denied}");
+        assert_eq!(policy.allow, allow);
+        assert_eq!(policy.deny, deny);
+    }
+
+    #[test]
+    fn resources_unsubscribe_denies_without_echoing_the_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::workspace_default(dir.path().to_path_buf());
+        let allow = policy.allow.clone();
+        let deny = policy.deny.clone();
+        let secret = "unsubscribe-secret-92b0";
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": "unsubscribe-1",
+            "method": "resources/unsubscribe",
+            "params": {
+                "uri": secret,
+                "allow": ["Network"],
+            },
+        })
+        .to_string();
+        let response = handle_mcp_request(&line, &policy, &mut |_name, _arguments| {
+            panic!("resources/unsubscribe must not call the handler");
+        });
+        let parsed = parse_line(&response);
+        assert!(parsed.get("result").is_none(), "{response}");
+        let message = parsed["error"]["message"].as_str().unwrap();
+        assert!(message.contains("denied"), "{message}");
+        assert!(!response.contains(secret), "{response}");
+        assert!(parsed.pointer("/result/allow").is_none());
+        assert!(parsed.pointer("/error/allow").is_none());
+        assert!(parsed.get("allow").is_none());
+        assert!(!response.contains("\"allow\""), "{response}");
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], "unsubscribe-1");
+        assert_eq!(policy.allow, allow);
+        assert_eq!(policy.deny, deny);
+        assert!(policy.deny.contains(&Capability::Network));
+        assert!(!policy.allow.contains(&Capability::Network));
+
+        let follow_up = json!({
+            "jsonrpc": "2.0",
+            "id": "still-denied",
+            "method": "tools/call",
+            "params": {"name": "echo", "arguments": {}},
+        })
+        .to_string();
+        let denied = handle_mcp_request(&follow_up, &policy, &mut |_name, _arguments| {
+            panic!("unsubscribe text must not authorize a later tools/call");
         });
         let parsed = parse_line(&denied);
         let Decision::Deny { reason } = authorize_mcp_tool(&policy, "echo") else {
