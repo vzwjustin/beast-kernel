@@ -17,6 +17,9 @@ pub use hooks::{load_hooks, run_hook, Hook};
 mod landlock;
 pub use landlock::{landlock_probe, optional_tool_available, LandlockProbe, LANDLOCK_MARKER_NAME};
 
+mod git_status;
+pub use git_status::{git_mutation_refused, git_status};
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
