@@ -12,6 +12,10 @@ petgraph.workspace = true
 serde.workspace = true
 toml.workspace = true
 walkdir.workspace = true
+# tree-sitter 0.24 loads language ABI 13..=14. tree-sitter-rust 0.23.3 emits ABI 14
+# through the safe `LANGUAGE` constant. The 0.24 line of that crate emits ABI 15.
+tree-sitter = "0.24"
+tree-sitter-rust = "0.23.3"
 
 [dev-dependencies]
 tempfile.workspace = true

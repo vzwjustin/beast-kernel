@@ -1,19 +1,36 @@
 //! Repository index.
 //!
-//! Symbols extracted by grammar-light parsers are marked `Parsed`. Import edges
-//! are `Inferred`. This crate does not claim compiler-verified call graphs.
+//! Rust function, struct, enum, trait, and impl type names come from Tree-sitter
+//! and are marked [`ParserKind::TreeSitter`]. Python, TypeScript, and Go stay on
+//! the grammar-light line parser ([`ParserKind::Line`], [`Relationship::Parsed`]).
+//! If Tree-sitter returns no syntax tree, Rust uses that same line parser and
+//! those symbols stay [`ParserKind::Line`]. Import edges are
+//! [`Relationship::Inferred`]. This crate does not claim compiler-verified call graphs.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use petgraph::graph::DiGraph;
 use serde::Deserialize;
+use tree_sitter::{Node, Parser};
 use walkdir::WalkDir;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Relationship {
     Parsed,
     Inferred,
+}
+
+/// Which parser produced a symbol.
+///
+/// Tree-sitter is recorded only when a Rust syntax tree was actually returned.
+/// Regex hits from the line parser are always [`ParserKind::Line`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParserKind {
+    /// Grammar-light line parser, including the Rust fallback.
+    Line,
+    /// Tree-sitter syntax tree for Rust.
+    TreeSitter,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +40,7 @@ pub struct Symbol {
     pub path: String,
     pub line: u32,
     pub relationship: Relationship,
+    pub parser: ParserKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,26 +103,14 @@ fn language(path: &Path) -> Option<&'static str> {
 }
 
 fn parse_file(path: &str, language: &str, text: &str, index: &mut CodeIndex) {
+    if language == "rust" {
+        parse_rust(path, text, index);
+        return;
+    }
     for (offset, line) in text.lines().enumerate() {
         let line_no = u32::try_from(offset + 1).unwrap_or(u32::MAX);
         let trimmed = line.trim().trim_start_matches("pub ").trim_start_matches("async ");
         match language {
-            "rust" => {
-                capture_prefix(
-                    path,
-                    line_no,
-                    trimmed,
-                    &["fn ", "struct ", "enum ", "trait ", "mod "],
-                    index,
-                );
-                if let Some(rest) = trimmed.strip_prefix("use ") {
-                    index.imports.push(ImportEdge {
-                        from: path.to_string(),
-                        target: rest.trim_end_matches(';').to_string(),
-                        relationship: Relationship::Inferred,
-                    });
-                }
-            }
             "python" => {
                 capture_prefix(path, line_no, trimmed, &["def ", "class "], index);
                 if let Some(rest) =
@@ -148,6 +154,119 @@ fn parse_file(path: &str, language: &str, text: &str, index: &mut CodeIndex) {
     }
 }
 
+fn parse_rust(path: &str, text: &str, index: &mut CodeIndex) {
+    if let Some(tree) = rust_syntax_tree(text) {
+        collect_rust_symbols(path, text.as_bytes(), tree.root_node(), index);
+        capture_rust_uses(path, text, index);
+    } else {
+        parse_rust_lines(path, text, index);
+    }
+}
+
+/// Load Rust through `tree_sitter_rust::LANGUAGE`.
+///
+/// That constant is the grammar crate's safe language value. This crate keeps
+/// `unsafe_code` denied and does not touch the raw grammar pointer.
+fn rust_syntax_tree(text: &str) -> Option<tree_sitter::Tree> {
+    let mut parser = Parser::new();
+    let language = tree_sitter::Language::from(tree_sitter_rust::LANGUAGE);
+    parser.set_language(&language).ok()?;
+    parser.parse(text, None)
+}
+
+fn collect_rust_symbols(path: &str, source: &[u8], node: Node<'_>, index: &mut CodeIndex) {
+    if let Some(kind) = rust_symbol_kind(node.kind()) {
+        if let Some(name) = rust_symbol_name(node, source) {
+            push_parsed_symbol(index, name, kind, path, node_line(node), ParserKind::TreeSitter);
+        }
+    }
+    for child_index in 0..node.named_child_count() {
+        if let Some(child) = node.named_child(child_index) {
+            collect_rust_symbols(path, source, child, index);
+        }
+    }
+}
+
+fn rust_symbol_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "function_item" | "function_signature_item" => Some("fn"),
+        "struct_item" => Some("struct"),
+        "enum_item" => Some("enum"),
+        "trait_item" => Some("trait"),
+        "impl_item" => Some("impl"),
+        _ => None,
+    }
+}
+
+fn rust_symbol_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if node.kind() == "impl_item" {
+        return node.child_by_field_name("type").and_then(|ty| type_name(ty, source));
+    }
+    node.child_by_field_name("name").and_then(|name| node_text(name, source))
+}
+
+fn type_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "type_identifier" | "identifier" | "primitive_type" => node_text(node, source),
+        "scoped_type_identifier" => {
+            node.child_by_field_name("name").and_then(|child| type_name(child, source))
+        }
+        "generic_type" | "reference_type" | "pointer_type" | "bounded_type" => {
+            node.child_by_field_name("type").and_then(|child| type_name(child, source))
+        }
+        _ => None,
+    }
+}
+
+fn node_text(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let text = node.utf8_text(source).ok()?.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+fn node_line(node: Node<'_>) -> u32 {
+    u32::try_from(node.start_position().row.saturating_add(1)).unwrap_or(u32::MAX)
+}
+
+fn parse_rust_lines(path: &str, text: &str, index: &mut CodeIndex) {
+    for_rust_lines(text, |line_no, trimmed| {
+        capture_prefix(
+            path,
+            line_no,
+            trimmed,
+            &["fn ", "struct ", "enum ", "trait ", "mod "],
+            index,
+        );
+        capture_rust_use(path, trimmed, index);
+    });
+}
+
+fn capture_rust_uses(path: &str, text: &str, index: &mut CodeIndex) {
+    for_rust_lines(text, |_line_no, trimmed| capture_rust_use(path, trimmed, index));
+}
+
+fn for_rust_lines(text: &str, mut visit: impl FnMut(u32, &str)) {
+    for (offset, line) in text.lines().enumerate() {
+        let line_no = u32::try_from(offset + 1).unwrap_or(u32::MAX);
+        let trimmed = line.trim().trim_start_matches("pub ").trim_start_matches("async ");
+        visit(line_no, trimmed);
+    }
+}
+
+fn capture_rust_use(path: &str, trimmed: &str, index: &mut CodeIndex) {
+    let Some(rest) = trimmed.strip_prefix("use ") else {
+        return;
+    };
+    index.imports.push(ImportEdge {
+        from: path.to_string(),
+        target: rest.trim_end_matches(';').to_string(),
+        relationship: Relationship::Inferred,
+    });
+}
+
 fn capture_prefix(path: &str, line: u32, trimmed: &str, prefixes: &[&str], index: &mut CodeIndex) {
     for prefix in prefixes {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
@@ -159,15 +278,30 @@ fn capture_prefix(path: &str, line: u32, trimmed: &str, prefixes: &[&str], index
             if name.is_empty() {
                 continue;
             }
-            index.symbols.push(Symbol {
-                name,
-                kind: prefix.trim().to_string(),
-                path: path.to_string(),
-                line,
-                relationship: Relationship::Parsed,
-            });
+            push_parsed_symbol(index, name, prefix.trim(), path, line, ParserKind::Line);
         }
     }
+}
+
+fn push_parsed_symbol(
+    index: &mut CodeIndex,
+    name: String,
+    kind: &str,
+    path: &str,
+    line: u32,
+    parser: ParserKind,
+) {
+    if name.is_empty() {
+        return;
+    }
+    index.symbols.push(Symbol {
+        name,
+        kind: kind.to_string(),
+        path: path.to_string(),
+        line,
+        relationship: Relationship::Parsed,
+        parser,
+    });
 }
 
 #[must_use]
@@ -273,7 +407,10 @@ pub fn relative_manifest(root: &Path, crate_name: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_workspace_boundaries, impact, index_path, Boundary, Relationship};
+    use super::{
+        check_workspace_boundaries, impact, index_path, parse_rust_lines, Boundary, CodeIndex,
+        ParserKind, Relationship,
+    };
     use std::fs;
 
     #[test]
@@ -315,5 +452,113 @@ mod tests {
         );
         assert_eq!(violations.len(), 1);
         assert!(violations[0].contains("beast-cli"));
+    }
+
+    #[test]
+    fn rust_tree_sitter_finds_function_and_struct() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("lib.rs"), "fn documented() {}\nstruct Crate {}\n").unwrap();
+        let index = index_path(dir.path()).unwrap();
+        let documented = index
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "documented" && symbol.kind == "fn")
+            .expect("fn documented");
+        assert_eq!(documented.line, 1);
+        assert_eq!(documented.relationship, Relationship::Parsed);
+        assert_eq!(documented.parser, ParserKind::TreeSitter);
+        let crate_symbol = index
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "Crate" && symbol.kind == "struct")
+            .expect("struct Crate");
+        assert_eq!(crate_symbol.line, 2);
+        assert_eq!(crate_symbol.parser, ParserKind::TreeSitter);
+        assert!(index.symbols.iter().all(|symbol| symbol.parser == ParserKind::TreeSitter));
+    }
+
+    #[test]
+    fn rust_tree_sitter_finds_enum_trait_and_impl_types() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("lib.rs"),
+            "enum Color { Red }\ntrait Show { fn show(&self); }\nimpl Show for Color {}\nimpl Color {}\n",
+        )
+        .unwrap();
+        let index = index_path(dir.path()).unwrap();
+        assert!(index.symbols.iter().any(|symbol| {
+            symbol.name == "Color"
+                && symbol.kind == "enum"
+                && symbol.parser == ParserKind::TreeSitter
+        }));
+        assert!(index.symbols.iter().any(|symbol| {
+            symbol.name == "Show"
+                && symbol.kind == "trait"
+                && symbol.parser == ParserKind::TreeSitter
+        }));
+        assert!(index.symbols.iter().any(|symbol| {
+            symbol.name == "show" && symbol.kind == "fn" && symbol.parser == ParserKind::TreeSitter
+        }));
+        assert_eq!(
+            index
+                .symbols
+                .iter()
+                .filter(|symbol| {
+                    symbol.name == "Color"
+                        && symbol.kind == "impl"
+                        && symbol.parser == ParserKind::TreeSitter
+                })
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn python_symbols_are_not_tree_sitter_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("sample.py"), "def documented():\n    return 1\n").unwrap();
+        let index = index_path(dir.path()).unwrap();
+        let documented = index
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "documented" && symbol.kind == "def")
+            .expect("def documented");
+        assert_eq!(documented.relationship, Relationship::Parsed);
+        assert_eq!(documented.parser, ParserKind::Line);
+    }
+
+    #[test]
+    fn rust_use_edges_stay_inferred() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("lib.rs"), "use std::fs;\nfn documented() {}\n").unwrap();
+        let index = index_path(dir.path()).unwrap();
+        assert!(index.imports.iter().any(|edge| {
+            edge.target == "std::fs" && edge.relationship == Relationship::Inferred
+        }));
+        assert!(index.symbols.iter().any(|symbol| {
+            symbol.name == "documented" && symbol.parser == ParserKind::TreeSitter
+        }));
+    }
+
+    #[test]
+    fn rust_line_fallback_is_not_a_tree_sitter_hit() {
+        let mut index = CodeIndex::default();
+        parse_rust_lines(
+            "lib.rs",
+            "fn documented() {}\nstruct Crate {}\nuse std::fs;\n",
+            &mut index,
+        );
+        assert!(index
+            .symbols
+            .iter()
+            .any(|symbol| symbol.name == "documented" && symbol.kind == "fn"));
+        assert!(index
+            .symbols
+            .iter()
+            .any(|symbol| symbol.name == "Crate" && symbol.kind == "struct"));
+        assert!(index.symbols.iter().all(|symbol| symbol.parser == ParserKind::Line));
+        assert!(index.imports.iter().any(|edge| {
+            edge.target == "std::fs" && edge.relationship == Relationship::Inferred
+        }));
     }
 }
