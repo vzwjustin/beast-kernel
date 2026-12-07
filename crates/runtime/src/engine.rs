@@ -143,7 +143,7 @@ pub async fn execute(
     store.create_session(&row)?;
     store.put_task(&Task {
         id: task_id.clone(),
-        session_id: session_id.clone(),
+        session_id: session_id.to_string(),
         objective: request.task.clone(),
         profile: profile.clone(),
         status: TaskStatus::Running,
@@ -835,150 +835,17 @@ async fn drive_leased(
                     break;
                 }
             }
-            let command =
-                arguments.get("command").and_then(|value| value.as_str()).unwrap_or("").to_string();
-            let context = ToolContext {
-                policy: policy.clone(),
-                session_id: session_id.clone(),
-                claims: store.claims()?,
-                network_isolation: isolation,
-                filesystem_sandbox: config.filesystem_sandbox,
-            };
-            let tool_name = name.clone();
-            let tool_args = arguments.clone();
-            let hooks = extensions.clone();
-            let detail = hook_detail(&arguments);
-            let pre_claim = claim_before_write(
+            let tools_for_call = ToolCallEnv {
                 store,
-                &session_id,
-                &workspace,
-                &name,
-                &arguments,
-                &context.claims,
-            )?;
-            let (output, hook_outcomes) = if let PreClaim::Refused(message) = &pre_claim {
-                (beast_tools::ToolOutput::error(message.clone()), vec![])
-            } else if name == crate::hypotheses::HYPOTHESIS {
-                // The ledger is session state, so the run loop answers this
-                // call itself. It touches no file and runs no process. Hooks
-                // still run around it, off the async thread, as for any tool.
-                let (before, policy) = (extensions.clone(), context.policy.clone());
-                let (hook_tool, hook_env) = (tool_name.clone(), detail.clone());
-                let pre = tokio::task::spawn_blocking(move || {
-                    run_pre_hooks(&policy, &before, isolation, &hook_tool, &hook_env)
-                });
-                let (refusal, mut outcomes) = keep_lease(store, &session_id, &lease_owner, pre)
-                    .await?
-                    .map_err(|error| BeastError::Tool(error.to_string()))?;
-                match refusal {
-                    Some(refusal) => (refusal, outcomes),
-                    None => {
-                        let answer =
-                            crate::hypotheses::handle(store, &session_id, &workspace, &arguments)?;
-                        let (after, policy) = (extensions.clone(), context.policy.clone());
-                        let (hook_tool, answered) = (tool_name.clone(), answer.clone());
-                        let post = tokio::task::spawn_blocking(move || {
-                            run_post_hooks(
-                                &policy, &after, isolation, &hook_tool, &detail, &answered,
-                            )
-                        });
-                        outcomes.extend(
-                            keep_lease(store, &session_id, &lease_owner, post)
-                                .await?
-                                .map_err(|error| BeastError::Tool(error.to_string()))?,
-                        );
-                        (answer, outcomes)
-                    }
-                }
-            } else {
-                keep_lease(
-                    store,
-                    &session_id,
-                    &lease_owner,
-                    tokio::task::spawn_blocking(move || {
-                        run_with_hooks(
-                            &context.policy,
-                            &hooks,
-                            isolation,
-                            &tool_name,
-                            &detail,
-                            || execute_tool(&context, &tool_name, &tool_args),
-                        )
-                    }),
-                )
-                .await?
-                .map_err(|error| BeastError::Tool(error.to_string()))?
+                config,
+                policy: &policy,
+                session_id: &session_id,
+                workspace: &workspace,
+                lease_owner: &lease_owner,
+                extensions: &extensions,
+                isolation,
             };
-            for (hook, outcome) in hook_outcomes {
-                store.append_event(
-                    &session_id,
-                    "hook",
-                    serde_json::json!({"hook": hook, "tool": name, "outcome": outcome}),
-                )?;
-            }
-            if let (PreClaim::Taken(key), true) = (&pre_claim, output.is_error) {
-                store.release_claim(&session_id, key)?;
-            }
-            if output.is_error && network_denied_is_not_success(&output.content) {
-                // The model is told as well. The event lets a reader count
-                // refusals without parsing tool output.
-                store.append_event(
-                    &session_id,
-                    "capability_denied",
-                    serde_json::json!({"tool": name, "reason": redact(&output.content)}),
-                )?;
-            }
-            let effects =
-                record_file_effects(store, &session_id, &workspace, &name, &arguments, &output)?;
-            if !effects.claim_conflicts.is_empty() {
-                store.append_event(
-                    &session_id,
-                    "claim_conflict",
-                    serde_json::json!({"paths": effects.claim_conflicts}),
-                )?;
-            }
-            if !effects.invalidated.is_empty() {
-                store.append_event(
-                    &session_id,
-                    "memory_invalidated",
-                    serde_json::json!({"memories": effects.invalidated, "after": name}),
-                )?;
-            }
-            crate::hypotheses::apply_watches(store, &session_id, &workspace)?;
-            let redacted = redact(&output.content);
-            let (stored, exit_code) = if name == "shell" {
-                filter_shell(
-                    &command,
-                    &redacted,
-                    output.exit_code.unwrap_or(1),
-                    &mut usage,
-                    &extensions.packs,
-                )
-            } else {
-                (redacted, output.exit_code.unwrap_or(0))
-            };
-            usage.tool_calls += 1;
-            store.append_event(
-                &session_id,
-                "tool_result",
-                serde_json::json!({
-                    "id": id,
-                    "name": name,
-                    "is_error": output.is_error,
-                    "exit_code": exit_code,
-                    "output": stored,
-                    "files": output.files_touched,
-                }),
-            )?;
-            transcript.push(Message {
-                role: Role::Tool,
-                blocks: vec![ContentBlock::ToolResult {
-                    id,
-                    name,
-                    output: stored,
-                    is_error: output.is_error,
-                }],
-            });
+            transcript.push(run_tool_call(tools_for_call, &mut usage, id, name, arguments).await?);
         }
         if stop {
             break;
@@ -986,6 +853,63 @@ async fn drive_leased(
     }
 
     debug_assert_eq!(policy.allow, granted_before);
+    finish_run(
+        store,
+        config,
+        request,
+        RunEnd {
+            workspace,
+            profile,
+            policy,
+            session_id,
+            task_id,
+            status,
+            usage,
+            assistant,
+            provider_error,
+            isolation,
+        },
+    )
+}
+
+/// How the model loop left a run, handed to [`finish_run`].
+struct RunEnd {
+    workspace: PathBuf,
+    profile: ExecutionProfile,
+    policy: Policy,
+    session_id: String,
+    task_id: String,
+    status: TaskStatus,
+    usage: Usage,
+    assistant: String,
+    provider_error: Option<String>,
+    isolation: bool,
+}
+
+/// Verify the run against its contract, write the certificate, and store the
+/// final task and session rows.
+///
+/// A run that failed, ran out of budget, or was blocked is not verified: its
+/// status stands. Otherwise the contract check decides, and a run with no
+/// contract is `interrupted`, never `verified`.
+fn finish_run(
+    store: &Store,
+    config: &BeastConfig,
+    request: &RunRequest,
+    end: RunEnd,
+) -> Result<RunReport> {
+    let RunEnd {
+        workspace,
+        profile,
+        policy,
+        session_id,
+        task_id,
+        mut status,
+        usage,
+        assistant,
+        provider_error,
+        isolation,
+    } = end;
     let outcome = if let Some(contract) = &request.contract {
         if matches!(status, TaskStatus::Failed | TaskStatus::BudgetExhausted | TaskStatus::Blocked)
         {
@@ -1120,7 +1044,7 @@ async fn drive_leased(
     store.save_certificate(&certificate)?;
     store.put_task(&Task {
         id: task_id.clone(),
-        session_id: session_id.clone(),
+        session_id: session_id.to_string(),
         objective: request.task.clone(),
         profile,
         status: status.clone(),
@@ -1225,6 +1149,168 @@ fn account_usage(
             .estimated_cost_micros
             .saturating_add(estimate_cost_micros(card, u64::from(input_estimate), output_estimate));
     }
+}
+
+/// What one tool call needs from the run that issued it.
+#[derive(Clone, Copy)]
+struct ToolCallEnv<'a> {
+    store: &'a Store,
+    config: &'a BeastConfig,
+    policy: &'a Policy,
+    session_id: &'a str,
+    workspace: &'a std::path::Path,
+    lease_owner: &'a str,
+    extensions: &'a std::sync::Arc<crate::extensions::Extensions>,
+    isolation: bool,
+}
+
+/// Run one tool call and return the message that answers it.
+///
+/// In order: claim the files it names, run it between the hooks, record
+/// denials, claims, and invalidated memory, filter shell output, and append
+/// the `tool_result` event. A refused call is an error result, not an `Err`.
+async fn run_tool_call(
+    env: ToolCallEnv<'_>,
+    usage: &mut Usage,
+    id: String,
+    name: String,
+    arguments: serde_json::Value,
+) -> Result<Message> {
+    let ToolCallEnv {
+        store,
+        config,
+        policy,
+        session_id,
+        workspace,
+        lease_owner,
+        extensions,
+        isolation,
+    } = env;
+    let command =
+        arguments.get("command").and_then(|value| value.as_str()).unwrap_or("").to_string();
+    let context = ToolContext {
+        policy: policy.clone(),
+        session_id: session_id.to_string(),
+        claims: store.claims()?,
+        network_isolation: isolation,
+        filesystem_sandbox: config.filesystem_sandbox,
+    };
+    let tool_name = name.clone();
+    let tool_args = arguments.clone();
+    let hooks = extensions.clone();
+    let detail = hook_detail(&arguments);
+    let pre_claim =
+        claim_before_write(store, session_id, workspace, &name, &arguments, &context.claims)?;
+    let (output, hook_outcomes) = if let PreClaim::Refused(message) = &pre_claim {
+        (beast_tools::ToolOutput::error(message.clone()), vec![])
+    } else if name == crate::hypotheses::HYPOTHESIS {
+        // The ledger is session state, so the run loop answers this
+        // call itself. It touches no file and runs no process. Hooks
+        // still run around it, off the async thread, as for any tool.
+        let (before, policy) = (extensions.clone(), context.policy.clone());
+        let (hook_tool, hook_env) = (tool_name.clone(), detail.clone());
+        let pre = tokio::task::spawn_blocking(move || {
+            run_pre_hooks(&policy, &before, isolation, &hook_tool, &hook_env)
+        });
+        let (refusal, mut outcomes) = keep_lease(store, session_id, lease_owner, pre)
+            .await?
+            .map_err(|error| BeastError::Tool(error.to_string()))?;
+        match refusal {
+            Some(refusal) => (refusal, outcomes),
+            None => {
+                let answer = crate::hypotheses::handle(store, session_id, workspace, &arguments)?;
+                let (after, policy) = (extensions.clone(), context.policy.clone());
+                let (hook_tool, answered) = (tool_name.clone(), answer.clone());
+                let post = tokio::task::spawn_blocking(move || {
+                    run_post_hooks(&policy, &after, isolation, &hook_tool, &detail, &answered)
+                });
+                outcomes.extend(
+                    keep_lease(store, session_id, lease_owner, post)
+                        .await?
+                        .map_err(|error| BeastError::Tool(error.to_string()))?,
+                );
+                (answer, outcomes)
+            }
+        }
+    } else {
+        keep_lease(
+            store,
+            session_id,
+            lease_owner,
+            tokio::task::spawn_blocking(move || {
+                run_with_hooks(&context.policy, &hooks, isolation, &tool_name, &detail, || {
+                    execute_tool(&context, &tool_name, &tool_args)
+                })
+            }),
+        )
+        .await?
+        .map_err(|error| BeastError::Tool(error.to_string()))?
+    };
+    for (hook, outcome) in hook_outcomes {
+        store.append_event(
+            session_id,
+            "hook",
+            serde_json::json!({"hook": hook, "tool": name, "outcome": outcome}),
+        )?;
+    }
+    if let (PreClaim::Taken(keys), true) = (&pre_claim, output.is_error) {
+        for key in keys {
+            store.release_claim(session_id, key)?;
+        }
+    }
+    if output.is_error && network_denied_is_not_success(&output.content) {
+        // The model is told as well. The event lets a reader count
+        // refusals without parsing tool output.
+        store.append_event(
+            session_id,
+            "capability_denied",
+            serde_json::json!({"tool": name, "reason": redact(&output.content)}),
+        )?;
+    }
+    let effects = record_file_effects(store, session_id, workspace, &name, &arguments, &output)?;
+    if !effects.claim_conflicts.is_empty() {
+        store.append_event(
+            session_id,
+            "claim_conflict",
+            serde_json::json!({"paths": effects.claim_conflicts}),
+        )?;
+    }
+    if !effects.invalidated.is_empty() {
+        store.append_event(
+            session_id,
+            "memory_invalidated",
+            serde_json::json!({"memories": effects.invalidated, "after": name}),
+        )?;
+    }
+    crate::hypotheses::apply_watches(store, session_id, workspace)?;
+    let redacted = redact(&output.content);
+    let (stored, exit_code) = if name == "shell" {
+        filter_shell(&command, &redacted, output.exit_code.unwrap_or(1), usage, &extensions.packs)
+    } else {
+        (redacted, output.exit_code.unwrap_or(0))
+    };
+    usage.tool_calls += 1;
+    store.append_event(
+        session_id,
+        "tool_result",
+        serde_json::json!({
+            "id": id,
+            "name": name,
+            "is_error": output.is_error,
+            "exit_code": exit_code,
+            "output": stored,
+            "files": output.files_touched,
+        }),
+    )?;
+    Ok(Message {
+        role: Role::Tool,
+        blocks: vec![ContentBlock::ToolResult {
+            id,
+            name,
+            output: stored,
+            is_error: output.is_error,
+        }],
+    })
 }
 
 /// The configured model's card: the built-in list with `.beast/models.toml`

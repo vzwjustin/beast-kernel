@@ -460,6 +460,24 @@ pub fn apply_unified_diff(
     apply_diff_files(policy, session_id, claims, diff)
 }
 
+/// The file a `+++` header names, or `Some(None)` for `/dev/null`. `None`
+/// when the line is not a `+++` header.
+fn patch_header_target(line: &str) -> Option<Option<String>> {
+    let path = line.strip_prefix("+++ ")?.split_whitespace().next().unwrap_or("");
+    let path = path.trim_start_matches("b/");
+    Some(if path == "/dev/null" { None } else { Some(path.to_string()) })
+}
+
+/// The files a unified diff would write, as the patch names them. This reads
+/// the same `+++` headers [`apply_unified_diff`] does and touches no file.
+#[must_use]
+pub fn patch_target_paths(diff: &str) -> Vec<String> {
+    let mut paths: Vec<String> =
+        diff.split('\n').filter_map(patch_header_target).flatten().collect();
+    paths.dedup();
+    paths
+}
+
 struct PatchHunk {
     old_lines: Vec<String>,
     new_lines: Vec<String>,
@@ -502,11 +520,9 @@ fn apply_diff_files(
         }
     };
     for line in diff.split('\n') {
-        if line.starts_with("+++ ") {
+        if let Some(target) = patch_header_target(line) {
             push_hunk(&current, &mut files, &mut old_lines, &mut new_lines);
-            let path = line.trim_start_matches("+++ ").split_whitespace().next().unwrap_or("");
-            let path = path.trim_start_matches("b/");
-            current = if path == "/dev/null" { None } else { Some(path.to_string()) };
+            current = target;
             in_hunk = false;
             continue;
         }
@@ -529,7 +545,7 @@ fn apply_diff_files(
     }
     push_hunk(&current, &mut files, &mut old_lines, &mut new_lines);
 
-    let mut touched = Vec::new();
+    let mut planned = Vec::new();
     for file in files {
         let relative = file.path;
         let full = authorize_path(
@@ -564,18 +580,24 @@ fn apply_diff_files(
             lines = replace_sequence(&lines, &hunk.old_lines, &hunk.new_lines)
                 .ok_or_else(|| format!("hunk context did not match {relative}"))?;
         }
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
         let mut body = lines.join("\n");
         if !body.is_empty() {
             body.push('\n');
         }
+        planned.push((full, body, key));
+    }
+    if planned.is_empty() {
+        return Err("diff contained no applicable files".into());
+    }
+    // Every file was authorized and every hunk matched before the first write,
+    // so a patch that is refused leaves no file changed.
+    let mut touched = Vec::new();
+    for (full, body, key) in planned {
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
         fs::write(&full, body).map_err(|error| error.to_string())?;
         touched.push(key);
-    }
-    if touched.is_empty() {
-        return Err("diff contained no applicable files".into());
     }
     Ok(touched)
 }
@@ -1070,5 +1092,24 @@ mod tests {
             &serde_json::json!({"subcommand": "commit"}),
         );
         assert!(output.is_error);
+    }
+
+    #[test]
+    fn a_patch_whose_second_file_does_not_match_changes_no_file() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "one\n").unwrap();
+        std::fs::write(root.path().join("b.txt"), "two\n").unwrap();
+        let diff = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+ONE\n\
+                    --- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-not there\n+TWO\n";
+        assert_eq!(super::patch_target_paths(diff), ["a.txt", "b.txt"]);
+        assert!(super::patch_target_paths("--- a/x\n+++ /dev/null\n").is_empty());
+        let output = execute_tool(
+            &context(root.path(), false),
+            "apply_patch",
+            &serde_json::json!({"diff": diff}),
+        );
+        assert!(output.is_error, "{}", output.content);
+        assert_eq!(std::fs::read_to_string(root.path().join("a.txt")).unwrap(), "one\n");
+        assert!(output.files_touched.is_empty());
     }
 }

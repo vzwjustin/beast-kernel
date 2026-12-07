@@ -1681,3 +1681,43 @@ fn contracts_names_a_rule_that_matches_no_crate() {
     assert!(matched.status.success());
     assert!(matched.stderr.is_empty(), "{}", String::from_utf8_lossy(&matched.stderr));
 }
+
+#[test]
+fn two_beast_processes_writing_one_file_the_second_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let holder = dir.path().join("holder.json");
+    std::fs::write(
+        &holder,
+        r#"[{"type":"tool","name":"write_file","arguments":{"path":"shared.txt","content":"first"}},
+            {"type":"tool","name":"shell","arguments":{"command":"sleep 3"}},
+            {"type":"text","text":"done"}]"#,
+    )
+    .unwrap();
+    let late = dir.path().join("late.json");
+    std::fs::write(
+        &late,
+        r#"[{"type":"tool","name":"write_file","arguments":{"path":"shared.txt","content":"second"}},
+            {"type":"text","text":"done"}]"#,
+    )
+    .unwrap();
+    let mut first = Command::new(env!("CARGO_BIN_EXE_beast"));
+    first.arg("--workspace").arg(dir.path());
+    first.args(["run", "--task", "hold", "--script", holder.to_str().unwrap(), "--json"]);
+    let first = first.stdout(std::process::Stdio::piped()).spawn().unwrap();
+    // The first process has written the file once it exists, and is then asleep in its shell call.
+    for _ in 0..400 {
+        if dir.path().join("shared.txt").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let second = scripted_session(dir.path(), &late);
+    let held = first.wait_with_output().unwrap();
+    let holder_id = json_string_field(&String::from_utf8(held.stdout).unwrap(), "session_id");
+
+    let replay = String::from_utf8(beast(dir.path(), &["replay", &second]).stdout).unwrap();
+    assert!(replay.contains(&format!("shared.txt is claimed by {holder_id}")), "{replay}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("shared.txt")).unwrap(), "first");
+}

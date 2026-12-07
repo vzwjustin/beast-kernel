@@ -1678,3 +1678,50 @@ async fn hooks_run_around_a_hypothesis_call_and_a_failing_pre_hook_refuses_it() 
     let result = &events_of(&application, &report.session_id, "tool_result")[0];
     assert_eq!(result["is_error"], true);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_patch_naming_a_file_another_live_run_holds_is_refused_whole_and_keeps_no_claim() {
+    let dir = workspace();
+    fs::write(dir.path().join("free.txt"), "one\n").unwrap();
+    let first = app(dir.path());
+    let second = App::open(dir.path()).unwrap();
+    let mut holder = RunRequest::task("write then keep working");
+    holder.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "shared.txt", "content": "first\n"})),
+        tool("shell", serde_json::json!({"command": "sleep 2"})),
+        done(),
+    ]);
+    // free.txt comes first in the patch, so it is claimed and then given back.
+    let diff = "--- a/free.txt\n+++ b/free.txt\n@@ -1 +1 @@\n-one\n+ONE\n\
+                --- a/shared.txt\n+++ b/shared.txt\n@@ -1 +1 @@\n-first\n+second\n";
+    let mut late = RunRequest::task("patch both files");
+    late.script = Some(vec![
+        tool("apply_patch", serde_json::json!({"diff": diff})),
+        tool("shell", serde_json::json!({"command": "sleep 1"})),
+        done(),
+    ]);
+    let watcher = beast_store::Store::open(&crate::db_path(dir.path())).unwrap();
+    let (held, refused, during) = tokio::join!(
+        first.run(holder),
+        async {
+            for _ in 0..200 {
+                if second.store.claims().unwrap().contains_key("shared.txt") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            second.run(late).await
+        },
+        async {
+            // Sample while the second run is inside its shell call.
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            watcher.claims().unwrap()
+        }
+    );
+    let (held, refused) = (held.unwrap(), refused.unwrap());
+    let result = &events_of(&second, &refused.session_id, "tool_result")[0];
+    assert_eq!(result["output"], format!("shared.txt is claimed by {}", held.session_id));
+    assert_eq!(fs::read_to_string(dir.path().join("free.txt")).unwrap(), "one\n");
+    assert_eq!(fs::read_to_string(dir.path().join("shared.txt")).unwrap(), "first\n");
+    assert!(!during.contains_key("free.txt"), "the refused patch kept a claim: {during:?}");
+}

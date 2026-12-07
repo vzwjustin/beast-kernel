@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `apply_patch` claims every file it names before it runs. If another session holds one, the patch is refused whole and the claims it took are given back.
+- Fixed: a multi-file patch whose later file was refused or did not match left the earlier files written. Every file is now checked before the first write.
+- The run loop is split: `run_tool_call` runs one tool call and `finish_run` verifies and writes the certificate. `drive_leased` went from about 560 lines to 272. No behaviour change.
+- The two-run claim test also runs with two `beast` processes.
 - Fixed: `pre_tool` and `post_tool` hooks did not run for the `hypothesis` tool. They now run around it as for any other tool.
 - Hooks see `BEAST_TOOL_PATH` and a redacted `BEAST_TOOL_COMMAND`. File contents and patch bodies are still withheld.
 - The run loop reads `.beast/models.toml` for its cost estimate and compacts to three quarters of the model card's window when that is under `transcript_token_budget`. `context_budget` events record both numbers. `beast plan` and `beast compact` report the same budget.

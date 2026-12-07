@@ -430,7 +430,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "claim_before_write",
         true,
-        "write_file claims its target in one SQL statement before writing, so two live runs cannot both write it. apply_patch and shell are not claimed ahead of the write",
+        "write_file and apply_patch claim the files they name before writing, one SQL statement per file, so two live runs cannot both write one. shell writes are not claimed",
     ));
     reports.push(report(
         "hypothesis_ledger_in_run_loop",

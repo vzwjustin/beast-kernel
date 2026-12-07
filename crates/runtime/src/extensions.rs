@@ -239,20 +239,33 @@ fn relative_key(workspace: &Path, path: &str) -> Option<String> {
 /// What happened when a write was claimed ahead of the tool.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PreClaim {
-    /// Nothing was claimed: not a `write_file`, no usable path, or already held.
+    /// Nothing was claimed: not a file-writing tool, no usable path, or already held.
     NotNeeded,
-    /// This call took the claim. It is given back if the write fails.
-    Taken(String),
-    /// Another session holds the path. The text is the tool error to return.
+    /// This call took these claims. They are given back if the tool fails.
+    Taken(Vec<String>),
+    /// Another session holds a path. The text is the tool error to return.
     Refused(String),
 }
 
-/// Claim a `write_file` target before the tool runs.
+/// The workspace-relative files a `write_file` or `apply_patch` call names.
+fn write_targets(workspace: &Path, tool: &str, arguments: &serde_json::Value) -> Vec<String> {
+    let text = |key: &str| arguments.get(key).and_then(|value| value.as_str());
+    let named = match tool {
+        "write_file" => text("path").map(|path| vec![path.to_string()]).unwrap_or_default(),
+        "apply_patch" => text("diff").map(beast_tools::patch_target_paths).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    named.iter().filter_map(|path| relative_key(workspace, path)).collect()
+}
+
+/// Claim the files a `write_file` or `apply_patch` call names before it runs.
 ///
 /// The tool checks a snapshot of the claims, and the claim used to be recorded
 /// only after the write. Two live runs could both pass the check and both
-/// write. Claiming first lets the store pick one winner. `apply_patch` and
-/// `shell` name their files only after they run, so they keep that window.
+/// write. Claiming first lets the store pick one winner. When any file of a
+/// patch is held elsewhere, the claims this call took are given back and the
+/// patch is not applied. `shell` names its files only after it runs, so it
+/// keeps that window.
 pub(crate) fn claim_before_write(
     store: &Store,
     session_id: &str,
@@ -261,24 +274,24 @@ pub(crate) fn claim_before_write(
     arguments: &serde_json::Value,
     held: &std::collections::HashMap<String, String>,
 ) -> Result<PreClaim> {
-    if tool != "write_file" {
-        return Ok(PreClaim::NotNeeded);
-    }
-    let path = arguments.get("path").and_then(|value| value.as_str());
-    let Some(key) = path.and_then(|path| relative_key(workspace, path)) else {
-        return Ok(PreClaim::NotNeeded);
-    };
-    if held.get(&key).is_some_and(|holder| holder == session_id) {
-        return Ok(PreClaim::NotNeeded);
-    }
-    match store.claim_file(session_id, &key, "") {
-        Ok(()) => Ok(PreClaim::Taken(key)),
-        Err(beast_kernel::BeastError::Conflict(_)) => {
-            let holder = store.claim_holder(&key)?.unwrap_or_else(|| "another session".into());
-            Ok(PreClaim::Refused(format!("{key} is claimed by {holder}")))
+    let mut taken = Vec::new();
+    for key in write_targets(workspace, tool, arguments) {
+        if held.get(&key).is_some_and(|holder| holder == session_id) || taken.contains(&key) {
+            continue;
         }
-        Err(error) => Err(error),
+        match store.claim_file(session_id, &key, "") {
+            Ok(()) => taken.push(key),
+            Err(beast_kernel::BeastError::Conflict(_)) => {
+                for mine in &taken {
+                    store.release_claim(session_id, mine)?;
+                }
+                let holder = store.claim_holder(&key)?.unwrap_or_else(|| "another session".into());
+                return Ok(PreClaim::Refused(format!("{key} is claimed by {holder}")));
+            }
+            Err(error) => return Err(error),
+        }
     }
+    Ok(if taken.is_empty() { PreClaim::NotNeeded } else { PreClaim::Taken(taken) })
 }
 
 /// What one tool call changed in the session's records.
