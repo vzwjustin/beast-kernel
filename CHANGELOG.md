@@ -23,4 +23,11 @@ First working slice.
 - CLI, one-shot mission-control view, and a local status page.
 - Acceptance tests for the behaviors listed in `TESTING.md`.
 
-Not in this version: OS sandbox beyond `unshare --net`, Tree-sitter, LSP, Tantivy, MCP tool calls, ACP, remote workers, SWE-bench, and a formal verifier.
+Also in this tree:
+
+- MCP `tools/call` is refused before it is written when policy denies the tool. A tool result cannot change the policy.
+- The TUI has a key loop: q, j/k, tab. Tests drive it without a terminal.
+- Experiment checkouts use `git worktree add --detach` under `.beast/worktrees`.
+- Filter packs for docker, journalctl, and go test. A filter still cannot hide `panic` or `FAILED`, or change the exit code.
+
+Not in this version: OS filesystem sandbox, Tree-sitter, LSP, Tantivy, an MCP server, ACP, remote workers, SWE-bench, and a formal verifier.

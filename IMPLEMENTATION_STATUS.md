@@ -32,16 +32,19 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Local worker subprocess | Verified | failure does not mark the session verified |
 | Concurrent claims | Verified | acceptance test |
 | MCP tools/list without grants | Verified | acceptance test |
+| MCP tools/call | Verified | `mcp.rs` tests. A denied call is not written. Tool text cannot change the policy. Fake server only |
 | Self-improvement path lock | Verified | acceptance test |
 | Architecture boundary check | Implemented | `beast contracts` reads `.beast/architecture.toml` |
 | CLI command set in `main.rs` | Implemented | CLI integration test covers doctor, init, run. `subscriptions` and `connect` are the subscription row |
 | Mission-control text and one Ratatui frame | Verified | TUI tests |
+| Interactive TUI key loop | Verified | `handle_key` and `draw_mission` against TestBackend. No live terminal was attached |
+| Experiment git worktrees | Verified | `worktree.rs`. Detached worktree under `.beast/worktrees`. Name jail tested |
+| Docker, journalctl, and go test filters | Verified | filter tests. A drop-all rule cannot erase `panic` or `FAILED` or change the exit code |
 | Local status page | Implemented | `beast serve`; no browser test in CI |
-| Interactive TUI | Unimplemented | |
 | Full-text and tree-sitter index | Unimplemented | regex index is integrated and labeled inferred for imports |
 | LSP, DAP, rr, perf, eBPF | Unimplemented | |
 | ACP | Unimplemented | |
-| MCP tools/call and MCP server | Unimplemented | |
+| MCP server | Unimplemented | the client can list and call; BEAST does not serve MCP |
 | Remote workers | Unimplemented | local supervise only |
 | SWE-bench and harness-versus-harness eval | Unimplemented | filter microbenchmark only |
 | Formal verification | Unimplemented | certificates say they are empirical |
