@@ -249,7 +249,6 @@ dependencies = [
 name = "beast-runtime"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "beast-context",
  "beast-filters",
  "beast-index",

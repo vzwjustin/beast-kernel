@@ -145,18 +145,21 @@ pub struct App {
 }
 
 impl App {
+    /// Create `.beast/` with a default configuration and open the database.
+    ///
+    /// A workspace that already has a configuration keeps it: a second
+    /// `init` changes no setting. No contract and no architecture rule is
+    /// written, because a default one would say nothing true about the
+    /// project.
     pub fn init(workspace: &Path) -> Result<Self> {
-        fs::create_dir_all(workspace.join(".beast/contracts"))?;
-        let config = BeastConfig::for_workspace(workspace);
-        config.save(workspace)?;
-        fs::write(
-            workspace.join(".beast/contracts/workspace.toml"),
-            "id = \"workspace\"\nprotect_tests = true\n",
-        )?;
-        fs::write(
-            workspace.join(".beast/architecture.toml"),
-            "[[boundary]]\ncrate_name = \"beast-kernel\"\nforbidden_dependencies = [\"beast-cli\", \"beast-tui\", \"beast-runtime\"]\n",
-        )?;
+        fs::create_dir_all(workspace.join(".beast"))?;
+        let config = if workspace.join(".beast/config.toml").is_file() {
+            BeastConfig::load(workspace)?
+        } else {
+            let config = BeastConfig::for_workspace(workspace);
+            config.save(workspace)?;
+            config
+        };
         let store = Store::open(&db_path(workspace))?;
         Ok(Self { store, config })
     }
@@ -643,8 +646,14 @@ impl App {
 }
 
 fn architecture_rules(workspace: &Path) -> Result<Vec<Boundary>> {
-    let text = fs::read_to_string(workspace.join(".beast/architecture.toml"))
-        .or_else(|_| fs::read_to_string(workspace.join("architecture.toml")))?;
+    // A workspace with no rules file has no rules. Any other read error is
+    // an error, so an unreadable file is not taken for an empty one.
+    let files = [".beast/architecture.toml", "architecture.toml"];
+    let Some(path) = files.iter().map(|name| workspace.join(name)).find(|path| path.exists())
+    else {
+        return Ok(Vec::new());
+    };
+    let text = fs::read_to_string(path)?;
     #[derive(Deserialize)]
     struct File {
         #[serde(default)]

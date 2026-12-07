@@ -377,7 +377,7 @@ const DIRTY_FILE_LIMIT: usize = 2000;
 /// missing, or more than `DIRTY_FILE_LIMIT` paths are listed.
 fn dirty_files(workspace: &Path) -> Option<HashMap<String, String>> {
     let git = |args: &[&str]| {
-        let output = Command::new("git").arg("-C").arg(workspace).args(args).output().ok()?;
+        let output = git_status::git_command().arg("-C").arg(workspace).args(args).output().ok()?;
         output.status.success().then_some(output.stdout)
     };
     let prefix = String::from_utf8(git(&["rev-parse", "--show-prefix"])?).ok()?;
@@ -752,7 +752,23 @@ fn git(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
         }
         other => return ToolOutput::error(format!("unsupported git subcommand {other}")),
     };
-    let output = Command::new("git").arg("-C").arg(&context.policy.workspace).args(args).output();
+    let owned: Vec<String> = args.iter().map(ToString::to_string).collect();
+    if git_mutation_refused(&owned) {
+        return ToolOutput::error(format!("git {sub} would change the repository and is refused"));
+    }
+    if sub == "status" {
+        return match git_status(&context.policy.workspace) {
+            Ok(text) => ToolOutput {
+                content: redact(&text),
+                is_error: false,
+                exit_code: Some(0),
+                files_touched: vec![],
+            },
+            Err(error) => ToolOutput::error(redact(&error)),
+        };
+    }
+    let output =
+        git_status::git_command().arg("-C").arg(&context.policy.workspace).args(args).output();
     match output {
         Ok(output) => {
             let text = format!(

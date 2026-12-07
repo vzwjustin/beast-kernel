@@ -8,7 +8,6 @@ description = "BEAST orchestration kernel: sessions, tools, verification, and bu
 publish.workspace = true
 
 [dependencies]
-async-trait.workspace = true
 beast-context.workspace = true
 beast-filters.workspace = true
 beast-index.workspace = true

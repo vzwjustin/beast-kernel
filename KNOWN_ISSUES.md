@@ -5,7 +5,9 @@
 - Shell network isolation is `unshare --net --map-root-user` or a fail-closed refusal. The filesystem sandbox is bubblewrap when `bwrap` is installed. Without it the sandboxed run is refused, and the test `bwrap_run_creates_cwd_file_and_leaves_host_parent_untouched` fails. The probe result is whatever `doctor` prints on that machine.
 - The patch applier matches hunks as exact line sequences. It is not `git apply`.
 - The symbol index uses tree-sitter for Rust, Python, TypeScript, TSX, and Go, and a line regex otherwise. Imports are inferred. Cycles use that inferred graph.
-- `beast serve` is a blocking status page on one connection at a time. It does not stream a live session.
+- `beast serve` is a blocking status page on one connection at a time. It does not stream a live session. It binds loopback addresses only and has no sign-in.
+- A run that ends with no contract is stored with status `interrupted`, the same status as a run that was cut off. The events tell them apart; the status does not.
+- `beast lessons` has no `list` subcommand.
 - The Ratatui key loop was driven by injected events and one pseudoterminal session. A person has not used it.
 - MCP is newline-delimited JSON-RPC on stdio, as a client for `tools/list` and `tools/call` and as a server in `beast mcp`. There is no TCP or HTTP transport and no authorization flow. The client was tested against a fake server only.
 - ACP answers `initialize`, `session/new`, `session/prompt`, and `session/cancel`. It is not a full client.
@@ -52,7 +54,7 @@
 - Codex is invoked as `codex exec --json --sandbox workspace-write`. BEAST does not pass `danger-full-access`.
 - The macOS app at `apps/macos` is SwiftUI source. It has not been compiled or launched here. Linux cannot compile it. No `.app` bundle is produced by these checks.
 - A `capability_denied` event is written when a tool error contains `denied` or `Network`. That is a text match on the tool's own error, so a tool that words a refusal differently is not counted.
-- `beast contracts` prints a note for a boundary rule that names no crate. It is a note on stderr and not a violation, because `beast init` writes a rule for `beast-kernel` into every workspace.
+- `beast contracts` prints a note for a boundary rule that names no crate. It is a note on stderr and not a violation.
 - Each tool is offered with a JSON schema of its argument names and types. A call is checked against it before the tool runs, for required names and declared types only. `enum` values and unknown arguments are not checked. No request with these schemas was sent to a live provider, so their acceptance by a provider is not confirmed.
 - `apply_patch` checks every file and hunk before it writes any file. The writes themselves are one file at a time, so a disk error part way through can still leave some files written.
 - The hardcoded-value scan is text only. It reads one-line assertions in test files and inline `#[cfg(test)]` modules, at most 2,000 test files of 256 KiB each. It misses an assertion spread over several lines, values built at run time, and a branch more than three added lines from the value it returns. It lists a real lookup table that its test checks, which is why it never rejects a run.

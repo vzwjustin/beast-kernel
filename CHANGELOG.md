@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Fixed: `beast init` replaced an existing `.beast/config.toml` with the defaults. It now keeps the file. It also no longer writes a boundary rule for `beast-kernel` into every workspace, or a `.beast/contracts/workspace.toml` that nothing read. A workspace with no rule file has no boundary rules.
+- Fixed: a filter compiled its regular expressions on every call. Each pattern is now compiled once per process. `beast benchmark` in a debug build went from 6.1 seconds to 0.2 seconds for 201 applications.
+- Fixed: the `git` tool and the dirty-file check ran `git` with the caller's environment. They now use the same scrubbed command as the status reader, and the tool refuses a mutating subcommand through the shared check.
+- Fixed: the test-weakening check counted one assertion per line, so removing one of two on a line was missed. It counts each.
+- Fixed: `beast serve` answered every path with the status page, could wait forever on a client that sent nothing, stopped at the first bad connection, and accepted an address other machines could reach while having no sign-in. It now answers 404 for an unknown path, gives a client two seconds, keeps serving after a bad connection, and refuses an address that is not loopback. Details on the page are written as text.
+- Removed the unused `async-trait` dependency from `beast-runtime`.
 - Standing contracts. Every `*.toml` file in `contracts/protected/` is checked on each run and each `beast verify` in the workspace, with the task's contract or without one. A contract with `paths = [...]` applies when the diff touches a listed prefix and is reported `not_applicable` otherwise. Their requirement ids are prefixed with the contract id. A file that does not parse stops the run before a session is created.
 - Fixed: `write_file` and `apply_patch` could write under `contracts/protected/` and `eval/holdout/`. The default policy denied `WriteEvalCriteria`, and no tool asked for it. Both tools now refuse those paths without it.
 - A failed tool result that contains a stored lesson's signature carries that lesson's invariant, once per lesson per session, and a `lesson_matched` event records it. A resume puts the note back on the same result.

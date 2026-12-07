@@ -40,7 +40,10 @@ pub fn git_status(repo: &Path) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|_| "git status returned non-utf8".to_string())
 }
 
-fn git_command() -> Command {
+/// A `git` command that reads no repository location from the environment,
+/// so `-C <workspace>` decides which repository it works on, and that reads
+/// nothing from stdin.
+pub(crate) fn git_command() -> Command {
     let mut command = Command::new("git");
     command.stdin(Stdio::null());
     for key in [

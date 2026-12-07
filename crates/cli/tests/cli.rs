@@ -1669,7 +1669,15 @@ fn model_native_reads_a_loopback_reply_and_refuses_every_other_host() {
 fn contracts_names_a_rule_that_matches_no_crate() {
     let dir = tempfile::tempdir().unwrap();
     assert!(beast(dir.path(), &["init"]).status.success());
-    // `init` writes a rule for `beast-kernel`, which this workspace does not have.
+    // `init` writes no rule, so a fresh workspace has nothing to note.
+    assert!(!dir.path().join(".beast/architecture.toml").exists());
+    let none = beast(dir.path(), &["contracts"]);
+    assert!(none.status.success() && none.stderr.is_empty());
+    std::fs::write(
+        dir.path().join(".beast/architecture.toml"),
+        "[[boundary]]\ncrate_name = \"beast-kernel\"\nforbidden_dependencies = [\"beast-cli\"]\n",
+    )
+    .unwrap();
     let fresh = beast(dir.path(), &["contracts"]);
     assert!(fresh.status.success(), "an unmatched rule is a note, not a violation");
     assert!(String::from_utf8_lossy(&fresh.stderr).contains("'beast-kernel' checks nothing"));
@@ -2021,4 +2029,20 @@ fn verify_checks_the_workspaces_standing_contracts_with_the_supplied_one() {
     let broken = beast(dir.path(), &arguments);
     assert_ne!(broken.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&broken.stderr).contains("contracts/protected/gate.toml"));
+}
+
+#[test]
+fn a_second_init_keeps_the_settings_the_workspace_already_has() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    assert!(!dir.path().join(".beast/contracts/workspace.toml").exists());
+    let config = dir.path().join(".beast/config.toml");
+    let edited = std::fs::read_to_string(&config).unwrap().replace("mock-fast", "my-own-model");
+    assert!(edited.contains("my-own-model"));
+    std::fs::write(&config, &edited).unwrap();
+
+    let again = beast(dir.path(), &["--json", "init"]);
+    assert!(again.status.success());
+    assert!(String::from_utf8_lossy(&again.stdout).contains("my-own-model"));
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), edited);
 }

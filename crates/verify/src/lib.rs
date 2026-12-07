@@ -557,8 +557,12 @@ fn count_asserts(line: &str) -> i32 {
     if line.contains("assert!(true)") || line.contains("assert_eq!(1, 1)") {
         return 0;
     }
-    let markers = ["assert!", "assert_eq!", "assert_ne!", "assert(", "expect("];
-    i32::from(markers.iter().any(|marker| line.contains(marker)))
+    // Rust macros are counted one by one, so dropping one of two assertions
+    // on a line shows. Other languages' `assert(` and `expect(` count the
+    // line once.
+    let macros = i32::try_from(assertion_count(line)).unwrap_or(i32::MAX);
+    let other = i32::from(line.contains("assert(") || line.contains("expect("));
+    macros.max(other)
 }
 
 #[must_use]
@@ -845,6 +849,24 @@ expect_exit = 0
         let loose = run(false);
         assert_eq!(loose.verdict, Verdict::Verified);
         assert!(loose.checks.iter().any(|check| check.id == "stub_scan"));
+    }
+
+    #[test]
+    fn dropping_one_of_two_assertions_on_a_line_is_a_dropped_assertion() {
+        let diff = "\
+--- a/tests/add_test.rs
++++ b/tests/add_test.rs
+@@ -1 +1 @@
+-    assert_eq!(add(1, 1), 2); assert_ne!(add(1, 1), 3);
++    assert_eq!(add(1, 1), 2);
+";
+        assert_eq!(scan_test_diff(diff), ["tests/add_test.rs: assertion count dropped by 1"]);
+        // The same line kept whole is not a finding.
+        let same = diff.replace(
+            "+    assert_eq!(add(1, 1), 2);",
+            "+    assert_eq!(add(1, 1), 2); assert_ne!(add(2, 2), 5);",
+        );
+        assert!(scan_test_diff(&same).is_empty());
     }
 
     #[test]

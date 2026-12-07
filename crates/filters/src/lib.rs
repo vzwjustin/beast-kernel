@@ -382,7 +382,7 @@ pub fn apply(
 
 fn pack_applies(pack: &FilterPack, command: &str) -> bool {
     match &pack.match_command {
-        Some(pattern) => Regex::new(pattern).is_ok_and(|regex| regex.is_match(command)),
+        Some(pattern) => compiled_regex(pattern).is_some_and(|regex| regex.is_match(command)),
         None => true,
     }
 }
@@ -402,7 +402,7 @@ fn compile_pack<'a>(
             diagnostics.push(format!("{} {} missing regex", pack.id, rule.kind));
             continue;
         };
-        let Ok(regex) = Regex::new(pattern) else {
+        let Some(regex) = compiled_regex(pattern) else {
             diagnostics.push(format!("{pattern} is not a valid regex"));
             continue;
         };
@@ -436,9 +436,9 @@ fn compile_when_kept(
         diagnostics.push(format!("{pack_id} {kind_name} missing when_kept"));
         return Err(());
     };
-    match Regex::new(pattern) {
-        Ok(regex) => Ok(Some(regex)),
-        Err(_) => {
+    match compiled_regex(pattern) {
+        Some(regex) => Ok(Some(regex)),
+        None => {
             diagnostics.push(format!("{pattern} is not a valid regex"));
             Err(())
         }
@@ -527,8 +527,37 @@ fn mode_name(mode: FilterMode) -> &'static str {
 
 fn safety_regex() -> Regex {
     // `assert` must not match the count noun in `assertions`. The regex crate has no lookahead.
-    Regex::new(r"(?i)(error|warning|panic|assert(?:[^i]|i[^o]|io[^n]|$)|FAILED|fail:|exception)")
-        .expect("safety regex")
+    compiled_regex(
+        r"(?i)(error|warning|panic|assert(?:[^i]|i[^o]|io[^n]|$)|FAILED|fail:|exception)",
+    )
+    .expect("safety regex")
+}
+
+/// The most patterns kept compiled. Past it the cache is emptied, so a
+/// stream of distinct patterns cannot grow it without bound.
+const REGEX_CACHE_LIMIT: usize = 512;
+
+/// `pattern` compiled, or `None` when it is not a valid regex.
+///
+/// Every shell result runs through the same few dozen patterns, and compiling
+/// one costs far more than matching a line, so each is compiled once per
+/// process. A pattern that failed to compile is remembered as failed.
+fn compiled_regex(pattern: &str) -> Option<Regex> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<Regex>>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    // A poisoned lock still holds a usable map: entries are only ever whole.
+    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(known) = cache.get(pattern) {
+        return known.clone();
+    }
+    if cache.len() >= REGEX_CACHE_LIMIT {
+        cache.clear();
+    }
+    let compiled = Regex::new(pattern).ok();
+    cache.insert(pattern.to_string(), compiled.clone());
+    compiled
 }
 
 fn dedup_lines(lines: &mut Vec<String>) {
@@ -600,6 +629,19 @@ fn summarize_json(raw: &str) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pattern_is_compiled_once_and_a_bad_one_stays_bad_past_the_cache_limit() {
+        let good = super::compiled_regex(r"^cache-test-\d+$").unwrap();
+        assert!(good.is_match("cache-test-42"));
+        assert!(super::compiled_regex("(unclosed").is_none());
+        // More distinct patterns than the cache holds: it empties and goes on.
+        for index in 0..=super::REGEX_CACHE_LIMIT {
+            assert!(super::compiled_regex(&format!("^limit-{index}$")).is_some());
+        }
+        assert!(super::compiled_regex(r"^cache-test-\d+$").unwrap().is_match("cache-test-7"));
+        assert!(super::compiled_regex("(unclosed").is_none());
+    }
+
     use super::{apply, builtin_packs, parse_pack_toml, FilterMode, FilterPack, FilterRule};
 
     const CARGO_FAIL: &str = "\
