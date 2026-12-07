@@ -494,6 +494,43 @@ impl Store {
         Ok(restored)
     }
 
+    /// Relative paths stored for `checkpoint_id`, sorted.
+    ///
+    /// A missing id is an error. This does not restore files or rewrite events.
+    pub fn checkpoint_paths(&self, checkpoint_id: &str) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let files_json: String = conn
+            .query_row(
+                "SELECT files_json FROM checkpoints WHERE id = ?1",
+                params![checkpoint_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| BeastError::NotFound(format!("checkpoint {checkpoint_id}")))?;
+        let files: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&files_json)
+                .map_err(|error| BeastError::Storage(error.to_string()))?;
+        let mut paths: Vec<String> = files.keys().cloned().collect();
+        paths.sort();
+        Ok(paths)
+    }
+
+    /// Paths stored only in `left`, then paths stored only in `right`.
+    ///
+    /// Paths present in both checkpoints are omitted. A missing id is an error.
+    /// This does not restore files or rewrite events.
+    pub fn checkpoint_path_diff(
+        &self,
+        left: &str,
+        right: &str,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let left_paths = self.checkpoint_paths(left)?;
+        let right_paths = self.checkpoint_paths(right)?;
+        Ok((
+            paths_absent_from(&left_paths, &right_paths),
+            paths_absent_from(&right_paths, &left_paths),
+        ))
+    }
+
     pub fn save_certificate(&self, certificate: &EvidenceCertificate) -> Result<()> {
         let conn = self.lock()?;
         let body = serde_json::to_string(certificate)
@@ -863,6 +900,10 @@ fn storage(error: rusqlite::Error) -> BeastError {
     BeastError::Storage(error.to_string())
 }
 
+fn paths_absent_from(paths: &[String], other: &[String]) -> Vec<String> {
+    paths.iter().filter(|path| !other.contains(*path)).cloned().collect()
+}
+
 fn ensure_chain(events: &[Event]) -> Result<()> {
     let mut prev = "genesis".to_string();
     for event in events {
@@ -982,6 +1023,60 @@ mod tests {
         fs::write(&file, "changed").unwrap();
         store.restore_checkpoint(&id, dir.path()).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+    }
+
+    #[test]
+    fn checkpoint_path_diff_returns_paths_unique_to_each_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let now = now_rfc3339();
+        store
+            .create_session(&SessionRow {
+                id: "s".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                provider: "mock".into(),
+                model: "mock".into(),
+                status: "running".into(),
+                workspace: dir.path().display().to_string(),
+                parent_id: None,
+            })
+            .unwrap();
+        store.append_event("s", "note", serde_json::json!({"text": "next"})).unwrap();
+        let left = store
+            .save_checkpoint(
+                "s",
+                &[("b.rs".into(), b"left-b".to_vec()), ("a.rs".into(), b"left-a".to_vec())],
+            )
+            .unwrap();
+        let right = store
+            .save_checkpoint(
+                "s",
+                &[("c.rs".into(), b"right-c".to_vec()), ("b.rs".into(), b"right-b".to_vec())],
+            )
+            .unwrap();
+        assert_eq!(
+            store.checkpoint_paths(&left).unwrap(),
+            vec!["a.rs".to_string(), "b.rs".to_string()]
+        );
+        assert_eq!(
+            store.checkpoint_paths(&right).unwrap(),
+            vec!["b.rs".to_string(), "c.rs".to_string()]
+        );
+
+        let events_before = store.events("s").unwrap();
+        assert_eq!(
+            store.checkpoint_path_diff(&left, &right).unwrap(),
+            (vec!["a.rs".to_string()], vec!["c.rs".to_string()])
+        );
+        assert!(store.checkpoint_paths("missing").is_err());
+        assert!(store.checkpoint_path_diff("missing", &right).is_err());
+        assert!(store.checkpoint_path_diff(&left, "missing").is_err());
+        assert_eq!(store.events("s").unwrap(), events_before);
+        store.verify_chain("s").unwrap();
+        assert!(!dir.path().join("a.rs").exists());
+        assert!(!dir.path().join("b.rs").exists());
+        assert!(!dir.path().join("c.rs").exists());
     }
 
     #[test]
