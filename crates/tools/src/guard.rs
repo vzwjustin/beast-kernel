@@ -6,7 +6,7 @@
 //! they changed. The agent then cannot keep a change to its own policy,
 //! hooks, or holdout cases through the shell.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -35,6 +35,9 @@ pub(crate) struct Guard {
     workspace: PathBuf,
     roots: Vec<PathBuf>,
     files: BTreeMap<PathBuf, Kept>,
+    /// Every path under the roots before the command, directories and files
+    /// past the copy limits included. Only a path missing here is new.
+    existed: BTreeSet<PathBuf>,
 }
 
 impl Guard {
@@ -64,7 +67,8 @@ impl Guard {
         if !policy.allows(&Capability::WriteEvalCriteria) {
             roots.extend(CRITERIA_DIRS.iter().map(|name| workspace.join(name)));
         }
-        let mut guard = Self { workspace, roots, files: BTreeMap::new() };
+        let mut guard = Self { workspace, roots, files: BTreeMap::new(), existed: BTreeSet::new() };
+        guard.existed = guard.present();
         let mut held = 0usize;
         for path in guard.listed() {
             if guard.files.len() >= FILES {
@@ -83,17 +87,24 @@ impl Guard {
         guard
     }
 
-    /// Every regular file under the roots, links not followed.
-    fn listed(&self) -> Vec<PathBuf> {
-        let mut found = Vec::new();
+    /// Every path under the roots, the roots included, links not followed.
+    fn present(&self) -> BTreeSet<PathBuf> {
+        let mut found = BTreeSet::new();
         for root in &self.roots {
             for entry in walkdir::WalkDir::new(root).follow_links(false).into_iter().flatten() {
-                if entry.file_type().is_file() {
-                    found.push(entry.into_path());
-                }
+                found.insert(entry.into_path());
             }
         }
         found
+    }
+
+    /// Every regular file under the roots, links not followed.
+    fn listed(&self) -> Vec<PathBuf> {
+        self.existed
+            .iter()
+            .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()))
+            .cloned()
+            .collect()
     }
 
     /// Put back what changed. Returns one line per file, relative to the
@@ -124,12 +135,15 @@ impl Guard {
                 .collect();
             for entry in entries {
                 let path = entry.path();
+                if self.existed.contains(path) {
+                    // It was there before the command, so it stays: an empty
+                    // directory, or a file past the copy limits.
+                    continue;
+                }
                 if entry.file_type().is_dir() {
-                    // An empty directory the command left is removed with its files.
-                    if !self.files.keys().any(|kept| kept.starts_with(path)) {
-                        let _ = fs::remove_dir(path);
-                    }
-                } else if !self.files.contains_key(path) {
+                    // A directory the command made goes once its files are gone.
+                    let _ = fs::remove_dir(path);
+                } else {
                     let removed = fs::remove_file(path).is_ok();
                     notes.push(format!(
                         "{} ({})",

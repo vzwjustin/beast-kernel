@@ -1288,6 +1288,19 @@ mod tests {
         let quiet = execute_tool(&ctx, "shell", &serde_json::json!({ "command": "cat notes.txt" }));
         assert!(!quiet.is_error, "{}", quiet.content);
 
+        // An empty directory that was there before stays. One the command
+        // made is removed with its file.
+        fs::create_dir_all(root.join(".beast/skills")).unwrap();
+        let made = execute_tool(
+            &ctx,
+            "shell",
+            &serde_json::json!({ "command": "mkdir -p eval/holdout/extra && echo x > eval/holdout/extra/case.txt" }),
+        );
+        assert!(made.is_error, "{}", made.content);
+        assert!(!root.join("eval/holdout/extra").exists());
+        assert!(root.join(".beast/skills").is_dir());
+        assert!(root.join(".beast/filters").is_dir());
+
         // With the capability, the change stays.
         ctx.policy.deny.retain(|cap| *cap != Capability::WriteEvalCriteria);
         ctx.policy.allow.push(Capability::WriteEvalCriteria);
