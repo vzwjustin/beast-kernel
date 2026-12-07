@@ -6,7 +6,6 @@
 - The patch applier matches hunks as exact line sequences. It is not `git apply`.
 - The symbol index uses tree-sitter for Rust, Python, TypeScript, TSX, and Go, and a line regex otherwise. Imports are inferred. Cycles use that inferred graph.
 - `beast serve` is a blocking status page on one connection at a time. It does not stream a live session. It binds loopback addresses only and has no sign-in.
-- `beast lessons` has no `list` subcommand.
 - The Ratatui key loop was driven by injected events and one pseudoterminal session. A person has not used it.
 - MCP is newline-delimited JSON-RPC on stdio, as a client for `tools/list` and `tools/call` and as a server in `beast mcp`. There is no TCP or HTTP transport and no authorization flow. The client was tested against a fake server only.
 - ACP answers `initialize`, `session/new`, `session/prompt`, and `session/cancel`. It is not a full client.

@@ -1371,6 +1371,16 @@ fn lessons_are_added_found_and_imported_once() {
         ],
     );
     assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    // `list` needs no search text, and an empty workspace lists nothing.
+    let listed = json_of(&beast(dir.path(), &["lessons", "list", "--json"]));
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed[0]["signature"], "overflow");
+    let empty = tempfile::tempdir().unwrap();
+    assert!(beast(empty.path(), &["init"]).status.success());
+    assert_eq!(
+        json_of(&beast(empty.path(), &["lessons", "list", "--json"])),
+        serde_json::json!([])
+    );
     let found = json_of(&beast(dir.path(), &["lessons", "find", "overflow in add", "--json"]));
     assert_eq!(found[0]["invariant_text"], "check bounds");
     assert!(!beast(

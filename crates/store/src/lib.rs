@@ -954,6 +954,11 @@ impl Store {
             .collect())
     }
 
+    /// Every stored lesson, in id order.
+    pub fn lessons(&self) -> Result<Vec<Lesson>> {
+        Ok(self.lesson_rows()?.into_iter().map(|(lesson, _)| lesson).collect())
+    }
+
     /// Lessons whose whole signature appears in `text`, ignoring case, in id
     /// order. A signature shorter than five characters matches nothing, so a
     /// word such as `err` cannot attach a lesson to every failure.
