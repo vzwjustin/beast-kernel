@@ -208,9 +208,67 @@ fn pane_block(title: impl Into<Line<'static>>, selected: bool) -> Block<'static>
     Block::default().title(title).borders(Borders::ALL).border_style(style)
 }
 
+/// Render `cockpit.events` in order, numbered from 1, with the selected index visible.
+///
+/// An empty list renders `(none)` and shows selection 0, so a non-zero index is ignored.
+/// A selection past the last event is clamped to that event. Only the events on `cockpit`
+/// are drawn.
+pub fn draw_timeline(frame: &mut Frame, cockpit: &Cockpit, selected: usize) {
+    let selected = shown_selection(cockpit.events.len(), selected);
+    let title = format!("timeline  selected {selected}");
+    let body = Paragraph::new(timeline_lines(cockpit, selected))
+        .wrap(Wrap { trim: false })
+        .block(Block::default().title(title).borders(Borders::ALL));
+    frame.render_widget(body, frame.area());
+}
+
+/// Move one step along the event list and clamp to the last event.
+///
+/// `down` moves toward the end. An index that is still past the end after the step
+/// becomes the last event. An empty list stays at 0.
+#[must_use]
+pub fn timeline_selection(len: usize, selected: usize, down: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let next = if down { selected.saturating_add(1) } else { selected.saturating_sub(1) };
+    shown_selection(len, next)
+}
+
+/// Index of an event the timeline can show. Empty stays 0. Past the end stays on the last event.
+fn shown_selection(len: usize, selected: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        selected.min(len.saturating_sub(1))
+    }
+}
+
+fn timeline_lines(cockpit: &Cockpit, selected: usize) -> Vec<Line<'static>> {
+    if cockpit.events.is_empty() {
+        return vec![Line::from("(none)")];
+    }
+    let mut lines = Vec::with_capacity(cockpit.events.len());
+    for (index, event) in cockpit.events.iter().enumerate() {
+        let number = index + 1;
+        let marker = if index == selected { '>' } else { ' ' };
+        let text = format!("{marker} {number}. {event}");
+        let style = if index == selected {
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{cockpit_text, draw, draw_mission, handle_key, MissionView, Pane};
+    use super::{
+        cockpit_text, draw, draw_mission, draw_timeline, handle_key, timeline_selection,
+        MissionView, Pane,
+    };
     use beast_runtime::Cockpit;
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use ratatui::backend::TestBackend;
@@ -240,6 +298,20 @@ mod tests {
         terminal.draw(|frame| draw_mission(frame, cockpit, view)).unwrap();
         let buffer = terminal.backend().buffer().clone();
         buffer.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    fn render_timeline(cockpit: &Cockpit, selected: usize) -> String {
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw_timeline(frame, cockpit, selected)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        buffer.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    fn two_events() -> Cockpit {
+        let mut cockpit = sample();
+        cockpit.events.push("second-event-fixture".into());
+        cockpit
     }
 
     #[test]
@@ -363,5 +435,58 @@ mod tests {
         assert!(!work.quit);
         let events = handle_key(work, key(KeyCode::Tab));
         assert_eq!(events.pane, Pane::Events);
+    }
+
+    #[test]
+    fn timeline_empty_events_render_none_and_ignore_selection() {
+        let mut cockpit = sample();
+        cockpit.events.clear();
+        let rendered = render_timeline(&cockpit, 4);
+        assert!(rendered.contains("(none)"), "{rendered}");
+        assert!(rendered.contains("selected 0"), "{rendered}");
+        assert!(!rendered.contains("selected 4"), "{rendered}");
+        assert!(!rendered.contains("user_instruction abcd1234"), "{rendered}");
+        assert!(!rendered.contains('%'), "{rendered}");
+        assert_eq!(timeline_selection(0, 4, true), 0);
+        assert_eq!(timeline_selection(0, 4, false), 0);
+        assert_eq!(timeline_selection(0, usize::MAX, true), 0);
+    }
+
+    #[test]
+    fn timeline_two_events_show_selection_one() {
+        let cockpit = two_events();
+        let rendered = render_timeline(&cockpit, 1);
+        let first = "1. user_instruction abcd1234";
+        let second = "2. second-event-fixture";
+        assert!(rendered.contains(first), "{rendered}");
+        assert!(rendered.contains(second), "{rendered}");
+        assert!(rendered.contains("user_instruction abcd1234"), "{rendered}");
+        assert!(rendered.contains("> 2. second-event-fixture"), "{rendered}");
+        assert!(rendered.contains("selected 1"), "{rendered}");
+        assert!(!rendered.contains("(none)"), "{rendered}");
+        assert!(!rendered.contains('%'), "{rendered}");
+        let first_at = rendered.find(first).expect("first event");
+        let second_at = rendered.find(second).expect("second event");
+        assert!(first_at < second_at, "{rendered}");
+        assert_eq!(timeline_selection(2, 0, true), 1);
+        assert_eq!(timeline_selection(2, 1, true), 1);
+        assert_eq!(timeline_selection(2, 1, false), 0);
+        assert_eq!(timeline_selection(2, 0, false), 0);
+    }
+
+    #[test]
+    fn timeline_selection_clamps_past_the_end() {
+        let cockpit = two_events();
+        let rendered = render_timeline(&cockpit, 40);
+        assert!(rendered.contains("user_instruction abcd1234"), "{rendered}");
+        assert!(rendered.contains("second-event-fixture"), "{rendered}");
+        assert!(rendered.contains("> 2. second-event-fixture"), "{rendered}");
+        assert!(rendered.contains("selected 1"), "{rendered}");
+        assert!(!rendered.contains("selected 40"), "{rendered}");
+        assert!(!rendered.contains('%'), "{rendered}");
+        assert_eq!(timeline_selection(cockpit.events.len(), 40, true), 1);
+        assert_eq!(timeline_selection(cockpit.events.len(), 40, false), 1);
+        assert_eq!(timeline_selection(2, usize::MAX, true), 1);
+        assert_eq!(timeline_selection(2, usize::MAX, false), 1);
     }
 }
