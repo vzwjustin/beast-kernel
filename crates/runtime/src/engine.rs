@@ -1228,6 +1228,8 @@ async fn drive_leased(
             .collect();
         if !added.is_empty() {
             let (dir, shell_command) = (workspace.clone(), command.clone());
+            // The verdict already has its failure set. A second run that
+            // cannot start is recorded and does not end the run.
             let again = keep_lease(
                 store,
                 &session_id,
@@ -1235,21 +1237,12 @@ async fn drive_leased(
                 tokio::task::spawn_blocking(move || run_test_command(&dir, &shell_command)),
             )
             .await?
-            .map_err(|error| BeastError::Invalid(format!("test command: {error}")))??;
-            let repeated = again.failure_set();
-            let not_reproduced: Vec<&String> =
-                added.iter().filter(|name| !repeated.contains(name)).collect();
+            .map_err(|error| error.to_string())
+            .and_then(|run| run.map_err(|error| error.to_string()));
             store.append_event(
                 &session_id,
                 "tests_measured",
-                serde_json::json!({
-                    "phase": "recheck",
-                    "command": redact(command),
-                    "exit_code": again.exit_code,
-                    "passed": again.passed,
-                    "failures": repeated,
-                    "not_reproduced": not_reproduced,
-                }),
+                recheck_payload(&redact(command), &added, again),
             )?;
         }
         let diff = if request.diff_from_git { workspace_diff(&workspace) } else { None };
@@ -1655,6 +1648,38 @@ struct ToolCallEnv<'a> {
     lease_owner: &'a str,
     extensions: &'a std::sync::Arc<crate::extensions::Extensions>,
     isolation: bool,
+}
+
+/// The `recheck` event for a second measurement of the failures in `added`.
+/// A failure that did not fail again is listed in `not_reproduced`. When the
+/// second run could not be made, the event carries the error and lists none,
+/// because nothing was learned about them.
+fn recheck_payload(
+    command: &str,
+    added: &[String],
+    again: std::result::Result<TestRun, String>,
+) -> serde_json::Value {
+    match again {
+        Ok(run) => {
+            let repeated = run.failure_set();
+            let not_reproduced: Vec<&String> =
+                added.iter().filter(|name| !repeated.contains(name)).collect();
+            serde_json::json!({
+                "phase": "recheck",
+                "command": command,
+                "exit_code": run.exit_code,
+                "passed": run.passed,
+                "failures": repeated,
+                "not_reproduced": not_reproduced,
+            })
+        }
+        Err(error) => serde_json::json!({
+            "phase": "recheck",
+            "command": command,
+            "error": redact(&error),
+            "not_reproduced": [],
+        }),
+    }
 }
 
 /// Why a run stopped at the workspace's daily cost limit.
@@ -2154,6 +2179,27 @@ mod tests {
         let budget_at = events.iter().position(|event| event.kind == "context_budget").unwrap();
         let request_at = events.iter().position(|event| event.kind == "model_request").unwrap();
         assert!(budget_at < request_at);
+    }
+
+    #[test]
+    fn a_recheck_that_could_not_run_is_an_event_with_the_error_and_no_cleared_failure() {
+        let added = ["a::one".to_string(), "b::two".to_string()];
+        let failed = super::recheck_payload("cargo test", &added, Err("spawn failed".into()));
+        assert_eq!(failed["phase"], "recheck");
+        assert_eq!(failed["error"], "spawn failed");
+        assert_eq!(failed["not_reproduced"], serde_json::json!([]));
+        assert!(failed.get("passed").is_none());
+
+        let run = super::TestRun {
+            exit_code: Some(1),
+            passed: false,
+            failures: vec!["b::two".into()],
+            output: String::new(),
+        };
+        let ran = super::recheck_payload("cargo test", &added, Ok(run));
+        assert_eq!(ran["not_reproduced"], serde_json::json!(["a::one"]));
+        assert_eq!(ran["failures"], serde_json::json!(["b::two"]));
+        assert!(ran.get("error").is_none());
     }
 
     #[tokio::test]
