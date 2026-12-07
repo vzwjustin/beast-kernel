@@ -7,6 +7,10 @@ use beast_kernel::{
     estimate_tokens, ContentBlock, MemoryClass, MemoryRecord, Message, Role, VerificationState,
 };
 
+mod hypothesis;
+
+pub use hypothesis::{Hypothesis, HypothesisError, HypothesisLedger, HypothesisStatus};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trust {
     Model = 0,
