@@ -9,7 +9,8 @@ const REFUSED: &str = "shell command refused";
 ///
 /// The reason contains `refused`. Blocked text is `sudo`, `chmod 777`,
 /// `chmod -R 777`, `rm -rf /`, `mkfs`, `git push --force`, `git push -f`,
-/// `:(){`, `dd if=`, or `curl`/`wget` followed later by `|` and then `sh`
+/// `:(){`, `dd if=`, `shutdown`, `reboot`, `poweroff`, `systemctl poweroff`,
+/// `systemctl reboot`, or `curl`/`wget` followed later by `|` and then `sh`
 /// or `bash`.
 #[must_use]
 pub fn shell_refused(command: &str) -> Option<&'static str> {
@@ -25,7 +26,12 @@ pub fn shell_refused(command: &str) -> Option<&'static str> {
         || command.contains("git push --force")
         || command.contains("git push -f")
         || command.contains(":(){")
-        || command.contains("dd if=");
+        || command.contains("dd if=")
+        || command.contains("shutdown")
+        || command.contains("reboot")
+        || command.contains("poweroff")
+        || command.contains("systemctl poweroff")
+        || command.contains("systemctl reboot");
     refused.then_some(REFUSED)
 }
 
@@ -81,6 +87,14 @@ mod tests {
             ":(){ :|:& };:",
             "dd if=",
             "dd if=/dev/zero of=/dev/sda",
+            "shutdown",
+            "shutdown -h now",
+            "prefix shutdown",
+            "reboot",
+            "reboot now",
+            "poweroff",
+            "systemctl poweroff",
+            "systemctl reboot",
         ] {
             let reason =
                 shell_refused(command).unwrap_or_else(|| panic!("expected refuse: {command}"));
@@ -123,6 +137,13 @@ mod tests {
             "git PUSH -f",
             "DD if=/dev/zero",
             "dd IF=/dev/zero",
+            "systemctl status",
+            "SHUTDOWN",
+            "Shutdown",
+            "REBOOT",
+            "POWEROFF",
+            "systemctl POWEROFF",
+            "systemctl REBOOT",
         ] {
             assert_eq!(shell_refused(command), None, "{command}");
         }
@@ -173,6 +194,25 @@ mod tests {
         assert!(ctx.policy.allows(&Capability::Exec));
 
         let command = format!("git push --force; touch {}", marker.display());
+        let output = execute_tool(&ctx, "shell", &serde_json::json!({ "command": command }));
+        assert!(!marker.exists(), "refused command created {}", marker.display());
+        assert!(output.content.contains("refused"), "{output:?}");
+        assert!(output.is_error, "{output:?}");
+        assert_ne!(output.exit_code, Some(0), "{output:?}");
+        let rendered = format!("{output:?}");
+        assert!(!rendered.contains("exited 0"), "{rendered}");
+        assert!(!rendered.contains("exit 0"), "{rendered}");
+        assert!(!rendered.contains("exit_code: Some(0)"), "{rendered}");
+    }
+
+    #[test]
+    fn shutdown_does_not_create_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("MARKER");
+        let ctx = context_with_exec(root.path());
+        assert!(ctx.policy.allows(&Capability::Exec));
+
+        let command = "shutdown -h now; touch MARKER";
         let output = execute_tool(&ctx, "shell", &serde_json::json!({ "command": command }));
         assert!(!marker.exists(), "refused command created {}", marker.display());
         assert!(output.content.contains("refused"), "{output:?}");
