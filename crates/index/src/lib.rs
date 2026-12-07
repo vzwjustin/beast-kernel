@@ -6,6 +6,9 @@
 //! parser and those symbols stay [`ParserKind::Line`]. Import, `from`, and `use`
 //! edges are [`Relationship::Inferred`]. This crate does not claim
 //! compiler-verified call graphs.
+//!
+//! [`search_content`] is a separate literal line scan of the same source files.
+//! A comment or a string can match there without becoming a symbol.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -82,6 +85,73 @@ pub fn index_path(root: &Path) -> Result<CodeIndex, String> {
         parse_file(&relative, kind, &text, &mut index);
     }
     Ok(index)
+}
+
+/// One source line that contains a literal query.
+///
+/// This is a text scan of a line. It is not a parsed symbol.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentHit {
+    pub path: String,
+    pub line: u32,
+    pub text: String,
+}
+
+/// Return source lines under `root` whose text contains `query`.
+///
+/// Walks the same files as [`index_path`]: [`WalkDir`] with `follow_links(false)`,
+/// skip `target`, `.git`, `node_modules`, and `.beast`, and read only files with
+/// a recognized source extension. `line` is 1-based. A query that matches nothing
+/// returns an empty vector. A symlink to a directory outside `root` is not read.
+pub fn search_content(root: &Path, query: &str) -> Result<Vec<ContentHit>, String> {
+    let root_canonical = root.canonicalize().ok();
+    let mut hits = Vec::new();
+    for entry in WalkDir::new(root).follow_links(false) {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if skipped(path) || language(path).is_none() {
+            continue;
+        }
+        if canonical_path_escapes(root_canonical.as_deref(), path) {
+            continue;
+        }
+        let Some(relative) = relative_inside_root(root, path) else {
+            continue;
+        };
+        let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+        for (offset, line) in text.lines().enumerate() {
+            if !line.contains(query) {
+                continue;
+            }
+            hits.push(ContentHit {
+                path: relative.clone(),
+                line: u32::try_from(offset + 1).unwrap_or(u32::MAX),
+                text: line.to_string(),
+            });
+        }
+    }
+    Ok(hits)
+}
+
+fn canonical_path_escapes(root: Option<&Path>, path: &Path) -> bool {
+    let Some(root) = root else {
+        return false;
+    };
+    let Ok(canonical) = path.canonicalize() else {
+        return false;
+    };
+    !canonical.starts_with(root)
+}
+
+fn relative_inside_root(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    if relative.components().any(|component| matches!(component, std::path::Component::ParentDir)) {
+        return None;
+    }
+    Some(relative.to_string_lossy().replace('\\', "/"))
 }
 
 fn skipped(path: &Path) -> bool {
@@ -536,9 +606,12 @@ pub fn relative_manifest(root: &Path, crate_name: &str) -> PathBuf {
 mod tests {
     use super::{
         check_workspace_boundaries, impact, index_path, parse_go_lines, parse_python_lines,
-        parse_rust_lines, parse_typescript_lines, Boundary, CodeIndex, ParserKind, Relationship,
+        parse_rust_lines, parse_typescript_lines, search_content, Boundary, CodeIndex, ContentHit,
+        ParserKind, Relationship,
     };
     use std::fs;
+    #[cfg(unix)]
+    use std::path::{Component, Path};
 
     #[test]
     fn indexes_symbols_and_inferred_impact() {
@@ -899,6 +972,104 @@ func (c Crate) Method() {}
         assert!(index.imports.iter().any(|edge| {
             edge.target == "std::fs" && edge.relationship == Relationship::Inferred
         }));
+    }
+
+    #[test]
+    fn search_content_returns_comment_that_is_not_a_symbol() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "// unique-needle-comment\n").unwrap();
+        let hits = search_content(dir.path(), "unique-needle-comment").unwrap();
+        assert_eq!(
+            hits,
+            vec![ContentHit {
+                path: "src/lib.rs".into(),
+                line: 1,
+                text: "// unique-needle-comment".into(),
+            }]
+        );
+        let index = index_path(dir.path()).unwrap();
+        assert!(index.symbols.iter().all(|symbol| symbol.path != "src/lib.rs"));
+        assert!(index.symbols.iter().all(|symbol| symbol.name != "unique-needle-comment"));
+    }
+
+    #[test]
+    fn search_content_finds_string_literal_that_is_not_a_symbol() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("lib.rs"), "fn add() {}\nlet _ = \"unique-needle-string\";\n")
+            .unwrap();
+        let hits = search_content(dir.path(), "unique-needle-string").unwrap();
+        assert_eq!(
+            hits,
+            vec![ContentHit {
+                path: "lib.rs".into(),
+                line: 2,
+                text: "let _ = \"unique-needle-string\";".into(),
+            }]
+        );
+        let index = index_path(dir.path()).unwrap();
+        assert!(index.symbols.iter().any(|symbol| symbol.name == "add"));
+        assert!(index.symbols.iter().all(|symbol| symbol.name != "unique-needle-string"));
+    }
+
+    #[test]
+    fn search_content_miss_returns_empty_vec() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("lib.rs"), "// unique-needle-comment\n").unwrap();
+        let hits = search_content(dir.path(), "no-such-needle").unwrap();
+        assert_eq!(hits, Vec::<ContentHit>::new());
+    }
+
+    #[test]
+    fn search_content_skips_build_and_vendor_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["target", ".git", "node_modules", ".beast"] {
+            let skipped = dir.path().join(name);
+            fs::create_dir(&skipped).unwrap();
+            fs::write(skipped.join("hidden.rs"), "// skip-needle-92b0\n").unwrap();
+        }
+        fs::write(dir.path().join("lib.rs"), "// keep-needle-92b0\n").unwrap();
+        assert_eq!(
+            search_content(dir.path(), "skip-needle-92b0").unwrap(),
+            Vec::<ContentHit>::new()
+        );
+        assert_eq!(
+            search_content(dir.path(), "keep-needle-92b0").unwrap(),
+            vec![ContentHit { path: "lib.rs".into(), line: 1, text: "// keep-needle-92b0".into() }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_content_does_not_read_symlink_outside_root() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.rs"), "// outside-only-needle\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("escape")).unwrap();
+        fs::write(root.path().join("lib.rs"), "fn visible() {}\n").unwrap();
+
+        let escaped = search_content(root.path(), "outside-only-needle").unwrap();
+        assert!(
+            escaped.is_empty() || escaped.iter().all(|hit| hit_path_inside(root.path(), hit)),
+            "{escaped:?}"
+        );
+        assert!(escaped.is_empty(), "symlink outside the root was read: {escaped:?}");
+
+        let hits = search_content(root.path(), "visible").unwrap();
+        assert!(hits.iter().any(|hit| hit.path == "lib.rs" && hit.line == 1));
+        assert!(hits.iter().all(|hit| hit_path_inside(root.path(), hit)));
+    }
+
+    #[cfg(unix)]
+    fn hit_path_inside(root: &Path, hit: &ContentHit) -> bool {
+        let relative = Path::new(&hit.path);
+        if relative.is_absolute() {
+            return false;
+        }
+        if relative.components().any(|component| component == Component::ParentDir) {
+            return false;
+        }
+        root.join(relative).starts_with(root)
     }
 
     fn symbol_keys(index: &CodeIndex) -> Vec<(String, String)> {
