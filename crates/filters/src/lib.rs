@@ -3,10 +3,13 @@
 //! A filter may shorten text. It must not change the exit code, and it must not
 //! hide a failing command behind a success marker.
 //!
-//! Rule kinds are `drop_line`, `keep_line`, and `drop_unless`. `keep_line`
-//! protects a match the same way a safety line is protected. `drop_unless`
-//! drops lines that are neither a match nor a safety line. The `regex` crate
-//! has no look-around, so `drop_unless` is how a pack keeps a priority line.
+//! Rule kinds are `drop_line`, `keep_line`, `drop_unless`, and `drop_line_if_kept`.
+//! `keep_line` protects a match the same way a safety line is protected.
+//! `drop_unless` drops lines that are neither a match nor a safety line.
+//! `drop_line_if_kept` drops matches only when a `when_kept` line survives;
+//! otherwise those matches stay and are protected the same way as `keep_line`.
+//! The `regex` crate has no look-around, so `drop_unless` and `drop_line_if_kept`
+//! express priority that one pattern cannot.
 
 use std::collections::HashSet;
 
@@ -27,6 +30,8 @@ pub struct FilterRule {
     pub kind: String,
     pub regex: Option<String>,
     pub max_lines: Option<usize>,
+    #[serde(default)]
+    pub when_kept: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -52,12 +57,14 @@ enum RuleKind {
     DropLine,
     KeepLine,
     DropUnless,
+    DropLineIfKept,
 }
 
 struct CompiledRule<'a> {
     pack_id: &'a str,
     kind: RuleKind,
     regex: Regex,
+    when_kept: Option<Regex>,
 }
 
 #[must_use]
@@ -184,6 +191,20 @@ pub fn builtin_packs() -> Vec<FilterPack> {
             Some(r"(^|\s)cmake(\s|$)"),
             vec![keep_line(r"CMake Error"), keep_line(r"FAILED"), drop_line(r"^-- ")],
         ),
+        pack(
+            "clippy",
+            Some(r"(^|\s)clippy(\s|$)"),
+            vec![keep_line(r"error"), keep_line(r"warning:"), drop_line(r"^\s*Checking ")],
+        ),
+        pack(
+            "rustfmt",
+            Some(r"(^|\s)(rustfmt(\s|$)|cargo\s+fmt(\s|$))"),
+            vec![
+                keep_line(r"error:"),
+                drop_line(r"^Spent "),
+                drop_line_if_kept(r"^Diff in ", "error"),
+            ],
+        ),
     ]
 }
 
@@ -192,15 +213,28 @@ fn pack(id: &str, command: Option<&str>, rules: Vec<FilterRule>) -> FilterPack {
 }
 
 fn drop_line(regex: &str) -> FilterRule {
-    FilterRule { kind: "drop_line".into(), regex: Some(regex.into()), max_lines: None }
+    rule("drop_line", regex, None)
 }
 
 fn keep_line(regex: &str) -> FilterRule {
-    FilterRule { kind: "keep_line".into(), regex: Some(regex.into()), max_lines: None }
+    rule("keep_line", regex, None)
 }
 
 fn drop_unless(regex: &str) -> FilterRule {
-    FilterRule { kind: "drop_unless".into(), regex: Some(regex.into()), max_lines: None }
+    rule("drop_unless", regex, None)
+}
+
+fn drop_line_if_kept(regex: &str, when_kept: &str) -> FilterRule {
+    rule("drop_line_if_kept", regex, Some(when_kept))
+}
+
+fn rule(kind: &str, regex: &str, when_kept: Option<&str>) -> FilterRule {
+    FilterRule {
+        kind: kind.into(),
+        regex: Some(regex.into()),
+        max_lines: None,
+        when_kept: when_kept.map(str::to_string),
+    }
 }
 
 fn parse_rule_kind(kind: &str) -> Option<RuleKind> {
@@ -208,6 +242,7 @@ fn parse_rule_kind(kind: &str) -> Option<RuleKind> {
         "drop_line" => Some(RuleKind::DropLine),
         "keep_line" => Some(RuleKind::KeepLine),
         "drop_unless" => Some(RuleKind::DropUnless),
+        "drop_line_if_kept" => Some(RuleKind::DropLineIfKept),
         _ => None,
     }
 }
@@ -255,7 +290,7 @@ pub fn apply(
 
     let mut lines: Vec<String> = raw.lines().map(ToString::to_string).collect();
     for rule in &compiled {
-        apply_rule(rule, &safety, &extra_keep, &mut lines, &mut diagnostics);
+        apply_rule(rule, &safety, &mut extra_keep, &mut lines, &mut diagnostics);
     }
 
     dedup_lines(&mut lines);
@@ -313,17 +348,49 @@ fn compile_pack<'a>(
             diagnostics.push(format!("{pattern} is not a valid regex"));
             continue;
         };
+        let Ok(when_kept) = compile_when_kept(
+            pack.id.as_str(),
+            &rule.kind,
+            kind,
+            rule.when_kept.as_deref(),
+            diagnostics,
+        ) else {
+            continue;
+        };
         if matches!(kind, RuleKind::KeepLine | RuleKind::DropUnless) {
             extra_keep.push(regex.clone());
         }
-        compiled.push(CompiledRule { pack_id: pack.id.as_str(), kind, regex });
+        compiled.push(CompiledRule { pack_id: pack.id.as_str(), kind, regex, when_kept });
+    }
+}
+
+fn compile_when_kept(
+    pack_id: &str,
+    kind_name: &str,
+    kind: RuleKind,
+    when_kept: Option<&str>,
+    diagnostics: &mut Vec<String>,
+) -> Result<Option<Regex>, ()> {
+    if !matches!(kind, RuleKind::DropLineIfKept) {
+        return Ok(None);
+    }
+    let Some(pattern) = when_kept else {
+        diagnostics.push(format!("{pack_id} {kind_name} missing when_kept"));
+        return Err(());
+    };
+    match Regex::new(pattern) {
+        Ok(regex) => Ok(Some(regex)),
+        Err(_) => {
+            diagnostics.push(format!("{pattern} is not a valid regex"));
+            Err(())
+        }
     }
 }
 
 fn apply_rule(
     rule: &CompiledRule<'_>,
     safety: &Regex,
-    extra_keep: &[Regex],
+    extra_keep: &mut Vec<Regex>,
     lines: &mut Vec<String>,
     diagnostics: &mut Vec<String>,
 ) {
@@ -339,7 +406,31 @@ fn apply_rule(
                 !rule.regex.is_match(line)
             })
         }
+        RuleKind::DropLineIfKept => {
+            let Some(when_kept) = rule.when_kept.as_ref() else {
+                return;
+            };
+            if !kept_pattern_survives(lines, when_kept, &rule.regex, safety, extra_keep) {
+                extra_keep.push(rule.regex.clone());
+                return;
+            }
+            reject_dropped(lines, diagnostics, rule.pack_id, safety, extra_keep, |line| {
+                rule.regex.is_match(line)
+            });
+        }
     }
+}
+
+fn kept_pattern_survives(
+    lines: &[String],
+    when_kept: &Regex,
+    drop: &Regex,
+    safety: &Regex,
+    extra_keep: &[Regex],
+) -> bool {
+    lines.iter().any(|line| {
+        when_kept.is_match(line) && (protected(line, safety, extra_keep) || !drop.is_match(line))
+    })
 }
 
 fn reject_dropped(
@@ -603,6 +694,49 @@ error: could not compile `beast` (lib) due to 1 previous error
         "[2/5] Building C object CMakeFiles/app.dir/util.c.o\n",
     );
 
+    const CLIPPY_FAIL: &str = concat!(
+        "    Checking beast-filters v0.1.0 (/work/crates/filters)\n",
+        "    Checking serde_json v1.0.140\n",
+        "    Checking error-path v0.2.0 (/work/crates/error-path)\n",
+        "    Checking warning: overlap\n",
+        "error: this function has too many arguments\n",
+        " --> src/lib.rs:12:1\n",
+        "warning: unused variable: `count`\n",
+        "    Checking bitflags v2.6.0\n",
+        "error: could not compile `beast-filters` due to 1 previous error\n",
+    );
+
+    const RUSTFMT_ERROR: &str = concat!(
+        "Diff in src/lib.rs at line 10:\n",
+        " fn format_me() {\n",
+        "-bar()\n",
+        "+    bar()\n",
+        " }\n",
+        "Spent 0.008s in the parsing phase\n",
+        "Diff in src/error.rs at line 4:\n",
+        " fn widget() {\n",
+        "-baz()\n",
+        "+    baz()\n",
+        " }\n",
+        "Spent 0.002s in error recovery\n",
+        "error: failed to parse src/broken.rs: expected item, found let\n",
+        " --> src/broken.rs:1:5\n",
+        "Spent 1.104s in the formatting phase\n",
+    );
+
+    const RUSTFMT_DIFF: &str = concat!(
+        "Diff in src/lib.rs at line 10:\n",
+        " fn format_me() {\n",
+        "-bar()\n",
+        "+    bar()\n",
+        " }\n",
+        "Spent 0.008s in the parsing phase\n",
+        "Diff in src/widget.rs at line 2:\n",
+        "-foo()\n",
+        "+    foo()\n",
+        "Spent 1.104s in the formatting phase\n",
+    );
+
     const HOSTILE_RAW: &str = concat!(
         "routine heartbeat ok\n",
         "thread 'main' panicked at src/lib.rs:3:1:\n",
@@ -691,6 +825,7 @@ error: could not compile `beast` (lib) due to 1 previous error
                 kind: "drop_line".into(),
                 regex: Some("error".into()),
                 max_lines: None,
+                when_kept: None,
             }],
         };
         let filtered =
@@ -774,6 +909,8 @@ regex = "^make: Entering"
             "pip",
             "maven",
             "cmake",
+            "clippy",
+            "rustfmt",
         ] {
             let pack =
                 packs.iter().find(|pack| pack.id == id).unwrap_or_else(|| panic!("missing {id}"));
@@ -972,6 +1109,54 @@ regex = "^make: Entering"
     }
 
     #[test]
+    fn clippy_pack_golden() {
+        assert_pack_golden(
+            "cargo clippy --all-targets -- -D warnings",
+            CLIPPY_FAIL,
+            &[
+                "Checking error-path v0.2.0",
+                "Checking warning: overlap",
+                "error: this function has too many arguments",
+                "warning: unused variable: `count`",
+                "error: could not compile `beast-filters` due to 1 previous error",
+            ],
+            &[
+                "Checking beast-filters v0.1.0",
+                "Checking serde_json v1.0.140",
+                "Checking bitflags v2.6.0",
+            ],
+        );
+    }
+
+    #[test]
+    fn rustfmt_error_pack_golden() {
+        assert_pack_golden(
+            "cargo fmt -- --check",
+            RUSTFMT_ERROR,
+            &[
+                "Diff in src/error.rs at line 4:",
+                "Spent 0.002s in error recovery",
+                "error: failed to parse src/broken.rs: expected item, found let",
+            ],
+            &[
+                "Diff in src/lib.rs at line 10:",
+                "Spent 0.008s in the parsing phase",
+                "Spent 1.104s in the formatting phase",
+            ],
+        );
+    }
+
+    #[test]
+    fn rustfmt_diff_pack_golden() {
+        assert_pack_golden(
+            "rustfmt --check src/lib.rs",
+            RUSTFMT_DIFF,
+            &["Diff in src/lib.rs at line 10:", "Diff in src/widget.rs at line 2:"],
+            &["Spent 0.008s in the parsing phase", "Spent 1.104s in the formatting phase"],
+        );
+    }
+
+    #[test]
     fn user_dotall_drop_cannot_erase_panic_or_failed() {
         let extra = FilterPack {
             id: "hostile-dotall".into(),
@@ -980,6 +1165,7 @@ regex = "^make: Entering"
                 kind: "drop_line".into(),
                 regex: Some("(?s).*".into()),
                 max_lines: None,
+                when_kept: None,
             }],
         };
         let packs = std::slice::from_ref(&extra);
