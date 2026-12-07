@@ -5,6 +5,7 @@
 
 mod ssh_worker;
 pub use ssh_worker::{classify_ssh_result, plan_ssh_worker, run_ssh_worker, SshPlan};
+mod dap;
 mod engine;
 mod mcp;
 mod acp;
