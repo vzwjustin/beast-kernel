@@ -41,10 +41,11 @@ pub fn commit_experiment_result(
 /// `name` uses the rules in `beast_tools::create_experiment_worktree`, so `..`
 /// and slashes are rejected. `program` must be a single file name with no `/`
 /// and no whitespace. `sh`, `bash`, `bwrap`, `python`, `python3`, `node`,
-/// `perl`, `ruby`, `env`, `busybox`, `curl`, `wget`, `nc`, `ncat`, and `socat`
-/// are refused, as is any name whose first character is `-`. Refusal happens
-/// before a worktree is created and before a child is spawned. The child is
-/// `Command::new(program)` with `args` and `current_dir` set to the worktree.
+/// `perl`, `ruby`, `env`, `busybox`, `curl`, `wget`, `nc`, `ncat`, `socat`,
+/// `ssh`, `scp`, `sftp`, and `rsync` are refused, as is any name whose first
+/// character is `-`. Refusal happens before a worktree is created and before a
+/// child is spawned. The child is `Command::new(program)` with `args` and
+/// `current_dir` set to the worktree.
 /// No shell is used. The summary passed to `commit_experiment_result` contains
 /// the program name and the exit code, along with the revision recorded when
 /// the worktree was created. A primary checkout that moves before that commit
@@ -83,6 +84,10 @@ fn validate_program(program: &str) -> Result<()> {
                 | "nc"
                 | "ncat"
                 | "socat"
+                | "ssh"
+                | "scp"
+                | "sftp"
+                | "rsync"
         )
     {
         return Err(BeastError::Invalid(format!("experiment program '{program}' is refused")));
@@ -312,6 +317,10 @@ mod tests {
             ("nc", "refused"),
             ("ncat", "refused"),
             ("socat", "refused"),
+            ("ssh", "refused"),
+            ("scp", "refused"),
+            ("sftp", "refused"),
+            ("rsync", "refused"),
             ("-", "refused"),
             ("-rf", "refused"),
             ("--", "refused"),
@@ -378,6 +387,10 @@ mod tests {
             "nc",
             "ncat",
             "socat",
+            "ssh",
+            "scp",
+            "sftp",
+            "rsync",
             "-rf",
             "beast-allowed-probe",
         ] {
@@ -410,7 +423,7 @@ mod tests {
         let (store, session_id) = open_session(&workspace);
         for program in [
             "python", "python3", "node", "perl", "ruby", "env", "busybox", "curl", "wget", "nc",
-            "ncat", "socat", "-rf",
+            "ncat", "socat", "ssh", "scp", "sftp", "rsync", "-rf",
         ] {
             let error = run_checked_experiment(&store, &session_id, &repo, "exp", program, &[])
                 .unwrap_err();
