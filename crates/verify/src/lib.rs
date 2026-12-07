@@ -24,6 +24,9 @@ pub use ddmin::ddmin;
 mod assert_gap;
 
 pub use assert_gap::tests_without_assertions;
+mod weak_diff;
+
+pub use weak_diff::added_tests_without_assertions;
 mod counterfactual_gate;
 
 pub use counterfactual_gate::verify_with_counterfactual;
