@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+Bug hunt, verification, filters, and provider streams:
+
+- Fixed: the protected-path and test-weakening checks read only `+++ b/` lines. A deleted test file, a rename, a mode change, a quoted file name, and a diff made with `--no-prefix` were not seen. They are read now, and a deleted test file is a finding.
+- Fixed: a removed line starting with `-- ` or an added line starting with `++ ` was read as a file header, which moved later findings to the wrong file or lost them.
+- Fixed: the test-weakening check missed `#[ignore = "..."]`, `@pytest.mark.skipif`, `it.skip(`, `t.Skip(`, and an assertion replaced by `assert!(true)`. An assertion inside a comment no longer counts as one.
+- Fixed: `src/websecurity/` was treated as the protected `security/` directory, and `contest.rs` and `latest.py` as test files. Paths are compared by component.
+- Fixed: a `file_contains` requirement with an empty text was met by any file, and it read a path through a symbolic link that left the workspace.
+- Fixed: test names were read wrongly from coloured output and from a pytest parameter containing ` - `, so the same failure counted as a new one. A pytest collection error was not counted as a failure.
+- Fixed: the output filter removed every later copy of a repeated line across the whole output, so the second of two identical errors vanished. Only a run of the same line is collapsed, with a count.
+- Fixed: the filter kept one line after an error and none of the end of the output, so a compiler note or a final summary was cut. It keeps three lines after and the last three lines. `fatal` counts as an error word.
+- Fixed: a command whose own output had a line starting `exit_status:` could be read as the harness's status line. Such a line is prefixed `output> `.
+- Fixed: an `error` event in an Anthropic or OpenAI stream, and an error body sent with status 200, ended as an empty successful reply. They are returned as errors.
+- Fixed: two OpenAI tool calls sent without an `index` were merged into one. A tool call with no arguments is `{}`, not an empty string.
+- Fixed: a character split across two network reads became replacement characters. The bytes are decoded once the stream ends.
+- Fixed: context compilation dropped a mandatory component as a duplicate when an optional one with the same text and a higher priority came first, and the optional copy could then be cut for the budget.
+
 Bug hunt, permission layer:
 
 - Fixed: `write_file` and `apply_patch` followed a symbolic link whose target did not exist yet and created the target, anywhere on the machine. Such a link is now refused.

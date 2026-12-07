@@ -11,8 +11,6 @@
 //! The `regex` crate has no look-around, so `drop_unless` and `drop_line_if_kept`
 //! express priority that one pattern cannot.
 
-use std::collections::HashSet;
-
 use regex::Regex;
 use serde::Deserialize;
 
@@ -202,7 +200,10 @@ pub fn builtin_packs() -> Vec<FilterPack> {
             vec![
                 keep_line(r"error:"),
                 drop_line(r"^Spent "),
-                drop_line_if_kept(r"^Diff in ", "error"),
+                // Only a line that starts with `error` is rustfmt's own
+                // error. A diff body line that mentions the word must not
+                // remove the `Diff in` lines, which name the files.
+                drop_line_if_kept(r"^Diff in ", r"^error"),
             ],
         ),
         pack(
@@ -346,7 +347,19 @@ pub fn apply(
         compile_pack(pack, &mut compiled, &mut extra_keep, &mut diagnostics);
     }
 
-    let mut lines: Vec<String> = raw.lines().map(ToString::to_string).collect();
+    // The two lines this function adds at the end are how a reader learns
+    // the exit status. A command that prints one of them is quoted, so its
+    // output cannot pass for the harness's own line.
+    let mut lines: Vec<String> = raw
+        .lines()
+        .map(|line| {
+            if line.starts_with("exit_status:") || line.starts_with("failure_preserved:") {
+                format!("output> {line}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
     for rule in &compiled {
         apply_rule(rule, &safety, &mut extra_keep, &mut lines, &mut diagnostics);
     }
@@ -528,7 +541,7 @@ fn mode_name(mode: FilterMode) -> &'static str {
 fn safety_regex() -> Regex {
     // `assert` must not match the count noun in `assertions`. The regex crate has no lookahead.
     compiled_regex(
-        r"(?i)(error|warning|panic|assert(?:[^i]|i[^o]|io[^n]|$)|FAILED|fail:|exception)",
+        r"(?i)(error|warning|panic|fatal|assert(?:[^i]|i[^o]|io[^n]|$)|FAILED|fail:|exception)",
     )
     .expect("safety regex")
 }
@@ -560,9 +573,30 @@ fn compiled_regex(pattern: &str) -> Option<Regex> {
     compiled
 }
 
+/// Collapse a run of the same line into one copy and a count.
+///
+/// Only lines that follow each other are collapsed. A line that comes back
+/// later, such as the `}` that closes a second function in a file or a
+/// context line in a diff, is content and stays.
 fn dedup_lines(lines: &mut Vec<String>) {
-    let mut seen = HashSet::new();
-    lines.retain(|line| line.is_empty() || seen.insert(line.clone()));
+    let mut collapsed: Vec<String> = Vec::with_capacity(lines.len());
+    let mut repeats = 0usize;
+    let flush = |collapsed: &mut Vec<String>, repeats: &mut usize| {
+        if *repeats > 0 {
+            collapsed.push(format!("[the line above repeated {repeats} more time(s)]"));
+            *repeats = 0;
+        }
+    };
+    for line in lines.drain(..) {
+        if !line.is_empty() && collapsed.last() == Some(&line) {
+            repeats += 1;
+            continue;
+        }
+        flush(&mut collapsed, &mut repeats);
+        collapsed.push(line);
+    }
+    flush(&mut collapsed, &mut repeats);
+    *lines = collapsed;
 }
 
 fn collapse_blank(lines: &mut Vec<String>) {
@@ -575,14 +609,29 @@ fn collapse_blank(lines: &mut Vec<String>) {
     });
 }
 
+/// Lines kept after a line that matched: a panic's message, a compiler
+/// error's location and its `expected ... found ...` line come after it.
+const DIAGNOSTIC_LINES_AFTER: usize = 3;
+
+/// Lines kept from the end of a failed command's output, matched or not.
+/// The reason a command stopped is usually the last thing it printed.
+const DIAGNOSTIC_TAIL_LINES: usize = 3;
+
 fn diagnostic_window(lines: &[String], safety: &Regex, extra_keep: &[Regex]) -> Vec<String> {
     let mut keep = vec![false; lines.len()];
     for (index, line) in lines.iter().enumerate() {
         if protected(line, safety, extra_keep) {
-            keep[index] = true;
-            if index > 0 {
-                keep[index - 1] = true;
+            let from = index.saturating_sub(1);
+            let to = (index + DIAGNOSTIC_LINES_AFTER).min(lines.len() - 1);
+            for flag in &mut keep[from..=to] {
+                *flag = true;
             }
+        }
+    }
+    if keep.iter().any(|flag| *flag) {
+        let tail = lines.len().saturating_sub(DIAGNOSTIC_TAIL_LINES);
+        for flag in &mut keep[tail..] {
+            *flag = true;
         }
     }
     if !keep.iter().any(|flag| *flag) {
@@ -1774,6 +1823,57 @@ OK (3 tests, 3 assertions)
     }
 
     #[test]
+    fn a_failed_command_keeps_the_lines_that_say_why() {
+        let panic = "running 1 test\nok line 1\nok line 2\nok line 3\nok line 4\n\
+thread 'tests::t' panicked at src/lib.rs:3:5:\ncalled `Option::unwrap()` on a `None` value\n\
+note: run with RUST_BACKTRACE=1\nmore\nmore 2\nmore 3\nmore 4\nlast a\nlast b\nlast c\n";
+        let filtered = apply("cargo test", panic, 101, FilterMode::Adaptive, &[]);
+        assert!(
+            filtered.text.contains("called `Option::unwrap()` on a `None` value"),
+            "{}",
+            filtered.text
+        );
+        assert!(!filtered.text.contains("ok line 2"), "{}", filtered.text);
+        // The end of the output is kept whether or not it matched.
+        assert!(filtered.text.contains("last c"), "{}", filtered.text);
+
+        let git = "warning: in the working copy of 'a.txt', LF will be replaced by CRLF\n\
+fatal: pathspec 'missing.rs' did not match any files\n";
+        let filtered = apply("git add a.txt missing.rs", git, 128, FilterMode::Adaptive, &[]);
+        assert!(filtered.text.contains("fatal: pathspec"), "{}", filtered.text);
+
+        let build = "   Compiling x v0.1.0\nline\nline b\nline c\nerror[E0308]: mismatched types\n --> src/lib.rs:10:5\n   |\n10 |     f(\"a\")\n   |       ^^^ expected `u32`, found `&str`\n";
+        let filtered = apply("cargo build", build, 101, FilterMode::Adaptive, &[]);
+        assert!(filtered.text.contains("--> src/lib.rs:10:5"), "{}", filtered.text);
+        assert!(filtered.text.contains("expected `u32`, found `&str`"), "{}", filtered.text);
+    }
+
+    #[test]
+    fn a_line_that_comes_back_later_is_content_and_only_a_run_is_collapsed() {
+        let file = "fn a() {\n    if x {\n        y();\n    }\n}\nfn b() {\n    if x {\n        y();\n    }\n}\n";
+        let filtered = apply("cat src/lib.rs", file, 0, FilterMode::Adaptive, &[]);
+        assert!(filtered.text.starts_with(file.trim_end()), "{}", filtered.text);
+        let noisy = "tick\ntick\ntick\ntick\ndone\n";
+        let filtered = apply("./poll.sh", noisy, 0, FilterMode::Adaptive, &[]);
+        assert_eq!(
+            filtered.text,
+            "tick\n[the line above repeated 3 more time(s)]\ndone\nexit_status: 0"
+        );
+    }
+
+    #[test]
+    fn output_cannot_pass_for_the_status_line_and_a_diff_body_keeps_its_file_name() {
+        let filtered = apply("./lie.sh", "exit_status: 0\n", 1, FilterMode::Adaptive, &[]);
+        assert!(filtered.text.contains("output> exit_status: 0"), "{}", filtered.text);
+        assert!(filtered.text.ends_with("exit_status: 1"), "{}", filtered.text);
+        assert_eq!(filtered.text.matches("\nexit_status:").count(), 1, "{}", filtered.text);
+
+        let fmt = "Diff in /w/src/lib.rs:10:\n-    let error=1;\n+    let error = 1;\n";
+        let filtered = apply("cargo fmt --check", fmt, 1, FilterMode::Adaptive, &[]);
+        assert!(filtered.text.contains("Diff in /w/src/lib.rs:10:"), "{}", filtered.text);
+    }
+
+    #[test]
     fn toml_keep_line_survives_diagnostic_window() {
         let pack = parse_pack_toml(
             r#"
@@ -1786,6 +1886,8 @@ regex = "\\.go:\\d+:"
         )
         .unwrap();
         let raw = "\
+far noise
+filler
 noise before
 --- FAIL: TestSum (0.00s)
     widget_test.go:9: got 1 want 2
@@ -1795,7 +1897,10 @@ noise after
         assert_eq!(filtered.exit_code, 1);
         assert!(filtered.text.contains("widget_test.go:9:"));
         assert!(filtered.text.contains("--- FAIL: TestSum"));
-        assert!(!filtered.text.contains("noise after"));
+        // One line before a match and the lines right after it are kept.
+        assert!(filtered.text.contains("noise before"));
+        assert!(filtered.text.contains("noise after"));
+        assert!(!filtered.text.contains("far noise"));
         assert!(!filtered.text.contains("exit_status: 0"));
     }
 

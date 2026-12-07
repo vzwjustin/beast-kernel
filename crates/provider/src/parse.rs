@@ -3,7 +3,33 @@ use std::collections::BTreeMap;
 
 use crate::{GenerateResponse, TokenUsage, TRUNCATED};
 
+/// The message of an error a provider sent in place of, or in the middle
+/// of, a reply: `{"error": ...}` or `{"type": "error", "error": ...}`.
+/// `None` for any other event.
+fn provider_error(value: &serde_json::Value) -> Option<String> {
+    let error = value.get("error").filter(|error| !error.is_null())?;
+    let message = error
+        .get("message")
+        .and_then(|item| item.as_str())
+        .or_else(|| error.as_str())
+        .map_or_else(|| error.to_string(), str::to_string);
+    let kind = error.get("type").and_then(|item| item.as_str()).unwrap_or("error");
+    Some(format!("provider sent an error: {kind}: {message}"))
+}
+
+/// The error in a body that is one JSON object and not a stream.
+fn body_error(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    provider_error(&serde_json::from_str(trimmed).ok()?)
+}
+
 pub fn parse_openai_sse(body: &str) -> Result<GenerateResponse, String> {
+    if let Some(error) = body_error(body) {
+        return Err(error);
+    }
     if let Some(response) = parse_openai_json_body(body) {
         return response;
     }
@@ -23,6 +49,10 @@ pub fn parse_openai_sse(body: &str) -> Result<GenerateResponse, String> {
             }
             let value: serde_json::Value =
                 serde_json::from_str(data).map_err(|error| error.to_string())?;
+            // An error after part of a reply: the part is not the reply.
+            if let Some(error) = provider_error(&value) {
+                return Err(error);
+            }
             capture_openai_usage(&value, &mut usage);
             let Some(choice) = value.pointer("/choices/0") else {
                 continue;
@@ -38,7 +68,17 @@ pub fn parse_openai_sse(body: &str) -> Result<GenerateResponse, String> {
                 }
                 if let Some(calls) = delta.get("tool_calls").and_then(|item| item.as_array()) {
                     for call in calls {
-                        let index = call.get("index").and_then(|item| item.as_u64()).unwrap_or(0);
+                        let id = call.get("id").and_then(|item| item.as_str());
+                        // Without an index, a new id starts a new call and a
+                        // fragment with no id continues the last one.
+                        let index = call
+                            .get("index")
+                            .and_then(|item| item.as_u64())
+                            .unwrap_or_else(|| match (tools.last_key_value(), id) {
+                                (Some((last, entry)), Some(id)) if entry.0 != id => last + 1,
+                                (Some((last, _)), _) => *last,
+                                (None, _) => 0,
+                            });
                         let entry = tools.entry(index).or_default();
                         if let Some(id) = call.get("id").and_then(|item| item.as_str()) {
                             entry.0 = id.to_string();
@@ -116,6 +156,9 @@ fn capture_openai_usage(value: &serde_json::Value, usage: &mut TokenUsage) {
 }
 
 pub fn parse_anthropic_sse(body: &str) -> Result<GenerateResponse, String> {
+    if let Some(error) = body_error(body) {
+        return Err(error);
+    }
     let mut text = String::new();
     let mut tools: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
     let mut usage = TokenUsage::default();
@@ -131,6 +174,10 @@ pub fn parse_anthropic_sse(body: &str) -> Result<GenerateResponse, String> {
                 Ok(value) => value,
                 Err(_) => continue,
             };
+            // `event: error` in the stream, for example `overloaded_error`.
+            if let Some(error) = provider_error(&value) {
+                return Err(error);
+            }
             if let Some(input) =
                 value.pointer("/message/usage/input_tokens").and_then(|item| item.as_u64())
             {
@@ -203,8 +250,12 @@ fn finish(
         blocks.push(ContentBlock::Text { text });
     }
     for (_index, (id, name, arguments)) in tools {
-        let parsed =
-            serde_json::from_str(&arguments).unwrap_or(serde_json::Value::String(arguments));
+        // A tool that takes no input sends no argument text; that is `{}`.
+        let parsed = if arguments.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(&arguments).unwrap_or(serde_json::Value::String(arguments))
+        };
         blocks.push(ContentBlock::ToolCall { id, name, arguments: parsed });
     }
     if blocks.is_empty() {
@@ -216,6 +267,46 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::parse_openai_sse;
+
+    #[test]
+    fn an_error_from_the_provider_is_an_error_and_not_a_short_reply() {
+        let anthropic = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"I will now\"}}\n\n\
+event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+        let error = super::parse_anthropic_sse(anthropic).unwrap_err();
+        assert!(error.contains("overloaded_error") && error.contains("Overloaded"), "{error}");
+
+        let openai = "data: {\"choices\":[{\"delta\":{\"content\":\"par\"}}]}\n\n\
+data: {\"error\":{\"message\":\"upstream overloaded\",\"code\":502}}\n\n";
+        assert!(parse_openai_sse(openai).unwrap_err().contains("upstream overloaded"));
+
+        let body = r#"{"error":{"message":"bad"}}"#;
+        assert!(parse_openai_sse(body).unwrap_err().contains("bad"));
+        assert!(super::parse_anthropic_sse(body).unwrap_err().contains("bad"));
+        // A reply that only talks about an error is still a reply.
+        let fine = "data: {\"choices\":[{\"delta\":{\"content\":\"the error was fixed\"}}]}\n\ndata: [DONE]\n\n";
+        assert_eq!(parse_openai_sse(fine).unwrap().message.plain_text(), "the error was fixed");
+    }
+
+    #[test]
+    fn two_calls_without_an_index_stay_two_and_no_input_is_an_empty_object() {
+        let body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[\
+{\"id\":\"a\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}},\
+{\"id\":\"b\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]}}]}\n\n";
+        let message = parse_openai_sse(body).unwrap().message;
+        let calls = message.tool_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(*calls[0].arguments, serde_json::json!({"path": "a"}));
+        assert_eq!(calls[1].name, "shell");
+        assert_eq!(*calls[1].arguments, serde_json::json!({"command": "ls"}));
+
+        let anthropic = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"status\"}}\n\n\
+data: {\"type\":\"content_block_delta\",\"delta\":{\"partial_json\":\"\"}}\n\n";
+        let message = super::parse_anthropic_sse(anthropic).unwrap().message;
+        let calls = message.tool_calls();
+        assert_eq!(*calls[0].arguments, serde_json::json!({}));
+    }
 
     #[test]
     fn non_stream_json_body_is_accepted() {

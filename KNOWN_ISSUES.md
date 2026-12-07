@@ -67,3 +67,6 @@
 - A command that moves to its own session with `setsid` is not killed at the time limit outside the sandbox. The call returns at the limit and the process keeps running.
 - A sandboxed command's output is held in memory in full before the result is cut to 64 KiB per stream.
 - `apply_patch` writes LF line endings and a final newline, whatever the file had.
+- For a critical task the router scores a model as success rate times 1000 minus its price. A model with no recorded attempts counts as 50 percent, so with no history the cheapest eligible model wins, which is a local one when it is eligible.
+- The test-weakening check reads the diff as text. A skip marker it does not list, a test emptied without removing an assertion line, and an assertion made always true in another way than a literal `true` are missed.
+- The output filter keeps three lines after a line it reads as an error. A longer compiler explanation is cut. The model can ask for the stored unfiltered output when it was small enough to be kept.
