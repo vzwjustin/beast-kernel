@@ -688,6 +688,66 @@ impl Store {
         Ok(rows)
     }
 
+    /// Copy lesson rows from `other`.
+    ///
+    /// Each inserted id is `imported:` plus the source id. An id that already
+    /// exists is skipped, so a second import does not duplicate rows. Signature,
+    /// root cause, invariant text, and test name are copied unchanged. Session
+    /// status is left alone: a lesson is not a verdict.
+    pub fn import_lessons(&self, other: &Store) -> Result<usize> {
+        let incoming = other.lesson_rows()?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(storage)?;
+        let mut inserted = 0;
+        for (lesson, created_at) in incoming {
+            let id = format!("imported:{}", lesson.id);
+            let changed = tx
+                .execute(
+                    "INSERT OR IGNORE INTO lessons (
+                        id, root_cause, invariant_text, signature, test_name, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        id,
+                        lesson.root_cause,
+                        lesson.invariant_text,
+                        lesson.signature,
+                        lesson.test_name,
+                        created_at
+                    ],
+                )
+                .map_err(storage)?;
+            inserted += changed;
+        }
+        tx.commit().map_err(storage)?;
+        Ok(inserted)
+    }
+
+    fn lesson_rows(&self) -> Result<Vec<(Lesson, String)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, root_cause, invariant_text, signature, test_name, created_at FROM lessons ORDER BY id",
+            )
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    Lesson {
+                        id: row.get(0)?,
+                        root_cause: row.get(1)?,
+                        invariant_text: row.get(2)?,
+                        signature: row.get(3)?,
+                        test_name: row.get(4)?,
+                    },
+                    row.get(5)?,
+                ))
+            })
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        Ok(rows)
+    }
+
     pub fn fork_session(&self, parent_id: &str) -> Result<String> {
         let parent = self.session(parent_id)?;
         let memories = self.memories(parent_id, true)?;
@@ -913,5 +973,79 @@ mod tests {
         assert_eq!(informed.len(), 2);
         assert!(informed.iter().any(|lesson| lesson == &shared));
         assert!(informed.iter().any(|lesson| lesson == &longer));
+    }
+
+    #[test]
+    fn import_lessons_only_copies_rows() {
+        // Import only copies rows. A lesson is not a verdict.
+        let source_dir = tempfile::tempdir().unwrap();
+        let dest_dir = tempfile::tempdir().unwrap();
+        let source = Store::open(&db_path(source_dir.path())).unwrap();
+        let dest = Store::open(&db_path(dest_dir.path())).unwrap();
+        let now = now_rfc3339();
+        let session = SessionRow {
+            id: "s".into(),
+            created_at: now.clone(),
+            updated_at: now,
+            provider: "mock".into(),
+            model: "mock".into(),
+            status: "running".into(),
+            workspace: dest_dir.path().display().to_string(),
+            parent_id: None,
+        };
+        dest.create_session(&session).unwrap();
+
+        let kept = Lesson {
+            id: "kept".into(),
+            root_cause: "source cause".into(),
+            invariant_text: "source invariant".into(),
+            signature: "exact signature alpha".into(),
+            test_name: Some("source_test".into()),
+        };
+        let fresh = Lesson {
+            id: "fresh".into(),
+            root_cause: "missed overflow".into(),
+            invariant_text: "addition must wrap-check".into(),
+            signature: "overflow addition".into(),
+            test_name: None,
+        };
+        source.put_lesson(&kept).unwrap();
+        source.put_lesson(&fresh).unwrap();
+
+        let already = Lesson {
+            id: "imported:kept".into(),
+            root_cause: "already there".into(),
+            invariant_text: "do not replace".into(),
+            signature: "preexisting signature".into(),
+            test_name: Some("old_test".into()),
+        };
+        dest.put_lesson(&already).unwrap();
+
+        let inserted = dest.import_lessons(&source).unwrap();
+        assert_eq!(inserted, 1);
+
+        let after = dest.session("s").unwrap();
+        assert_eq!(after.status, session.status);
+        assert_eq!(after, session);
+
+        let found = dest.lessons_by_signature("overflow addition").unwrap();
+        assert_eq!(
+            found,
+            vec![Lesson {
+                id: "imported:fresh".into(),
+                root_cause: fresh.root_cause.clone(),
+                invariant_text: fresh.invariant_text.clone(),
+                signature: fresh.signature.clone(),
+                test_name: None,
+            }]
+        );
+        assert_eq!(dest.lessons_by_signature("preexisting signature").unwrap(), vec![already]);
+        assert!(dest.lessons_by_signature("exact signature alpha").unwrap().is_empty());
+        assert_eq!(source.lessons_by_signature("exact signature alpha").unwrap(), vec![kept]);
+
+        let again = dest.import_lessons(&source).unwrap();
+        assert_eq!(again, 0);
+        assert_eq!(dest.lessons_by_signature("overflow addition").unwrap(), found);
+        assert_eq!(dest.session("s").unwrap().status, "running");
     }
 }
