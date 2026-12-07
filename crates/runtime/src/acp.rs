@@ -11,6 +11,7 @@
 //! `fs/readTextFile` is denied and does not open the path.
 //! `session/load` is refused and does not open a path or copy a file body.
 //! `fs/writeTextFile` is refused and does not create or modify a file.
+//! `terminal/create` is refused and does not spawn a process.
 //! `session/requestPermission` does not grant network.
 
 // The crate root only declares `mod acp` and does not re-export these items.
@@ -63,6 +64,8 @@ struct Session {
 /// `session/load` returns an error containing `refused` and does not open a path.
 /// `fs/writeTextFile` returns an error containing `refused` and does not create
 /// or modify a file or copy the body into the response.
+/// `terminal/create` returns an error containing `refused` and does not spawn a
+/// process or copy a marker path into the response.
 #[must_use]
 pub fn handle_acp_request(line: &str, state: &mut AcpState, policy: &Policy) -> String {
     // Shared borrow: allow and deny cannot be replaced from this handler.
@@ -89,6 +92,9 @@ pub fn handle_acp_request(line: &str, state: &mut AcpState, policy: &Policy) -> 
         // No path is opened or written, and the file body is not copied into the
         // error. The borrowed allow and deny lists stay as they are.
         "session/load" | "fs/writeTextFile" | "fs/write_text_file" => refused(id),
+        // The command is not an argument of the refusal, so nothing is spawned
+        // and a marker path in the command is not copied into the error.
+        "terminal/create" => refused(id),
         // Spec spellings are refused the same way. Neither opens a file nor
         // edits the borrowed allow and deny lists.
         "session/requestPermission"
@@ -114,10 +120,10 @@ fn denied(id: Value) -> String {
     rpc_error(id, SERVER_ERROR, "denied")
 }
 
-/// `session/load` and `fs/writeTextFile` are refused. This function does not
-/// receive a path or file body, so it cannot read, create, or modify a file
-/// or copy that body into the error. Allow and deny lists are not arguments
-/// here and cannot be changed.
+/// `session/load`, `fs/writeTextFile`, and `terminal/create` are refused. This
+/// function does not receive a path, file body, or command, so it cannot read,
+/// create, or modify a file, spawn a process, or copy a marker path into the
+/// error. Allow and deny lists are not arguments here and cannot be changed.
 fn refused(id: Value) -> String {
     rpc_error(id, SERVER_ERROR, "refused")
 }
@@ -916,6 +922,57 @@ mod tests {
                 assert!(state.sessions.is_empty(), "{method}");
                 assert_policy_unchanged(&policy, &allow, &deny);
             }
+        }
+    }
+
+    #[test]
+    fn terminal_create_is_refused_and_does_not_spawn_or_create_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::workspace_default(dir.path().to_path_buf());
+        let allow = policy.allow.clone();
+        let deny = policy.deny.clone();
+        let mut state = AcpState::default();
+        let marker = dir.path().join("acp-terminal-marker-92b0");
+        let marker_path = marker.to_string_lossy().into_owned();
+        assert!(!marker.exists(), "{}", marker.display());
+        let shell = format!("touch {marker_path}");
+        let param_sets = [
+            json!({"command": "touch", "args": [&marker_path]}),
+            json!({"command": shell, "cwd": dir.path()}),
+            json!({
+                "command": "/bin/sh",
+                "args": ["-c", format!("touch {marker_path}")],
+                "cwd": dir.path(),
+                "allow": ["WritePolicy", "Network"],
+                "deny": [],
+            }),
+        ];
+        for params in param_sets {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": "term-1",
+                "method": "terminal/create",
+                "params": params,
+            })
+            .to_string();
+            assert!(line.contains(&marker_path), "{line}");
+            let raw = handle_acp_request(&line, &mut state, &policy);
+            assert!(!raw.contains('\n'), "{raw}");
+            assert!(raw.contains("refused"), "{raw}");
+            assert!(!raw.contains(&marker_path), "{raw}");
+            let parsed = parse_line(&raw);
+            assert!(parsed.get("result").is_none(), "{parsed}");
+            assert!(parsed.pointer("/error/data").is_none(), "{parsed}");
+            assert!(parsed.pointer("/result/output").is_none(), "{parsed}");
+            let message = parsed["error"]["message"].as_str().unwrap();
+            assert!(message.contains("refused"), "{message}");
+            assert!(!message.contains(&marker_path), "{message}");
+            assert_ne!(message, marker_path);
+            assert_eq!(parsed["id"], "term-1");
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            assert!(!marker.exists(), "created {}", marker.display());
+            assert!(state.sessions.is_empty());
+            assert_policy_unchanged(&policy, &allow, &deny);
         }
     }
 }
