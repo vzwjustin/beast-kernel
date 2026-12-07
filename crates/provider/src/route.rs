@@ -185,6 +185,17 @@ fn card(seed: CardSeed<'_>) -> ModelCard {
     }
 }
 
+/// Return a clone of `card` and ignore a context-window snapshot.
+///
+/// `window` is never written onto the card. `verified_limits` stays the value
+/// already on `card` when `live` is false and when `live` is true. This
+/// function cannot mark a card verified.
+#[must_use]
+pub fn card_ignoring_unverified_snapshot(card: &ModelCard, window: u32, live: bool) -> ModelCard {
+    let _ = (window, live);
+    card.clone()
+}
+
 #[derive(Deserialize)]
 struct RegistryFile {
     #[serde(default)]
@@ -315,8 +326,8 @@ fn score(card: &ModelCard, stats: &HashMap<String, ModelStat>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        builtin_registry, estimate_cost_micros, load_registry, route, route_under_ceiling,
-        ModelStat, RouteRequest,
+        builtin_registry, card_ignoring_unverified_snapshot, estimate_cost_micros, load_registry,
+        route, route_under_ceiling, ModelCard, ModelStat, RouteRequest,
     };
     use beast_kernel::ExecutionProfile;
     use std::collections::HashMap;
@@ -458,6 +469,42 @@ verified_limits = true
         assert_eq!(decision.model_id, "mock-standard");
         assert!(!decision.parallel_premium);
         assert!(!decision.fallbacks.iter().any(|id| id == "openai-small"));
+    }
+
+    #[test]
+    fn unverified_snapshot_keeps_seed_window_and_unverified_limits() {
+        let card = ModelCard {
+            id: "seed".into(),
+            provider: "openai".into(),
+            context_window: 1_000,
+            input_cost_per_mtok_micros: 150,
+            output_cost_per_mtok_micros: 600,
+            supports_tools: true,
+            supports_streaming: true,
+            local: false,
+            tier: "standard".into(),
+            verified_limits: false,
+        };
+        for live in [false, true] {
+            let next = card_ignoring_unverified_snapshot(&card, 999_999, live);
+            assert_eq!(next.context_window, 1_000);
+            assert!(!next.verified_limits);
+        }
+
+        let mut saw_remote = false;
+        for card in builtin_registry() {
+            if card.provider == "mock" {
+                continue;
+            }
+            saw_remote = true;
+            assert!(!card.verified_limits, "{}", card.id);
+            for live in [false, true] {
+                let next = card_ignoring_unverified_snapshot(&card, 999_999, live);
+                assert_eq!(next.context_window, card.context_window, "{}", card.id);
+                assert!(!next.verified_limits, "{}", card.id);
+            }
+        }
+        assert!(saw_remote);
     }
 
     #[test]
