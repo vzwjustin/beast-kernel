@@ -41,7 +41,9 @@ pub fn commit_experiment_result(
 /// `name` uses the rules in `beast_tools::create_experiment_worktree`, so `..`
 /// and slashes are rejected. `program` must be a single file name with no `/`
 /// and no whitespace. `sh`, `bash`, `bwrap`, `python`, `python3`, `node`,
-/// `perl`, and `ruby` are refused. The child is `Command::new(program)` with
+/// `perl`, `ruby`, `env`, and `busybox` are refused, as is any name whose
+/// first character is `-`. Refusal happens before a worktree is created and
+/// before a child is spawned. The child is `Command::new(program)` with
 /// `args` and `current_dir` set to the worktree.
 /// No shell is used. The summary passed to `commit_experiment_result` contains
 /// the program name and the exit code, along with the revision recorded when
@@ -64,6 +66,22 @@ pub fn run_checked_experiment(
 }
 
 fn validate_program(program: &str) -> Result<()> {
+    if program.starts_with('-')
+        || matches!(
+            program,
+            "sh" | "bash"
+                | "bwrap"
+                | "python"
+                | "python3"
+                | "node"
+                | "perl"
+                | "ruby"
+                | "env"
+                | "busybox"
+        )
+    {
+        return Err(BeastError::Invalid(format!("experiment program '{program}' is refused")));
+    }
     if program.is_empty()
         || program.contains('/')
         || program.contains('\\')
@@ -72,10 +90,6 @@ fn validate_program(program: &str) -> Result<()> {
         return Err(BeastError::Invalid(
             "experiment program must be a single file name without '/' or whitespace".into(),
         ));
-    }
-    if matches!(program, "sh" | "bash" | "bwrap" | "python" | "python3" | "node" | "perl" | "ruby")
-    {
-        return Err(BeastError::Invalid(format!("experiment program '{program}' is refused")));
     }
     Ok(())
 }
@@ -286,6 +300,12 @@ mod tests {
             ("node", "refused"),
             ("perl", "refused"),
             ("ruby", "refused"),
+            ("env", "refused"),
+            ("busybox", "refused"),
+            ("-", "refused"),
+            ("-rf", "refused"),
+            ("--", "refused"),
+            ("-/bin/sh", "refused"),
             ("/bin/true", "single file name"),
             ("my program", "single file name"),
             ("a/b", "single file name"),
@@ -335,7 +355,17 @@ mod tests {
         let bin = parent.path().join("bin");
         fs::create_dir(&bin).unwrap();
         let marker = parent.path().join("spawned");
-        for name in ["python", "python3", "node", "perl", "ruby", "beast-allowed-probe"] {
+        for name in [
+            "python",
+            "python3",
+            "node",
+            "perl",
+            "ruby",
+            "env",
+            "busybox",
+            "-rf",
+            "beast-allowed-probe",
+        ] {
             write_spawn_marker(&bin, name, &marker);
         }
         let mut path = OsString::from(bin.as_os_str());
@@ -363,7 +393,7 @@ mod tests {
         let repo = workspace.join("repo");
         let marker = workspace.join("spawned");
         let (store, session_id) = open_session(&workspace);
-        for program in ["python", "python3", "node", "perl", "ruby"] {
+        for program in ["python", "python3", "node", "perl", "ruby", "env", "busybox", "-rf"] {
             let error = run_checked_experiment(&store, &session_id, &repo, "exp", program, &[])
                 .unwrap_err();
             let message = error.to_string();
