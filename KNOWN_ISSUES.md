@@ -2,10 +2,10 @@
 
 - Sub-agents asked for in one model turn run as a batch, at most `[agents] max_parallel` (default 2) at once. They are futures on the parent's one task, not CPU-parallel. Children of a batch cannot see each other's changes, so tasks that depend on each other must go in separate turns. There is no task graph, priority, preemption, message queue between agents, or deadlock detection. A child cannot delegate.
 - In a batch, a change outside the worktrees cannot be traced to one child, so every child of the batch is recorded as failed and nothing is applied. A non-spawn tool placed between spawn calls of one turn runs after the batch. The lease-loss path in the middle of a batch has no test.
-- A sub-agent starts from the parent's last commit. Uncommitted parent edits are not visible to it, and it needs the workspace to be the top of a git checkout.
+- A sub-agent starts from the parent's last commit. Uncommitted parent edits are not visible to it, so its diff to a file the parent has edited since may not apply. It needs the workspace to be the top of a git checkout.
 - A sub-agent's shell is not confined to its worktree. A change it makes to the parent's policy or acceptance files is put back. Any other change to the parent's files is detected, fails the agent, and is reported, but is not undone.
 - A sub-agent's change is not applied when its diff renames or deletes a file, changes a mode, holds binary data, or creates a file the parent already has. Ignored files are not carried back, and an executable bit is lost.
-- A file the parent already wrote in the run is claimed by the parent, so a child's change to it is refused.
+- Children of a batch each read the day's cost once at their start, so together they can pass `max_cost_micros_per_day` by what their siblings spend. The per-run limits hold.
 - Sub-agents were tested with the scripted provider only. No real model has driven `spawn_agent`, and a child was not run with `filesystem_sandbox` on or under a subscription CLI provider.
 
 - `model = "auto"` routes among the cards of the configured provider only. It does not move a run to another provider. With no recorded history the router picks the cheapest eligible card, also for the `critical` profile. A resumed session does not fail over.

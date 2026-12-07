@@ -46,8 +46,9 @@ pub(crate) fn description() -> String {
          you are given the diff. The other roles are read-only and nothing they change is kept. \
          The sub-agent starts from your last commit (HEAD): edits you have not committed are not \
          visible to it. It spends from your remaining budget, has its own session, and cannot \
-         start agents itself. Several spawn_agent calls in one turn run at the same time, up to \
-         the configured limit, and share your remaining budget equally. They cannot see each \
+         start agents itself. Several spawn_agent calls in one turn run as one batch, as many at \
+         a time as the configuration allows (possibly one), and your remaining budget is split \
+         equally among them. They cannot see each \
          other's changes, so tasks that depend on each other must go in separate turns. A call \
          with the same role and task as an earlier sub-agent is refused.",
         roles.join(", ")
@@ -202,6 +203,9 @@ struct Child {
     agent: String,
     /// The Nth child of the session takes the Nth scripted run.
     ordinal: usize,
+    /// When the parent's wall-clock allowance ends. A child that waited for a
+    /// free place starts later than its budget was carved.
+    deadline_ms: u128,
     worktree: std::result::Result<Worktree, String>,
 }
 
@@ -250,13 +254,30 @@ pub(crate) async fn run_batch(
     // session takes the Nth scripted run whatever the children then do.
     let mut children: Vec<Child> = Vec::with_capacity(plans.len());
     for plan in plans {
-        let ordinal = store.agents_of(session_id)?.len();
-        let agent = store.create_agent(session_id, plan.role.as_str(), &redact(&plan.task))?;
-        store.append_event(
-            session_id,
-            "agent_spawned",
-            json!({"agent": agent, "role": plan.role.as_str(), "task": redact(&plan.task)}),
-        )?;
+        let recorded = (|| -> Result<(usize, String)> {
+            let ordinal = store.agents_of(session_id)?.len();
+            let agent = store.create_agent(session_id, plan.role.as_str(), &redact(&plan.task))?;
+            store.append_event(
+                session_id,
+                "agent_spawned",
+                json!({"agent": agent, "role": plan.role.as_str(), "task": redact(&plan.task)}),
+            )?;
+            Ok((ordinal, agent))
+        })();
+        let (ordinal, agent) = match recorded {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                // No row of the batch is left queued.
+                for child in &children {
+                    let _ = store.finish_agent(
+                        &child.agent,
+                        AgentState::Failed.as_str(),
+                        &error.to_string(),
+                    );
+                }
+                return Err(error);
+            }
+        };
         children.push(Child {
             call: plan.call,
             role: plan.role,
@@ -265,6 +286,7 @@ pub(crate) async fn run_batch(
             budget: plan.budget,
             agent,
             ordinal,
+            deadline_ms: usage.started_ms.saturating_add(u128::from(parent.env.budget.max_wall_ms)),
             worktree: Err(String::new()),
         });
     }
@@ -468,6 +490,14 @@ async fn run_one(parent: Parent<'_>, child: &Child) -> Result<Ended> {
     if cancelled(&parent) {
         return Ok(Ended::NotStarted);
     }
+    // The wall clock kept running while this child waited for a free place.
+    let Some(wall) = wall_left(child.budget.max_wall_ms, child.deadline_ms, now_ms()) else {
+        return Ok(Ended::CouldNotRun(format!(
+            "{} by the time a place was free for it",
+            nothing("wall clock")
+        )));
+    };
+    let budget = Budget { max_wall_ms: wall, ..child.budget.clone() };
     store.start_agent(&child.agent, Some(&worktree.path.display().to_string()))?;
 
     let role = child.role;
@@ -481,7 +511,7 @@ async fn run_one(parent: Parent<'_>, child: &Child) -> Result<Ended> {
     ));
     request.script = parent.env.request.child_scripts.get(child.ordinal).cloned();
     request.profile = Some(parent.env.profile.clone());
-    request.budget = Some(child.budget.clone());
+    request.budget = Some(budget);
     request.policy_override = Some(child_policy);
     request.workspace_override = Some(worktree.path.clone());
     request.isolated = true;
@@ -587,6 +617,14 @@ async fn settle_all(
     Ok(outputs)
 }
 
+/// The wall-clock limit of a child that starts at `now`: what it was given,
+/// or what is left until the parent's `deadline` if that is less. `None` when
+/// nothing is left.
+fn wall_left(given: u64, deadline: u128, now: u128) -> Option<u64> {
+    let left = u64::try_from(deadline.saturating_sub(now)).unwrap_or(u64::MAX);
+    Some(given.min(left)).filter(|wall| *wall > 0)
+}
+
 fn unrun_breach(detail: &str, breach: &[String]) -> String {
     format!(
         "{detail}; a sub-agent of the batch changed files outside its worktree: {}",
@@ -597,7 +635,8 @@ fn unrun_breach(detail: &str, breach: &[String]) -> String {
 /// What the parent has left, divided evenly among `ways` children that run
 /// together, as the budget and usage to carve each child's budget from.
 ///
-/// Requests, tokens, cost, and tool calls are split by integer division. Wall
+/// Requests, tokens, cost, and tool calls are split by integer division, after
+/// one tool call per child is held back for the spawn call itself. Wall
 /// time is not: the children run at the same time. A limit with nothing left
 /// in a share is an error, as it is for one child. With one child the parent's
 /// own figures are returned unchanged.
@@ -615,9 +654,12 @@ fn share_of_remaining(
             .unwrap_or(0);
     let input = divide(parent.max_input_tokens.saturating_sub(spent.input_tokens_estimate));
     let output = divide(parent.max_output_tokens.saturating_sub(spent.output_tokens_estimate));
-    let tool_calls =
-        u32::try_from(divide(u64::from(parent.max_tool_calls.saturating_sub(spent.tool_calls))))
-            .unwrap_or(0);
+    // Each spawn call is itself a tool call of the parent, counted after the
+    // batch, so one per child is held back.
+    let tool_calls = u32::try_from(divide(u64::from(
+        parent.max_tool_calls.saturating_sub(spent.tool_calls).saturating_sub(ways),
+    )))
+    .unwrap_or(0);
     let cost = divide(parent.max_cost_micros.saturating_sub(spent.estimated_cost_micros));
     if requests == 0 {
         return Err(nothing("request"));
@@ -628,7 +670,7 @@ fn share_of_remaining(
     if tool_calls == 0 {
         return Err(nothing("tool call"));
     }
-    // A limit of 0 means no limit, so a share of 0 must not be passed on as one.
+    // A parent whose own cost limit is 0 passes that limit on unchanged.
     if parent.max_cost_micros > 0 && cost == 0 {
         return Err(nothing("cost"));
     }
@@ -637,7 +679,7 @@ fn share_of_remaining(
         max_input_tokens: input,
         max_output_tokens: output,
         max_tool_calls: tool_calls,
-        max_cost_micros: if parent.max_cost_micros > 0 { cost } else { 0 },
+        max_cost_micros: cost,
         ..parent.clone()
     };
     Ok((share, Usage { started_ms: spent.started_ms, ..Usage::default() }))
@@ -1181,7 +1223,8 @@ mod tests {
         let carved = carve_budget(&share, &used, 1_000, 3_000, &RoleConfig::default()).unwrap();
         assert_eq!(carved.max_requests, 3, "7 / 2, rounded down");
         assert_eq!((carved.max_input_tokens, carved.max_output_tokens), (500, 200));
-        assert_eq!((carved.max_cost_micros, carved.max_tool_calls), (400, 7));
+        // Two of the 15 tool calls are held back for the two spawn calls.
+        assert_eq!((carved.max_cost_micros, carved.max_tool_calls), (400, 6));
         assert_eq!(carved.max_wall_ms, 8_000, "wall time is not split");
         assert_eq!(carved.max_delegations, 0);
         // A role cap lowers the share and never raises it.
@@ -1192,12 +1235,22 @@ mod tests {
         assert_eq!(carve_budget(&share, &used, 1_000, 3_000, &loose).unwrap().max_requests, 3);
         // Three ways: the whole tree's limits still bound the sum of the shares.
         let (third, _) = share_of_remaining(&parent, &spent, 3).unwrap();
-        assert_eq!((third.max_requests, third.max_tool_calls), (2, 5));
+        assert_eq!((third.max_requests, third.max_tool_calls), (2, 4));
         assert!(third.max_requests * 3 <= 7 && third.max_cost_micros * 3 <= 800);
+        assert!(third.max_tool_calls * 3 + 3 <= 15, "the children and their spawn calls fit");
         // One child gets exactly what the parent has left, as before.
         let (whole, same) = share_of_remaining(&parent, &spent, 1).unwrap();
         let carved = carve_budget(&whole, &same, 1_000, 3_000, &RoleConfig::default()).unwrap();
         assert_eq!((carved.max_requests, carved.max_cost_micros), (7, 800));
+    }
+
+    #[test]
+    fn a_child_that_waited_for_a_place_gets_only_the_wall_time_the_parent_has_left() {
+        // Carved 8 s at 3 s into a run that ends at 11 s.
+        assert_eq!(wall_left(8_000, 11_000, 3_000), Some(8_000), "started at once");
+        assert_eq!(wall_left(8_000, 11_000, 9_500), Some(1_500), "started after a wait");
+        assert_eq!(wall_left(8_000, 11_000, 11_000), None, "the parent's time is up");
+        assert_eq!(wall_left(8_000, 11_000, 20_000), None);
     }
 
     #[test]
@@ -1213,8 +1266,11 @@ mod tests {
         // One request left cannot be shared by two.
         assert!(share_of_remaining(&parent, &spent(2, 0, 0), 2).unwrap_err().contains("request"));
         assert!(share_of_remaining(&parent, &spent(0, 9, 0), 2).unwrap_err().contains("tool call"));
-        // A cost limit of 0 means none, so a share of 0 must be refused, not passed on.
+        // Two tool calls left are the two spawn calls themselves.
+        assert!(share_of_remaining(&parent, &spent(0, 8, 0), 2).unwrap_err().contains("tool call"));
+        // A share of no cost under a cost limit is refused.
         assert!(share_of_remaining(&parent, &spent(0, 0, 4), 2).unwrap_err().contains("cost"));
+        // A parent with a cost limit of 0 hands that same limit on.
         let free = Budget { max_cost_micros: 0, ..parent };
         assert_eq!(share_of_remaining(&free, &spent(0, 0, 0), 2).unwrap().0.max_cost_micros, 0);
     }
