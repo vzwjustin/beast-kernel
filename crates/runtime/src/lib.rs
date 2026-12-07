@@ -5,6 +5,7 @@
 
 mod engine;
 mod mcp;
+mod mcp_server;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -29,6 +30,7 @@ pub use engine::{
     execute, explain_session, visible_tool_names, RunReport, RunRequest, StagnationDetector,
 };
 pub use mcp::{mcp_call_tool, McpCall};
+pub use mcp_server::handle_mcp_request;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BeastConfig {
