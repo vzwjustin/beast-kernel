@@ -229,6 +229,17 @@ pub fn builtin_packs() -> Vec<FilterPack> {
                 drop_line(r"^\s*PASS\s+\S.*$"),
             ],
         ),
+        pack(
+            "jest",
+            Some(r"(^|\s)jest(\s|$)"),
+            vec![
+                keep_line(r"FAIL"),
+                keep_line(r"failed"),
+                keep_line(r"Error"),
+                keep_line(r"AssertionError"),
+                drop_line(r"^\s*PASS\s+\S.*$"),
+            ],
+        ),
     ]
 }
 
@@ -791,6 +802,19 @@ error: could not compile `beast` (lib) due to 1 previous error
         "Error: snapshot mismatch\n",
     );
 
+    const JEST_FAIL: &str = concat!(
+        "PASS src/sum.test.js\n",
+        " PASS src/math.test.js adds spaced\n",
+        "PASS src/overlap.test.js FAIL stays\n",
+        "PASS src/setup.test.js failed early\n",
+        "PASS src/err.test.js Error path\n",
+        "PASS src/assert.test.js AssertionError case\n",
+        "FAIL src/diff.test.js\n",
+        "AssertionError: expected 1 to be 2\n",
+        "Test Suites: 1 failed, 1 passed, 2 total\n",
+        "Error: snapshot mismatch\n",
+    );
+
     const HOSTILE_RAW: &str = concat!(
         "routine heartbeat ok\n",
         "thread 'main' panicked at src/lib.rs:3:1:\n",
@@ -967,6 +991,7 @@ regex = "^make: Entering"
             "rustfmt",
             "make",
             "vitest",
+            "jest",
         ] {
             let pack =
                 packs.iter().find(|pack| pack.id == id).unwrap_or_else(|| panic!("missing {id}"));
@@ -1283,6 +1308,98 @@ regex = "^make: Entering"
             let raw_out = apply(command, raw, 127, FilterMode::Raw, &[]);
             assert_eq!(raw_out.exit_code, 127, "{command}");
             assert_eq!(raw_out.text, raw, "{command}");
+        }
+    }
+
+    #[test]
+    fn jest_pack_golden() {
+        assert_pack_golden(
+            "npx jest",
+            JEST_FAIL,
+            &[
+                "PASS src/overlap.test.js FAIL stays",
+                "PASS src/setup.test.js failed early",
+                "PASS src/err.test.js Error path",
+                "PASS src/assert.test.js AssertionError case",
+                "FAIL src/diff.test.js",
+                "AssertionError: expected 1 to be 2",
+                "Test Suites: 1 failed, 1 passed, 2 total",
+                "Error: snapshot mismatch",
+            ],
+            &["PASS src/sum.test.js", "PASS src/math.test.js adds spaced"],
+        );
+    }
+
+    #[test]
+    fn jest_pack_matches_only_its_own_word() {
+        let raw = "PASS src/sum.test.js\nFAIL src/diff.test.js\n";
+        for command in ["myjest run", "cargo test", "jest-ui", "notjest"] {
+            let filtered = apply(command, raw, 0, FilterMode::Compact, &[]);
+            assert_eq!(filtered.exit_code, 0, "{command}");
+            assert!(filtered.text.contains("PASS src/sum.test.js"), "{command}\n{}", filtered.text);
+            assert!(
+                filtered.text.contains("FAIL src/diff.test.js"),
+                "{command}\n{}",
+                filtered.text
+            );
+            assert!(!filtered.text.contains("failure_preserved"), "{command}");
+        }
+        for command in ["jest", "npx jest", "pnpm exec jest run"] {
+            for code in [0, 1, 127] {
+                let raw_out = apply(command, raw, code, FilterMode::Raw, &[]);
+                assert_eq!(raw_out.exit_code, code, "{command} raw");
+                assert_eq!(raw_out.text, raw, "{command} raw");
+                for mode in [FilterMode::Compact, FilterMode::Adaptive] {
+                    let filtered = apply(command, raw, code, mode, &[]);
+                    assert_eq!(filtered.exit_code, code, "{command} {mode:?} {code}");
+                    assert!(
+                        !filtered.text.contains("PASS src/sum.test.js"),
+                        "{command} {mode:?} {code}\n{}",
+                        filtered.text
+                    );
+                    assert!(
+                        filtered.text.contains("FAIL src/diff.test.js"),
+                        "{command} {mode:?} {code}\n{}",
+                        filtered.text
+                    );
+                    assert!(filtered.text.contains(&format!("exit_status: {code}")));
+                    if code != 0 {
+                        assert!(!filtered.text.contains("exit_status: 0"));
+                    } else {
+                        assert!(!filtered.text.contains("failure_preserved"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vitest_command_does_not_apply_jest_pass_drop() {
+        let packs = builtin_packs();
+        let jest =
+            packs.iter().find(|pack| pack.id == "jest").unwrap_or_else(|| panic!("missing jest"));
+        let pattern =
+            jest.match_command.as_deref().unwrap_or_else(|| panic!("jest missing command"));
+        let matched = regex::Regex::new(pattern).unwrap_or_else(|error| panic!("{error}"));
+        for command in ["vitest", "npx vitest", "pnpm exec vitest run", "yarn vitest --watch"] {
+            assert!(!matched.is_match(command), "{command}");
+        }
+        let raw = "PASS src/overlap.test.js FAIL stays\nPASS src/pure.test.js adds blank\n";
+        for code in [0, 1, 127] {
+            let raw_out = apply("vitest", raw, code, FilterMode::Raw, &[]);
+            assert_eq!(raw_out.exit_code, code);
+            assert_eq!(raw_out.text, raw);
+            for mode in [FilterMode::Compact, FilterMode::Adaptive] {
+                let filtered = apply("vitest", raw, code, mode, &[]);
+                assert_eq!(filtered.exit_code, code, "{mode:?}");
+                assert!(filtered.text.contains("PASS src/overlap.test.js FAIL stays"));
+                assert!(!filtered.text.contains("PASS src/pure.test.js adds blank"));
+                assert!(
+                    filtered.diagnostics.iter().all(|line| !line.contains(" in jest ")),
+                    "{mode:?} {code} {:?}",
+                    filtered.diagnostics
+                );
+            }
         }
     }
 
