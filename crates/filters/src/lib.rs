@@ -240,6 +240,18 @@ pub fn builtin_packs() -> Vec<FilterPack> {
                 drop_line(r"^\s*PASS\s+\S.*$"),
             ],
         ),
+        pack(
+            "phpunit",
+            Some(r"(^|\s)phpunit(\s|$)"),
+            vec![
+                keep_line(r"FAILURES"),
+                keep_line(r"Failed"),
+                keep_line(r"Error"),
+                keep_line(r"AssertionError"),
+                drop_line(r"^\.+$"),
+                drop_line(r"^OK \("),
+            ],
+        ),
     ]
 }
 
@@ -503,7 +515,9 @@ fn mode_name(mode: FilterMode) -> &'static str {
 }
 
 fn safety_regex() -> Regex {
-    Regex::new(r"(?i)(error|warning|panic|assert|FAILED|fail:|exception)").expect("safety regex")
+    // `assert` must not match the count noun in `assertions`. The regex crate has no lookahead.
+    Regex::new(r"(?i)(error|warning|panic|assert(?:[^i]|i[^o]|io[^n]|$)|FAILED|fail:|exception)")
+        .expect("safety regex")
 }
 
 fn dedup_lines(lines: &mut Vec<String>) {
@@ -815,6 +829,21 @@ error: could not compile `beast` (lib) due to 1 previous error
         "Error: snapshot mismatch\n",
     );
 
+    const PHPUNIT_FAIL: &str = concat!(
+        "PHPUnit 10.5.0 by Sebastian Bergmann and contributors.\n",
+        "............\n",
+        "OK (8 tests, 12 assertions)\n",
+        "OK (Failed asserting overlap stays)\n",
+        "OK (Error path stays)\n",
+        "OK (AssertionError case stays)\n",
+        "OK (FAILURES stay)\n",
+        "Failed asserting that 1 matches expected 2.\n",
+        "Error: Call to undefined function missing()\n",
+        "AssertionError: expected true to be false\n",
+        "FAILURES!\n",
+        "Tests: 8, Assertions: 6, Failures: 1, Errors: 1.\n",
+    );
+
     const HOSTILE_RAW: &str = concat!(
         "routine heartbeat ok\n",
         "thread 'main' panicked at src/lib.rs:3:1:\n",
@@ -992,6 +1021,7 @@ regex = "^make: Entering"
             "make",
             "vitest",
             "jest",
+            "phpunit",
         ] {
             let pack =
                 packs.iter().find(|pack| pack.id == id).unwrap_or_else(|| panic!("missing {id}"));
@@ -1371,6 +1401,105 @@ regex = "^make: Entering"
                 }
             }
         }
+    }
+
+    #[test]
+    fn phpunit_pack_golden() {
+        assert_pack_golden(
+            "phpunit",
+            PHPUNIT_FAIL,
+            &[
+                "OK (Failed asserting overlap stays)",
+                "OK (Error path stays)",
+                "OK (AssertionError case stays)",
+                "OK (FAILURES stay)",
+                "Failed asserting that 1 matches expected 2.",
+                "Error: Call to undefined function missing()",
+                "AssertionError: expected true to be false",
+                "FAILURES!",
+            ],
+            &["............", "OK (8 tests, 12 assertions)"],
+        );
+    }
+
+    #[test]
+    fn phpunit_pack_matches_only_its_own_word() {
+        let raw = "............\nOK (3 tests, 3 assertions)\nFAILURES!\n";
+        for command in ["myphpunit run", "cargo test", "phpunit-ui", "notphpunit"] {
+            let filtered = apply(command, raw, 0, FilterMode::Compact, &[]);
+            assert_eq!(filtered.exit_code, 0, "{command}");
+            assert!(filtered.text.contains("............"), "{command}\n{}", filtered.text);
+            assert!(
+                filtered.text.contains("OK (3 tests, 3 assertions)"),
+                "{command}\n{}",
+                filtered.text
+            );
+            assert!(filtered.text.contains("FAILURES!"), "{command}\n{}", filtered.text);
+            assert!(!filtered.text.contains("failure_preserved"), "{command}");
+        }
+        for command in ["phpunit", "phpunit --filter MathTest", "php phpunit tests"] {
+            for code in [0, 1, 127] {
+                let raw_out = apply(command, raw, code, FilterMode::Raw, &[]);
+                assert_eq!(raw_out.exit_code, code, "{command} raw");
+                assert_eq!(raw_out.text, raw, "{command} raw");
+                for mode in [FilterMode::Compact, FilterMode::Adaptive] {
+                    let filtered = apply(command, raw, code, mode, &[]);
+                    assert_eq!(filtered.exit_code, code, "{command} {mode:?} {code}");
+                    assert!(
+                        !filtered.text.contains("............"),
+                        "{command} {mode:?} {code}\n{}",
+                        filtered.text
+                    );
+                    assert!(
+                        !filtered.text.contains("OK (3 tests, 3 assertions)"),
+                        "{command} {mode:?} {code}\n{}",
+                        filtered.text
+                    );
+                    assert!(
+                        filtered.text.contains("FAILURES!"),
+                        "{command} {mode:?} {code}\n{}",
+                        filtered.text
+                    );
+                    assert!(filtered.text.contains(&format!("exit_status: {code}")));
+                    if code != 0 {
+                        assert!(!filtered.text.contains("exit_status: 0"));
+                    } else {
+                        assert!(!filtered.text.contains("failure_preserved"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn assert_failure_words_survive_a_drop_all() {
+        let extra = FilterPack {
+            id: "hostile-assert".into(),
+            match_command: Some(".*".into()),
+            rules: vec![FilterRule {
+                kind: "drop_line".into(),
+                regex: Some("(?s).*".into()),
+                max_lines: None,
+                when_kept: None,
+            }],
+        };
+        let raw = "\
+assert_eq!(left, right)
+asserting that 1 equals 2
+assertion left == right failed
+AssertionError: expected true
+OK (3 tests, 3 assertions)
+";
+        let filtered = apply("phpunit", raw, 1, FilterMode::Compact, std::slice::from_ref(&extra));
+        assert_eq!(filtered.exit_code, 1);
+        assert!(filtered.text.contains("assert_eq!(left, right)"));
+        assert!(filtered.text.contains("asserting that 1 equals 2"));
+        assert!(filtered.text.contains("assertion left == right failed"));
+        assert!(filtered.text.contains("AssertionError: expected true"));
+        assert!(!filtered.text.contains("OK (3 tests, 3 assertions)"));
+        assert!(filtered.text.contains("exit_status: 1"));
+        assert!(!filtered.text.contains("exit_status: 0"));
+        assert!(filtered.diagnostics.iter().any(|line| line.contains("safety keep")));
     }
 
     #[test]
