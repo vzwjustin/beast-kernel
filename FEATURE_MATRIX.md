@@ -36,7 +36,7 @@ Loams also describes the shared loop: the model proposes tool calls, the harness
 | OS sandbox | Codex on by default; Claude Code and Gemini opt-in; Cursor Landlock/Seatbelt (Loams, Agentica) | `unshare --net` on Linux or a deny-network Seatbelt profile on macOS, or refuse, plus `run_sandboxed` with bubblewrap when `bwrap` exists. An official subscription CLI applies its own permissions outside this jail | Verified for a missing binary and for one bubblewrap 0.9.0 run. Landlock is absent |
 | MCP client | Every harness in the Agentica table | `initialize` and `tools/list` only | Partial. Calls are not implemented |
 | Skills and hooks | Claude Code, Codex, Gemini, Copilot, OpenCode, Cline, goose | TOML skills intersect the policy. Hooks do not spawn without Exec and cannot be `sh` | Verified for the loader and the refusal. Not a vendor skill importer |
-| Subagents | Claude Code, OpenCode, goose, Roo (Loams) | `spawn_agent` denied and not offered to the model; lightweight ceiling 0 | Not implemented |
+| Subagents | Claude Code, OpenCode, goose, Roo (Loams) | Off by default. `spawn_agent` runs one child at a time in a git worktree with a role policy and a share of the budget; lightweight ceiling 0 | Implemented, verified with a scripted provider |
 | Checkpoints / rewind | Claude Code, Cursor, Cline, OpenCode (Loams) | File-byte checkpoints | Verified for bytes, not for shell side effects |
 | Repo map / retrieval | Aider tree-sitter map; Continue FTS plus embeddings (secondary excerpt) | Tree-sitter for Rust, Python, TypeScript, TSX, and Go. Imports stay inferred | Verified for those grammars. Not full-text or embedding search |
 | Headless CLI | `claude -p`, `codex exec`, `gemini -p`, `copilot -p`, `opencode run` | `beast run --json` | Implemented |

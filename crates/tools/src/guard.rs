@@ -31,7 +31,7 @@ struct Kept {
 }
 
 /// The guarded files as they were before a command ran.
-pub(crate) struct Guard {
+pub struct Guard {
     workspace: PathBuf,
     roots: Vec<PathBuf>,
     files: BTreeMap<PathBuf, Kept>,
@@ -42,7 +42,8 @@ pub(crate) struct Guard {
 
 impl Guard {
     /// Copy every guarded file `policy` does not let the agent write.
-    pub(crate) fn before(policy: &Policy) -> Self {
+    #[must_use]
+    pub fn before(policy: &Policy) -> Self {
         let workspace = policy.workspace.clone();
         let mut roots = Vec::new();
         if !policy.allows(&Capability::WritePolicy) {
@@ -109,7 +110,8 @@ impl Guard {
 
     /// Put back what changed. Returns one line per file, relative to the
     /// workspace, saying what was done.
-    pub(crate) fn after(&self) -> Vec<String> {
+    #[must_use]
+    pub fn after(&self) -> Vec<String> {
         let relative =
             |path: &Path| path.strip_prefix(&self.workspace).unwrap_or(path).display().to_string();
         let mut notes = Vec::new();

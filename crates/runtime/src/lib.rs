@@ -9,6 +9,7 @@ mod dap;
 pub use dap::handle_dap_request;
 mod acp;
 pub use acp::{handle_acp_request, AcpState};
+mod agents;
 mod code_index;
 mod engine;
 mod experiment;
@@ -18,7 +19,9 @@ mod mcp;
 mod mcp_server;
 mod raw_output;
 mod report;
+pub use agents::reap_crashed_agents;
 pub use experiment::{commit_experiment_result, run_checked_experiment};
+pub use report::agents_report;
 mod lsp;
 pub use lsp::handle_lsp_request;
 
@@ -113,8 +116,6 @@ pub struct PolicyConfig {
 /// Sub-agent settings in `.beast/config.toml`:
 ///
 /// ```toml
-/// [agents]
-/// max_parallel = 2
 /// [agents.roles.reviewer]
 /// model = "mock-premium"
 /// max_requests = 6
@@ -122,20 +123,12 @@ pub struct PolicyConfig {
 ///
 /// Role names are `implementer`, `test_engineer`, `investigator`, `reviewer`,
 /// and `security`. A role with no entry runs on the parent's model and budget.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Sub-agents run one at a time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentsConfig {
-    /// The most child runs that may run at once.
-    #[serde(default = "default_max_parallel")]
-    pub max_parallel: u32,
     #[serde(default)]
     pub roles: BTreeMap<AgentRole, RoleConfig>,
-}
-
-impl Default for AgentsConfig {
-    fn default() -> Self {
-        Self { max_parallel: default_max_parallel(), roles: BTreeMap::new() }
-    }
 }
 
 /// What one role overrides. Unset fields keep the parent's values.
@@ -148,10 +141,6 @@ pub struct RoleConfig {
     pub max_requests: Option<u32>,
     #[serde(default)]
     pub max_tokens: Option<u64>,
-}
-
-fn default_max_parallel() -> u32 {
-    2
 }
 
 fn default_max_output_tokens() -> u32 {
@@ -610,6 +599,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "write_file and apply_patch claim the files they name before writing, one SQL statement per file, so two live runs cannot both write one. A shell call cannot be claimed ahead: in a git workspace the files it changed are claimed after it ran, and a conflict is recorded but the write already happened. Outside git, shell writes are not claimed. With filesystem_sandbox = true, files another session holds are mounted read-only for the shell call",
     ));
     reports.push(report(
+        "spawn_agent_in_run_loop",
+        true,
+        "with [policy] allow = [\"spawn_agent\"] and budget.max_delegations above 0 (never on a lightweight task) the model is offered spawn_agent(role, task). It runs a child session, one at a time, in a detached git worktree of the workspace's HEAD (uncommitted edits are not visible to it), under the role's narrowed policy and the parent's remaining budget, with a child that cannot spawn. The parent's hooks, filter packs, and standing contracts apply to it. The worktree is always removed. An implementer or test_engineer change comes back as a diff applied to the parent under the parent's policy and claims, all files or none; a diff that renames, deletes, changes a mode, holds binary data, creates a file that already exists, or no longer matches is not applied and is returned as text, and a child that did not finish normally has nothing applied. Read-only roles never have anything applied. Files git ignores are not carried back, an executable bit is not kept, and a file is rewritten with a final newline. max_tokens of a role caps input and output tokens each. Sub-agents run one after another. A shell command in a child is not confined to the worktree: a change it makes to the parent's policy or acceptance files is put back, and any other change to the parent's files fails the agent and is reported, not undone. A child under a subscription CLI provider runs that CLI's own agent. A run that crashes leaves its agent rows running until the next run marks them crashed and removes their worktrees. Not exercised: a real model driving spawn_agent, and a child with filesystem_sandbox on",
+    ));
+    reports.push(report(
         "hypothesis_ledger_in_run_loop",
         true,
         "the hypothesis tool records proposals, support, and rejection as events. A change to the one file a hypothesis cites rejects it. Nothing checks whether a hypothesis is true",
@@ -880,18 +874,14 @@ mod agents_config_tests {
 
     #[test]
     fn agents_table_parses_and_a_config_without_it_gets_defaults() {
-        let config = parse(
-            "[agents]\nmax_parallel = 3\n[agents.roles.reviewer]\nmodel = \"mock-premium\"\nmax_requests = 6\n",
-        )
-        .unwrap();
-        assert_eq!(config.agents.max_parallel, 3);
+        let config =
+            parse("[agents.roles.reviewer]\nmodel = \"mock-premium\"\nmax_requests = 6\n").unwrap();
         let reviewer = &config.agents.roles[&AgentRole::Reviewer];
         assert_eq!(reviewer.model.as_deref(), Some("mock-premium"));
         assert_eq!((reviewer.max_requests, reviewer.max_tokens), (Some(6), None));
 
         let plain = parse("").unwrap();
         assert_eq!(plain.agents, AgentsConfig::default());
-        assert_eq!(plain.agents.max_parallel, 2);
         assert!(plain.agents.roles.is_empty());
 
         assert!(parse("[agents.roles.boss]\nmodel = \"x\"\n").is_err());

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+Sub-agents:
+
+- Added: `spawn_agent(role, task)` runs a child session. It is offered to the model only when `[policy] allow = ["spawn_agent"]` is set and `budget.max_delegations` is above 0. The default is one agent, as before.
+- Added: five roles. `implementer` and `test_engineer` may write. `investigator`, `reviewer`, and `security` are read-only. A child can never spawn, write policy or evaluation criteria, or read secrets, whatever the parent holds.
+- Added: a child runs in a detached git worktree of the parent's `HEAD`, under the parent's hooks, filter packs, and standing contracts, with the budget the parent has left. What it spends counts against the parent. The worktree is removed when it ends.
+- Added: a writing role's change comes back as a diff applied to the parent under the parent's policy, file claims, and hooks, all files or none. A diff that cannot be applied is returned to the parent as text.
+- Added: a child that changes files outside its worktree is recorded as failed and nothing it made is applied. A change to the parent's policy or acceptance files is put back.
+- Added: `[agents.roles.<role>]` in `.beast/config.toml` sets a role's `model`, `max_requests`, and `max_tokens`.
+- Added: agent rows with a lifecycle (`queued`, `running`, `done`, `failed`, `cancelled`, `crashed`). Stopping the parent stops the child. An agent whose parent run died is marked `crashed` and its worktree removed at the next run or `beast agents`.
+- Changed: `beast agents` lists whether sub-agents are enabled, the roles, and the agents recorded in the workspace. It printed a fixed note.
+- Fixed: the shell guard removed an empty guarded directory that existed before the command, and a guarded file past the 2,000-file watch limit.
+
 Wiring existing parts into the run:
 
 - Added: `model = "auto"` in `.beast/config.toml`, or `--model auto`, lets the router choose the model for a run. Candidates are the registry cards of the configured provider, with `.beast/models.toml` applied and recorded request outcomes as statistics. The choice is stored as a `model_routed` event with its reasons and fallbacks.

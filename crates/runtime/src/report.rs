@@ -16,7 +16,8 @@ use crate::engine::{
     context_components, mandatory_lines, model_card, rebuild_transcript, transcript_budget,
     visible_tool_names,
 };
-use crate::App;
+use crate::{App, BeastConfig};
+use beast_store::Store;
 
 /// The built-in model cards with the workspace's `.beast/models.toml` laid over
 /// them. The run loop and the reports read the same list.
@@ -435,5 +436,99 @@ impl App {
                 }),
             },
         }))
+    }
+}
+
+/// Whether this workspace can spawn sub-agents, the configured roles, and the
+/// agents recorded for the workspace's sessions (newest first). An agent left
+/// `queued` or `running` with no live parent lease is marked `crashed` first.
+pub fn agents_report(store: &Store, workspace: &Path, config: &BeastConfig) -> Result<Value> {
+    crate::agents::reap_crashed_agents(store, workspace)?;
+    let policy = config.policy_for(workspace);
+    let enabled =
+        policy.allows(&beast_kernel::Capability::SpawnAgent) && config.budget.max_delegations > 0;
+    let roles: Vec<Value> = beast_kernel::AgentRole::all()
+        .iter()
+        .map(|role| {
+            let set = config.agents.roles.get(role);
+            json!({
+                "name": role.as_str(),
+                "writes": role.writes(),
+                "brief": role.brief(),
+                "model": set.and_then(|r| r.model.clone()),
+                "max_requests": set.and_then(|r| r.max_requests),
+                "max_tokens": set.and_then(|r| r.max_tokens),
+            })
+        })
+        .collect();
+    // Sessions store the `--workspace` path as `display()` prints it.
+    let rows = store.agents_in_workspace(&workspace.display().to_string())?;
+    let agents: Vec<Value> = rows
+        .iter()
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "role": a.role,
+                "state": a.state,
+                "task": a.task,
+                "parent_session": a.parent_session,
+                "session_id": a.session_id,
+                "detail": a.detail,
+                "created_at": a.created_at,
+                "updated_at": a.updated_at,
+            })
+        })
+        .collect();
+    let mut report = json!({
+        "enabled": enabled,
+        "roles": roles,
+        "agents": agents,
+    });
+    if !enabled {
+        report["how_to_enable"] = json!(
+            "set `[policy] allow = [\"spawn_agent\"]` and `[budget] max_delegations = 1` (or more) in .beast/config.toml"
+        );
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod agents_report_tests {
+    use super::*;
+    use crate::new_session_row;
+
+    #[test]
+    fn agents_report_lists_roles_marks_orphans_crashed_and_tracks_enablement() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        let mut config = BeastConfig::for_workspace(workspace);
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        let session = new_session_row(workspace, "mock", "mock");
+        store.create_session(&session).unwrap();
+        let done = store.create_agent(&session.id, "reviewer", "review the diff").unwrap();
+        store.start_agent(&done, None).unwrap();
+        store.finish_agent(&done, "done", "no defects").unwrap();
+        let orphan = store.create_agent(&session.id, "implementer", "fix it").unwrap();
+        store.start_agent(&orphan, None).unwrap();
+
+        let report = agents_report(&store, workspace, &config).unwrap();
+        assert_eq!(report["roles"].as_array().unwrap().len(), 5);
+        assert_eq!(report["enabled"], false);
+        assert!(report["how_to_enable"].as_str().unwrap().contains("spawn_agent"));
+        let agents = report["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 2);
+        let state = |id: &str| {
+            agents.iter().find(|a| a["id"] == id).unwrap()["state"].as_str().unwrap().to_string()
+        };
+        assert_eq!(state(&done), "done");
+        assert_eq!(state(&orphan), "crashed");
+
+        config.policy.allow.push(beast_kernel::Capability::SpawnAgent);
+        let still = agents_report(&store, workspace, &config).unwrap();
+        assert_eq!(still["enabled"], false, "policy alone is not enough");
+        config.budget.max_delegations = 1;
+        let on = agents_report(&store, workspace, &config).unwrap();
+        assert_eq!(on["enabled"], true);
+        assert!(on.get("how_to_enable").is_none());
     }
 }

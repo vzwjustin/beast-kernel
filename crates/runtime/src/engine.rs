@@ -67,6 +67,15 @@ pub struct RunRequest {
     /// `plan` runs Codex with a read-only sandbox; no other value changes
     /// anything. BEAST's own tools keep the policy.
     pub permission_mode: Option<String>,
+    /// Scripts for the children this run spawns, in order: the Nth
+    /// `spawn_agent` of the run takes the Nth script. A child with no script
+    /// left runs unscripted. For tests with the mock provider.
+    pub child_scripts: Vec<Vec<ScriptStep>>,
+    /// Where hooks, filter packs, standing contracts, and model cards are read
+    /// from, when that is not the workspace the run works in. A child runs in
+    /// a fresh worktree that has no `.beast/` of its own, so it is given the
+    /// parent's workspace here.
+    pub extensions_root: Option<PathBuf>,
 }
 
 /// A live view of each model request: `on_delta` gets reply text as it
@@ -150,6 +159,15 @@ fn head_revision(workspace: &std::path::Path) -> Option<String> {
 /// `base` and uncommitted edits, then each untracked file that git does not
 /// ignore as an added file. `None` outside a git repository.
 pub(crate) fn workspace_diff_against(workspace: &std::path::Path, base: &str) -> Option<String> {
+    workspace_diff_with(workspace, base, &[])
+}
+
+/// [`workspace_diff_against`] with `options` added to each `git diff`.
+pub(crate) fn workspace_diff_with(
+    workspace: &std::path::Path,
+    base: &str,
+    options: &[&str],
+) -> Option<String> {
     let git = |args: &[&str]| {
         std::process::Command::new("git")
             .arg("-C")
@@ -159,7 +177,7 @@ pub(crate) fn workspace_diff_against(workspace: &std::path::Path, base: &str) ->
             .output()
             .ok()
     };
-    let tracked = git(&["diff", "--no-ext-diff", base, "--"])?;
+    let tracked = git(&[&["diff", "--no-ext-diff"][..], options, &[base, "--"][..]].concat())?;
     if !tracked.status.success() {
         return None;
     }
@@ -171,8 +189,10 @@ pub(crate) fn workspace_diff_against(workspace: &std::path::Path, base: &str) ->
             continue;
         }
         // `--no-index` exits 1 when the files differ, which is every time here.
-        if let Some(added) = git(&["diff", "--no-ext-diff", "--no-index", "--", "/dev/null", &name])
-        {
+        let args =
+            [&["diff", "--no-ext-diff", "--no-index"][..], options, &["--", "/dev/null", &name]]
+                .concat();
+        if let Some(added) = git(&args) {
             diff.push_str(&String::from_utf8_lossy(&added.stdout));
         }
     }
@@ -201,6 +221,8 @@ impl RunRequest {
             watch: None,
             cancel: None,
             permission_mode: None,
+            child_scripts: Vec::new(),
+            extensions_root: None,
         }
     }
 }
@@ -331,11 +353,17 @@ pub async fn execute(
     let config = renamed.as_ref().unwrap_or(config);
     let workspace =
         request.workspace_override.clone().unwrap_or_else(|| PathBuf::from(&config.workspace));
+    // A run that crashed left its children recorded as running, with their
+    // worktrees on disk. This one cleans them up before it starts its own.
+    crate::agents::reap_crashed_agents(store, &workspace)?;
+    // Where the standing configuration lives: the workspace, or for a child
+    // run the parent's workspace.
+    let root = request.extensions_root.clone().unwrap_or_else(|| workspace.clone());
     // The workspace's standing contracts bind this run with the task's own.
     // One that does not parse stops the run before anything is recorded.
     request.contract = beast_verify::with_standing(
         request.contract.take(),
-        beast_verify::load_standing_contracts(&workspace).map_err(BeastError::Invalid)?,
+        beast_verify::load_standing_contracts(&root).map_err(BeastError::Invalid)?,
     );
     // The baseline is measured before anything is recorded, so the stored
     // verification inputs carry it.
@@ -360,7 +388,7 @@ pub async fn execute(
         request.diff_from_git = request.diff_base.is_some();
     }
     let profile = infer_profile(&request.task, request.profile.clone().or(config.profile.clone()));
-    let routed = route_model(store, config, &workspace, &profile, &request.task)?;
+    let routed = route_model(store, config, &root, &profile, &request.task)?;
     let (config, decision) = match &routed {
         Some((config, decision)) => (config, Some(decision)),
         None => (config, None),
@@ -899,6 +927,19 @@ pub(crate) fn rebuild_transcript(events: &[beast_kernel::Event]) -> Result<Recor
         match event.kind.as_str() {
             "model_request" => requests += 1,
             "delegation_denied" => delegations += 1,
+            // A child's requests and tool calls count against its parent.
+            "agent_finished" => {
+                let spent = |key: &str| {
+                    event
+                        .payload
+                        .pointer(&format!("/usage/{key}"))
+                        .and_then(|value| value.as_u64())
+                        .and_then(|value| u32::try_from(value).ok())
+                        .unwrap_or(0)
+                };
+                requests += spent("requests");
+                tool_calls += spent("tool_calls");
+            }
             "model_response" => {
                 flush(&mut pending, &mut messages);
                 let message = event.payload.get("message").cloned().ok_or_else(|| {
@@ -923,7 +964,8 @@ pub(crate) fn rebuild_transcript(events: &[beast_kernel::Event]) -> Result<Recor
             "tool_result" => {
                 tool_calls += 1;
                 let name = text("name").unwrap_or("").to_string();
-                if name == "spawn_agent" {
+                let counted = event.payload.get("not_counted").and_then(|v| v.as_bool());
+                if name == crate::agents::SPAWN_AGENT && counted != Some(true) {
                     delegations += 1;
                 }
                 let Some(id) = text("id") else { continue };
@@ -1047,7 +1089,7 @@ const LEASE_TTL_MS: u64 = 60_000;
 /// If the lease cannot be extended, another run took the session after this
 /// one stalled past the deadline. The future is dropped and the error is
 /// returned, so this run stops writing to the session.
-async fn keep_lease<T>(
+pub(crate) async fn keep_lease<T>(
     store: &Store,
     session_id: &str,
     owner: &str,
@@ -1123,9 +1165,17 @@ async fn drive_leased(
     // most what each spends in one reply.
     let day_cost_before = store.cost_since(&beast_kernel::rfc3339_hours_ago(24))?;
     let session_cost_before = usage.estimated_cost_micros;
-    let names = visible_tool_names(&profile);
+    let mut names = visible_tool_names(&profile);
+    // `spawn_agent` is offered only when the policy grants it and the run may
+    // delegate, so the model is never shown a tool that can only refuse.
+    let delegating = crate::agents::offered(&policy, &budget);
+    if delegating {
+        names.push(crate::agents::SPAWN_AGENT);
+    }
     let tools = tool_definitions(&names);
-    let extensions = std::sync::Arc::new(load_extensions(&workspace));
+    let extensions = std::sync::Arc::new(load_extensions(
+        request.extensions_root.as_deref().unwrap_or(&workspace),
+    ));
     if !extensions.is_empty() {
         store.append_event(
             &session_id,
@@ -1361,7 +1411,10 @@ async fn drive_leased(
                 stop = true;
                 break;
             }
-            if name == "spawn_agent" {
+            // A call while the tool is not offered is answered with an error
+            // that names the missing setting. It does not count and does not
+            // stop the run.
+            if name == crate::agents::SPAWN_AGENT && delegating {
                 usage.delegations += 1;
                 if usage.delegations > budget.max_delegations {
                     store.append_event(
@@ -1383,6 +1436,13 @@ async fn drive_leased(
                 lease_owner: &lease_owner,
                 extensions: &extensions,
                 isolation,
+                spawn: crate::agents::SpawnEnv {
+                    request,
+                    budget: &budget,
+                    allowance: &allowance,
+                    profile: &profile,
+                    delegating,
+                },
             };
             let mut result = run_tool_call(tools_for_call, &mut usage, id, name, arguments).await?;
             let signal = match result.blocks.first_mut() {
@@ -1933,6 +1993,7 @@ struct ToolCallEnv<'a> {
     lease_owner: &'a str,
     extensions: &'a std::sync::Arc<crate::extensions::Extensions>,
     isolation: bool,
+    spawn: crate::agents::SpawnEnv<'a>,
 }
 
 /// The `recheck` event for a second measurement of the failures in `added`.
@@ -2051,6 +2112,7 @@ async fn run_tool_call(
         lease_owner,
         extensions,
         isolation,
+        spawn,
     } = env;
     let command =
         arguments.get("command").and_then(|value| value.as_str()).unwrap_or("").to_string();
@@ -2074,10 +2136,11 @@ async fn run_tool_call(
     } else if name == crate::hypotheses::HYPOTHESIS
         || name == crate::raw_output::TOOL_OUTPUT
         || name == crate::code_index::CODE_INDEX
+        || name == crate::agents::SPAWN_AGENT
     {
-        // These tools read session state or the code index, so the run loop
-        // answers them itself. They change no file and run no process. Hooks
-        // still run around it, off the async thread, as for any tool.
+        // These tools read session state or the code index, or run a child
+        // session, so the run loop answers them itself. Hooks still run
+        // around it, off the async thread, as for any tool.
         let (before, policy) = (extensions.clone(), context.policy.clone());
         let (hook_tool, hook_env) = (tool_name.clone(), detail.clone());
         let pre = tokio::task::spawn_blocking(move || {
@@ -2091,6 +2154,19 @@ async fn run_tool_call(
             None => {
                 let answer = if name == crate::hypotheses::HYPOTHESIS {
                     crate::hypotheses::handle(store, session_id, workspace, &arguments)?
+                } else if name == crate::agents::SPAWN_AGENT {
+                    let parent = crate::agents::Parent {
+                        store,
+                        config,
+                        policy: &context.policy,
+                        workspace,
+                        session_id,
+                        lease_owner,
+                        extensions,
+                        isolation,
+                        env: spawn,
+                    };
+                    crate::agents::handle(parent, usage, &arguments).await?
                 } else if name == crate::code_index::CODE_INDEX {
                     // Indexing reads the whole tree, so it runs off the async thread.
                     let (dir, asked) = (workspace.to_path_buf(), arguments.clone());
@@ -2197,18 +2273,19 @@ async fn run_tool_call(
         (redacted, output.exit_code.unwrap_or(0))
     };
     usage.tool_calls += 1;
-    store.append_event(
-        session_id,
-        "tool_result",
-        serde_json::json!({
-            "id": id,
-            "name": name,
-            "is_error": output.is_error,
-            "exit_code": exit_code,
-            "output": stored,
-            "files": output.files_touched,
-        }),
-    )?;
+    let mut recorded = serde_json::json!({
+        "id": id,
+        "name": name,
+        "is_error": output.is_error,
+        "exit_code": exit_code,
+        "output": stored,
+        "files": output.files_touched,
+    });
+    if name == crate::agents::SPAWN_AGENT && !spawn.delegating {
+        // The loop did not count this call as a delegation, and a resume must not.
+        recorded["not_counted"] = serde_json::json!(true);
+    }
+    store.append_event(session_id, "tool_result", recorded)?;
     Ok(Message {
         role: Role::Tool,
         blocks: vec![ContentBlock::ToolResult {
@@ -2443,9 +2520,14 @@ fn tool_definitions(names: &[&str]) -> Vec<ToolSpec> {
         "description": crate::code_index::DESCRIPTION,
         "parameters": crate::code_index::schema(),
     });
+    let spawn_tool = serde_json::json!({
+        "name": crate::agents::SPAWN_AGENT,
+        "description": crate::agents::description(),
+        "parameters": crate::agents::schema(),
+    });
     tool_specs(true)
         .into_iter()
-        .chain([ledger_tool, output_tool, index_tool])
+        .chain([ledger_tool, output_tool, index_tool, spawn_tool])
         .filter_map(|spec| {
             let name = spec.get("name")?.as_str()?.to_string();
             if !names.iter().any(|candidate| *candidate == name) {

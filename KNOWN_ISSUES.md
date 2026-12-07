@@ -1,5 +1,12 @@
 # Known issues
 
+- Sub-agents run one at a time. There is no task graph, priority, preemption, message queue between agents, or deadlock detection. A child cannot delegate.
+- A sub-agent starts from the parent's last commit. Uncommitted parent edits are not visible to it, and it needs the workspace to be the top of a git checkout.
+- A sub-agent's shell is not confined to its worktree. A change it makes to the parent's policy or acceptance files is put back. Any other change to the parent's files is detected, fails the agent, and is reported, but is not undone.
+- A sub-agent's change is not applied when its diff renames or deletes a file, changes a mode, holds binary data, or creates a file the parent already has. Ignored files are not carried back, and an executable bit is lost.
+- A file the parent already wrote in the run is claimed by the parent, so a child's change to it is refused.
+- Sub-agents were tested with the scripted provider only. No real model has driven `spawn_agent`, and a child was not run with `filesystem_sandbox` on or under a subscription CLI provider.
+
 - `model = "auto"` routes among the cards of the configured provider only. It does not move a run to another provider. With no recorded history the router picks the cheapest eligible card, also for the `critical` profile. A resumed session does not fail over.
 - Failover was tested with the scripted provider. No live provider error has driven it.
 - The `code_index` tool indexes the whole workspace on every call. Its callers are bare-name calls: a method call, a path call such as `math::add()`, and a call inside a macro are not recorded.

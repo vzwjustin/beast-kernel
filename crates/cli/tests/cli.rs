@@ -2067,3 +2067,22 @@ fn a_second_init_keeps_the_settings_the_workspace_already_has() {
     assert!(String::from_utf8_lossy(&again.stdout).contains("my-own-model"));
     assert_eq!(std::fs::read_to_string(&config).unwrap(), edited);
 }
+
+#[test]
+fn agents_reports_roles_and_is_disabled_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = beast(dir.path(), &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let out = beast(dir.path(), &["agents", "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["enabled"], false);
+    assert!(value["how_to_enable"].as_str().unwrap().contains("max_delegations"));
+    assert_eq!(value["agents"].as_array().unwrap().len(), 0);
+    let names: Vec<&str> =
+        value["roles"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["implementer", "test_engineer", "investigator", "reviewer", "security"]);
+    let text = beast(dir.path(), &["agents"]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("disabled") && text.contains("no agents have run"), "{text}");
+}

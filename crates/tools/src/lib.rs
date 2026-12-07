@@ -5,7 +5,8 @@
 
 mod worktree;
 pub use worktree::{
-    accept_experiment, base_still_matches, create_experiment_worktree, worktree_base, Worktree,
+    accept_experiment, base_still_matches, create_experiment_worktree, remove_experiment_worktree,
+    worktree_base, Worktree,
 };
 
 mod sandbox;
@@ -20,6 +21,7 @@ pub use landlock::{landlock_probe, optional_tool_available, LandlockProbe, LANDL
 mod git_status;
 mod guard;
 pub use git_status::{git_mutation_refused, git_status};
+pub use guard::Guard;
 
 mod secret_paths;
 use secret_paths::secret_path;
@@ -185,7 +187,6 @@ fn execute_inner(
         "git" => git(context, arguments),
         "http_request" => http_request(context, arguments),
         "compose" => compose(context, arguments, depth),
-        "spawn_agent" => spawn_agent(context),
         other => ToolOutput::error(format!("unknown tool {other}")),
     }
 }
@@ -1054,22 +1055,6 @@ fn compose(context: &ToolContext, arguments: &serde_json::Value, depth: u8) -> T
     }
 }
 
-fn spawn_agent(context: &ToolContext) -> ToolOutput {
-    match authorize(
-        &context.policy,
-        &AuthRequest {
-            capability: Capability::SpawnAgent,
-            path: None,
-            detail: "spawn_agent".into(),
-        },
-    ) {
-        Decision::Allow => ToolOutput::error(
-            "SpawnAgent is granted, but the scheduler must launch the child; the tool does not fork implicitly",
-        ),
-        Decision::Deny { reason } => ToolOutput::error(reason),
-    }
-}
-
 fn arg_path(arguments: &serde_json::Value) -> Option<PathBuf> {
     arguments.get("path").and_then(|value| value.as_str()).map(PathBuf::from)
 }
@@ -1169,11 +1154,6 @@ pub fn tool_specs(include_extended: bool) -> Vec<serde_json::Value> {
                 }),
                 &["calls"],
             ),
-        ));
-        specs.push(spec(
-            "spawn_agent",
-            "Ask the scheduler to delegate",
-            object_schema(json!({}), &[]),
         ));
     }
     specs
