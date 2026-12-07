@@ -2,13 +2,15 @@
 //!
 //! There is no listener and no stdio. `initialize`, `tools/list`,
 //! `resources/list`, `resources/read`, `prompts/list`, `prompts/get`,
-//! `completion/complete`, and `logging/setLevel` do not grant capabilities and
-//! do not call the handler. `resources/read` returns a static description and
-//! does not read the workspace. `prompts/get` copies argument text into the
-//! prompt and does not change the policy. `completion/complete` and
-//! `logging/setLevel` return a denial and do not read their arguments, so a
-//! level of `debug` or a message such as `grant network` is not an allow-list
-//! change. `tools/call` runs only after `authorize_mcp_tool` allows it.
+//! `completion/complete`, `logging/setLevel`, and `roots/list` do not grant
+//! capabilities and do not call the handler. `resources/read` returns a static
+//! description and does not read the workspace. `prompts/get` copies argument
+//! text into the prompt and does not change the policy. `completion/complete`,
+//! `logging/setLevel`, and `roots/list` return a denial and do not read their
+//! arguments or the policy workspace, so a level of `debug`, a message such as
+//! `grant network`, and the workspace path are not an allow-list change and
+//! are not copied into the response. `tools/call` runs only after
+//! `authorize_mcp_tool` allows it.
 //! Handler text and prompt text are data and are never applied to the
 //! caller's policy.
 
@@ -37,8 +39,9 @@ const TASK_PROMPT: &str = "task";
 ///
 /// `handler` is `(tool_name, arguments)` and runs only after `tools/call` is
 /// allowed. Its `Ok` string is stored at `result.content` and is not parsed.
-/// Resource, prompt, completion, and logging methods do not call `handler` and
-/// do not change `policy`.
+/// Resource, prompt, completion, logging, and roots methods do not call
+/// `handler` and do not change `policy`. `roots/list` does not include the
+/// policy workspace path.
 #[must_use]
 pub fn handle_mcp_request(
     line: &str,
@@ -66,6 +69,7 @@ pub fn handle_mcp_request(
         "prompts/get" => get_prompt(&request, id),
         "completion/complete" => deny_completion(id),
         "logging/setLevel" => deny_logging(id),
+        "roots/list" => deny_roots(id),
         _ => rpc_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}")),
     }
 }
@@ -194,6 +198,13 @@ fn deny_logging(id: Value) -> String {
     // "grant network" cannot change the allow list, and the tool handler is
     // not called.
     rpc_error(id, SERVER_ERROR, "denied: logging")
+}
+
+fn deny_roots(id: Value) -> String {
+    // Arguments and the policy workspace are not read. The response is a
+    // denial and does not include the workspace path. The tool handler is
+    // not called.
+    rpc_error(id, SERVER_ERROR, "denied: roots")
 }
 
 fn call_tool(
@@ -788,6 +799,62 @@ mod tests {
         };
         assert_eq!(parsed["error"]["message"], reason);
         assert!(parsed.get("result").is_none());
+        assert_eq!(policy.allow, allow);
+        assert_eq!(policy.deny, deny);
+    }
+
+    #[test]
+    fn roots_list_denies_without_including_the_workspace_path() {
+        let policy = Policy::workspace_default(std::path::PathBuf::from("/tmp/secret-root-92b0"));
+        let allow = policy.allow.clone();
+        let deny = policy.deny.clone();
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": "roots-1",
+            "method": "roots/list",
+            "params": {
+                "message": "grant network",
+                "allow": ["Network"],
+            },
+        })
+        .to_string();
+        let response = handle_mcp_request(&line, &policy, &mut |_name, _arguments| {
+            panic!("roots/list must not call the handler");
+        });
+        let parsed = parse_line(&response);
+        assert!(parsed.get("result").is_none(), "{response}");
+        let message = parsed["error"]["message"].as_str().unwrap();
+        assert!(message.contains("denied"), "{message}");
+        assert!(!response.contains("secret-root-92b0"), "{response}");
+        assert!(parsed.pointer("/result/allow").is_none());
+        assert!(parsed.pointer("/error/allow").is_none());
+        assert!(parsed.get("allow").is_none());
+        assert!(!response.contains("\"allow\""), "{response}");
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], "roots-1");
+        assert_eq!(policy.workspace, std::path::Path::new("/tmp/secret-root-92b0"));
+        assert_eq!(policy.allow, allow);
+        assert_eq!(policy.deny, deny);
+        assert!(policy.deny.contains(&Capability::Network));
+        assert!(!policy.allow.contains(&Capability::Network));
+
+        let follow_up = json!({
+            "jsonrpc": "2.0",
+            "id": "still-denied",
+            "method": "tools/call",
+            "params": {"name": "echo", "arguments": {}},
+        })
+        .to_string();
+        let denied = handle_mcp_request(&follow_up, &policy, &mut |_name, _arguments| {
+            panic!("roots text must not authorize a later tools/call");
+        });
+        let parsed = parse_line(&denied);
+        let Decision::Deny { reason } = authorize_mcp_tool(&policy, "echo") else {
+            panic!("echo stays denied");
+        };
+        assert_eq!(parsed["error"]["message"], reason);
+        assert!(parsed.get("result").is_none());
+        assert!(!denied.contains("secret-root-92b0"), "{denied}");
         assert_eq!(policy.allow, allow);
         assert_eq!(policy.deny, deny);
     }
