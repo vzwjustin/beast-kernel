@@ -130,6 +130,11 @@ enum Commands {
         #[arg(long)]
         importers: Option<String>,
     },
+    /// Print source lines that contain a literal query.
+    Search {
+        /// Literal text to find. An empty string is rejected.
+        query: String,
+    },
     /// Check declared crate boundaries.
     Contracts,
     /// Propose a file outside protected policy paths.
@@ -482,6 +487,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             }
             Ok(0)
         }
+        Commands::Search { query } => search_workspace(&workspace, &query),
         Commands::Contracts => {
             let violations = beast_runtime::check_architecture(&workspace)?;
             print_value(cli.json, &violations);
@@ -521,6 +527,29 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             Ok(0)
         }
     }
+}
+
+/// Print `search_content` hits as `path:line:text`.
+///
+/// An empty query is rejected before any file is read.
+/// A query that matches nothing prints `(none)`.
+fn search_workspace(workspace: &Path, query: &str) -> beast_kernel::Result<u8> {
+    if query.is_empty() {
+        return Err(beast_kernel::BeastError::Invalid("search query must not be empty".into()));
+    }
+    let hits =
+        beast_index::search_content(workspace, query).map_err(beast_kernel::BeastError::Invalid)?;
+    if hits.is_empty() {
+        println!("(none)");
+        return Ok(0);
+    }
+    for hit in hits {
+        let path = hit.path;
+        let line = hit.line;
+        let text = hit.text;
+        println!("{path}:{line}:{text}");
+    }
+    Ok(0)
 }
 
 fn experiment_command(
