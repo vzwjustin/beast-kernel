@@ -187,6 +187,9 @@ pub async fn execute(
     let mut turns = 0u32;
     let names = visible_tool_names(&profile);
     let tools = tool_definitions(&names);
+    let compiled = compile_context(store, &session_id, &request.task, &request.contract)?;
+    let report = redact(&beast_context::budget_report(&compiled, 8_000));
+    store.append_event(&session_id, "context_budget", serde_json::json!({ "text": report }))?;
 
     loop {
         if turns >= budget.max_loop_turns || usage.check(&budget, now_ms()).is_err() {
@@ -836,5 +839,33 @@ mod tests {
 
         let absent = compile_context(&store, "session", "rename a comment", &None).unwrap();
         assert!(!contains_text(&absent, "check the overflow bound"));
+    }
+
+    #[tokio::test]
+    async fn execute_records_one_context_budget_event_with_estimated_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let config = crate::BeastConfig::for_workspace(dir.path());
+        let mut request = super::RunRequest::task("fix the overflow");
+        request.script = Some(vec![
+            beast_provider::ScriptStep::Tool {
+                name: "list_dir".into(),
+                arguments: serde_json::json!({"path": "."}),
+            },
+            beast_provider::ScriptStep::Text { text: "done".into() },
+        ]);
+
+        let report = super::execute(&store, &config, request).await.unwrap();
+        let events = store.events(&report.session_id).unwrap();
+        let budgets: Vec<_> =
+            events.iter().filter(|event| event.kind == "context_budget").collect();
+        assert_eq!(budgets.len(), 1);
+        assert_eq!(events.iter().filter(|event| event.kind == "context_compiled").count(), 2);
+        let payload = budgets[0].payload.to_string();
+        assert!(payload.contains("estimated tokens"), "{payload}");
+        assert!(!payload.contains('%'), "{payload}");
+        let budget_at = events.iter().position(|event| event.kind == "context_budget").unwrap();
+        let request_at = events.iter().position(|event| event.kind == "model_request").unwrap();
+        assert!(budget_at < request_at);
     }
 }
