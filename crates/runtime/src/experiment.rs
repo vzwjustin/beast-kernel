@@ -1,13 +1,15 @@
 //! Commit an experiment only while the primary checkout is unchanged.
 //!
 //! `beast_tools::accept_experiment` re-reads that checkout. The session log is
-//! updated only after the check returns the summary.
+//! updated only after the check returns the summary. `run_checked_experiment`
+//! runs one program in a detached worktree and commits that result.
 
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use beast_kernel::{BeastError, Result};
 use beast_store::Store;
-use beast_tools::accept_experiment;
+use beast_tools::{accept_experiment, create_experiment_worktree};
 
 /// Append an `experiment_result` event when the primary checkout still matches.
 ///
@@ -34,6 +36,65 @@ pub fn commit_experiment_result(
     Ok(())
 }
 
+/// Run one program in a detached worktree and store its exit when the base is unchanged.
+///
+/// `name` uses the rules in `beast_tools::create_experiment_worktree`, so `..`
+/// and slashes are rejected. `program` must be a single file name with no `/`
+/// and no whitespace. `sh`, `bash`, and `bwrap` are refused. The child is
+/// `Command::new(program)` with `args` and `current_dir` set to the worktree.
+/// No shell is used. The summary passed to `commit_experiment_result` contains
+/// the program name and the exit code, along with the revision recorded when
+/// the worktree was created. A primary checkout that moves before that commit
+/// leaves the summary unstored.
+#[allow(dead_code, reason = "library root does not re-export this; tests cover it")]
+pub fn run_checked_experiment(
+    store: &Store,
+    session_id: &str,
+    repo: &Path,
+    name: &str,
+    program: &str,
+    args: &[&str],
+) -> Result<()> {
+    validate_program(program)?;
+    let worktree = create_experiment_worktree(repo, name).map_err(BeastError::Other)?;
+    let revision = worktree.revision;
+    let code = run_program(program, args, &worktree.path)?;
+    let summary = format!("{program} exited {code}");
+    commit_experiment_result(store, session_id, repo, &worktree.path, &revision, &summary)
+}
+
+fn validate_program(program: &str) -> Result<()> {
+    if program.is_empty()
+        || program.contains('/')
+        || program.contains('\\')
+        || program.chars().any(char::is_whitespace)
+    {
+        return Err(BeastError::Invalid(
+            "experiment program must be a single file name without '/' or whitespace".into(),
+        ));
+    }
+    if matches!(program, "sh" | "bash" | "bwrap") {
+        return Err(BeastError::Invalid(format!("experiment program '{program}' is refused")));
+    }
+    Ok(())
+}
+
+fn run_program(program: &str, args: &[&str], worktree: &Path) -> Result<i32> {
+    let status = Command::new(program)
+        .args(args)
+        .current_dir(worktree)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| {
+            BeastError::Other(format!("experiment program '{program}' failed to start: {error}"))
+        })?;
+    status.code().ok_or_else(|| {
+        BeastError::Other(format!("experiment program '{program}' exited without a status"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -44,7 +105,7 @@ mod tests {
     use beast_store::{db_path, SessionRow, Store};
     use beast_tools::create_experiment_worktree;
 
-    use super::commit_experiment_result;
+    use super::{commit_experiment_result, run_checked_experiment};
 
     fn git_available() -> bool {
         Command::new("git")
@@ -175,6 +236,69 @@ mod tests {
                 .unwrap_err();
         assert!(error.to_string().contains("base revision moved"), "{error}");
         let text = event_text(&store, &session_id);
+        assert!(!text.contains("experiment_result"), "{text}");
         assert!(!text.contains(summary), "{text}");
+    }
+
+    #[test]
+    fn run_checked_experiment_records_true_when_revision_matches() {
+        if skip_without_git() {
+            return;
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        init_repo(&repo);
+        let (store, session_id) = open_session(parent.path());
+
+        run_checked_experiment(&store, &session_id, &repo, "exp", "true", &[]).unwrap();
+
+        let text = event_text(&store, &session_id);
+        assert!(text.contains("experiment_result"), "{text}");
+        assert!(text.contains("true"), "{text}");
+        assert!(text.contains("exited 0"), "{text}");
+    }
+
+    #[test]
+    fn program_must_be_one_file_name_and_shells_are_refused() {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("not-a-repo");
+        fs::create_dir(&repo).unwrap();
+        let (store, session_id) = open_session(parent.path());
+        let cases = [
+            ("sh", "refused"),
+            ("bash", "refused"),
+            ("bwrap", "refused"),
+            ("/bin/true", "single file name"),
+            ("my program", "single file name"),
+            ("a/b", "single file name"),
+            ("", "single file name"),
+        ];
+        for (program, needle) in cases {
+            let error = run_checked_experiment(&store, &session_id, &repo, "exp", program, &[])
+                .unwrap_err();
+            assert!(error.to_string().contains(needle), "{program}: {error}");
+            assert!(!repo.join(".beast").exists(), "{program}: {error}");
+        }
+        let text = event_text(&store, &session_id);
+        assert!(!text.contains("experiment_result"), "{text}");
+    }
+
+    #[test]
+    fn worktree_names_reject_dotdot_and_slashes() {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let (store, session_id) = open_session(parent.path());
+        for name in ["../escape", "foo/bar", "foo\\bar", "a..b", ".."] {
+            let error =
+                run_checked_experiment(&store, &session_id, &repo, name, "true", &[]).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("..") || message.contains("slash"), "{name}: {message}");
+            assert!(!parent.path().join("escape").exists(), "{name}: {message}");
+            assert!(!repo.join(".beast").exists(), "{name}: {message}");
+        }
+        let text = event_text(&store, &session_id);
+        assert!(!text.contains("experiment_result"), "{text}");
+        assert!(!text.contains("true"), "{text}");
     }
 }
