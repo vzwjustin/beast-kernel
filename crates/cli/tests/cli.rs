@@ -1771,3 +1771,133 @@ fn a_second_beast_process_cannot_resume_a_session_the_first_is_still_driving() {
         String::from_utf8_lossy(&after.stderr)
     );
 }
+
+#[test]
+fn test_names_new_failures_against_a_baseline_and_never_exits_zero_on_a_failed_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let none = beast(dir.path(), &["test"]);
+    assert!(!none.status.success());
+    assert!(String::from_utf8_lossy(&none.stderr).contains("pass --command"));
+
+    let baseline = dir.path().join("known.txt");
+    std::fs::write(&baseline, "old::kept\nold::fixed\n").unwrap();
+    let failing = "printf 'test old::kept ... FAILED\\ntest new::panic ... FAILED\\ntest fine ... ok\\n'; exit 101";
+    let written = dir.path().join("now.txt");
+    let run = beast(
+        dir.path(),
+        &[
+            "--json",
+            "test",
+            "--command",
+            failing,
+            "--baseline",
+            baseline.to_str().unwrap(),
+            "--write-baseline",
+            written.to_str().unwrap(),
+        ],
+    );
+    let body = String::from_utf8(run.stdout).unwrap();
+    assert_eq!(run.status.code(), Some(1), "{body}");
+    assert!(body.contains(r#""new_failures":["new::panic"]"#), "{body}");
+    assert!(body.contains(r#""preexisting_failures":["old::kept"]"#), "{body}");
+    assert!(body.contains(r#""fixed":["old::fixed"]"#), "{body}");
+    assert!(body.contains(r#""exit_code":101"#), "{body}");
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), "new::panic\nold::kept\n");
+
+    // Only known failures: they are named, and the run still does not pass.
+    let known = beast(
+        dir.path(),
+        &[
+            "--json",
+            "test",
+            "--command",
+            "echo 'test old::kept ... FAILED'; exit 1",
+            "--baseline",
+            baseline.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(known.status.code(), Some(1));
+    assert!(String::from_utf8(known.stdout).unwrap().contains(r#""new_failures":[]"#));
+
+    // A failure with no recognised test name is reported, not passed.
+    let opaque = beast(dir.path(), &["--json", "test", "--command", "echo broke >&2; exit 2"]);
+    assert_eq!(opaque.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&opaque.stderr);
+    assert!(
+        stderr.contains("no failing test name was recognised") && stderr.contains("broke"),
+        "{stderr}"
+    );
+
+    let green = beast(dir.path(), &["--json", "test", "--command", "echo 'test fine ... ok'"]);
+    assert_eq!(green.status.code(), Some(0));
+    assert!(String::from_utf8(green.stdout).unwrap().contains(r#""passed":true"#));
+
+    // The command is chosen from the manifest.
+    std::fs::write(dir.path().join("pytest.ini"), "").unwrap();
+    let chosen = beast(dir.path(), &["--json", "test"]);
+    let chosen_body = format!(
+        "{}{}",
+        String::from_utf8_lossy(&chosen.stdout),
+        String::from_utf8_lossy(&chosen.stderr)
+    );
+    assert!(chosen_body.contains(r#""command":"pytest""#), "{chosen_body}");
+}
+
+#[test]
+fn review_blocks_a_weakened_test_and_a_protected_path_and_passes_a_plain_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init", "-q"]);
+    std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("tests/add_test.rs"),
+        "#[test]\nfn adds() {\n    assert_eq!(add(1, 1), 2);\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n")
+        .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "seed"]);
+
+    std::fs::write(dir.path().join("src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { b + a }\n")
+        .unwrap();
+    let plain = beast(dir.path(), &["--json", "review"]);
+    let body = String::from_utf8(plain.stdout).unwrap();
+    assert_eq!(plain.status.code(), Some(0), "{body}");
+    assert!(
+        body.contains(r#""files":["src/lib.rs"]"#) && body.contains(r#""blocking":false"#),
+        "{body}"
+    );
+
+    std::fs::write(
+        dir.path().join("tests/add_test.rs"),
+        "#[test]\nfn adds() {\n    assert!(true);\n}\n",
+    )
+    .unwrap();
+    let weakened = beast(dir.path(), &["--json", "review"]);
+    let body = String::from_utf8(weakened.stdout).unwrap();
+    assert_eq!(weakened.status.code(), Some(1), "{body}");
+    assert!(body.contains("tests/add_test.rs") && body.contains(r#""blocking":true"#), "{body}");
+    assert!(!body.contains(r#""weakened_tests":[]"#), "{body}");
+
+    let patch = dir.path().join("p.diff");
+    std::fs::write(&patch, "--- a/security/policy.toml\n+++ b/security/policy.toml\n@@ -1 +1 @@\n-deny = true\n+deny = false\n").unwrap();
+    let protected = beast(dir.path(), &["--json", "review", "--diff", patch.to_str().unwrap()]);
+    let body = String::from_utf8(protected.stdout).unwrap();
+    assert_eq!(protected.status.code(), Some(1), "{body}");
+    assert!(body.contains(r#""protected_paths":["security/policy.toml"]"#), "{body}");
+
+    let bad = beast(dir.path(), &["review", "--base", "--output=x"]);
+    assert!(!bad.status.success());
+    assert!(!dir.path().join("x").exists());
+}

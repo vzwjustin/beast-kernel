@@ -88,6 +88,35 @@ expect_exit = 0
 "#
 }
 
+/// The names of the failed tests in a test runner's output, sorted and
+/// without repeats.
+///
+/// Three line shapes are read: `test NAME ... FAILED` from cargo,
+/// `FAILED NAME` from pytest's summary (the text after ` - ` is dropped), and
+/// `--- FAIL: NAME` from go. Output in another shape yields nothing, so an
+/// empty list is not evidence that the run passed.
+#[must_use]
+pub fn failing_tests(output: &str) -> Vec<String> {
+    let mut names: Vec<String> = output
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("test ") {
+                return rest.strip_suffix(" ... FAILED").map(str::to_string);
+            }
+            if let Some(rest) = line.strip_prefix("FAILED ") {
+                return rest.split(" - ").next().map(|name| name.trim().to_string());
+            }
+            let rest = line.strip_prefix("--- FAIL: ")?;
+            rest.split_whitespace().next().map(str::to_string)
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 pub fn classify_failures(baseline: &[String], current: &[String]) -> (Vec<String>, Vec<String>) {
     let mut preexisting = Vec::new();
     let mut fresh = Vec::new();
@@ -716,5 +745,31 @@ diff --git a/security/auth_test.rs b/security/auth_test.rs
             [Requirement::Command { id, command, expect_exit: 0 }]
                 if id == "check" && command == "exit 0"
         ));
+    }
+
+    #[test]
+    fn failing_tests_reads_cargo_pytest_and_go_output_and_nothing_else() {
+        let output = "\
+test store::tests::claims ... ok
+test store::tests::lease ... FAILED
+test doc ... ignored
+FAILED tests/test_api.py::test_login - AssertionError: 401
+--- FAIL: TestParse (0.00s)
+    --- FAIL: TestParse/empty (0.00s)
+test store::tests::lease ... FAILED
+failures:
+    store::tests::lease
+error: test failed
+";
+        assert_eq!(
+            super::failing_tests(output),
+            [
+                "TestParse",
+                "TestParse/empty",
+                "store::tests::lease",
+                "tests/test_api.py::test_login"
+            ]
+        );
+        assert!(super::failing_tests("Tests: 2 failed, 3 passed").is_empty());
     }
 }

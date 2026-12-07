@@ -186,6 +186,28 @@ enum Commands {
         #[arg(long = "current-failure")]
         current_failures: Vec<String>,
     },
+    /// Run the workspace's tests and name the failures that are not in the baseline.
+    Test {
+        /// The test command, run with `sh -c` in the workspace. Without it the
+        /// command is chosen from the manifest found there.
+        #[arg(long)]
+        command: Option<String>,
+        /// A file with one known failing test per line.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Write this run's failing tests to a file, one per line.
+        #[arg(long)]
+        write_baseline: Option<PathBuf>,
+    },
+    /// Check a change for protected paths, weakened tests, and broken crate boundaries. No model is called.
+    Review {
+        /// Review `git diff <base>`. The default is HEAD, the uncommitted change.
+        #[arg(long, conflicts_with = "diff")]
+        base: Option<String>,
+        /// Review a unified diff file instead of asking git.
+        #[arg(long)]
+        diff: Option<PathBuf>,
+    },
     /// Check whether a dataset run can be recorded. Official datasets are never downloaded or scored.
     Eval {
         /// `local-fixture`, `swe-bench`, or `terminal-bench`.
@@ -804,6 +826,10 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             );
             Ok(exit_for_verdict(&outcome.verdict))
         }
+        Commands::Test { command, baseline, write_baseline } => {
+            run_tests(cli.json, &workspace, command, baseline, write_baseline)
+        }
+        Commands::Review { base, diff } => review(cli.json, &workspace, base, diff),
         Commands::Eval { dataset, version, license, program, args } => {
             let mut command = std::process::Command::new(&program);
             command.args(&args).current_dir(&workspace);
@@ -1280,6 +1306,151 @@ fn exit_for_verdict(verdict: &beast_kernel::Verdict) -> u8 {
         beast_kernel::Verdict::Blocked => 1,
         beast_kernel::Verdict::Incomplete => 1,
     }
+}
+
+/// The test command for the manifest found in `workspace`.
+fn default_test_command(workspace: &Path) -> Option<&'static str> {
+    [
+        ("Cargo.toml", "cargo test --workspace"),
+        ("go.mod", "go test ./..."),
+        ("package.json", "npm test"),
+        ("pyproject.toml", "pytest"),
+        ("pytest.ini", "pytest"),
+    ]
+    .into_iter()
+    .find(|(manifest, _)| workspace.join(manifest).is_file())
+    .map(|(_, command)| command)
+}
+
+/// Run the tests and compare the failing names with a baseline. The exit code
+/// is 0 only when the command itself exited 0: known failures are named, not
+/// forgiven.
+fn run_tests(
+    json: bool,
+    workspace: &Path,
+    command: Option<String>,
+    baseline: Option<PathBuf>,
+    write_baseline: Option<PathBuf>,
+) -> beast_kernel::Result<u8> {
+    let command = match command.or_else(|| default_test_command(workspace).map(String::from)) {
+        Some(command) => command,
+        None => {
+            return Err(beast_kernel::BeastError::Invalid(
+                "no Cargo.toml, go.mod, package.json, pyproject.toml, or pytest.ini here; pass --command".into(),
+            ))
+        }
+    };
+    let known: Vec<String> = match &baseline {
+        Some(path) => std::fs::read_to_string(path)?
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect(),
+        None => Vec::new(),
+    };
+    let output =
+        std::process::Command::new("sh").arg("-c").arg(&command).current_dir(workspace).output()?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let failures = beast_verify::failing_tests(&text);
+    let (preexisting, new_failures) = beast_verify::classify_failures(&known, &failures);
+    let fixed: Vec<&String> = known.iter().filter(|name| !failures.contains(name)).collect();
+    if let Some(path) = &write_baseline {
+        let mut body = failures.join("\n");
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        std::fs::write(path, body)?;
+    }
+    let passed = output.status.success();
+    if !passed && failures.is_empty() {
+        eprintln!("note: the command failed and no failing test name was recognised in its output");
+        eprint!("{}", beast_kernel::redact(&tail(&text, 40)));
+    }
+    print_value(
+        json,
+        &serde_json::json!({
+            "command": command,
+            "exit_code": output.status.code(),
+            "passed": passed,
+            "failures": failures,
+            "new_failures": new_failures,
+            "preexisting_failures": preexisting,
+            "fixed": fixed,
+        }),
+    );
+    Ok(u8::from(!passed))
+}
+
+/// The last `lines` lines of `text`, each ending in a newline.
+fn tail(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].iter().map(|line| format!("{line}\n")).collect()
+}
+
+/// Check a diff without a model. The exit code is 1 when a protected path is
+/// touched, a test lost assertions, or a crate boundary is broken.
+fn review(
+    json: bool,
+    workspace: &Path,
+    base: Option<String>,
+    diff: Option<PathBuf>,
+) -> beast_kernel::Result<u8> {
+    let diff = match diff {
+        Some(path) => std::fs::read_to_string(path)?,
+        None => {
+            let base = base.unwrap_or_else(|| "HEAD".into());
+            if base.starts_with('-') {
+                return Err(beast_kernel::BeastError::Invalid(format!("{base} is not a revision")));
+            }
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(workspace)
+                .args(["diff", "--no-ext-diff", &base, "--"])
+                .output()?;
+            if !output.status.success() {
+                return Err(beast_kernel::BeastError::Invalid(format!(
+                    "git diff {base} failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+    };
+    let mut files: Vec<&str> = diff
+        .lines()
+        .filter_map(|line| line.strip_prefix("+++ ").or_else(|| line.strip_prefix("--- ")))
+        .filter_map(|path| path.strip_prefix("a/").or_else(|| path.strip_prefix("b/")))
+        .collect();
+    files.sort_unstable();
+    files.dedup();
+    let protected = beast_verify::protected_diff_paths(&diff);
+    let weakened = beast_verify::scan_test_diff(&diff);
+    let empty_tests = beast_verify::added_tests_without_assertions(&diff);
+    // A workspace without an architecture file has no boundary rules to break.
+    let has_rules = [".beast/architecture.toml", "architecture.toml"]
+        .iter()
+        .any(|name| workspace.join(name).is_file());
+    let boundaries =
+        if has_rules { beast_runtime::check_architecture(workspace)? } else { Vec::new() };
+    let blocking = !protected.is_empty() || !weakened.is_empty() || !boundaries.is_empty();
+    print_value(
+        json,
+        &serde_json::json!({
+            "files": files,
+            "protected_paths": protected,
+            "weakened_tests": weakened,
+            // Informs the reader. It does not change the exit code.
+            "added_tests_without_assertions": empty_tests,
+            "boundary_rules_checked": has_rules,
+            "boundary_violations": boundaries,
+            "blocking": blocking,
+        }),
+    );
+    Ok(u8::from(blocking))
 }
 
 fn print_value(json: bool, value: &impl serde::Serialize) {
