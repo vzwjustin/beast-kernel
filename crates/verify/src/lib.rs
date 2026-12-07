@@ -11,6 +11,9 @@ use serde::Deserialize;
 
 mod evalset;
 pub use evalset::{eval_gate, EvalPlan};
+mod service_contract;
+
+pub use service_contract::{network_denied_is_not_success, service_contract_example};
 
 mod mining;
 
