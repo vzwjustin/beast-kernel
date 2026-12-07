@@ -1240,6 +1240,25 @@ async fn a_failing_pre_tool_hook_refuses_the_call_and_a_post_tool_hook_runs_afte
     let result = &events_of(&application, &report.session_id, "tool_result")[0];
     assert_eq!(result["is_error"], true);
     assert!(result["output"].as_str().unwrap().contains("the tool call was not run"));
+
+    // `printenv NAME` exits 0 only when NAME is set, so these hooks pass only
+    // if the run loop told them which hook and which tool they are for.
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"pre_tool\"\nprogram = \"printenv\"\nargs = [\"BEAST_TOOL\", \"BEAST_HOOK\"]\n\
+         [[hook]]\nname = \"post_tool\"\nprogram = \"printenv\"\nargs = [\"BEAST_TOOL_EXIT\"]\n",
+    )
+    .unwrap();
+    let mut named = RunRequest::task("write a file");
+    named.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "made.txt", "content": "x"})),
+        done(),
+    ]);
+    let report = application.run(named).await.unwrap();
+    assert!(dir.path().join("made.txt").exists());
+    let hooks = events_of(&application, &report.session_id, "hook");
+    assert_eq!(hooks.len(), 2);
+    assert!(hooks.iter().all(|hook| hook["outcome"] == "exit 0"), "{hooks:?}");
 }
 
 #[tokio::test]

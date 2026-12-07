@@ -678,8 +678,12 @@ impl Store {
         let sessions = self.sessions_in_workspace(workspace)?;
         let mut tasks = Vec::new();
         for session in sessions {
-            if let Ok(task) = self.task_for_session(&session.id) {
-                tasks.push(task);
+            // A forked or imported session has no task row. Any other failure
+            // is a store that cannot answer, and the listing must not hide it.
+            match self.task_for_session(&session.id) {
+                Ok(task) => tasks.push(task),
+                Err(BeastError::NotFound(_)) => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(tasks)
@@ -694,7 +698,12 @@ impl Store {
                 params![session_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
-            .map_err(|_| BeastError::NotFound(format!("task for session {session_id}")))?;
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    BeastError::NotFound(format!("task for session {session_id}"))
+                }
+                other => storage(other),
+            })?;
         let invalid = |error: serde_json::Error| BeastError::Storage(error.to_string());
         Ok(Task {
             id,
@@ -1085,6 +1094,45 @@ mod tests {
     use super::{db_path, Lesson, SessionRow, Store};
     use beast_kernel::{now_rfc3339, MemoryClass, MemoryRecord, VerificationState};
     use std::fs;
+
+    #[test]
+    fn task_listing_skips_a_session_without_a_task_and_fails_on_an_unreadable_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        for id in ["with-task", "no-task"] {
+            store
+                .create_session(&SessionRow {
+                    id: id.into(),
+                    created_at: format!("2026-01-01T00:00:0{}Z", id.len() % 10),
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                    provider: "mock".into(),
+                    model: "mock-fast".into(),
+                    status: "running".into(),
+                    workspace: "/w".into(),
+                    parent_id: None,
+                })
+                .unwrap();
+        }
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO tasks (id, session_id, objective, profile, status, acceptance)
+                 VALUES ('t', 'with-task', 'do it', '\"standard\"', '\"running\"', '[]')",
+                [],
+            )
+            .unwrap();
+        let listed = store.tasks_in_workspace("/w").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].objective, "do it");
+
+        // A status the store cannot decode is an error, not a shorter list.
+        store.lock().unwrap().execute("UPDATE tasks SET status = 'garbage'", []).unwrap();
+        assert!(matches!(
+            store.tasks_in_workspace("/w"),
+            Err(beast_kernel::BeastError::Storage(_))
+        ));
+    }
 
     #[test]
     fn a_live_lease_refuses_a_second_connection_until_it_expires_or_is_released() {

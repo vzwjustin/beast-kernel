@@ -92,6 +92,7 @@ pub(crate) fn run_tool_hook(
     policy: &Policy,
     hook: &Hook,
     isolation_available: bool,
+    env: &[(&str, &str)],
 ) -> std::result::Result<i32, String> {
     let isolate = !policy.allows(&Capability::Network) && policy.require_os_network_isolation;
     if isolate && !isolation_available && policy.fail_closed {
@@ -100,10 +101,14 @@ pub(crate) fn run_tool_hook(
                 .to_string(),
         );
     }
-    run_hook(policy, hook, &policy.workspace, isolate && isolation_available)
+    run_hook(policy, hook, &policy.workspace, isolate && isolation_available, env)
 }
 
 /// Run `tool` between the pre and post hooks.
+///
+/// Each hook sees `BEAST_HOOK` (`pre_tool` or `post_tool`) and `BEAST_TOOL`
+/// (the tool's name). A post hook also sees `BEAST_TOOL_EXIT`. Tool arguments
+/// are not passed: they can hold file contents.
 ///
 /// A pre hook that fails to start or exits non-zero refuses the call: the tool
 /// is not run and the model receives an error result. Returns the output and
@@ -112,12 +117,14 @@ pub(crate) fn run_with_hooks(
     policy: &Policy,
     extensions: &Extensions,
     isolation_available: bool,
+    tool_name: &str,
     tool: impl FnOnce() -> ToolOutput,
 ) -> (ToolOutput, Vec<(String, String)>) {
     let mut outcomes = Vec::new();
+    let before = [("BEAST_HOOK", PRE_TOOL), ("BEAST_TOOL", tool_name)];
     for hook in &extensions.pre_tool {
         let label = format!("{PRE_TOOL}:{}", hook.program);
-        match run_tool_hook(policy, hook, isolation_available) {
+        match run_tool_hook(policy, hook, isolation_available, &before) {
             Ok(0) => outcomes.push((label, "exit 0".to_string())),
             Ok(code) => {
                 outcomes.push((label, format!("exit {code}; call refused")));
@@ -138,9 +145,11 @@ pub(crate) fn run_with_hooks(
         }
     }
     let output = tool();
+    let exit = output.exit_code.unwrap_or(i32::from(output.is_error)).to_string();
+    let after = [("BEAST_HOOK", POST_TOOL), ("BEAST_TOOL", tool_name), ("BEAST_TOOL_EXIT", &exit)];
     for hook in &extensions.post_tool {
         let label = format!("{POST_TOOL}:{}", hook.program);
-        match run_tool_hook(policy, hook, isolation_available) {
+        match run_tool_hook(policy, hook, isolation_available, &after) {
             Ok(code) => outcomes.push((label, format!("exit {code}"))),
             Err(error) => outcomes.push((label, error)),
         }
@@ -281,12 +290,12 @@ mod tests {
         let policy = Policy::workspace_default(dir.path().to_path_buf());
         let hook =
             Hook { name: "pre_tool".into(), program: "touch".into(), args: vec!["ran".into()] };
-        let error = run_tool_hook(&policy, &hook, false).unwrap_err();
+        let error = run_tool_hook(&policy, &hook, false, &[]).unwrap_err();
         assert!(error.contains("fails closed"), "{error}");
         assert!(!dir.path().join("ran").exists());
         // The shell deny-list applies to a hook's command line too.
         let sudo = Hook { name: "pre_tool".into(), program: "sudo".into(), args: vec![] };
-        assert!(run_tool_hook(&policy, &sudo, true).unwrap_err().contains("refused"));
+        assert!(run_tool_hook(&policy, &sudo, true, &[]).unwrap_err().contains("refused"));
     }
 
     #[test]

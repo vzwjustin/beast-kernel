@@ -85,7 +85,7 @@ The run loop reads these files from `.beast/` once at the start of each run. Fil
 
 | File | Effect |
 | --- | --- |
-| `hooks.toml` | `[[hook]]` entries named `pre_tool` run before each tool call and refuse it on a non-zero exit. `post_tool` entries run after it. `program` is one file name, with `args` as a list |
+| `hooks.toml` | `[[hook]]` entries named `pre_tool` run before each tool call and refuse it on a non-zero exit. `post_tool` entries run after it. `program` is one file name on `PATH`, with `args` as a list. The hook sees `BEAST_TOOL` |
 | `filters/*.toml` | Filter packs applied to shell output. They shorten text and never change the exit code |
 | `models.toml` | `[[models]]` cards that replace or add to the built-in registry for `plan` and `model route` |
 | `config.toml` | `filesystem_sandbox = true` runs shell calls in bubblewrap with `.beast/` read-only |

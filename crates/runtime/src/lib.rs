@@ -419,7 +419,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "workspace_hooks",
         true,
-        "pre_tool and post_tool programs from .beast/hooks.toml, under the shell's network isolation and a 20 second limit. A hook is not told which tool ran. A shell call outside the filesystem sandbox can edit the hook file",
+        "pre_tool and post_tool programs from .beast/hooks.toml, under the shell's network isolation and a 20 second limit. A hook sees the tool name and not its arguments. A shell call outside the filesystem sandbox can edit the hook file",
     ));
     reports.push(report(
         "hypothesis_ledger_in_run_loop",

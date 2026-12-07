@@ -827,7 +827,7 @@ async fn drive_leased(
                 &session_id,
                 &lease_owner,
                 tokio::task::spawn_blocking(move || {
-                    run_with_hooks(&context.policy, &hooks, isolation, || {
+                    run_with_hooks(&context.policy, &hooks, isolation, &tool_name, || {
                         execute_tool(&context, &tool_name, &tool_args)
                     })
                 }),

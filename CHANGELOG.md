@@ -5,7 +5,8 @@
 - Wired into the run loop: file claims, per-model request statistics, workspace filter packs from `.beast/filters/`, `pre_tool` and `post_tool` hooks from `.beast/hooks.toml`, file observations with invalidation when the file changes, and the counterfactual gate when a diff is supplied. Each was library code with no caller before.
 - `filesystem_sandbox = true` in the config runs shell calls in bubblewrap. `.beast/` is read-only inside it.
 - `write_file` and `apply_patch` refuse paths under `.beast/` without `WritePolicy`. Before this change a model could rewrite the config.
-- Hooks run under the shell's network isolation and deny-list and are killed after 20 seconds. `run_hook` takes an `isolate_net` argument.
+- Hooks run under the shell's network isolation and deny-list and are killed after 20 seconds. They see `BEAST_HOOK`, `BEAST_TOOL`, and `BEAST_TOOL_EXIT`. `run_hook` takes `isolate_net` and `env` arguments.
+- Fixed: `beast tasks` skipped a session whose task row could not be read and still exited 0. Only a session with no task row is skipped now.
 - New commands: `acp`, `mcp-call`, `mcp-tools`, `eval`, `lessons`, `contradict`. New flags: `graph --impact --cycles --definitions`, `model route --max-input-price`, `model limits`, `session import`, `session set-model`, `mission --find --timeline`, `verify --diff --baseline-failure --current-failure`, `init --contract`, `run --isolated`. `rewind` without a checkpoint id uses the latest one.
 - `beast context` prints why each component was selected and the lint, duplicate, and topic-conflict diagnostics.
 - `.beast/models.toml` overlays the model registry for routing and reports.
