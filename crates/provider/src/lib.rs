@@ -4,6 +4,7 @@
 //! implemented against their public HTTP protocols. Other vendors are presets
 //! on those protocols, or explicitly unavailable.
 
+mod fixtures;
 mod parse;
 mod route;
 mod subscription;
@@ -18,6 +19,7 @@ use beast_kernel::{BeastError, ContentBlock, Message, Role};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
+pub use fixtures::{ANTHROPIC_MESSAGES_TEXT_DELTA, OPENAI_CHAT_COMPLETION_CHUNK};
 pub use parse::{parse_anthropic_sse, parse_openai_sse};
 pub use route::{
     builtin_registry, estimate_cost_micros, load_registry, provider_presets, route, ModelCard,
