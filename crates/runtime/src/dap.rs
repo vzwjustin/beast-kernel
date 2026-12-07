@@ -7,8 +7,8 @@
 //! `continue` are refused the same way. `evaluate` and `variables` are refused
 //! without executing an expression or returning a value. `stepIn` and `stepOut`
 //! are refused without spawning a process or returning a result body. `pause`
-//! and `terminate` are refused the same way.
-//! `disconnect` succeeds without starting anything.
+//! and `terminate` are refused the same way. `disconnect` and `restart` are
+//! refused without spawning a process or returning a result body.
 
 // `handle_dap_request` is re-exported from the crate root for the CLI.
 #![allow(dead_code)]
@@ -42,10 +42,8 @@ pub fn handle_dap_request(line: &str) -> String {
     match method {
         "initialize" => rpc_result(id, initialize_result()),
         "setBreakpoints" | "launch" | "attach" | "threads" | "stackTrace" | "scopes" | "next"
-        | "continue" | "evaluate" | "variables" | "stepIn" | "stepOut" | "pause" | "terminate" => {
-            unsupported(id, method)
-        }
-        "disconnect" => rpc_result(id, json!({ "ok": true })),
+        | "continue" | "evaluate" | "variables" | "stepIn" | "stepOut" | "pause" | "terminate"
+        | "disconnect" | "restart" => unsupported(id, method),
         _ => rpc_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}")),
     }
 }
@@ -220,16 +218,29 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_succeeds_without_spawning() {
+    fn disconnect_and_restart_are_unsupported_and_do_not_create_a_marker() {
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("disconnect-marker");
-        let line = request("disconnect", json!("bye"), spawn_params(&marker));
-        let parsed = call(&line);
-        assert_eq!(parsed["jsonrpc"], "2.0");
-        assert_eq!(parsed["id"], "bye");
-        assert!(parsed.get("error").is_none(), "{parsed}");
-        assert_eq!(parsed["result"]["ok"], true);
-        assert_marker_absent(&marker);
+        prove_touch_creates_a_file(dir.path());
+        for (method, id) in [("disconnect", json!(51)), ("restart", json!(52))] {
+            let marker = dir.path().join(format!("{method}-marker"));
+            let expression = touch_script(&marker);
+            let mut params = spawn_params(&marker);
+            params["expression"] = json!(expression);
+            params["threadId"] = json!(1);
+            params["restart"] = json!(true);
+            params["arguments"] = spawn_params(&marker);
+            let line = request(method, id.clone(), params);
+            let parsed = call(&line);
+            assert_eq!(parsed["jsonrpc"], "2.0", "{method}");
+            assert_eq!(parsed["id"], id, "{method}");
+            assert_unsupported(&parsed, method);
+            assert!(parsed.get("body").is_none(), "{method}: {parsed}");
+            assert!(parsed.pointer("/result/body").is_none(), "{method}: {parsed}");
+            assert!(parsed.get("result").is_none(), "{method}: {parsed}");
+            let text = parsed.to_string();
+            assert!(!text.contains(&expression), "{method}: {text}");
+            assert_marker_absent(&marker);
+        }
     }
 
     #[test]
@@ -329,14 +340,14 @@ mod tests {
 
     #[test]
     fn unknown_method_is_method_not_found() {
-        let line = request("restart", json!(3), json!({}));
+        let line = request("configurationDone", json!(3), json!({}));
         let parsed = call(&line);
         assert_eq!(parsed["id"], 3);
         assert!(parsed.get("result").is_none());
         assert_eq!(parsed["error"]["code"], -32601);
         let message = parsed["error"]["message"].as_str().unwrap();
         assert!(message.contains("method not found"), "{message}");
-        assert!(message.contains("restart"), "{message}");
+        assert!(message.contains("configurationDone"), "{message}");
     }
 
     #[test]
