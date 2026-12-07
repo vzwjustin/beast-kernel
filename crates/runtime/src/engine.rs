@@ -192,12 +192,17 @@ pub async fn execute(
     store.append_event(&session_id, "context_budget", serde_json::json!({ "text": report }))?;
 
     loop {
-        if turns >= budget.max_loop_turns || usage.check(&budget, now_ms()).is_err() {
+        let exhaustion = if turns >= budget.max_loop_turns {
+            Some(String::from("loop turn limit"))
+        } else {
+            usage.check(&budget, now_ms()).err()
+        };
+        if let Some(reason) = exhaustion {
             status = TaskStatus::BudgetExhausted;
             store.append_event(
                 &session_id,
                 "budget_exhausted",
-                serde_json::json!({"reason": "request or wall budget"}),
+                serde_json::json!({"reason": reason}),
             )?;
             break;
         }
@@ -867,5 +872,29 @@ mod tests {
         let budget_at = events.iter().position(|event| event.kind == "context_budget").unwrap();
         let request_at = events.iter().position(|event| event.kind == "model_request").unwrap();
         assert!(budget_at < request_at);
+    }
+
+    #[tokio::test]
+    async fn budget_exhausted_reason_is_loop_turn_limit_when_max_loop_turns_is_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let config = crate::BeastConfig::for_workspace(dir.path());
+        let mut request = super::RunRequest::task("fix the overflow");
+        request.budget = Some(beast_kernel::Budget {
+            max_loop_turns: 0,
+            ..beast_kernel::Budget::default()
+        });
+        request.script = Some(vec![beast_provider::ScriptStep::Text { text: "done".into() }]);
+
+        let report = super::execute(&store, &config, request).await.unwrap();
+        assert_eq!(report.status, beast_kernel::TaskStatus::BudgetExhausted);
+        let events = store.events(&report.session_id).unwrap();
+        let exhausted: Vec<_> =
+            events.iter().filter(|event| event.kind == "budget_exhausted").collect();
+        assert_eq!(exhausted.len(), 1);
+        let reason =
+            exhausted[0].payload.get("reason").and_then(|value| value.as_str()).unwrap_or("");
+        assert_eq!(reason, "loop turn limit");
+        assert!(!events.iter().any(|event| event.kind == "model_request"));
     }
 }
