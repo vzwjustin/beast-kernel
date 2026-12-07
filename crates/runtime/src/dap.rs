@@ -3,7 +3,9 @@
 //! This is not a debugger. There is no listener, socket, or debuggee. The
 //! handler never stops, launches, or attaches to a process, and it never
 //! reports a verified breakpoint. `launch` and `attach` are refused even when
-//! `params` names a program. `disconnect` succeeds without starting anything.
+//! `params` names a program. `threads`, `stackTrace`, `scopes`, `next`, and
+//! `continue` are refused the same way. `disconnect` succeeds without starting
+//! anything.
 
 // The crate root only declares `mod dap` and does not re-export these items.
 #![allow(dead_code)]
@@ -36,7 +38,8 @@ pub fn handle_dap_request(line: &str) -> String {
     };
     match method {
         "initialize" => rpc_result(id, initialize_result()),
-        "setBreakpoints" | "launch" | "attach" => unsupported(id, method),
+        "setBreakpoints" | "launch" | "attach" | "threads" | "stackTrace" | "scopes" | "next"
+        | "continue" => unsupported(id, method),
         "disconnect" => rpc_result(id, json!({ "ok": true })),
         _ => rpc_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}")),
     }
@@ -225,15 +228,35 @@ mod tests {
     }
 
     #[test]
+    fn stack_methods_are_unsupported_and_do_not_create_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        prove_touch_creates_a_file(dir.path());
+        for (method, id) in [
+            ("threads", json!(11)),
+            ("stackTrace", json!(12)),
+            ("scopes", json!(13)),
+            ("next", json!(14)),
+            ("continue", json!(15)),
+        ] {
+            let marker = dir.path().join(format!("{method}-marker"));
+            let line = request(method, id.clone(), spawn_params(&marker));
+            let parsed = call(&line);
+            assert_eq!(parsed["id"], id, "{method}");
+            assert_unsupported(&parsed, method);
+            assert_marker_absent(&marker);
+        }
+    }
+
+    #[test]
     fn unknown_method_is_method_not_found() {
-        let line = request("continue", json!(3), json!({}));
+        let line = request("evaluate", json!(3), json!({}));
         let parsed = call(&line);
         assert_eq!(parsed["id"], 3);
         assert!(parsed.get("result").is_none());
         assert_eq!(parsed["error"]["code"], -32601);
         let message = parsed["error"]["message"].as_str().unwrap();
         assert!(message.contains("method not found"), "{message}");
-        assert!(message.contains("continue"), "{message}");
+        assert!(message.contains("evaluate"), "{message}");
     }
 
     #[test]
