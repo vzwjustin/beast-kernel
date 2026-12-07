@@ -45,12 +45,12 @@ pub struct MissionView {
 /// `/` enters search. While searching, character keys append to the query, Backspace
 /// deletes one character, Enter leaves search and keeps the query, and Escape clears
 /// the query and leaves search. `q` quits only when search is closed; during search
-/// it is a query character. `j` and Down scroll down. `k` and Up scroll up. `g`
-/// sets scroll to 0 and `G` sets scroll to [`u16::MAX`]. Ctrl-d adds 10 to scroll and
-/// Ctrl-u subtracts 10, both with saturating arithmetic. Plain `d` and `u` do nothing.
-/// Tab switches pane. Those navigation keys apply only when search is closed. During
-/// search, Ctrl-d and Ctrl-u do not change the query, scroll, or quit. Any other key,
-/// including a key release, leaves the view unchanged.
+/// it is a query character. `j` and Down scroll down. `k` and Up scroll up. `g` and
+/// Home set scroll to 0. `G` and End set scroll to [`u16::MAX`]. Ctrl-d adds 10 to
+/// scroll and Ctrl-u subtracts 10, both with saturating arithmetic. Plain `d` and `u`
+/// do nothing. Tab switches pane. Those navigation keys apply only when search is
+/// closed. During search, Ctrl-d, Ctrl-u, Home, and End do not change the query,
+/// scroll, or quit. Any other key, including a key release, leaves the view unchanged.
 #[must_use]
 pub fn handle_key(mut state: MissionView, key: KeyEvent) -> MissionView {
     if key.kind == KeyEventKind::Release {
@@ -86,8 +86,8 @@ pub fn handle_key(mut state: MissionView, key: KeyEvent) -> MissionView {
         KeyCode::Char('q') => state.quit = true,
         KeyCode::Char('j') | KeyCode::Down => state.scroll = state.scroll.saturating_add(1),
         KeyCode::Char('k') | KeyCode::Up => state.scroll = state.scroll.saturating_sub(1),
-        KeyCode::Char('g') => state.scroll = 0,
-        KeyCode::Char('G') => state.scroll = u16::MAX,
+        KeyCode::Char('g') | KeyCode::Home => state.scroll = 0,
+        KeyCode::Char('G') | KeyCode::End => state.scroll = u16::MAX,
         KeyCode::Tab => state.pane = state.pane.toggle(),
         KeyCode::Char('/') => state.searching = true,
         _ => {}
@@ -927,5 +927,48 @@ mod tests {
         assert!(!view.quit);
         assert!(view.searching);
         assert_eq!(view.scroll, 0);
+    }
+
+    #[test]
+    fn home_from_scroll_4_sets_scroll_to_zero() {
+        let view = MissionView { scroll: 4, ..MissionView::default() };
+        let next = handle_key(view, key(KeyCode::Home));
+        assert_eq!(next.scroll, 0);
+        assert!(!next.quit);
+        assert!(!next.searching);
+        assert_eq!(next.query, "");
+    }
+
+    #[test]
+    fn end_from_scroll_0_sets_scroll_to_u16_max() {
+        let next = handle_key(MissionView::default(), key(KeyCode::End));
+        assert_eq!(next.scroll, u16::MAX);
+        assert!(!next.quit);
+        assert!(!next.searching);
+        assert_eq!(next.query, "");
+    }
+
+    #[test]
+    fn home_during_search_leaves_the_query_unchanged_and_does_not_quit() {
+        let searching = handle_key(MissionView::default(), key(KeyCode::Char('/')));
+        let view = handle_key(searching, key(KeyCode::Home));
+        assert_eq!(view.query, "");
+        assert!(!view.quit);
+        assert!(view.searching);
+        assert_eq!(view.scroll, 0);
+
+        let mut typed = handle_key(MissionView::default(), key(KeyCode::Char('/')));
+        typed = handle_key(typed, key(KeyCode::Char('s')));
+        let scroll = MissionView { scroll: 4, ..typed };
+        let view = handle_key(scroll, key(KeyCode::Home));
+        assert_eq!(view.query, "s");
+        assert!(!view.quit);
+        assert!(view.searching);
+        assert_eq!(view.scroll, 4);
+        let view = handle_key(view, key(KeyCode::End));
+        assert_eq!(view.query, "s");
+        assert!(!view.quit);
+        assert!(view.searching);
+        assert_eq!(view.scroll, 4);
     }
 }
