@@ -6,7 +6,7 @@
 4. Bubblewrap confines a command, and `beast-landlock-probe` enforced a write ruleset in a child. `doctor` does not call `restrict_self`.
 5. `search_content` finds lines the symbol index misses. Do not add Tantivy unless a test shows a query that scan cannot answer.
 6. Localhost fetches parse Gemini, Bedrock, and Hugging Face fixtures. Do not set `implemented` or `verified_limits` until a live probe records the window and price. `parse_limit_snapshot` cannot mark a row live.
-7. `commit_experiment_result` stores a summary only after `accept_experiment` accepts the revision. The normal `run` loop does not create a worktree by itself.
+7. `beast experiment commit` and `run_checked_experiment` store a summary only after the base revision still matches. The normal `run` loop does not create a worktree by itself.
 8. `apply_improvement` uses `self_improvement_block_reason`. A counterfactual class of `not_a_fix` does not verify the contract. `eval_gate` does not emit a SWE-bench or Terminal-Bench score.
 9. Leave the subscription adapters at Implemented until a machine with the official CLIs, already signed in, has exercised `beast subscriptions` and `beast connect <id>`. A missing binary is not a pass, and the row stays short of Verified until that run exists.
 10. Leave the macOS app at Implemented until `apps/macos/build-app.sh` has been run on a Mac and the app has been launched. Linux cannot compile the SwiftUI sources. Do not record a `.app` from a Linux tree.

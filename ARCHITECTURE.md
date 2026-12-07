@@ -41,4 +41,4 @@ Trust order is policy, user, repository, tool output, external, model. A lower-t
 
 ## What is intentionally absent
 
-PostgreSQL, Redis, Kubernetes, a vector database, Wasmtime, Tantivy, Tree-sitter, an LSP client, eBPF, a browser driver, and SSH workers are not linked. `beast doctor` reports them unavailable. The index relationships for imports are labeled inferred.
+PostgreSQL, Redis, Kubernetes, a vector database, Wasmtime, Tantivy, eBPF, and a browser driver are not linked. Tree-sitter, a document-symbol LSP subset, and up to four SSH commands are in this tree. Imports stay inferred. `beast doctor` still reports live model APIs, formal proof, and a worker fleet unavailable.

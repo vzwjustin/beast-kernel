@@ -64,4 +64,12 @@ Also in this tree, from the roadmap pass:
 - Landlock ran in `beast-landlock-probe` and left the forbidden file unchanged. `perf` and `rr` are absent here.
 - Lessons can appear in a compiled prompt. A test-only diff that removes a failure is `not_a_fix`. SWE-bench and Terminal-Bench still have no score.
 
+Also in this tree:
+
+- `beast experiment commit`, `beast lsp`, and `beast dap` call the existing handlers.
+- Definition lookup returns an indexed location. DAP stack and thread requests stay unsupported.
+- `session/list` does not echo prompt text. `completion/complete` is denied. `run_checked_experiment` refuses a shell and stores a summary only when the base revision still matches.
+- `importers_of` lists inferred importers. `redact` covers `ghp_`, `github_pat_`, `AKIA`, and Bearer JWTs. A tampered session export is rejected. The context budget report names a kept mandatory item when the estimate is over budget.
+- Clippy and rustfmt filters keep failures. `git status` is read-only. A cost ceiling cannot select a card above it or mark limits verified. An architecture test catches `app` depending on `kernel`.
+
 Not in this version: a live model-limit probe, a signed-in subscription CLI run, a compiled Mac app, a worker fleet, an official benchmark score, and a formal proof.
