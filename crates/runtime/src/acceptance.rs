@@ -941,7 +941,11 @@ async fn capture_one_request(
             let read = socket.read(&mut buf).await.unwrap();
             raw.extend_from_slice(&buf[..read]);
             let text = String::from_utf8_lossy(&raw).into_owned();
-            let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                // A closed socket reads 0 bytes forever. Fail instead of spinning.
+                assert!(read > 0, "the client closed before sending a full header: {text}");
+                continue;
+            };
             let length = head
                 .lines()
                 .find_map(|line| {
