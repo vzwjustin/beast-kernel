@@ -561,6 +561,8 @@ mod tests {
         );
     }
 
+    // Needs bubblewrap, which only exists on Linux.
+    #[cfg(target_os = "linux")]
     #[test]
     fn bwrap_run_creates_cwd_file_and_leaves_host_parent_untouched() {
         let root = tempfile::tempdir().unwrap();
@@ -611,6 +613,8 @@ mod tests {
         args.windows(3).any(|window| window[0] == flag && (window[1] == path || window[2] == path))
     }
 
+    // Needs bubblewrap, which only exists on Linux.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_read_only_file_cannot_be_written_deleted_or_replaced_and_its_neighbour_can() {
         let root = tempfile::tempdir().unwrap();

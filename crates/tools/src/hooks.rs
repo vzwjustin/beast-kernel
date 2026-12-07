@@ -47,7 +47,7 @@ pub fn load_hooks(text: &str) -> Result<Vec<Hook>, String> {
 /// `Exec is not granted` and does not spawn. `sh`, `bash`, and `bwrap` are
 /// refused even when Exec is granted.
 ///
-/// With `isolate_net` the program runs under `unshare --net`, the same
+/// With `isolate_net` the program runs with no network, under the same
 /// isolation the shell tool uses. The process group is killed after
 /// `HOOK_TIMEOUT`, and the exit code is then 124. `env` is added to the
 /// program's environment.
@@ -70,13 +70,8 @@ pub fn run_hook(
     if let Some(reason) = crate::shell_policy::shell_refused(&line) {
         return Err(format!("hook '{}': {reason}", hook.name));
     }
-    let mut command = if isolate_net {
-        let mut wrapped = Command::new("unshare");
-        wrapped.args(["--net", "--map-root-user", "--"]).arg(&hook.program);
-        wrapped
-    } else {
-        Command::new(&hook.program)
-    };
+    let mut command =
+        if isolate_net { crate::isolated(&hook.program) } else { Command::new(&hook.program) };
     command.args(&hook.args).envs(env.iter().copied());
     crate::run_command(command, marker_dir, HOOK_TIMEOUT).map(|(code, _)| code)
 }

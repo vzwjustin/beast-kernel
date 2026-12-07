@@ -2,6 +2,15 @@
 //!
 //! The view is built from session records. It does not invent a progress percentage.
 
+mod chat;
+mod markdown;
+mod prompt;
+pub use chat::{
+    draw_chat, handle_chat_key, handle_chat_mouse, handle_chat_paste, ChatAction, ChatView, Entry,
+    MenuItem, Mode, Status, COMMANDS,
+};
+pub use prompt::Prompt;
+
 use beast_runtime::Cockpit;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};

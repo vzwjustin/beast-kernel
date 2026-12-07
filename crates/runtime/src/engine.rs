@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use beast_context::{compile, component_from_text, Trust};
@@ -12,9 +14,9 @@ use beast_kernel::{
     VerificationState,
 };
 use beast_provider::{
-    builtin_registry, estimate_cost_micros, subscription_spec, GenerateRequest, GenerateResponse,
-    HttpProvider, ModelCard, ModelProvider, Protocol, ScriptStep, ScriptedProvider,
-    SubscriptionProvider, ToolSpec,
+    builtin_registry, estimate_cost_micros, subscription_spec, ActivityHandler, DeltaHandler,
+    GenerateRequest, GenerateResponse, HttpProvider, ModelCard, ModelProvider, Protocol,
+    ScriptStep, ScriptedProvider, SubscriptionProvider, ToolSpec,
 };
 use beast_store::Store;
 use beast_tools::{execute_tool, network_isolation_available, tool_specs, ToolContext};
@@ -55,6 +57,30 @@ pub struct RunRequest {
     /// The revision the run started at. The end diff is taken against it, so
     /// a commit made during the run stays in the diff.
     pub diff_base: Option<String>,
+    /// Sees reply text as it streams and the activity of a provider that runs
+    /// its own tools. Nothing it sees is recorded or changes the run.
+    pub watch: Option<Watch>,
+    /// Set by the user to stop the run. The model request in flight fails as
+    /// interrupted, and the run ends the way a provider failure ends it.
+    pub cancel: Option<Arc<AtomicBool>>,
+    /// The mode the user chose for a subscription CLI that runs its own agent.
+    /// `plan` runs Codex with a read-only sandbox; no other value changes
+    /// anything. BEAST's own tools keep the policy.
+    pub permission_mode: Option<String>,
+}
+
+/// A live view of each model request: `on_delta` gets reply text as it
+/// streams, `on_activity` gets complete messages and tool traffic.
+#[derive(Clone)]
+pub struct Watch {
+    pub on_delta: DeltaHandler,
+    pub on_activity: ActivityHandler,
+}
+
+impl std::fmt::Debug for Watch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Watch")
+    }
 }
 
 /// One run of a test command.
@@ -172,6 +198,9 @@ impl RunRequest {
             test_command: None,
             diff_from_git: false,
             diff_base: None,
+            watch: None,
+            cancel: None,
+            permission_mode: None,
         }
     }
 }
@@ -361,6 +390,7 @@ pub async fn execute(
         task_id,
         transcript: Vec::new(),
         usage: Usage { started_ms: now_ms(), ..Usage::default() },
+        allowance: Usage::default(),
         lease_owner,
     };
     drive(store, config, &request, prepared).await
@@ -726,6 +756,9 @@ fn prepare_resume(
         session_id: session_id.to_string(),
         task_id: task.id,
         transcript,
+        // A message from the user grants a fresh budget. A resume without one,
+        // such as after a crash, keeps counting against the old one.
+        allowance: if follow_up.is_some() { recorded.usage.clone() } else { Usage::default() },
         usage: Usage { started_ms: now_ms(), ..recorded.usage },
         lease_owner: lease_owner.to_string(),
     };
@@ -911,6 +944,10 @@ struct Prepared {
     task_id: String,
     transcript: Vec<Message>,
     usage: Usage,
+    /// The usage when this run's budget began. The budget is checked against
+    /// what was spent since. A new run starts at zero; a user's follow-up
+    /// message starts a fresh budget, so a spent session can be continued.
+    allowance: Usage,
     /// Holder of the session lease. `drive` releases it.
     lease_owner: String,
 }
@@ -976,6 +1013,7 @@ async fn drive_leased(
         task_id,
         mut transcript,
         mut usage,
+        allowance,
         lease_owner,
     } = prepared;
     let granted_before = policy.allow.clone();
@@ -1041,7 +1079,7 @@ async fn drive_leased(
         } else {
             let day_cost = day_cost_before
                 .saturating_add(usage.estimated_cost_micros.saturating_sub(session_cost_before));
-            usage.check(&budget, now_ms()).err().or_else(|| {
+            usage.since(&allowance).check(&budget, now_ms()).err().or_else(|| {
                 (budget.max_cost_micros_per_day > 0 && day_cost > budget.max_cost_micros_per_day)
                     .then(|| daily_cost_reason(day_cost, budget.max_cost_micros_per_day))
             })
@@ -1112,6 +1150,7 @@ async fn drive_leased(
             transcript: &transcript,
             tools: &tools,
             api_key: &api_key,
+            request,
         };
         let generated = match ask_model(asking, provider.as_ref(), &mut failover_pending).await? {
             Ok(response) => response,
@@ -1188,7 +1227,7 @@ async fn drive_leased(
         }
         let mut stop = false;
         for (id, name, arguments) in calls {
-            if usage.tool_calls >= budget.max_tool_calls {
+            if usage.since(&allowance).tool_calls >= budget.max_tool_calls {
                 status = TaskStatus::BudgetExhausted;
                 store.append_event(
                     &session_id,
@@ -1401,6 +1440,7 @@ struct ModelAsk<'a> {
     transcript: &'a [Message],
     tools: &'a [ToolSpec],
     api_key: &'a str,
+    request: &'a RunRequest,
 }
 
 /// Send one request, keeping the lease alive while it is out, and record the
@@ -1412,7 +1452,8 @@ async fn ask_model(
     provider: &dyn ModelProvider,
     failover_pending: &mut Option<Vec<ScriptStep>>,
 ) -> Result<std::result::Result<GenerateResponse, String>> {
-    let ModelAsk { store, config, session_id, lease_owner, transcript, tools, api_key } = ask;
+    let ModelAsk { store, config, session_id, lease_owner, transcript, tools, api_key, request } =
+        ask;
     let failure = |error: &dyn std::fmt::Display| {
         store.append_event(
             session_id,
@@ -1420,14 +1461,21 @@ async fn ask_model(
             serde_json::json!({"error": redact(&error.to_string())}),
         )
     };
+    // A stop that came in between requests ends the run before the next one.
+    if request.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        failure(&BeastError::Interrupted)?;
+        return Ok(Err(BeastError::Interrupted.to_string()));
+    }
     let asked = Instant::now();
-    let answer = keep_lease(
-        store,
-        session_id,
-        lease_owner,
-        provider.generate(generate_request(config, transcript, tools, api_key)),
-    )
-    .await?;
+    let generate =
+        generate_request(config, transcript, tools, api_key, Some((request, session_id)));
+    let answer = keep_lease(store, session_id, lease_owner, provider.generate(generate)).await?;
+    // The user stopped the run: that says nothing about the model, so it is
+    // not a failure in its stats, and a failover script must not answer.
+    if let Err(error @ BeastError::Interrupted) = &answer {
+        failure(error)?;
+        return Ok(Err(error.to_string()));
+    }
     let latency = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
     store.record_model_stat(&config.model, answer.is_ok(), latency)?;
     let error = match answer {
@@ -1543,7 +1591,11 @@ fn finish_run(
     if provider_error.is_some() {
         limitations.push("the provider failed; the session was kept".into());
     }
-    if request.script.is_none() && subscription_spec(&config.provider).is_some() {
+    if request.script.is_none() && config.provider == "claude" {
+        limitations.push(
+            "the model was the official Claude Code CLI with its own tools, MCP servers, and commands turned off. BEAST ran every tool call under its policy. BEAST did not read its tokens.".into(),
+        );
+    } else if request.script.is_none() && subscription_spec(&config.provider).is_some() {
         limitations.push(
             "this turn was executed by the official subscription CLI. BEAST did not read its tokens. That CLI applies its own permission prompts and sandbox, which are outside BEAST's path jail.".into(),
         );
@@ -1695,7 +1747,10 @@ fn generate_request(
     transcript: &[Message],
     tools: &[ToolSpec],
     api_key: &str,
+    run: Option<(&RunRequest, &str)>,
 ) -> GenerateRequest {
+    let request = run.map(|(request, _)| request);
+    let watch = request.and_then(|request| request.watch.as_ref());
     GenerateRequest {
         model: config.model.clone(),
         messages: transcript.to_vec(),
@@ -1704,7 +1759,13 @@ fn generate_request(
         // The limit covers the whole reply, so it grows with the output cap:
         // 30 seconds plus one second per 40 tokens the model may write.
         timeout: Duration::from_secs(30 + u64::from(config.max_output_tokens) / 40),
-        on_delta: None,
+        on_delta: watch.map(|watch| watch.on_delta.clone()),
+        on_activity: watch.map(|watch| watch.on_activity.clone()),
+        cancel: request.and_then(|request| request.cancel.clone()),
+        session_id: run.map(|(_, session_id)| session_id.to_string()),
+        // A reply already in the transcript means an earlier turn reached the model.
+        continues: transcript.iter().any(|message| message.role == Role::Assistant),
+        permission_mode: request.and_then(|request| request.permission_mode.clone()),
         max_output_tokens: config.max_output_tokens,
     }
 }
@@ -1718,7 +1779,7 @@ async fn take_failover(
 ) -> Option<Result<GenerateResponse>> {
     let script = pending.take()?;
     let provider = ScriptedProvider::new(script);
-    Some(provider.generate(generate_request(config, transcript, tools, api_key)).await)
+    Some(provider.generate(generate_request(config, transcript, tools, api_key, None)).await)
 }
 
 fn account_usage(

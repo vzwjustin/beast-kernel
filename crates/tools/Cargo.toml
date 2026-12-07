@@ -13,12 +13,14 @@ path = "src/bin/beast-landlock-probe.rs"
 
 [dependencies]
 beast-kernel.workspace = true
-landlock = "0.4.8"
 nix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 walkdir.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
 
 [dev-dependencies]
 tempfile.workspace = true

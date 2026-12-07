@@ -8,7 +8,7 @@ Threats this build actually addresses, and the limits of that address.
 - Paths are canonicalized. `..` and symlinks that leave the workspace are denied.
 - Writes can require the previous content hash and a session claim. A different session's claim blocks the write.
 - HTTP runs only when `Network` is allowed. The default policy denies it before a socket opens. HTTPS is reported unavailable even if network were granted; the client is plain HTTP on `std::net::TcpStream`.
-- Shell, when network is denied and isolation is required, runs under `unshare --net --map-root-user` if that probe succeeds. If the probe fails and the policy fails closed, the shell is refused.
+- Shell, when network is denied and isolation is required, runs with no network: under `unshare --net --map-root-user` on Linux, and on macOS under `/usr/bin/sandbox-exec` with the Seatbelt profile `(version 1)(allow default)(deny network*)(deny appleevent-send)(deny lsopen)`. It denies loopback and local sockets too, and it blocks the known ways a command starts a process outside the sandbox (an Apple event, or `open -a` through LaunchServices). Other mach services stay reachable, so on macOS the isolation is weaker than a Linux network namespace. Hooks run under the same isolation. If the probe fails and the policy fails closed, the shell is refused.
 - Git `commit`, `add`, and `push` are refused. `status`, `diff`, and `log` are allowed.
 - API keys are stripped from provider errors. File reads and event payloads pass through the redactor for common key and token shapes.
 - MCP `tools/list` does not grant capabilities. Names that look like policy, evaluation, or secret tools map to denied capabilities.
@@ -16,7 +16,7 @@ Threats this build actually addresses, and the limits of that address.
 
 ## Not a sandbox
 
-The path jail is a userspace check. A shell that is allowed to run can still read files the process can read, except for the network namespace when `unshare` succeeds. There is no Landlock, seccomp, Seatbelt, or bubblewrap profile. File tools are not OS-isolated. If a task requires an OS sandbox this build does not provide, the call fails closed only for the network-isolation flag, not for every other isolation claim.
+The path jail is a userspace check. A shell that is allowed to run can still read files the process can read, except for the network, which `unshare` or the macOS Seatbelt profile cuts off. The Seatbelt profile denies the network only; it does not confine files. There is no Landlock or seccomp profile, and bubblewrap confines files only on Linux when `bwrap` is installed. File tools are not OS-isolated. If a task requires an OS sandbox this build does not provide, the call fails closed only for the network-isolation flag, not for every other isolation claim.
 
 When a subscription command runs an official CLI, that program enforces its own permissions. Those checks are outside this path jail.
 
@@ -32,9 +32,9 @@ For the child process only, BEAST removes the variables that switch the official
 
 Sign-in stays with the official CLI. Claude uses `claude auth login`. Codex uses `codex login`. Gemini sign-in is an interactive `gemini` session with the Google account that holds Google AI Pro or Ultra, and BEAST does not spawn a login. Cursor login is `<binary> login` only when that binary's help lists `login`.
 
-Codex is invoked as `codex exec --json --sandbox workspace-write`. BEAST does not pass `danger-full-access`. Claude is invoked as `claude -p --output-format json`. Gemini is invoked as `gemini -p`. Cursor is invoked as `agent` or `cursor-agent` only when that binary's `--help` documents `-p` or `--print`.
+Codex is invoked as `codex exec --json --sandbox workspace-write`. BEAST does not pass `danger-full-access`. Claude is invoked as `claude -p --output-format stream-json --verbose --include-partial-messages --tools "" --strict-mcp-config --disable-slash-commands --safe-mode --system-prompt-file <file>`, with the prompt on stdin, so no prompt text is on argv or in `ps`. The system prompt file is created with mode 0600 in the temp directory and removed after the turn. The call also takes `--session-id` or `--resume` and the BEAST session id, which must be a UUID. `--tools ""` turns off every built-in tool, `--strict-mcp-config` loads no MCP server, and `--safe-mode` loads none of the user's CLAUDE.md, hooks, plugins, skills, or agents, so Claude cannot act on its own and BEAST's prompt is its only instruction. BEAST does not take the flags on trust: it reads the CLI's start-up report on every turn and stops the turn if any tool or MCP server was loaded, and it does not use a reply from a CLI that gave no such report: it asks for BEAST tools in `<tool_call>` blocks, and BEAST runs each one through the same policy, path jail, hooks, and event log as any other provider's tool call. Text in Claude's reply is model text and cannot grant a capability. No permission mode is passed to Claude. When the user picks one in `beast tui`, Codex in plan mode gets `--sandbox read-only`; no bypass mode or flag is ever passed. A stopped run kills the CLI's whole process group. Gemini is invoked as `gemini -p`. Cursor is invoked as `agent` or `cursor-agent` only when that binary's `--help` documents `-p` or `--print`.
 
-The official CLI enforces its own permissions. That enforcement is outside BEAST's path jail. The contract and the vendor pages are in `docs/adr/0005-official-subscription-clis.md`.
+Codex, Gemini, and Cursor run their own agents: those CLIs enforce their own permissions, outside BEAST's path jail. The contract and the vendor pages are in `docs/adr/0005-official-subscription-clis.md`.
 
 ## Trust of inputs
 

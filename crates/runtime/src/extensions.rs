@@ -86,7 +86,7 @@ pub(crate) fn load_extensions(workspace: &Path) -> Extensions {
 /// Run one hook under the shell tool's network rule.
 ///
 /// When the policy denies the network and requires OS isolation, the hook runs
-/// under `unshare --net`, or is refused when isolation is unavailable and the
+/// with no network (`unshare --net`, or Seatbelt on macOS), or is refused when isolation is unavailable and the
 /// policy fails closed.
 pub(crate) fn run_tool_hook(
     policy: &Policy,

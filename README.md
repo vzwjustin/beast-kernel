@@ -12,6 +12,7 @@ cargo build --release
 ./target/release/beast doctor
 ./target/release/beast run --task "fix the typo in the comment" \
   --script examples/noop.json --json
+./target/release/beast tui --provider claude
 ./target/release/beast mission --session <id>
 ./target/release/beast serve --bind 127.0.0.1:47321
 ./target/release/beast subscriptions
@@ -20,7 +21,11 @@ cargo build --release
 
 `beast run` without `--script` calls an OpenAI-compatible or Anthropic Messages endpoint. Set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, or pass `--provider`, `--model`, and `--base-url`. The key is read from the environment and is not written into the session log.
 
-`beast resume <session-id>` continues a stored session in place. It rebuilds the conversation from the event log and calls the model again. The contract the session started with is used again, and a different `--contract` is refused. A session that another run still holds is refused. A tool call that was cut off is reported to the model as unknown and is not run a second time. A verified session is refused. `beast session show <id>` prints a session without running it.
+`beast resume <session-id>` continues a stored session in place. It rebuilds the conversation from the event log and calls the model again. The contract the session started with is used again, and a different `--contract` is refused. A session that another run still holds is refused. A tool call that was cut off is reported to the model as unknown and is not run a second time. A verified session is refused. A follow-up message (`--message`, or a prompt in `beast tui`) starts a fresh budget for that run, so a session that spent its budget can be continued; the session's totals keep counting everything, and a resume without a message keeps counting against the old budget. `beast session show <id>` prints a session without running it.
+
+`beast tui` is the same loop in a terminal chat view: a transcript with Markdown replies and tool-call cards, a prompt box with history, multi-line paste, and `@` file completion, slash commands (`/help`, `/clear`, `/sessions`, `/resume`, `/model`, `/quit`), and a status line with the branch and the provider's reported cost. Reply text streams in as it is written. A prompt typed during a run is queued. Esc stops a run: the request in flight fails as interrupted, a subscription CLI's process group is killed, and the session can be continued.
+
+With `--provider claude`, BEAST drives the model. Claude Code runs with its built-in tools, MCP servers, and slash commands turned off, in safe mode so none of the user's CLAUDE.md, hooks, plugins, or skills reach it, and with BEAST's system prompt: the compiled context, BEAST's tools with their argument schemas, and a call protocol. Claude asks for a tool in a `<tool_call name="...">{json}</tool_call>` block; BEAST parses it into a tool call, runs it with its own tools under its policy, path jail, hooks, and budgets, records it, and sends back only the `<tool_result>` blocks on the next turn. A reply with no call block ends the run. Claude keeps the conversation under the BEAST session id, so each step and each follow-up continue it. The view shows those calls as tool-call cards, a write as its new content. With Codex, which BEAST does not drive, Shift+Tab turns plan mode on: Codex runs with a read-only sandbox. The view has no approval prompts yet: the policy allows or denies each call.
 
 `beast chat` reads one message per line and keeps one session going. `beast resume <id> --message "..."` sends one follow-up. `beast plan --task "..."` shows the profile, tools, budget, and contract a task would run under, without calling a model.
 
@@ -36,7 +41,7 @@ BEAST spends the subscription by executing the official CLI:
 
 | Id | Command | Sign-in |
 | --- | --- | --- |
-| `claude` | `claude -p --output-format json` | `claude auth login` |
+| `claude` | `claude -p --output-format stream-json --verbose --include-partial-messages --tools "" --strict-mcp-config --disable-slash-commands --safe-mode --system-prompt-file <file>`, prompt on stdin | `claude auth login` |
 | `codex` | `codex exec --json --sandbox workspace-write` | `codex login` |
 | `gemini` | `gemini -p` | Interactive `gemini`, with the Google account that holds Google AI Pro or Ultra. BEAST does not spawn a login. |
 | `cursor` | `agent` or `cursor-agent`, only when that binary's `--help` documents `-p` or `--print` | `<binary> login`, only when help lists `login` |
@@ -45,7 +50,7 @@ Codex is started with `--sandbox workspace-write`. BEAST does not pass `danger-f
 
 BEAST does not read `~/.claude`, `~/.codex/auth.json`, Gemini credential caches, or Cursor tokens, and it does not impersonate those clients. For the child process only, it removes the variables that switch the official CLI onto API billing and off the subscription: `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` for Claude, `OPENAI_API_KEY` and `CODEX_API_KEY` for Codex, and `GEMINI_API_KEY` and `GOOGLE_API_KEY` for Gemini.
 
-The official CLI enforces its own permissions. That enforcement is outside BEAST's path jail. See `SECURITY.md` and `docs/adr/0005-official-subscription-clis.md`.
+Claude is driven by BEAST's loop and has no tools of its own, so every action it takes is a BEAST tool call under BEAST's policy. Codex, Gemini, and Cursor still run their own agents: those CLIs enforce their own permissions, outside BEAST's path jail. See `SECURITY.md` and `docs/adr/0005-official-subscription-clis.md`.
 
 The OpenAI-compatible and Anthropic Messages calls above stay on the HTTP path. Those requests still read `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` from this process.
 

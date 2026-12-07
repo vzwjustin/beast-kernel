@@ -1,6 +1,8 @@
 //! Text checks for shell commands that must not be spawned.
 //!
-//! Matching is case-sensitive and looks for the blocked text in order.
+//! Matching is case-sensitive and looks for the blocked text in order. A
+//! blocked command name such as `sudo` or `shutdown` must stand as a word, so
+//! `graceful_shutdown` or `sudoers` in a test name or a path is not refused.
 //! `shell_refused` does not start a process.
 
 const REFUSED: &str = "shell command refused";
@@ -14,7 +16,7 @@ const REFUSED: &str = "shell command refused";
 /// or `bash`.
 #[must_use]
 pub fn shell_refused(command: &str) -> Option<&'static str> {
-    let refused = command.contains("sudo")
+    let refused = contains_word(command, "sudo")
         || contains_in_order(command, &["curl", "|", "sh"])
         || contains_in_order(command, &["wget", "|", "sh"])
         || contains_in_order(command, &["curl", "|", "bash"])
@@ -22,17 +24,26 @@ pub fn shell_refused(command: &str) -> Option<&'static str> {
         || command.contains("chmod 777")
         || command.contains("chmod -R 777")
         || command.contains("rm -rf /")
-        || command.contains("mkfs")
+        || contains_word(command, "mkfs")
         || command.contains("git push --force")
         || command.contains("git push -f")
         || command.contains(":(){")
         || command.contains("dd if=")
-        || command.contains("shutdown")
-        || command.contains("reboot")
-        || command.contains("poweroff")
+        || contains_word(command, "shutdown")
+        || contains_word(command, "reboot")
+        || contains_word(command, "poweroff")
         || command.contains("systemctl poweroff")
         || command.contains("systemctl reboot");
     refused.then_some(REFUSED)
+}
+
+/// `word` appears with no letter, digit, or underscore right before or after it.
+fn contains_word(command: &str, word: &str) -> bool {
+    let joined = |ch: Option<char>| ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+    command.match_indices(word).any(|(at, _)| {
+        !joined(command[..at].chars().next_back())
+            && !joined(command[at + word.len()..].chars().next())
+    })
 }
 
 fn contains_in_order(command: &str, parts: &[&str]) -> bool {
@@ -105,6 +116,10 @@ mod tests {
     #[test]
     fn ordinary_commands_are_allowed() {
         for command in [
+            "cargo test graceful_shutdown",
+            "grep -rn sudoers docs/",
+            "cargo test reboots_cleanly_after_poweroff_event",
+            "ls mkfs_helpers/",
             "cargo test",
             "echo hello",
             "ls -la",

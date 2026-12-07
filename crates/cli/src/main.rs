@@ -2,6 +2,7 @@
 //!
 //! Commands here call the runtime. A command that is not implemented is not advertised.
 
+mod chat_tui;
 mod mcp_serve;
 mod mission;
 
@@ -94,6 +95,24 @@ enum Commands {
         session: Option<String>,
         #[arg(long)]
         contract: Option<PathBuf>,
+    },
+    /// Chat with the agent in a terminal UI: transcript, prompt box, status line.
+    ///
+    /// Needs a terminal. Each prompt runs the same loop as `run`, or `resume`
+    /// once a session exists. Type /help inside for commands.
+    Tui {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        contract: Option<PathBuf>,
+        #[arg(long)]
+        script: Option<PathBuf>,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
     },
     /// Show how a task would be run. No model is called and no session is created.
     Plan {
@@ -546,6 +565,12 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Chat { session, contract } => {
             let application = App::open(&workspace)?;
             chat(&application, session, contract, cli.json).await
+        }
+        Commands::Tui { session, contract, script, provider, model, base_url } => {
+            let mut application = App::open(&workspace)?;
+            apply_model_flags(&mut application, provider, model, base_url);
+            chat_tui::run(&workspace, application, chat_tui::Options { session, contract, script })
+                .await
         }
         Commands::Plan { task, profile, contract } => {
             let application = App::open(&workspace)?;
@@ -1093,9 +1118,11 @@ fn gaps_command(workspace: &Path, file: &Path) -> beast_kernel::Result<u8> {
 /// Jail `file` to `workspace` before it is read.
 ///
 /// A `..` component is refused with no filesystem access to that path. An
-/// absolute path outside the workspace is refused the same way.
+/// absolute path is resolved first and then compared, so one that reaches the
+/// workspace through a symlink (macOS `/var` is `/private/var`) is accepted
+/// and one that resolves outside it is refused.
 fn file_in_workspace(workspace: &Path, file: &Path) -> beast_kernel::Result<PathBuf> {
-    if path_has_parent(file) || (file.is_absolute() && !file.starts_with(workspace)) {
+    if path_has_parent(file) {
         return Err(outside_workspace());
     }
     let candidate = if file.is_absolute() { file.to_path_buf() } else { workspace.join(file) };

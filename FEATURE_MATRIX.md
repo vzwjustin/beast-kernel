@@ -33,7 +33,7 @@ Loams also describes the shared loop: the model proposes tool calls, the harness
 | --- | --- | --- | --- |
 | Tool loop with structured calls | Claude Code, Codex, Cline after 3.35 (Loams) | `execute` plus tool schemas | Verified with the scripted provider and local SSE fixtures |
 | Permission gate outside the model | All of the surveyed harnesses, with different defaults | `authorize`, default deny network and spawn | Verified |
-| OS sandbox | Codex on by default; Claude Code and Gemini opt-in; Cursor Landlock/Seatbelt (Loams, Agentica) | `unshare --net` or refuse, plus `run_sandboxed` with bubblewrap when `bwrap` exists. An official subscription CLI applies its own permissions outside this jail | Verified for a missing binary and for one bubblewrap 0.9.0 run. Landlock is absent |
+| OS sandbox | Codex on by default; Claude Code and Gemini opt-in; Cursor Landlock/Seatbelt (Loams, Agentica) | `unshare --net` on Linux or a deny-network Seatbelt profile on macOS, or refuse, plus `run_sandboxed` with bubblewrap when `bwrap` exists. An official subscription CLI applies its own permissions outside this jail | Verified for a missing binary and for one bubblewrap 0.9.0 run. Landlock is absent |
 | MCP client | Every harness in the Agentica table | `initialize` and `tools/list` only | Partial. Calls are not implemented |
 | Skills and hooks | Claude Code, Codex, Gemini, Copilot, OpenCode, Cline, goose | TOML skills intersect the policy. Hooks do not spawn without Exec and cannot be `sh` | Verified for the loader and the refusal. Not a vendor skill importer |
 | Subagents | Claude Code, OpenCode, goose, Roo (Loams) | `spawn_agent` denied; lightweight ceiling 0 | Implemented as a refusal, verified |
