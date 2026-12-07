@@ -12,8 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::{
-    apply_improvement, authorize_mcp_tool, doctor, explain_session, mcp_list_tools, run_benchmark,
-    visible_tool_names, App, PluginManifest, RunRequest,
+    apply_improvement, authorize_mcp_tool, check_architecture, doctor, explain_session,
+    mcp_list_tools, run_benchmark, visible_tool_names, App, PluginManifest, RunRequest,
 };
 
 fn workspace() -> tempfile::TempDir {
@@ -22,6 +22,20 @@ fn workspace() -> tempfile::TempDir {
 
 fn app(dir: &Path) -> App {
     App::init(dir).unwrap()
+}
+
+fn architecture_workspace(manifest: &str) -> tempfile::TempDir {
+    let dir = workspace();
+    fs::create_dir_all(dir.path().join(".beast")).unwrap();
+    fs::write(
+        dir.path().join(".beast/architecture.toml"),
+        "[[boundary]]\ncrate_name = \"app\"\nforbidden_dependencies = [\"kernel\"]\n",
+    )
+    .unwrap();
+    let app_crate = dir.path().join("crates").join("app");
+    fs::create_dir_all(&app_crate).unwrap();
+    fs::write(app_crate.join("Cargo.toml"), manifest).unwrap();
+    dir
 }
 
 #[tokio::test]
@@ -575,4 +589,25 @@ fn benchmark_and_doctor_report_measured_and_unavailable_capabilities() {
             .unwrap_or_else(|| panic!("missing {name}"));
         assert!(!item.available, "{name} should be unavailable");
     }
+}
+
+#[test]
+fn architecture_forbids_app_depending_on_kernel() {
+    let forbidden = architecture_workspace(
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nkernel = \"0.1\"\n",
+    );
+    let violations = check_architecture(forbidden.path()).unwrap();
+    assert!(!violations.is_empty(), "{violations:?}");
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("app") || violation.contains("kernel")),
+        "{violations:?}"
+    );
+
+    let allowed = architecture_workspace(
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\n",
+    );
+    let clean = check_architecture(allowed.path()).unwrap();
+    assert!(clean.is_empty(), "{clean:?}");
 }
