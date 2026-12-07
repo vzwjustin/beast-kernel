@@ -2,6 +2,11 @@
 //!
 //! A filter may shorten text. It must not change the exit code, and it must not
 //! hide a failing command behind a success marker.
+//!
+//! Rule kinds are `drop_line`, `keep_line`, and `drop_unless`. `keep_line`
+//! protects a match the same way a safety line is protected. `drop_unless`
+//! drops lines that are neither a match nor a safety line. The `regex` crate
+//! has no look-around, so `drop_unless` is how a pack keeps a priority line.
 
 use std::collections::HashSet;
 
@@ -42,6 +47,19 @@ pub struct Filtered {
     pub diagnostics: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+enum RuleKind {
+    DropLine,
+    KeepLine,
+    DropUnless,
+}
+
+struct CompiledRule<'a> {
+    pack_id: &'a str,
+    kind: RuleKind,
+    regex: Regex,
+}
+
 #[must_use]
 pub fn builtin_packs() -> Vec<FilterPack> {
     vec![
@@ -70,6 +88,48 @@ pub fn builtin_packs() -> Vec<FilterPack> {
             Some(r"(^|\s)(npm|pnpm|yarn)(\s|$)"),
             vec![drop_line(r"^npm (notice|WARN deprecated)")],
         ),
+        pack(
+            "docker",
+            Some(r"(^|\s)docker(\s|$)"),
+            vec![
+                keep_line(r"(?i)\bnon-zero\b"),
+                keep_line(r"(?i)\bexit code:\s*[1-9]\d*"),
+                drop_line(r"^#\d+ \[(internal|auth)\]"),
+                drop_line(r"^#\d+ transferring "),
+                drop_line(r"^#\d+ DONE "),
+                drop_line(r"^#\d+ CACHED\b"),
+                drop_line(
+                    r"^#\d+ (extracting|resolve |writing image|naming to|exporting |preparing|unpacking|sha256:)",
+                ),
+                drop_line(r"^Sending build context\b"),
+                drop_line(r"^ ---> "),
+                drop_line(r"^Removing intermediate container\b"),
+                drop_line(r"^Successfully (built|tagged) "),
+                drop_line(r"^Step \d+/\d+ :"),
+            ],
+        ),
+        pack(
+            "journalctl",
+            Some(r"(^|\s)journalctl(\s|$)"),
+            vec![drop_unless(
+                r"(?i)(<err>|<warning>|\bpriority\b\s*[=:]?\s*(err|warning)\b|\berror\b|\bfailed\b)",
+            )],
+        ),
+        pack(
+            "go-test",
+            Some(r"(^|\s)go\s+test(\s|$)"),
+            vec![
+                keep_line(r"--- FAIL:"),
+                keep_line(r"\.go:\d+:"),
+                keep_line(r"^FAIL\b"),
+                drop_line(r"^=== "),
+                drop_line(r"^--- PASS:"),
+                drop_line(r"^--- SKIP:"),
+                drop_line(r"^PASS$"),
+                drop_line(r"^ok\s+"),
+                drop_line(r"^\?\s+"),
+            ],
+        ),
     ]
 }
 
@@ -79,6 +139,23 @@ fn pack(id: &str, command: Option<&str>, rules: Vec<FilterRule>) -> FilterPack {
 
 fn drop_line(regex: &str) -> FilterRule {
     FilterRule { kind: "drop_line".into(), regex: Some(regex.into()), max_lines: None }
+}
+
+fn keep_line(regex: &str) -> FilterRule {
+    FilterRule { kind: "keep_line".into(), regex: Some(regex.into()), max_lines: None }
+}
+
+fn drop_unless(regex: &str) -> FilterRule {
+    FilterRule { kind: "drop_unless".into(), regex: Some(regex.into()), max_lines: None }
+}
+
+fn parse_rule_kind(kind: &str) -> Option<RuleKind> {
+    match kind {
+        "drop_line" => Some(RuleKind::DropLine),
+        "keep_line" => Some(RuleKind::KeepLine),
+        "drop_unless" => Some(RuleKind::DropUnless),
+        _ => None,
+    }
 }
 
 pub fn parse_pack_toml(text: &str) -> Result<FilterPack, String> {
@@ -111,35 +188,36 @@ pub fn apply(
     };
 
     let builtin = builtin_packs();
-    let mut diagnostics = Vec::new();
-    let mut lines: Vec<String> = raw.lines().map(ToString::to_string).collect();
     let safety = safety_regex();
-
+    let mut diagnostics = Vec::new();
+    let mut compiled = Vec::new();
+    let mut extra_keep = Vec::new();
     for pack in builtin.iter().chain(extra) {
-        let applies = match &pack.match_command {
-            Some(pattern) => Regex::new(pattern).is_ok_and(|regex| regex.is_match(command)),
-            None => true,
-        };
-        if !applies {
+        if !pack_applies(pack, command) {
             continue;
         }
-        for rule in &pack.rules {
-            apply_drop(pack, rule, &safety, &mut lines, &mut diagnostics);
-        }
+        compile_pack(pack, &mut compiled, &mut extra_keep, &mut diagnostics);
+    }
+
+    let mut lines: Vec<String> = raw.lines().map(ToString::to_string).collect();
+    for rule in &compiled {
+        apply_rule(rule, &safety, &extra_keep, &mut lines, &mut diagnostics);
     }
 
     dedup_lines(&mut lines);
     collapse_blank(&mut lines);
 
     if mode == FilterMode::Diagnostic {
-        lines = diagnostic_window(&lines, &safety);
+        lines = diagnostic_window(&lines, &safety, &extra_keep);
     }
     if mode == FilterMode::Summarized {
-        lines = summarize(&lines, raw, &safety);
+        lines = summarize(&lines, raw, &safety, &extra_keep);
     }
 
     if exit_code != 0
-        && !lines.iter().any(|line| safety.is_match(line) || line.starts_with("failure_preserved"))
+        && !lines.iter().any(|line| {
+            protected(line, &safety, &extra_keep) || line.starts_with("failure_preserved")
+        })
     {
         lines.push("failure_preserved: command exited non-zero".into());
     }
@@ -155,36 +233,83 @@ pub fn apply(
     }
 }
 
-fn apply_drop(
-    pack: &FilterPack,
-    rule: &FilterRule,
+fn pack_applies(pack: &FilterPack, command: &str) -> bool {
+    match &pack.match_command {
+        Some(pattern) => Regex::new(pattern).is_ok_and(|regex| regex.is_match(command)),
+        None => true,
+    }
+}
+
+fn compile_pack<'a>(
+    pack: &'a FilterPack,
+    compiled: &mut Vec<CompiledRule<'a>>,
+    extra_keep: &mut Vec<Regex>,
+    diagnostics: &mut Vec<String>,
+) {
+    for rule in &pack.rules {
+        let Some(kind) = parse_rule_kind(&rule.kind) else {
+            diagnostics.push(format!("{} unsupported rule {}", pack.id, rule.kind));
+            continue;
+        };
+        let Some(pattern) = rule.regex.as_deref() else {
+            diagnostics.push(format!("{} {} missing regex", pack.id, rule.kind));
+            continue;
+        };
+        let Ok(regex) = Regex::new(pattern) else {
+            diagnostics.push(format!("{pattern} is not a valid regex"));
+            continue;
+        };
+        if matches!(kind, RuleKind::KeepLine | RuleKind::DropUnless) {
+            extra_keep.push(regex.clone());
+        }
+        compiled.push(CompiledRule { pack_id: pack.id.as_str(), kind, regex });
+    }
+}
+
+fn apply_rule(
+    rule: &CompiledRule<'_>,
     safety: &Regex,
+    extra_keep: &[Regex],
     lines: &mut Vec<String>,
     diagnostics: &mut Vec<String>,
 ) {
-    if rule.kind != "drop_line" {
-        diagnostics.push(format!("{} unsupported rule {}", pack.id, rule.kind));
-        return;
+    match rule.kind {
+        RuleKind::KeepLine => {}
+        RuleKind::DropLine => {
+            reject_dropped(lines, diagnostics, rule.pack_id, safety, extra_keep, |line| {
+                rule.regex.is_match(line)
+            })
+        }
+        RuleKind::DropUnless => {
+            reject_dropped(lines, diagnostics, rule.pack_id, safety, extra_keep, |line| {
+                !rule.regex.is_match(line)
+            })
+        }
     }
-    let Some(pattern) = rule.regex.as_deref() else {
-        diagnostics.push(format!("{} drop_line missing regex", pack.id));
-        return;
-    };
-    let Ok(regex) = Regex::new(pattern) else {
-        diagnostics.push(format!("{pattern} is not a valid regex"));
-        return;
-    };
+}
+
+fn reject_dropped(
+    lines: &mut Vec<String>,
+    diagnostics: &mut Vec<String>,
+    pack_id: &str,
+    safety: &Regex,
+    extra_keep: &[Regex],
+    should_drop: impl Fn(&str) -> bool,
+) {
     lines.retain(|line| {
-        if !regex.is_match(line) {
+        if !should_drop(line) {
             return true;
         }
-        if safety.is_match(line) {
-            diagnostics
-                .push(format!("safety keep overrode drop in {} for a priority line", pack.id));
+        if protected(line, safety, extra_keep) {
+            diagnostics.push(format!("safety keep overrode drop in {pack_id} for a priority line"));
             return true;
         }
         false
     });
+}
+
+fn protected(line: &str, safety: &Regex, extra_keep: &[Regex]) -> bool {
+    safety.is_match(line) || extra_keep.iter().any(|regex| regex.is_match(line))
 }
 
 fn mode_name(mode: FilterMode) -> &'static str {
@@ -216,10 +341,10 @@ fn collapse_blank(lines: &mut Vec<String>) {
     });
 }
 
-fn diagnostic_window(lines: &[String], safety: &Regex) -> Vec<String> {
+fn diagnostic_window(lines: &[String], safety: &Regex, extra_keep: &[Regex]) -> Vec<String> {
     let mut keep = vec![false; lines.len()];
     for (index, line) in lines.iter().enumerate() {
-        if safety.is_match(line) {
+        if protected(line, safety, extra_keep) {
             keep[index] = true;
             if index > 0 {
                 keep[index - 1] = true;
@@ -237,13 +362,13 @@ fn diagnostic_window(lines: &[String], safety: &Regex) -> Vec<String> {
         .collect()
 }
 
-fn summarize(lines: &[String], raw: &str, safety: &Regex) -> Vec<String> {
+fn summarize(lines: &[String], raw: &str, safety: &Regex, extra_keep: &[Regex]) -> Vec<String> {
     if let Some(json_lines) = summarize_json(raw) {
         return json_lines;
     }
     let mut summary =
         vec![format!("lines_in: {}", raw.lines().count()), format!("lines_kept: {}", lines.len())];
-    summary.extend(lines.iter().filter(|line| safety.is_match(line)).cloned());
+    summary.extend(lines.iter().filter(|line| protected(line, safety, extra_keep)).cloned());
     summary
 }
 
@@ -270,7 +395,7 @@ fn summarize_json(raw: &str) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply, parse_pack_toml, FilterMode, FilterPack, FilterRule};
+    use super::{apply, builtin_packs, parse_pack_toml, FilterMode, FilterPack, FilterRule};
 
     const CARGO_FAIL: &str = "\
    Compiling beast v0.1.0
@@ -281,6 +406,132 @@ error[E0425]: cannot find value `missing` in this scope
 warning: unused variable: `x`
 error: could not compile `beast` (lib) due to 1 previous error
 ";
+
+    const DOCKER_FAIL: &str = concat!(
+        "Sending build context to Docker daemon  3.072kB\n",
+        " ---> a1b2c3d4e5f6\n",
+        "Removing intermediate container deadbeefcafe\n",
+        "Successfully built aabbccddeeff\n",
+        "Successfully tagged app:latest\n",
+        "Step 3/5 : RUN cargo build --release\n",
+        "#1 [internal] load build definition from Dockerfile\n",
+        "#1 transferring dockerfile: 90B done\n",
+        "#1 DONE 0.0s\n",
+        "#2 [auth] library/rust:pull token for registry-1.docker.io\n",
+        "#2 DONE 0.3s\n",
+        "#3 [internal] load metadata for docker.io/library/rust:1.88\n",
+        "#4 resolve docker.io/library/rust:1.88 done\n",
+        "#4 CACHED\n",
+        "#6 sha256:abcdef 0B / 0B\n",
+        "#7 extracting sha256:abc123\n",
+        "#5 [2/2] RUN cargo build --release\n",
+        "#5 0.842 error: could not compile `app` (bin) due to 1 previous error\n",
+        "#5 ERROR: process '/bin/sh -c cargo build --release' did not complete successfully: exit code: 101\n",
+        "------\n",
+        " > [2/2] RUN cargo build --release:\n",
+        "------\n",
+        "Dockerfile:4\n",
+        "--------------------\n",
+        "   4 | >>> RUN cargo build --release\n",
+        "--------------------\n",
+        "ERROR: failed to solve: process '/bin/sh -c cargo build --release' did not complete successfully: exit code: 101\n",
+        "The command '/bin/sh -c cargo build --release' returned a non-zero code: 101\n",
+        "exit code: 17\n",
+    );
+
+    const JOURNAL_FAIL: &str = concat!(
+        "Dec 07 05:08:01 host systemd[1]: Started session 1 of user root.\n",
+        "Dec 07 05:08:01 host systemd[1]: Listening on D-Bus System Message Bus Socket.\n",
+        "<info> daemon ready\n",
+        "priority=6 Starting cron.service\n",
+        "priority=notice configuration reloaded\n",
+        "<err> disk write aborted\n",
+        "priority=err authentication rejected\n",
+        "PRIORITY=err unit crashed\n",
+        "<warning> inode table nearly full\n",
+        "priority=warning clock stepped\n",
+        "priority: warning ntp unsynced\n",
+        "Dec 07 05:08:03 host sshd[88]: error: maximum authentication attempts exceeded\n",
+        "Dec 07 05:08:04 host backup[9]: archive failed\n",
+        "Dec 07 05:08:05 host app[3]: panic: nil pointer\n",
+        "Dec 07 05:08:06 host app[3]: health check FAILED\n",
+        "Dec 07 05:08:09 host systemd[1]: Started session 9 of user root.\n",
+    );
+
+    const GO_FAIL: &str = concat!(
+        "=== RUN   TestSum\n",
+        "=== PAUSE TestSum\n",
+        "=== CONT  TestSum\n",
+        "=== RUN   TestDiff\n",
+        "--- PASS: TestDiff (0.00s)\n",
+        "--- SKIP: TestSkip (0.00s)\n",
+        "PASS\n",
+        "ok  \texample.com/util\t0.001s\n",
+        "?   \texample.com/empty\t[no test files]\n",
+        "--- FAIL: TestSum (0.00s)\n",
+        "    sum_test.go:14: got 5 want 4\n",
+        "FAIL\n",
+        "FAIL\texample.com/math\t0.002s\n",
+    );
+
+    const HOSTILE_RAW: &str = concat!(
+        "routine heartbeat ok\n",
+        "thread 'main' panicked at src/lib.rs:3:1:\n",
+        "panic: runtime error: invalid memory address\n",
+        "suite status FAILED\n",
+        "all checks completed\n",
+    );
+
+    fn assert_pack_golden(command: &str, raw: &str, kept: &[&str], dropped: &[&str]) {
+        for code in [0, 1, 127] {
+            let raw_out = apply(command, raw, code, FilterMode::Raw, &[]);
+            assert_eq!(raw_out.exit_code, code, "{command} raw exit");
+            assert_eq!(raw_out.text, raw, "{command} raw text");
+
+            for mode in [
+                FilterMode::Compact,
+                FilterMode::Diagnostic,
+                FilterMode::Summarized,
+                FilterMode::Adaptive,
+            ] {
+                let filtered = apply(command, raw, code, mode, &[]);
+                assert_eq!(filtered.exit_code, code, "{command} {mode:?} exit {code}");
+                let status = format!("exit_status: {code}");
+                assert!(
+                    filtered.text.contains(&status),
+                    "{command} {mode:?} missing {status}\n{}",
+                    filtered.text
+                );
+                if code != 0 {
+                    assert!(
+                        !filtered.text.contains("exit_status: 0"),
+                        "{command} {mode:?} rewrote exit {code} as success\n{}",
+                        filtered.text
+                    );
+                } else {
+                    assert!(
+                        !filtered.text.contains("failure_preserved"),
+                        "{command} {mode:?} invented a failure for exit 0\n{}",
+                        filtered.text
+                    );
+                }
+                for marker in kept {
+                    assert!(
+                        filtered.text.contains(marker),
+                        "{command} {mode:?} exit {code} dropped failure marker {marker}\n{}",
+                        filtered.text
+                    );
+                }
+                for marker in dropped {
+                    assert!(
+                        !filtered.text.contains(marker),
+                        "{command} {mode:?} exit {code} kept noise {marker}\n{}",
+                        filtered.text
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn cargo_filter_keeps_errors_and_exit_status() {
@@ -379,5 +630,187 @@ regex = "^make: Entering"
             assert_eq!(filtered.exit_code, code);
             assert!(filtered.text.contains(&format!("exit_status: {code}")));
         }
+    }
+
+    #[test]
+    fn new_packs_are_not_empty() {
+        let packs = builtin_packs();
+        for id in ["docker", "journalctl", "go-test"] {
+            let pack =
+                packs.iter().find(|pack| pack.id == id).unwrap_or_else(|| panic!("missing {id}"));
+            assert!(pack.match_command.is_some(), "{id} missing command");
+            assert!(!pack.rules.is_empty(), "{id} has no rules");
+            assert!(
+                pack.rules
+                    .iter()
+                    .all(|rule| rule.regex.as_deref().is_some_and(|regex| !regex.is_empty())),
+                "{id} has an empty rule"
+            );
+        }
+    }
+
+    #[test]
+    fn docker_pack_golden() {
+        assert_pack_golden(
+            "docker build -t app .",
+            DOCKER_FAIL,
+            &[
+                "error: could not compile `app`",
+                "#5 ERROR:",
+                "returned a non-zero code: 101",
+                "exit code: 17",
+            ],
+            &[
+                "Sending build context",
+                " ---> ",
+                "Removing intermediate container",
+                "Successfully built",
+                "Successfully tagged",
+                "Step 3/5",
+                "[internal]",
+                "transferring dockerfile",
+                "DONE 0.0s",
+                "DONE 0.3s",
+                "[auth]",
+                "resolve docker.io",
+                "#4 CACHED",
+                "sha256:abcdef",
+                "extracting sha256",
+            ],
+        );
+    }
+
+    #[test]
+    fn journalctl_pack_golden() {
+        assert_pack_golden(
+            "journalctl -u ssh --no-pager",
+            JOURNAL_FAIL,
+            &[
+                "<err> disk write aborted",
+                "priority=err authentication rejected",
+                "PRIORITY=err unit crashed",
+                "<warning> inode table nearly full",
+                "priority=warning clock stepped",
+                "priority: warning ntp unsynced",
+                "error: maximum authentication attempts exceeded",
+                "archive failed",
+                "panic: nil pointer",
+                "health check FAILED",
+            ],
+            &["Started session", "Listening on D-Bus", "<info>", "priority=6", "priority=notice"],
+        );
+    }
+
+    #[test]
+    fn go_test_pack_golden() {
+        assert_pack_golden(
+            "go test ./...",
+            GO_FAIL,
+            &["--- FAIL: TestSum", "sum_test.go:14:", "\nFAIL\n", "FAIL\texample.com/math"],
+            &[
+                "=== RUN",
+                "=== PAUSE",
+                "=== CONT",
+                "--- PASS:",
+                "--- SKIP:",
+                "\nPASS\n",
+                "example.com/util",
+                "example.com/empty",
+            ],
+        );
+    }
+
+    #[test]
+    fn user_dotall_drop_cannot_erase_panic_or_failed() {
+        let extra = FilterPack {
+            id: "hostile-dotall".into(),
+            match_command: Some(".*".into()),
+            rules: vec![FilterRule {
+                kind: "drop_line".into(),
+                regex: Some("(?s).*".into()),
+                max_lines: None,
+            }],
+        };
+        let packs = std::slice::from_ref(&extra);
+        let raw_out = apply("tool", HOSTILE_RAW, 1, FilterMode::Raw, packs);
+        assert_eq!(raw_out.text, HOSTILE_RAW);
+        assert_eq!(raw_out.exit_code, 1);
+
+        for code in [0, 1, 127] {
+            for mode in [
+                FilterMode::Compact,
+                FilterMode::Diagnostic,
+                FilterMode::Summarized,
+                FilterMode::Adaptive,
+            ] {
+                let filtered = apply("tool", HOSTILE_RAW, code, mode, packs);
+                assert_eq!(filtered.exit_code, code);
+                assert!(filtered.text.contains("thread 'main' panicked at src/lib.rs:3:1:"));
+                assert!(filtered.text.contains("panic: runtime error: invalid memory address"));
+                assert!(filtered.text.contains("suite status FAILED"));
+                assert!(!filtered.text.contains("routine heartbeat ok"));
+                assert!(!filtered.text.contains("all checks completed"));
+                assert!(filtered.text.contains(&format!("exit_status: {code}")));
+                assert!(filtered.diagnostics.iter().any(|line| line.contains("safety keep")));
+                if code != 0 {
+                    assert!(!filtered.text.contains("exit_status: 0"));
+                } else {
+                    assert!(!filtered.text.contains("failure_preserved"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toml_keep_line_survives_diagnostic_window() {
+        let pack = parse_pack_toml(
+            r#"
+id = "custom-go"
+match_command = "mycmd"
+[[rules]]
+kind = "keep_line"
+regex = "\\.go:\\d+:"
+"#,
+        )
+        .unwrap();
+        let raw = "\
+noise before
+--- FAIL: TestSum (0.00s)
+    widget_test.go:9: got 1 want 2
+noise after
+";
+        let filtered = apply("mycmd", raw, 1, FilterMode::Diagnostic, &[pack]);
+        assert_eq!(filtered.exit_code, 1);
+        assert!(filtered.text.contains("widget_test.go:9:"));
+        assert!(filtered.text.contains("--- FAIL: TestSum"));
+        assert!(!filtered.text.contains("noise after"));
+        assert!(!filtered.text.contains("exit_status: 0"));
+    }
+
+    #[test]
+    fn toml_drop_unless_parses_and_keeps_priority_lines() {
+        let pack = parse_pack_toml(
+            r#"
+id = "custom-journal"
+match_command = "customlog"
+[[rules]]
+kind = "drop_unless"
+regex = "(?i)<err>|\\bpriority=err\\b|\\bfailed\\b"
+"#,
+        )
+        .unwrap();
+        let raw = "\
+<info> started fine
+<err> disk write aborted
+priority=err authentication rejected
+backup failed
+";
+        let filtered = apply("customlog --follow", raw, 1, FilterMode::Diagnostic, &[pack]);
+        assert_eq!(filtered.exit_code, 1);
+        assert!(filtered.text.contains("<err> disk write aborted"));
+        assert!(filtered.text.contains("priority=err authentication rejected"));
+        assert!(filtered.text.contains("backup failed"));
+        assert!(!filtered.text.contains("<info>"));
+        assert!(!filtered.text.contains("exit_status: 0"));
     }
 }
