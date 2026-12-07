@@ -11,9 +11,15 @@
 //! `beast_index::index_path` and returns up to 20 symbols whose names contain
 //! `params.query` as a case-sensitive substring. Each item is that symbol's
 //! name, kind, relative path, and line from the index, with no range. An empty
-//! query, or a query that matches nothing, returns an empty list. A path that
-//! contains `..` or resolves outside is refused before any file outside the
-//! workspace is read. Hover text, diagnostics, and completions are not produced.
+//! query, or a query that matches nothing, returns an empty list.
+//! `textDocument/hover` indexes that same jailed file and returns the symbols
+//! whose 0-based line equals `position.line`. That line is the index line
+//! already used by `textDocument/definition` (`symbol.line` minus one). Each
+//! item copies `name` and `kind` from the index. Documentation, a type, and
+//! any symbol the index did not return are not added. A line with no symbol
+//! returns empty `contents`. A path that contains `..` or resolves outside is
+//! refused before any file outside the workspace is read. Completions and
+//! diagnostics are not produced.
 
 // `handle_lsp_request` is re-exported from the crate root for the CLI.
 #![allow(dead_code)]
@@ -38,8 +44,9 @@ const WORKSPACE_SYMBOL_LIMIT: usize = 20;
 /// Answer one LSP JSON-RPC line.
 ///
 /// `workspace` is the jail for `textDocument/documentSymbol`,
-/// `textDocument/definition`, and `textDocument/references`, and the tree
-/// `workspace/symbol` indexes. `initialize` and `shutdown` do not read it.
+/// `textDocument/definition`, `textDocument/references`, and
+/// `textDocument/hover`, and the tree `workspace/symbol` indexes. `initialize`
+/// and `shutdown` do not read it.
 #[must_use]
 pub fn handle_lsp_request(line: &str, workspace: &Path) -> String {
     let request = match serde_json::from_str::<Value>(line.trim()) {
@@ -59,6 +66,7 @@ pub fn handle_lsp_request(line: &str, workspace: &Path) -> String {
         "textDocument/documentSymbol" => document_symbol(&request, id, workspace),
         "textDocument/definition" => document_definition(&request, id, workspace),
         "textDocument/references" => document_references(&request, id, workspace),
+        "textDocument/hover" => document_hover(&request, id, workspace),
         "workspace/symbol" => workspace_symbol(&request, id, workspace),
         _ => rpc_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}")),
     }
@@ -150,6 +158,63 @@ fn document_references(request: &Value, id: Value, workspace: &Path) -> String {
         Err(error) => return rpc_error(id, SERVER_ERROR, &error),
     };
     rpc_result(id, reference_locations(&root, &beast_index::importers_of(&indexed, target)))
+}
+
+/// `textDocument/hover` params:
+/// `{ "textDocument": { "uri": "file://..." }, "position": { "line": <0-based> } }`.
+///
+/// The uri is jailed before that file is indexed with `beast_index::index_path`.
+/// `position.line` is 0-based and equals the line `textDocument/definition`
+/// already returns: the indexer's 1-based `symbol.line` minus one. `character`
+/// is ignored. The result is `{ "contents": [ { "name", "kind" }, ... ] }` for
+/// every indexed symbol on that line, in index order. Each item copies those
+/// two fields and nothing else: no documentation, no type, and no symbol the
+/// index did not return. No match returns `{ "contents": [] }`.
+fn document_hover(request: &Value, id: Value, workspace: &Path) -> String {
+    let resolved = match resolve_text_document(request, &id, workspace, "textDocument/hover") {
+        Ok(path) => path,
+        Err(response) => return response,
+    };
+    let Some(line) = position_line(request) else {
+        return rpc_error(
+            id,
+            INVALID_PARAMS,
+            "invalid params: textDocument/hover requires position.line",
+        );
+    };
+    // The path is inside the workspace. `index_path` reads only that file.
+    let indexed = match beast_index::index_path(&resolved) {
+        Ok(index) => index,
+        Err(error) => return rpc_error(id, SERVER_ERROR, &error),
+    };
+    rpc_result(id, hover_contents(&indexed, line))
+}
+
+/// `position.line` when it is a non-negative integer.
+fn position_line(request: &Value) -> Option<u64> {
+    request
+        .get("params")
+        .and_then(|value| value.get("position"))
+        .and_then(|value| value.get("line"))
+        .and_then(Value::as_u64)
+}
+
+fn hover_contents(index: &beast_index::CodeIndex, line: u64) -> Value {
+    json!({
+        "contents": Value::Array(
+            index
+                .symbols
+                .iter()
+                .filter(|symbol| u64::from(symbol.line.saturating_sub(1)) == line)
+                .map(|symbol| {
+                    json!({
+                        "name": symbol.name,
+                        "kind": symbol.kind,
+                    })
+                })
+                .collect(),
+        ),
+    })
 }
 
 /// `workspace/symbol` params: `{ "query": "substring" }`.
@@ -1148,11 +1213,191 @@ mod tests {
         assert!(found.iter().all(|item| item["name"] != "miss"), "{found:?}");
     }
 
+    fn hover_request(uri: &str, line: u64, workspace: &Path) -> Value {
+        call(
+            "textDocument/hover",
+            json!(18),
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": 3 },
+            }),
+            workspace,
+        )
+    }
+
+    fn assert_hover_item(item: &Value, symbol: &beast_index::Symbol) {
+        assert_eq!(item["name"], symbol.name);
+        assert_eq!(item["kind"], symbol.kind);
+        assert!(item.get("documentation").is_none(), "{item}");
+        assert!(item.get("type").is_none(), "{item}");
+        assert!(item.get("contents").is_none(), "{item}");
+        assert!(item.get("line").is_none(), "{item}");
+        assert!(item.get("path").is_none(), "{item}");
+        assert!(item.get("range").is_none(), "{item}");
+        assert_eq!(item.as_object().unwrap().len(), 2, "{item}");
+    }
+
+    #[test]
+    fn hover_returns_index_name_and_kind_for_the_zero_based_line() {
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path().join("my dir");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("lib.rs");
+        fs::write(
+            &file,
+            "/// zz_doc_marker\nfn documented() -> i32 { helper(); }\nstruct Second {}\n",
+        )
+        .unwrap();
+        fs::write(workspace.path().join("other.rs"), "fn other_symbol() {}\n").unwrap();
+        let uri = format!("file://{}/my%20dir/lib.rs", workspace.path().display());
+
+        let resolved = file.canonicalize().unwrap();
+        let indexed = beast_index::index_path(&resolved).unwrap();
+        let on_fn: Vec<_> =
+            indexed.symbols.iter().filter(|symbol| symbol.line.saturating_sub(1) == 1).collect();
+        assert!(on_fn.iter().any(|symbol| symbol.name == "documented" && symbol.kind == "fn"));
+        assert!(on_fn.iter().all(|symbol| symbol.name != "Second"));
+        assert!(on_fn.iter().all(|symbol| symbol.name != "other_symbol"));
+
+        let parsed = hover_request(&uri, 1, workspace.path());
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], 18);
+        assert!(parsed.get("error").is_none(), "{parsed}");
+        assert_eq!(parsed["result"].as_object().unwrap().len(), 1, "{parsed}");
+        let contents = parsed["result"]["contents"].as_array().expect("hover contents");
+        assert_eq!(contents.len(), on_fn.len());
+        for (symbol, item) in on_fn.iter().zip(contents) {
+            assert_hover_item(item, symbol);
+        }
+        let body = parsed.to_string();
+        assert!(!body.contains("zz_doc_marker"), "{parsed}");
+        assert!(!body.contains("i32"), "{parsed}");
+        assert!(!body.contains("other_symbol"), "{parsed}");
+        assert!(!body.contains("Second"), "{parsed}");
+        assert!(!body.contains("hover text"), "{parsed}");
+
+        let on_struct: Vec<_> =
+            indexed.symbols.iter().filter(|symbol| symbol.line.saturating_sub(1) == 2).collect();
+        assert!(on_struct.iter().any(|symbol| symbol.name == "Second" && symbol.kind == "struct"));
+        let struct_hover = hover_request(&uri, 2, workspace.path());
+        assert!(struct_hover.get("error").is_none(), "{struct_hover}");
+        let struct_contents =
+            struct_hover["result"]["contents"].as_array().expect("struct contents");
+        assert_eq!(struct_contents.len(), on_struct.len());
+        for (symbol, item) in on_struct.iter().zip(struct_contents) {
+            assert_hover_item(item, symbol);
+        }
+        assert!(!struct_hover.to_string().contains("documented"), "{struct_hover}");
+
+        let empty = hover_request(&uri, 0, workspace.path());
+        assert!(empty.get("error").is_none(), "{empty}");
+        assert_eq!(empty["result"]["contents"], json!([]));
+        let empty_body = empty.to_string();
+        assert!(!empty_body.contains("documented"), "{empty}");
+        assert!(!empty_body.contains("Second"), "{empty}");
+        assert!(!empty_body.contains("zz_doc_marker"), "{empty}");
+        assert!(!empty_body.contains("helper"), "{empty}");
+
+        let missing_line = call(
+            "textDocument/hover",
+            json!(19),
+            json!({ "textDocument": { "uri": uri }, "position": { "character": 0 } }),
+            workspace.path(),
+        );
+        assert!(missing_line.get("result").is_none(), "{missing_line}");
+        assert_eq!(missing_line["error"]["code"].as_i64(), Some(-32602), "{missing_line}");
+        let message = missing_line["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("requires position.line"), "{missing_line}");
+        assert!(!missing_line.to_string().contains("documented"), "{missing_line}");
+    }
+
+    #[test]
+    fn hover_does_not_read_a_file_outside_the_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.rs");
+        let body = b"fn zz_outside_marker() {}\n";
+        fs::write(&secret, body).unwrap();
+        let modified = fs::metadata(&secret).unwrap().modified().unwrap();
+
+        let uris = [
+            file_uri(&secret),
+            format!("file://{}/nested/../secret.rs", outside.path().display()),
+            format!("file://{}/nested/%2e%2e/secret.rs", outside.path().display()),
+            format!("file://{}/nested/%2E%2E/secret.rs", outside.path().display()),
+        ];
+        for uri in uris {
+            let response = handle_lsp_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "textDocument/hover",
+                    "params": {
+                        "textDocument": { "uri": uri },
+                        "position": { "line": 0 },
+                    },
+                })
+                .to_string(),
+                workspace.path(),
+            );
+            let parsed = parse_line(&response);
+            assert!(parsed.get("result").is_none(), "{uri}: {parsed}");
+            let message = parsed["error"]["message"].as_str().unwrap_or("");
+            assert!(message.contains("outside workspace"), "{uri}: {parsed}");
+            assert!(!response.contains("zz_outside_marker"), "{uri}: {response}");
+            assert_secret_unchanged(&secret, body, modified, &uri);
+        }
+    }
+
+    #[test]
+    fn hover_rejects_dotdot_that_stays_inside_the_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("lib.rs");
+        fs::write(&file, "fn documented() {}\n").unwrap();
+        fs::create_dir(workspace.path().join("nested")).unwrap();
+        let uri = format!("file://{}/nested/../lib.rs", workspace.path().display());
+        let parsed = hover_request(&uri, 0, workspace.path());
+        assert!(parsed.get("result").is_none(), "{parsed}");
+        let message = parsed["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("outside workspace"), "{parsed}");
+        assert!(!parsed.to_string().contains("documented"), "{parsed}");
+    }
+
+    #[test]
+    fn hover_refuses_symlink_that_resolves_outside() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.rs");
+        let body = b"fn zz_symlink_marker() {}\n";
+        fs::write(&secret, body).unwrap();
+        let modified = fs::metadata(&secret).unwrap().modified().unwrap();
+        let link = workspace.path().join("link.rs");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let parsed = hover_request(&file_uri(&link), 0, workspace.path());
+        assert!(parsed.get("result").is_none(), "{parsed}");
+        let message = parsed["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("outside workspace"), "{parsed}");
+        assert!(!parsed.to_string().contains("zz_symlink_marker"), "{parsed}");
+        assert_secret_unchanged(&secret, body, modified, "symlink");
+    }
+
+    #[test]
+    fn hover_missing_file_inside_workspace_is_not_an_escape() {
+        let workspace = tempfile::tempdir().unwrap();
+        let missing = workspace.path().join("missing.rs");
+        let parsed = hover_request(&file_uri(&missing), 0, workspace.path());
+        assert!(parsed.get("result").is_none(), "{parsed}");
+        assert_eq!(parsed["error"]["code"].as_i64(), Some(-32602), "{parsed}");
+        let message = parsed["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("not a file"), "{parsed}");
+        assert!(!message.contains("outside workspace"), "{parsed}");
+    }
+
     #[test]
     fn unknown_method_is_jsonrpc_method_not_found() {
         let workspace = tempfile::tempdir().unwrap();
         for method in [
-            "textDocument/hover",
             "textDocument/completion",
             "textDocument/diagnostic",
             "textDocument/publishDiagnostics",
