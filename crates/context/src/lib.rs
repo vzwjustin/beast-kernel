@@ -24,6 +24,8 @@ mod topic_conflict;
 pub use lesson_prompt::lesson_components;
 pub use budget_report::budget_report;
 pub use topic_conflict::topic_conflicts;
+mod duplicates;
+pub use duplicates::duplicate_bodies;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trust {
