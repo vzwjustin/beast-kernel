@@ -10,13 +10,12 @@
 8. `apply_improvement` uses `self_improvement_block_reason`. A counterfactual class of `not_a_fix` does not verify the contract. `eval_gate` does not emit a SWE-bench or Terminal-Bench score.
 9. Leave the subscription adapters at Implemented until a machine with the official CLIs, already signed in, has exercised `beast subscriptions` and `beast connect <id>`. A missing binary is not a pass, and the row stays short of Verified until that run exists.
 10. Leave the macOS app at Implemented until `apps/macos/build-app.sh` has been run on a Mac and the app has been launched. Linux cannot compile the SwiftUI sources. Do not record a `.app` from a Linux tree.
-11. The session lease was tested with two connections in one process. Race two `beast` processes on one session and record the result.
-12. The Anthropic adapter drops thinking blocks. `max_tokens` now comes from `max_output_tokens` in the config. Read the current Messages API documentation, then keep thinking blocks in the transcript and add an output limit to the model card. Loopback fixtures cannot show whether the live API accepts a request.
-13. Tests need `bwrap` on PATH. On Ubuntu that is `apt-get install bubblewrap`.
-14. `IMPLEMENTATION_STATUS.md` has a coverage table for the original brief. Pick the next item from it. The cheapest real gains are: use the hypothesis ledger and router escalation in the run loop, derive the transcript budget from the model card, and add `beast test` and `beast review` on top of `verify`.
-15. The `hypothesis` tool was driven by the scripted provider only. Run it against a real model and record whether the model uses it. This needs an API key and permission to spend on it.
-16. Decide whether a model card may carry a `base_url`. It would let `.beast/models.toml` select the endpoint, and it would also let a shell call that edits that file redirect where the API key is sent. `.beast/config.toml` has the same exposure today unless `filesystem_sandbox = true`. Do not add it without that decision.
-17. Each tool now has a real JSON schema. Send one request to a live provider to confirm the schemas are accepted. This needs an API key and permission to spend on it.
-18. Without the filesystem sandbox a shell write to a file another session holds is only recorded afterwards. Decide whether the sandbox becomes the default; `bwrap` would then be required for every shell call.
+11. The Anthropic adapter drops thinking blocks. `max_tokens` now comes from `max_output_tokens` in the config. Read the current Messages API documentation, then keep thinking blocks in the transcript and add an output limit to the model card. Loopback fixtures cannot show whether the live API accepts a request.
+12. Tests need `bwrap` on PATH. On Ubuntu that is `apt-get install bubblewrap`.
+13. `IMPLEMENTATION_STATUS.md` has a coverage table for the original brief. Pick the next item from it. The cheapest real gains are: use the hypothesis ledger and router escalation in the run loop, derive the transcript budget from the model card, and add `beast test` and `beast review` on top of `verify`.
+14. The `hypothesis` tool was driven by the scripted provider only. Run it against a real model and record whether the model uses it. This needs an API key and permission to spend on it.
+15. Decide whether a model card may carry a `base_url`. It would let `.beast/models.toml` select the endpoint, and it would also let a shell call that edits that file redirect where the API key is sent. `.beast/config.toml` has the same exposure today unless `filesystem_sandbox = true`. Do not add it without that decision.
+16. Each tool now has a real JSON schema. Send one request to a live provider to confirm the schemas are accepted. This needs an API key and permission to spend on it.
+17. Without the filesystem sandbox a shell write to a file another session holds is only recorded afterwards. Decide whether the sandbox becomes the default; `bwrap` would then be required for every shell call.
 
 Do not start a swarm, a vector database, or a Kubernetes runner for these tasks.

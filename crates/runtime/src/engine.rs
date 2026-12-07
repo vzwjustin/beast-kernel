@@ -140,38 +140,15 @@ pub async fn execute(
     let session_id = row.id.clone();
     let task_id = Uuid::new_v4().to_string();
     let now = row.created_at.clone();
-    store.create_session(&row)?;
-    store.put_task(&Task {
-        id: task_id.clone(),
-        session_id: session_id.to_string(),
-        objective: request.task.clone(),
-        profile: profile.clone(),
-        status: TaskStatus::Running,
-        acceptance: request
-            .contract
-            .as_ref()
-            .map(|contract| vec![contract.id.clone()])
-            .unwrap_or_default(),
-    })?;
-    store.append_event(
-        &session_id,
-        "user_instruction",
-        serde_json::json!({"text": redact(&request.task), "mandatory": true}),
-    )?;
-    store.put_memory(&memory(
-        &session_id,
-        MemoryClass::UserInstruction,
-        &request.task,
-        true,
-        &now,
-    ))?;
-    if let Some(contract) = &request.contract {
-        bind_contract(store, &session_id, contract, &now)?;
-    }
-    record_verification_inputs(store, &session_id, &request)?;
-
+    // The lease is taken before the session row exists, so another process
+    // that sees the new session cannot resume it ahead of this run.
     let lease_owner = Uuid::new_v4().to_string();
     store.acquire_session_lease(&session_id, &lease_owner, now_ms(), LEASE_TTL_MS)?;
+    let recorded = record_new_session(store, &request, &row, &task_id, &profile, &now);
+    if let Err(error) = recorded {
+        store.release_session_lease(&session_id, &lease_owner)?;
+        return Err(error);
+    }
     let prepared = Prepared {
         workspace,
         profile,
@@ -184,6 +161,48 @@ pub async fn execute(
         lease_owner,
     };
     drive(store, config, &request, prepared).await
+}
+
+/// Write the session row, the task, the instruction, the contract, and the
+/// verification inputs of a new run.
+fn record_new_session(
+    store: &Store,
+    request: &RunRequest,
+    row: &beast_store::SessionRow,
+    task_id: &str,
+    profile: &ExecutionProfile,
+    now: &str,
+) -> Result<()> {
+    let session_id = row.id.as_str();
+    store.create_session(row)?;
+    store.put_task(&Task {
+        id: task_id.to_string(),
+        session_id: session_id.to_string(),
+        objective: request.task.clone(),
+        profile: profile.clone(),
+        status: TaskStatus::Running,
+        acceptance: request
+            .contract
+            .as_ref()
+            .map(|contract| vec![contract.id.clone()])
+            .unwrap_or_default(),
+    })?;
+    store.append_event(
+        session_id,
+        "user_instruction",
+        serde_json::json!({"text": redact(&request.task), "mandatory": true}),
+    )?;
+    store.put_memory(&memory(
+        session_id,
+        MemoryClass::UserInstruction,
+        &request.task,
+        true,
+        now,
+    ))?;
+    if let Some(contract) = &request.contract {
+        bind_contract(store, session_id, contract, now)?;
+    }
+    record_verification_inputs(store, session_id, request)
 }
 
 /// Continue a stored session from its recorded events.

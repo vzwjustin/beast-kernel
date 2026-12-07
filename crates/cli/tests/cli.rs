@@ -1721,3 +1721,53 @@ fn two_beast_processes_writing_one_file_the_second_is_refused() {
     assert!(replay.contains(&format!("shared.txt is claimed by {holder_id}")), "{replay}");
     assert_eq!(std::fs::read_to_string(dir.path().join("shared.txt")).unwrap(), "first");
 }
+
+#[test]
+fn a_second_beast_process_cannot_resume_a_session_the_first_is_still_driving() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let holder = dir.path().join("holder.json");
+    std::fs::write(
+        &holder,
+        r#"[{"type":"tool","name":"shell","arguments":{"command":"sleep 3"}},
+            {"type":"text","text":"done"}]"#,
+    )
+    .unwrap();
+    let late = dir.path().join("late.json");
+    std::fs::write(&late, r#"[{"type":"text","text":"intruder"}]"#).unwrap();
+    let mut first = Command::new(env!("CARGO_BIN_EXE_beast"));
+    first.arg("--workspace").arg(dir.path());
+    first.args(["run", "--task", "hold", "--script", holder.to_str().unwrap(), "--json"]);
+    let first = first.stdout(std::process::Stdio::piped()).spawn().unwrap();
+    // The session row exists once the first process is running.
+    let mut session = String::new();
+    for _ in 0..400 {
+        let listed = String::from_utf8(beast(dir.path(), &["session", "list"]).stdout).unwrap();
+        if let Some(id) = listed.split_whitespace().next().filter(|id| id.len() == 36) {
+            session = id.to_string();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(!session.is_empty(), "the first process never recorded a session");
+    let refused = beast(dir.path(), &["resume", &session, "--script", late.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(stderr.contains(&format!("session {session} is held by another run")), "{stderr}");
+
+    let held = first.wait_with_output().unwrap();
+    let report = String::from_utf8(held.stdout).unwrap();
+    assert_eq!(json_string_field(&report, "session_id"), session);
+    // The refused resume wrote nothing into the session.
+    let replay = String::from_utf8(beast(dir.path(), &["replay", &session]).stdout).unwrap();
+    assert!(!replay.contains("intruder"), "{replay}");
+    assert!(!replay.contains("session_resumed"), "{replay}");
+    // Once the first run is over, the same resume is accepted.
+    let after = beast(dir.path(), &["resume", &session, "--script", late.to_str().unwrap()]);
+    let replay = String::from_utf8(beast(dir.path(), &["replay", &session]).stdout).unwrap();
+    assert!(
+        replay.contains("session_resumed"),
+        "{} {replay}",
+        String::from_utf8_lossy(&after.stderr)
+    );
+}
