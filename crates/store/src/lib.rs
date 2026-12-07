@@ -322,6 +322,27 @@ impl Store {
         Ok(rows)
     }
 
+    /// Counts of events in `session_id`, grouped by kind and sorted by kind.
+    ///
+    /// A missing session returns the same not-found error as `session`. An
+    /// existing session with no events returns an empty vec. This does not
+    /// rewrite events.
+    pub fn event_kind_counts(&self, session_id: &str) -> Result<Vec<(String, u64)>> {
+        self.session(session_id)?;
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT kind, COUNT(*) FROM events WHERE session_id = ?1 GROUP BY kind ORDER BY kind",
+            )
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map(params![session_id], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)))
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        Ok(rows)
+    }
+
     pub fn verify_chain(&self, session_id: &str) -> Result<()> {
         ensure_chain(&self.events(session_id)?)
     }
@@ -1526,5 +1547,42 @@ mod tests {
         assert_eq!(store.list_sessions().unwrap(), listed);
         assert_eq!(store.events("a1").unwrap(), events_before);
         store.verify_chain("a1").unwrap();
+    }
+
+    #[test]
+    fn event_kind_counts_groups_by_kind_for_one_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let now = now_rfc3339();
+        let session = |id: &str| SessionRow {
+            id: id.into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            provider: "mock".into(),
+            model: "mock-fast".into(),
+            status: "running".into(),
+            workspace: dir.path().display().to_string(),
+            parent_id: None,
+        };
+        store.create_session(&session("s")).unwrap();
+        store.create_session(&session("other")).unwrap();
+        assert!(store.event_kind_counts("s").unwrap().is_empty());
+
+        store.append_event("s", "note", serde_json::json!({"text": "one"})).unwrap();
+        store.append_event("s", "ping", serde_json::json!({"text": "pong"})).unwrap();
+        store.append_event("s", "note", serde_json::json!({"text": "two"})).unwrap();
+        store.append_event("other", "note", serde_json::json!({"text": "elsewhere"})).unwrap();
+
+        let events_before = store.events("s").unwrap();
+        assert_eq!(
+            store.event_kind_counts("s").unwrap(),
+            vec![("note".to_string(), 2), ("ping".to_string(), 1)]
+        );
+        assert_eq!(store.event_kind_counts("other").unwrap(), vec![("note".to_string(), 1)]);
+        let missing = store.event_kind_counts("missing").unwrap_err();
+        assert_eq!(missing.to_string(), store.session("missing").unwrap_err().to_string());
+        assert_eq!(store.events("s").unwrap(), events_before);
+        store.verify_chain("s").unwrap();
+        store.verify_chain("other").unwrap();
     }
 }
