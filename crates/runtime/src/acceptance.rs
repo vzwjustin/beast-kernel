@@ -2096,3 +2096,33 @@ fn an_error_streak_resets_on_a_success_and_on_a_different_error() {
     assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Fine);
     assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Stop);
 }
+
+#[tokio::test]
+async fn output_a_filter_shortened_is_stored_and_the_model_can_read_it_back() {
+    let dir = workspace();
+    let application = app(dir.path());
+    // Many repeated lines, which the shell filter collapses, and one needle.
+    let noisy = "i=0; while [ $i -lt 400 ]; do echo 'Compiling crate-under-test v0.1.0 (/work/space)'; i=$((i+1)); done; echo 'warning: needle-7731 unused'";
+    let mut request = RunRequest::task("build and read the warning");
+    request.script = Some(vec![
+        tool("shell", serde_json::json!({"command": noisy})),
+        tool("tool_output", serde_json::json!({"id": "call-1", "contains": "needle"})),
+        tool("tool_output", serde_json::json!({"id": "call-9"})),
+        tool("shell", serde_json::json!({"command": "echo short"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    let shortened = results[0]["output"].as_str().unwrap();
+    let call = results[0]["id"].as_str().unwrap();
+    assert_eq!(call, "call-1", "the scripted provider numbers calls from one");
+    assert!(shortened.len() < 4_000, "the filter kept {} bytes", shortened.len());
+    assert!(shortened.contains(&format!("call tool_output with id \"{call}\"")), "{shortened}");
+    assert_eq!(results[1]["output"], "warning: needle-7731 unused");
+    assert_eq!(results[2]["is_error"], true);
+    assert!(!results[3]["output"].as_str().unwrap().contains("[harness]"));
+    let raw = application.raw_output(&report.session_id, call).unwrap();
+    assert_eq!(raw.lines().filter(|line| line.starts_with("Compiling")).count(), 400);
+    assert_eq!(events_of(&application, &report.session_id, "tool_output_raw").len(), 1);
+    assert!(application.raw_output(&report.session_id, "call-4").is_err());
+}

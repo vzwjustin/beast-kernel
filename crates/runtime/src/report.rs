@@ -372,6 +372,16 @@ impl App {
         Ok(crate::hypotheses::report(&self.store.events(session_id)?))
     }
 
+    /// The full text of a shell result that a filter shortened in `session_id`.
+    pub fn raw_output(&self, session_id: &str, call_id: &str) -> Result<String> {
+        self.store.session(session_id)?;
+        crate::raw_output::stored(&self.store.events(session_id)?, call_id).ok_or_else(|| {
+            BeastError::Invalid(format!(
+                "no stored output for call {call_id}: only a shell result that was shortened has one"
+            ))
+        })
+    }
+
     /// The compiled context of a session with the diagnostics a person needs
     /// to see why a component was kept, dropped, or is suspect.
     pub fn context_report(&self, session_id: &str) -> Result<Value> {

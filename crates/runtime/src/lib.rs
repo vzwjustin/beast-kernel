@@ -15,6 +15,7 @@ mod extensions;
 mod hypotheses;
 mod mcp;
 mod mcp_server;
+mod raw_output;
 mod report;
 pub use experiment::{commit_experiment_result, run_checked_experiment};
 mod lsp;
@@ -435,6 +436,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "model_overlay_in_run_loop",
         true,
         ".beast/models.toml sets the run loop's cost estimate and lowers the transcript budget to three quarters of the card's window. It does not select the provider, and nothing probes the numbers in it",
+    ));
+    reports.push(report(
+        "raw_output_retention",
+        true,
+        "a shell result a filter shortened by more than 200 bytes is stored in full, redacted, as a session event. The model reads it with the tool_output tool and a person with beast output. Nothing prunes these events, and output past the shell tool's 64 KiB capture limit was never kept",
     ));
     reports.push(report(
         "claim_before_write",

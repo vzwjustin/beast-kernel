@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A shell result that a filter shortened is stored in full, redacted, in a `tool_output_raw` event. The shortened result names its call id, and the model can read the full text, or only the lines containing a string, with the new `tool_output` tool. `beast output <session> <call>` prints it.
 - Fixed: a contract with no requirements could be verified when a failure-set or integrity check was satisfied. It is now incomplete, as an empty contract always should be.
 - `verify` scans the diff for stub markers added to source (`todo!(` and `unimplemented!(` calls). Under `protect_tests` the run is rejected; otherwise the finding is recorded. `beast review` lists them as `added_stubs`.
 - A second stagnation signal: when one tool returns the same error three times in a row, whatever the arguments, the third result carries a note telling the model to change approach, and a `stagnation_warning` event is written. At six the run stops as blocked.

@@ -234,7 +234,15 @@ impl StagnationDetector {
 #[must_use]
 pub fn visible_tool_names(profile: &ExecutionProfile) -> Vec<&'static str> {
     if matches!(profile, ExecutionProfile::Lightweight) {
-        vec!["read_file", "write_file", "list_dir", "search", "shell", "git"]
+        vec![
+            "read_file",
+            "write_file",
+            "list_dir",
+            "search",
+            "shell",
+            "git",
+            crate::raw_output::TOOL_OUTPUT,
+        ]
     } else {
         vec![
             "read_file",
@@ -248,6 +256,7 @@ pub fn visible_tool_names(profile: &ExecutionProfile) -> Vec<&'static str> {
             "compose",
             "spawn_agent",
             crate::hypotheses::HYPOTHESIS,
+            crate::raw_output::TOOL_OUTPUT,
         ]
     }
 }
@@ -1626,9 +1635,9 @@ async fn run_tool_call(
         claim_before_write(store, session_id, workspace, &name, &arguments, &context.claims)?;
     let (output, hook_outcomes) = if let PreClaim::Refused(message) = &pre_claim {
         (beast_tools::ToolOutput::error(message.clone()), vec![])
-    } else if name == crate::hypotheses::HYPOTHESIS {
-        // The ledger is session state, so the run loop answers this
-        // call itself. It touches no file and runs no process. Hooks
+    } else if name == crate::hypotheses::HYPOTHESIS || name == crate::raw_output::TOOL_OUTPUT {
+        // Both tools read and write session state only, so the run loop
+        // answers them itself. They touch no file and run no process. Hooks
         // still run around it, off the async thread, as for any tool.
         let (before, policy) = (extensions.clone(), context.policy.clone());
         let (hook_tool, hook_env) = (tool_name.clone(), detail.clone());
@@ -1641,7 +1650,11 @@ async fn run_tool_call(
         match refusal {
             Some(refusal) => (refusal, outcomes),
             None => {
-                let answer = crate::hypotheses::handle(store, session_id, workspace, &arguments)?;
+                let answer = if name == crate::hypotheses::HYPOTHESIS {
+                    crate::hypotheses::handle(store, session_id, workspace, &arguments)?
+                } else {
+                    crate::raw_output::handle(store, session_id, &arguments)?
+                };
                 let (after, policy) = (extensions.clone(), context.policy.clone());
                 let (hook_tool, answered) = (tool_name.clone(), answer.clone());
                 let post = tokio::task::spawn_blocking(move || {
@@ -1708,7 +1721,20 @@ async fn run_tool_call(
     crate::hypotheses::apply_watches(store, session_id, workspace)?;
     let redacted = redact(&output.content);
     let (stored, exit_code) = if name == "shell" {
-        filter_shell(&command, &redacted, output.exit_code.unwrap_or(1), usage, &extensions.packs)
+        let (mut kept, exit) = filter_shell(
+            &command,
+            &redacted,
+            output.exit_code.unwrap_or(1),
+            usage,
+            &extensions.packs,
+        );
+        // What the filter dropped stays reachable without a second run. A
+        // saving smaller than the pointer line itself is not worth one.
+        if kept.len() + 200 < redacted.len() {
+            crate::raw_output::record(store, session_id, &id, &redacted)?;
+            kept.push_str(&crate::raw_output::pointer(&id, redacted.len(), kept.len()));
+        }
+        (kept, exit)
     } else {
         (redacted, output.exit_code.unwrap_or(0))
     };
@@ -1949,9 +1975,14 @@ fn tool_definitions(names: &[&str]) -> Vec<ToolSpec> {
         "description": crate::hypotheses::DESCRIPTION,
         "parameters": crate::hypotheses::schema(),
     });
+    let output_tool = serde_json::json!({
+        "name": crate::raw_output::TOOL_OUTPUT,
+        "description": crate::raw_output::DESCRIPTION,
+        "parameters": crate::raw_output::schema(),
+    });
     tool_specs(true)
         .into_iter()
-        .chain([ledger_tool])
+        .chain([ledger_tool, output_tool])
         .filter_map(|spec| {
             let name = spec.get("name")?.as_str()?.to_string();
             if !names.iter().any(|candidate| *candidate == name) {

@@ -1937,3 +1937,25 @@ fn run_with_a_test_command_reports_the_failure_the_run_introduced() {
     assert!(replay.contains("tests_measured"), "{replay}");
     assert!(replay.contains("new::panic"), "{replay}");
 }
+
+#[test]
+fn output_prints_the_full_text_of_a_shortened_shell_result() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let script = dir.path().join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"type":"tool","name":"shell","arguments":{"command":"i=0; while [ $i -lt 300 ]; do echo 'Compiling crate-under-test v0.1.0 (/work/space)'; i=$((i+1)); done; echo tail-marker"}},
+            {"type":"text","text":"done"}]"#,
+    )
+    .unwrap();
+    let session = scripted_session(dir.path(), &script);
+    let full = beast(dir.path(), &["output", &session, "call-1"]);
+    let text = String::from_utf8(full.stdout).unwrap();
+    assert!(full.status.success(), "{}", String::from_utf8_lossy(&full.stderr));
+    assert_eq!(text.lines().filter(|line| line.starts_with("Compiling")).count(), 300);
+    assert!(text.contains("tail-marker"));
+    let missing = beast(dir.path(), &["output", &session, "call-2"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no stored output for call call-2"));
+}

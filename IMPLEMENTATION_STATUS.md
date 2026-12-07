@@ -97,7 +97,7 @@ The brief has 46 sections. This table is the honest state of each build section.
 | 7 Router | Partial | Profile and record based choice of one model, fed by recorded request outcomes, a registry overlay, and a price ceiling | Escalation in the run loop, cross-provider review, Pareto optimizer |
 | 8 Virtual memory | Partial | Typed memories, compaction, file observations invalidated by the run loop when the file changes | Paging levels, prefetch, symbol-level retrieval |
 | 9 Context compiler | Integrated | Trust order, budget, provenance, lint | Cacheable prefix tracking |
-| 10 Token filters | Partial | Filter packs for about fifteen tools, workspace packs loaded by the run loop, exit code kept | Tokenizer-measured savings, stored raw output with retention |
+| 10 Token filters | Partial | Filter packs for about fifteen tools, workspace packs loaded by the run loop, exit code kept. A shortened shell result is stored in full and read back with the `tool_output` tool or `beast output` | Tokenizer-measured savings, a retention limit for stored output |
 | 11 Code intelligence | Partial | Tree-sitter symbols for five languages, content search, callers, import-based impact and cycles | Call graph, data flow, LSP client, incremental index |
 | 12 Architecture genome | Partial | Declared crate boundary check | Drift detection, inferred rules, archaeology |
 | 13 Agents | Unimplemented | One agent. `spawn_agent` is denied | Scheduler, roles, lifecycle, queues |

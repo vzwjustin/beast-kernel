@@ -115,6 +115,8 @@ enum Commands {
     },
     /// List a session's hypotheses with their status and evidence.
     Hypotheses { session: String },
+    /// Print the full output of a shell call whose result a filter shortened.
+    Output { session: String, call: String },
     /// Show what the next request of a session would drop under the transcript budget.
     Compact { session: String },
     /// Show a session's token and cost figures, estimates apart from provider-reported numbers.
@@ -565,6 +567,11 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Hypotheses { session } => {
             let application = App::open(&workspace)?;
             print_value(cli.json, &application.hypotheses(&session)?);
+            Ok(0)
+        }
+        Commands::Output { session, call } => {
+            let application = App::open(&workspace)?;
+            println!("{}", application.raw_output(&session, &call)?);
             Ok(0)
         }
         Commands::Compact { session } => {
