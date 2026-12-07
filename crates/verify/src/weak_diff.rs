@@ -31,6 +31,52 @@ pub fn added_tests_without_assertions(diff: &str) -> Vec<String> {
     names
 }
 
+/// Markers of a body that was left unwritten.
+const STUB_MARKERS: [&str; 5] =
+    ["todo!(", "unimplemented!(", "notimplementederror", "not implemented", "not yet implemented"];
+
+/// Source files in which the diff adds a line that marks unwritten code:
+/// `todo!(`, `unimplemented!(`, `NotImplementedError`, or the words "not
+/// implemented". Each entry is `path: stub added (marker)`, once per file and
+/// marker, in diff order.
+///
+/// Test files, Markdown, and text files are skipped, and so is a line that is
+/// only a comment. This is a text scan. A marker inside a string literal is
+/// reported too.
+#[must_use]
+pub fn added_stubs(diff: &str) -> Vec<String> {
+    let mut findings: Vec<String> = Vec::new();
+    let mut path = String::new();
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            path = name.strip_prefix("b/").unwrap_or(name).to_string();
+            continue;
+        }
+        let Some(added) = added_source(line) else {
+            continue;
+        };
+        let lower_path = path.to_lowercase();
+        let skipped = path.is_empty()
+            || lower_path.contains("test")
+            || lower_path.contains(".spec.")
+            || lower_path.ends_with(".md")
+            || lower_path.ends_with(".txt");
+        let code = added.trim_start();
+        if skipped || code.starts_with("//") || code.starts_with('#') || code.starts_with('*') {
+            continue;
+        }
+        let lower = code.to_lowercase();
+        for marker in STUB_MARKERS.iter().filter(|marker| lower.contains(**marker)) {
+            let finding = format!("{path}: stub added ({marker})");
+            if !findings.contains(&finding) {
+                findings.push(finding);
+            }
+        }
+    }
+    findings
+}
+
 fn added_lines(diff: &str) -> Vec<&str> {
     diff.lines().filter_map(added_source).collect()
 }
@@ -198,5 +244,46 @@ mod tests {
 +fn helper() {}
 ";
         assert!(added_tests_without_assertions(diff).is_empty());
+    }
+
+    #[test]
+    fn added_stubs_names_unwritten_source_and_skips_tests_docs_comments_and_removed_lines() {
+        let diff = "\
+--- a/src/pay.rs
++++ b/src/pay.rs
+@@ -1,3 +1,6 @@
+-    todo!()
++pub fn charge() -> u32 {
++    todo!(\"charge the card\")
++}
++// todo!() in a comment is not code
++fn later() { unimplemented!() }
+--- a/app/api.py
++++ b/app/api.py
+@@ -1 +1,2 @@
++    raise NotImplementedError
++    # not implemented yet
+--- a/tests/pay_test.rs
++++ b/tests/pay_test.rs
+@@ -1 +1 @@
++    todo!()
+--- a/README.md
++++ b/README.md
+@@ -1 +1 @@
++Search is not implemented.
+--- a/src/ok.rs
++++ b/src/ok.rs
+@@ -1 +1 @@
++pub fn fine() -> u32 { 2 }
+";
+        assert_eq!(
+            super::added_stubs(diff),
+            [
+                "src/pay.rs: stub added (todo!()",
+                "src/pay.rs: stub added (unimplemented!()",
+                "app/api.py: stub added (notimplementederror)",
+            ]
+        );
+        assert!(super::added_stubs("").is_empty());
     }
 }

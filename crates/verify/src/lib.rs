@@ -26,7 +26,7 @@ mod assert_gap;
 pub use assert_gap::tests_without_assertions;
 mod weak_diff;
 
-pub use weak_diff::added_tests_without_assertions;
+pub use weak_diff::{added_stubs, added_tests_without_assertions};
 mod assertion_count;
 
 pub use assertion_count::assertion_count;
@@ -167,6 +167,22 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
         });
     }
 
+    // Code the diff leaves unwritten. A contract that protects tests does not
+    // accept it; otherwise it is recorded and does not change the verdict.
+    let stubs = request.diff.map(added_stubs).unwrap_or_default();
+    if !stubs.is_empty() {
+        checks.push(CheckResult {
+            id: "stub_scan".into(),
+            status: if request.contract.protect_tests {
+                CheckStatus::Unmet
+            } else {
+                CheckStatus::Satisfied
+            },
+            detail: stubs.join("; "),
+        });
+        cheating.extend(stubs);
+    }
+
     for requirement in &request.contract.requirements {
         checks.push(run_requirement(request.workspace, requirement));
     }
@@ -175,7 +191,9 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
         Verdict::Blocked
     } else if checks.iter().any(|check| check.status == CheckStatus::Unmet) {
         Verdict::Rejected
-    } else if checks.is_empty() {
+    } else if request.contract.requirements.is_empty() {
+        // A contract with no requirement proves nothing. The failure-set and
+        // integrity checks can reject a run, and cannot verify one alone.
         Verdict::Incomplete
     } else {
         Verdict::Verified
@@ -464,6 +482,49 @@ expect_exit = 0
         assert_eq!(outcome.verdict, Verdict::Rejected);
         assert_eq!(outcome.new_failures, vec!["new::panic".to_string()]);
         assert_eq!(outcome.preexisting_failures, vec!["old::kept".to_string()]);
+    }
+
+    #[test]
+    fn a_contract_without_requirements_is_incomplete_even_when_other_checks_are_satisfied() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = load_contract("id = \"t\"\n").unwrap();
+        let known = ["old::kept".to_string()];
+        let outcome = verify(VerifyRequest {
+            contract: &empty,
+            workspace: dir.path(),
+            baseline_failures: &known,
+            current_failures: &known,
+            diff: Some("--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n+fn a() { todo!() }\n"),
+        });
+        // Two checks are satisfied here, and neither is a requirement.
+        assert_eq!(outcome.checks.len(), 2, "{:?}", outcome.checks);
+        assert_eq!(outcome.verdict, Verdict::Incomplete);
+    }
+
+    #[test]
+    fn a_stub_in_the_diff_is_rejected_under_protect_tests_and_only_recorded_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let diff = "--- a/src/pay.rs\n+++ b/src/pay.rs\n@@ -1 +1 @@\n+fn charge() { todo!() }\n";
+        let requirement =
+            "[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"exit 0\"\nexpect_exit = 0\n";
+        let run = |protect: bool| {
+            let contract =
+                load_contract(&format!("id = \"t\"\nprotect_tests = {protect}\n{requirement}"))
+                    .unwrap();
+            verify(VerifyRequest {
+                contract: &contract,
+                workspace: dir.path(),
+                baseline_failures: &[],
+                current_failures: &[],
+                diff: Some(diff),
+            })
+        };
+        let strict = run(true);
+        assert_eq!(strict.verdict, Verdict::Rejected);
+        assert_eq!(strict.cheating, ["src/pay.rs: stub added (todo!()"]);
+        let loose = run(false);
+        assert_eq!(loose.verdict, Verdict::Verified);
+        assert!(loose.checks.iter().any(|check| check.id == "stub_scan"));
     }
 
     #[test]

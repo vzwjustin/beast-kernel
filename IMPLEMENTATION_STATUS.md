@@ -108,7 +108,7 @@ The brief has 46 sections. This table is the honest state of each build section.
 | 18 Contracts | Partial | `command` and `file_contains` requirements, bound to the session | Scopes, precedence, performance budgets |
 | 19 Verification | Partial | Contract checks, baseline split, test-weakening scan, counterfactual gate when a diff is supplied | Mutation, fuzzing, flaky detection, browser checks |
 | 20 Evidence | Integrated | Hash-chained events and a hashed certificate | Signatures, an evidence graph |
-| 21 Anti-cheating | Partial | Protected paths, weakened-test scan | Stub and hardcoded-output detection |
+| 21 Anti-cheating | Partial | Protected paths, weakened-test scan, and a scan for stub markers added to source, rejected under `protect_tests` | Hardcoded-output detection. The stub scan is text only |
 | 22 Digital twin | Partial | Git worktree experiments with a base check | Containers, VMs, competing patches |
 | 23 Time travel | Partial | Replay, fork, checkpoint, resume, compare | Bisect, re-execution |
 | 24 Failure immunity | Partial | Lessons by signature in the prompt, `beast lessons` to add, find, and import them | Similarity warnings, regression test selection |

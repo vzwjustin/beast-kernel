@@ -1454,6 +1454,9 @@ fn review(
             "weakened_tests": weakened,
             // Informs the reader. It does not change the exit code.
             "added_tests_without_assertions": empty_tests,
+            // Source lines that mark unwritten code. Also informational here;
+            // `verify` rejects them under a contract with `protect_tests`.
+            "added_stubs": beast_verify::added_stubs(&diff),
             "boundary_rules_checked": has_rules,
             "boundary_violations": boundaries,
             "blocking": blocking,
