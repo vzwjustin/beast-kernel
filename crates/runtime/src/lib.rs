@@ -6,6 +6,8 @@
 mod engine;
 mod mcp;
 mod mcp_server;
+mod experiment;
+pub use experiment::commit_experiment_result;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
