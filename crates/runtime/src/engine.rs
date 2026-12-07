@@ -657,7 +657,25 @@ fn compile_context(
         component.provenance = record.source.clone();
         components.push(component);
     }
+    let lessons = lessons_for_task(store, task)?;
+    let lesson_pairs = lessons
+        .iter()
+        .map(|lesson| (lesson.signature.as_str(), lesson.invariant_text.as_str()))
+        .collect::<Vec<_>>();
+    components.extend(beast_context::lesson_components(&lesson_pairs));
     Ok(compile(&components, 8_000))
+}
+
+/// Exact `lessons_by_signature` hits for whitespace-separated task tokens.
+///
+/// A token shorter than 3 characters is skipped. The lookup is the whole
+/// token, so `overflow` can hit and `comment` cannot.
+fn lessons_for_task(store: &Store, task: &str) -> Result<Vec<beast_store::Lesson>> {
+    let mut lessons = Vec::new();
+    for token in task.split_whitespace().filter(|token| token.chars().count() >= 3) {
+        lessons.extend(store.lessons_by_signature(token)?);
+    }
+    Ok(lessons)
 }
 
 fn memory(
@@ -769,4 +787,54 @@ fn tool_definitions(names: &[&str]) -> Vec<ToolSpec> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use beast_store::{db_path, Lesson, Store};
+
+    use super::compile_context;
+
+    fn contains_text(compiled: &beast_context::CompiledContext, needle: &str) -> bool {
+        compiled.system.contains(needle)
+            || compiled.messages.iter().any(|message| message.plain_text().contains(needle))
+    }
+
+    #[test]
+    fn compile_context_includes_lesson_invariant_when_task_token_matches_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        store
+            .put_lesson(&Lesson {
+                id: "empty-overflow".into(),
+                root_cause: "no invariant stored".into(),
+                invariant_text: String::new(),
+                signature: "overflow".into(),
+                test_name: None,
+            })
+            .unwrap();
+        store
+            .put_lesson(&Lesson {
+                id: "overflow-bound".into(),
+                root_cause: "missed overflow".into(),
+                invariant_text: "check the overflow bound".into(),
+                signature: "overflow".into(),
+                test_name: None,
+            })
+            .unwrap();
+
+        let matched = compile_context(&store, "session", "fix the overflow", &None).unwrap();
+        assert!(contains_text(&matched, "check the overflow bound"));
+        let lessons = matched
+            .selected
+            .iter()
+            .chain(matched.dropped.iter())
+            .filter(|item| item.id.starts_with("lesson-"))
+            .collect::<Vec<_>>();
+        assert_eq!(lessons.len(), 1);
+        assert!(!lessons[0].mandatory);
+
+        let absent = compile_context(&store, "session", "rename a comment", &None).unwrap();
+        assert!(!contains_text(&absent, "check the overflow bound"));
+    }
 }
