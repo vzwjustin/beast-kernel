@@ -53,7 +53,12 @@ pub fn probe_filesystem_sandbox(program: &str) -> SandboxProbe {
 /// When the sandbox binary is missing, or a safe `bwrap` invocation cannot be
 /// built, this returns an error containing `filesystem sandbox unavailable`
 /// and does not execute `command`.
-pub fn run_sandboxed(program: &str, cwd: &Path, command: &str) -> Result<(i32, String), String> {
+pub fn run_sandboxed(
+    program: &str,
+    cwd: &Path,
+    read_only: &[String],
+    command: &str,
+) -> Result<(i32, String), String> {
     let probe = probe_filesystem_sandbox(program);
     if !probe.available {
         return Err(phrase(probe.detail));
@@ -67,7 +72,7 @@ pub fn run_sandboxed(program: &str, cwd: &Path, command: &str) -> Result<(i32, S
             "filesystem sandbox unavailable: {program} is not a filesystem sandbox"
         )));
     }
-    let args = bwrap_arguments(cwd, command)?;
+    let args = bwrap_arguments(cwd, read_only, command)?;
     let output = Command::new(&located)
         .args(&args)
         .stdin(Stdio::null())
@@ -80,7 +85,12 @@ pub fn run_sandboxed(program: &str, cwd: &Path, command: &str) -> Result<(i32, S
     Ok(combine_output(output))
 }
 
-fn bwrap_arguments(cwd: &Path, command: &str) -> Result<Vec<String>, String> {
+/// `read_only` names files relative to `cwd` that the command may read and
+/// must not change. Each one that is a regular file inside `cwd` is mounted
+/// read-only over the writable workspace, so a write, a delete, and a rename
+/// onto it all fail. A name that is missing, a directory, or a symlink is
+/// skipped: there is nothing to mount.
+fn bwrap_arguments(cwd: &Path, read_only: &[String], command: &str) -> Result<Vec<String>, String> {
     let cwd = cwd
         .canonicalize()
         .map_err(|error| format!("filesystem sandbox unavailable: cwd: {error}"))?;
@@ -132,6 +142,18 @@ fn bwrap_arguments(cwd: &Path, command: &str) -> Result<Vec<String>, String> {
         args.push("--ro-bind".to_string());
         args.push(state_text.clone());
         args.push(state_text);
+    }
+    for relative in read_only {
+        let file = cwd.join(relative);
+        let regular = fs::symlink_metadata(&file).is_ok_and(|meta| meta.file_type().is_file());
+        let inside = file.canonicalize().is_ok_and(|real| real.starts_with(&cwd));
+        if !regular || !inside || file.starts_with(&state) {
+            continue;
+        }
+        let file_text = path_text(&file)?;
+        args.push("--ro-bind".to_string());
+        args.push(file_text.clone());
+        args.push(file_text);
     }
     args.push("--chdir".to_string());
     args.push(cwd_text.clone());
@@ -443,7 +465,7 @@ mod tests {
         let marker = root.path().join("ran");
         let command = format!("touch {}", marker.display());
         assert_unavailable(&probe_filesystem_sandbox("beast-bwrap-missing"));
-        let error = run_sandboxed("beast-bwrap-missing", root.path(), &command).unwrap_err();
+        let error = run_sandboxed("beast-bwrap-missing", root.path(), &[], &command).unwrap_err();
         assert!(error.contains("filesystem sandbox unavailable"), "{error}");
         assert!(!marker.exists());
     }
@@ -457,12 +479,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let marker = root.path().join("ran");
         let command = format!("touch {}", marker.display());
-        let error = run_sandboxed("unshare", root.path(), &command).unwrap_err();
+        let error = run_sandboxed("unshare", root.path(), &[], &command).unwrap_err();
         assert!(error.contains("filesystem sandbox unavailable"), "{error}");
         assert!(!marker.exists());
 
         if Path::new("/usr/bin/unshare").is_file() {
-            let error = run_sandboxed("/usr/bin/unshare", root.path(), &command).unwrap_err();
+            let error = run_sandboxed("/usr/bin/unshare", root.path(), &[], &command).unwrap_err();
             assert!(error.contains("filesystem sandbox unavailable"), "{error}");
             assert!(error.contains("network"), "{error}");
             assert!(!marker.exists());
@@ -475,7 +497,7 @@ mod tests {
         let marker = root.path().join("ran");
         let command = format!("touch {}", marker.display());
         assert_unavailable(&probe_filesystem_sandbox("sh"));
-        let error = run_sandboxed("sh", root.path(), &command).unwrap_err();
+        let error = run_sandboxed("sh", root.path(), &[], &command).unwrap_err();
         assert!(error.contains("filesystem sandbox unavailable"), "{error}");
         assert!(!marker.exists());
     }
@@ -488,7 +510,7 @@ mod tests {
         let cwd = cwd.canonicalize().unwrap();
         let parent = cwd.parent().unwrap().to_path_buf();
         let parent_text = parent.to_str().unwrap();
-        let args = bwrap_arguments(&cwd, "touch escaped").unwrap();
+        let args = bwrap_arguments(&cwd, &[], "touch escaped").unwrap();
 
         assert!(args.iter().any(|arg| arg == "--unshare-net"), "{args:?}");
         assert!(args.iter().any(|arg| arg == "--die-with-parent"), "{args:?}");
@@ -536,7 +558,8 @@ mod tests {
 
         let command =
             format!("/usr/bin/touch inside.txt || exit 1; /usr/bin/touch '{sibling_text}' || true");
-        let (code, output) = run_sandboxed("bwrap", &cwd, &command).expect("bwrap confinement run");
+        let (code, output) =
+            run_sandboxed("bwrap", &cwd, &[], &command).expect("bwrap confinement run");
         assert_eq!(code, 0, "exit {code}, output: {output}");
         assert!(inside.is_file(), "inside.txt missing after sandbox run; output: {output}");
         assert!(
@@ -548,22 +571,37 @@ mod tests {
 
     #[test]
     fn root_and_missing_cwd_are_unavailable() {
-        let root_error = bwrap_arguments(Path::new("/"), "true").unwrap_err();
+        let root_error = bwrap_arguments(Path::new("/"), &[], "true").unwrap_err();
         assert!(root_error.contains("filesystem sandbox unavailable"), "{root_error}");
 
         let missing = Path::new("/tmp/beast-sandbox-missing-cwd-92b0");
         assert!(!missing.exists());
-        let missing_error = bwrap_arguments(missing, "true").unwrap_err();
+        let missing_error = bwrap_arguments(missing, &[], "true").unwrap_err();
         assert!(missing_error.contains("filesystem sandbox unavailable"), "{missing_error}");
 
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("not-a-dir");
         fs::write(&file, "x").unwrap();
-        let file_error = bwrap_arguments(&file, "true").unwrap_err();
+        let file_error = bwrap_arguments(&file, &[], "true").unwrap_err();
         assert!(file_error.contains("filesystem sandbox unavailable"), "{file_error}");
     }
 
     fn flag_uses_path(args: &[String], flag: &str, path: &str) -> bool {
         args.windows(3).any(|window| window[0] == flag && (window[1] == path || window[2] == path))
+    }
+
+    #[test]
+    fn a_read_only_file_cannot_be_written_deleted_or_replaced_and_its_neighbour_can() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        fs::write(cwd.join("held.txt"), "theirs").unwrap();
+        fs::write(cwd.join("free.txt"), "old").unwrap();
+        let held = ["held.txt".to_string(), "absent.txt".to_string(), "../x".to_string()];
+        let command = "echo mine > held.txt; rm -f held.txt; echo n > new.txt; \
+                       mv new.txt held.txt; echo mine > free.txt; cat held.txt";
+        let (_, output) = run_sandboxed("bwrap", &cwd, &held, command).expect("sandbox run");
+        assert_eq!(fs::read_to_string(cwd.join("held.txt")).unwrap(), "theirs", "{output}");
+        assert_eq!(fs::read_to_string(cwd.join("free.txt")).unwrap(), "mine\n", "{output}");
+        assert!(output.contains("theirs"), "the held file stays readable: {output}");
     }
 }

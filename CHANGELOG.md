@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- With `filesystem_sandbox = true`, files another session holds are mounted read-only for a shell call. `run_sandboxed` takes the list of such files.
 - The model request and its failover moved out of `drive_leased` into `ask_model`. `drive_leased` is 238 lines. No behaviour change.
 - Each tool is sent to the model with a JSON schema of its arguments. Before this change every tool had the same open schema. A call with a missing required argument or an argument of the wrong type is refused before the tool runs, with the argument named.
 - In a git workspace a `shell` call reports the files it created, changed, or deleted, and they are claimed for the session like a `write_file` target. The `tool_result` event lists them under `files`.

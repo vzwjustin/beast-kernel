@@ -1762,3 +1762,40 @@ async fn a_file_a_shell_call_wrote_is_claimed_so_another_live_run_cannot_overwri
     assert_eq!(fs::read_to_string(dir.path().join("shared.txt")).unwrap(), "first");
     assert!(first.store.claims().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn in_the_filesystem_sandbox_a_shell_call_cannot_change_a_file_another_live_run_holds() {
+    let dir = workspace();
+    let first = app(dir.path());
+    let mut second = App::open(dir.path()).unwrap();
+    second.config.filesystem_sandbox = true;
+    let mut holder = RunRequest::task("write then keep working");
+    holder.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "shared.txt", "content": "first"})),
+        tool("shell", serde_json::json!({"command": "sleep 2"})),
+        done(),
+    ]);
+    let mut late = RunRequest::task("overwrite through the shell");
+    late.script = Some(vec![
+        tool(
+            "shell",
+            serde_json::json!({"command": "echo second > shared.txt; rm -f shared.txt; echo mine > other.txt"}),
+        ),
+        done(),
+    ]);
+    let (held, blocked) = tokio::join!(first.run(holder), async {
+        for _ in 0..200 {
+            if second.store.claims().unwrap().contains_key("shared.txt") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        second.run(late).await
+    });
+    held.unwrap();
+    let blocked = blocked.unwrap();
+    let result = &events_of(&second, &blocked.session_id, "tool_result")[0];
+    assert!(result["output"].as_str().unwrap().contains("shared.txt"), "{result}");
+    assert_eq!(fs::read_to_string(dir.path().join("shared.txt")).unwrap(), "first");
+    assert_eq!(fs::read_to_string(dir.path().join("other.txt")).unwrap(), "mine\n");
+}

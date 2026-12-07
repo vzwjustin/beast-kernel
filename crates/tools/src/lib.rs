@@ -328,7 +328,15 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
         // host-side supervisor. The sandbox always unshares the network.
         let quoted = command.replace('\'', "'\\''");
         let wrapped = format!("timeout -k 2 {} sh -c '{quoted}'", timeout.as_secs());
-        run_sandboxed("bwrap", &context.policy.workspace, &wrapped)
+        // Files another session holds are mounted read-only, so the command
+        // cannot change them.
+        let held: Vec<String> = context
+            .claims
+            .iter()
+            .filter(|(_, holder)| **holder != context.session_id)
+            .map(|(path, _)| path.clone())
+            .collect();
+        run_sandboxed("bwrap", &context.policy.workspace, &held, &wrapped)
     } else {
         run_shell(command, &context.policy.workspace, timeout, isolate && context.network_isolation)
     };
