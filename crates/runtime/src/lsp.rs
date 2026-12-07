@@ -1,0 +1,511 @@
+//! Language Server Protocol subset, one JSON-RPC line at a time.
+//!
+//! There is no socket and no editor. `initialize` advertises document symbols
+//! and no other capability. `textDocument/documentSymbol` returns the symbols
+//! `beast_index::index_path` found for a `file://` path only after that path
+//! is inside the workspace. A path that contains `..` or resolves outside is
+//! refused before any file outside the workspace is read. Hover text,
+//! diagnostics, and completions are not produced.
+
+// The crate root only declares `mod lsp` and does not re-export these items.
+#![allow(dead_code)]
+
+use std::collections::VecDeque;
+use std::path::{Component, Path, PathBuf};
+
+use serde_json::{json, Value};
+
+const JSONRPC_VERSION: &str = "2.0";
+const SERVER_NAME: &str = "beast";
+
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const SERVER_ERROR: i64 = -32000;
+
+const OUTSIDE_WORKSPACE: &str = "outside workspace";
+
+/// Answer one LSP JSON-RPC line.
+///
+/// `workspace` is the jail for `textDocument/documentSymbol`. `initialize` and
+/// `shutdown` do not read it.
+#[must_use]
+pub fn handle_lsp_request(line: &str, workspace: &Path) -> String {
+    let request = match serde_json::from_str::<Value>(line.trim()) {
+        Ok(value) if value.is_object() => value,
+        Ok(_) => return rpc_error(Value::Null, INVALID_REQUEST, "invalid request"),
+        Err(error) => {
+            return rpc_error(Value::Null, PARSE_ERROR, &format!("parse error: {error}"));
+        }
+    };
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let Some(method) = request.get("method").and_then(Value::as_str) else {
+        return rpc_error(id, INVALID_REQUEST, "invalid request: missing method");
+    };
+    match method {
+        "initialize" => rpc_result(id, initialize_result()),
+        "shutdown" => rpc_result(id, Value::Null),
+        "textDocument/documentSymbol" => document_symbol(&request, id, workspace),
+        _ => rpc_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}")),
+    }
+}
+
+fn initialize_result() -> Value {
+    json!({
+        "capabilities": {
+            "documentSymbolProvider": true,
+        },
+        "serverInfo": {
+            "name": SERVER_NAME,
+        },
+    })
+}
+
+fn document_symbol(request: &Value, id: Value, workspace: &Path) -> String {
+    let Some(uri) = request
+        .get("params")
+        .and_then(|value| value.get("textDocument"))
+        .and_then(|value| value.get("uri"))
+        .and_then(Value::as_str)
+    else {
+        return rpc_error(
+            id,
+            INVALID_PARAMS,
+            "invalid params: textDocument/documentSymbol requires textDocument.uri",
+        );
+    };
+    let path = match file_uri_path(uri) {
+        Ok(path) => path,
+        Err(message) => return rpc_error(id, INVALID_PARAMS, &message),
+    };
+    let resolved = match jail_document(workspace, &path) {
+        Ok(path) => path,
+        Err(message) => {
+            let code = if message == OUTSIDE_WORKSPACE { INVALID_PARAMS } else { SERVER_ERROR };
+            return rpc_error(id, code, &message);
+        }
+    };
+    if !resolved.is_file() {
+        return rpc_error(id, INVALID_PARAMS, "invalid params: textDocument uri is not a file");
+    }
+    // The path is inside the workspace. `index_path` reads only that file.
+    let indexed = match beast_index::index_path(&resolved) {
+        Ok(index) => index,
+        Err(error) => return rpc_error(id, SERVER_ERROR, &error),
+    };
+    rpc_result(id, symbols_value(&indexed))
+}
+
+fn file_uri_path(uri: &str) -> Result<PathBuf, String> {
+    let Some(after_scheme) = uri.strip_prefix("file://") else {
+        return Err("invalid params: uri must be a file:// path".into());
+    };
+    if after_scheme.is_empty() || after_scheme.contains(['?', '#', '\0']) {
+        return Err("invalid params: uri must be a file:// path".into());
+    }
+    let encoded_path = if let Some(path) = after_scheme.strip_prefix("localhost/") {
+        let mut absolute = String::from("/");
+        absolute.push_str(path);
+        absolute
+    } else if after_scheme.starts_with('/') {
+        after_scheme.to_string()
+    } else {
+        return Err("invalid params: uri must be a file:// path".into());
+    };
+    let decoded = percent_decode(&encoded_path)?;
+    if decoded.contains('\0') {
+        return Err("invalid params: uri must be a file:// path".into());
+    }
+    let path = PathBuf::from(&decoded);
+    if !path.is_absolute() {
+        return Err("invalid params: uri must be a file:// path".into());
+    }
+    Ok(path)
+}
+
+fn percent_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let Some(hex) = bytes.get(index + 1..index + 3) else {
+                return Err("invalid params: uri must be a file:// path".into());
+            };
+            let Some(value) = hex_value(hex) else {
+                return Err("invalid params: uri must be a file:// path".into());
+            };
+            decoded.push(value);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| "invalid params: uri must be a file:// path".to_string())
+}
+
+fn hex_value(hex: &[u8]) -> Option<u8> {
+    if hex.len() != 2 || !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let text = std::str::from_utf8(hex).ok()?;
+    u8::from_str_radix(text, 16).ok()
+}
+
+/// Jail `candidate` to `workspace`.
+///
+/// A `..` component is refused before the candidate is opened. An absolute
+/// path that canonicalizes outside the workspace is refused before
+/// `index_path` reads it.
+fn jail_document(workspace: &Path, candidate: &Path) -> Result<PathBuf, String> {
+    if !candidate.is_absolute() {
+        return Err("invalid params: uri must be a file:// path".into());
+    }
+    if has_parent_dir(candidate) {
+        return Err(OUTSIDE_WORKSPACE.into());
+    }
+    let workspace = workspace.canonicalize().map_err(|error| format!("workspace: {error}"))?;
+    let resolved = match candidate.canonicalize() {
+        Ok(path) => path,
+        Err(_) => resolve_missing(&workspace, candidate)?,
+    };
+    if resolved.starts_with(&workspace) {
+        Ok(resolved)
+    } else {
+        Err(OUTSIDE_WORKSPACE.into())
+    }
+}
+
+fn has_parent_dir(path: &Path) -> bool {
+    path.components().any(|component| matches!(component, Component::ParentDir))
+}
+
+fn resolve_missing(workspace: &Path, candidate: &Path) -> Result<PathBuf, String> {
+    let mut remaining = VecDeque::new();
+    let mut cursor = candidate.to_path_buf();
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name().map(std::ffi::OsString::from) else {
+            return Err(OUTSIDE_WORKSPACE.into());
+        };
+        if name == ".." || name == "." {
+            return Err(OUTSIDE_WORKSPACE.into());
+        }
+        if !cursor.pop() || cursor.as_os_str().is_empty() {
+            return Err(OUTSIDE_WORKSPACE.into());
+        }
+        remaining.push_front(name);
+    }
+    let mut resolved = cursor.canonicalize().map_err(|_| OUTSIDE_WORKSPACE.to_string())?;
+    for name in remaining {
+        resolved.push(name);
+    }
+    if resolved.starts_with(workspace) {
+        Ok(resolved)
+    } else {
+        Err(OUTSIDE_WORKSPACE.into())
+    }
+}
+
+fn symbols_value(index: &beast_index::CodeIndex) -> Value {
+    Value::Array(index.symbols.iter().map(symbol_value).collect())
+}
+
+fn symbol_value(symbol: &beast_index::Symbol) -> Value {
+    let lsp_line = symbol.line.saturating_sub(1);
+    let position = json!({
+        "line": lsp_line,
+        "character": 0,
+    });
+    let range = json!({
+        "start": position.clone(),
+        "end": position,
+    });
+    json!({
+        "name": symbol.name,
+        "kind": symbol.kind,
+        "path": symbol.path,
+        "line": symbol.line,
+        "range": range.clone(),
+        "selectionRange": range,
+    })
+}
+
+fn rpc_result(id: Value, result: Value) -> String {
+    json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "id": id,
+        "result": result,
+    })
+    .to_string()
+}
+
+fn rpc_error(id: Value, code: i64, message: &str) -> String {
+    json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        },
+    })
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::time::SystemTime;
+
+    use serde_json::{json, Value};
+
+    use super::handle_lsp_request;
+
+    fn parse_line(line: &str) -> Value {
+        assert!(!line.contains('\n'), "{line}");
+        assert!(!line.contains('\r'), "{line}");
+        serde_json::from_str(line)
+            .unwrap_or_else(|error| panic!("response is not json: {error}: {line}"))
+    }
+
+    fn call(method: &str, id: Value, params: Value, workspace: &Path) -> Value {
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        })
+        .to_string();
+        parse_line(&handle_lsp_request(&line, workspace))
+    }
+
+    fn file_uri(path: &Path) -> String {
+        format!("file://{}", path.display())
+    }
+
+    fn symbol_request(uri: &str, workspace: &Path) -> Value {
+        call(
+            "textDocument/documentSymbol",
+            json!(1),
+            json!({ "textDocument": { "uri": uri } }),
+            workspace,
+        )
+    }
+
+    fn assert_only_true_flag(value: &Value, allowed: &str) {
+        fn walk(value: &Value, path: &str, allowed: &str) {
+            match value {
+                Value::Bool(true) => assert_eq!(path, allowed, "unexpected true at {path}"),
+                Value::Object(map) => {
+                    for (key, child) in map {
+                        let child_path =
+                            if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                        walk(child, &child_path, allowed);
+                    }
+                }
+                Value::Array(items) => {
+                    for (index, child) in items.iter().enumerate() {
+                        walk(child, &format!("{path}[{index}]"), allowed);
+                    }
+                }
+                Value::Bool(false) | Value::Null | Value::Number(_) | Value::String(_) => {}
+            }
+        }
+        walk(value, "", allowed);
+    }
+
+    #[test]
+    fn initialize_advertises_only_document_symbols_and_names_beast() {
+        let workspace = tempfile::tempdir().unwrap();
+        let parsed = call("initialize", json!("init-1"), json!({}), workspace.path());
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], "init-1");
+        assert!(parsed.get("error").is_none(), "{parsed}");
+        assert_eq!(parsed["result"]["serverInfo"]["name"], "beast");
+        assert_eq!(parsed["result"]["capabilities"]["documentSymbolProvider"], json!(true));
+        assert_only_true_flag(&parsed["result"], "capabilities.documentSymbolProvider");
+        for key in ["hoverProvider", "completionProvider", "diagnosticProvider"] {
+            assert!(parsed["result"]["capabilities"].get(key).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn shutdown_returns_null_result() {
+        let workspace = tempfile::tempdir().unwrap();
+        let parsed = call("shutdown", json!("shut-1"), json!({}), workspace.path());
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], "shut-1");
+        assert!(parsed.get("error").is_none(), "{parsed}");
+        assert!(parsed["result"].is_null());
+    }
+
+    #[test]
+    fn document_symbol_returns_indexer_symbols_for_documented_fn() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("lib.rs");
+        fs::write(&file, "fn documented() {}\nstruct Crate {}\n").unwrap();
+        let parsed = symbol_request(&file_uri(&file), workspace.path());
+        assert!(parsed.get("error").is_none(), "{parsed}");
+        let resolved = file.canonicalize().unwrap();
+        let indexed = beast_index::index_path(&resolved).unwrap();
+        let found = parsed["result"].as_array().expect("symbol array");
+        assert_eq!(found.len(), indexed.symbols.len());
+        assert!(!found.is_empty());
+        for (expected, actual) in indexed.symbols.iter().zip(found) {
+            assert_eq!(actual["name"], expected.name);
+            assert_eq!(actual["kind"], expected.kind);
+            assert_eq!(actual["line"], expected.line);
+            assert_eq!(actual["path"], expected.path);
+        }
+        assert!(found.iter().any(|symbol| {
+            symbol["name"] == "documented" && symbol["kind"] == "fn" && symbol["line"] == 1
+        }));
+    }
+
+    #[test]
+    fn document_symbol_decodes_a_file_uri_inside_the_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path().join("my dir");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("lib.rs");
+        fs::write(&file, "fn documented() {}\n").unwrap();
+        let uri = format!("file://{}/my%20dir/lib.rs", workspace.path().display());
+        let parsed = symbol_request(&uri, workspace.path());
+        assert!(parsed.get("error").is_none(), "{parsed}");
+        assert!(parsed["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|symbol| { symbol["name"] == "documented" && symbol["kind"] == "fn" }));
+    }
+
+    #[test]
+    fn document_symbol_does_not_read_a_file_outside_the_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.rs");
+        let body = b"fn zz_outside_marker() {}\n";
+        fs::write(&secret, body).unwrap();
+        let modified = fs::metadata(&secret).unwrap().modified().unwrap();
+
+        let uris = [
+            file_uri(&secret),
+            format!("file://{}/nested/../secret.rs", outside.path().display()),
+            format!("file://{}/nested/%2e%2e/secret.rs", outside.path().display()),
+            format!("file://{}/nested/%2E%2E/secret.rs", outside.path().display()),
+        ];
+        for uri in uris {
+            let response = handle_lsp_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "textDocument/documentSymbol",
+                    "params": { "textDocument": { "uri": uri } },
+                })
+                .to_string(),
+                workspace.path(),
+            );
+            let parsed = parse_line(&response);
+            assert!(parsed.get("result").is_none(), "{uri}: {parsed}");
+            let message = parsed["error"]["message"].as_str().unwrap_or("");
+            assert!(message.contains("outside workspace"), "{uri}: {parsed}");
+            assert!(!response.contains("zz_outside_marker"), "{uri}: {response}");
+            assert_secret_unchanged(&secret, body, modified, &uri);
+        }
+    }
+
+    #[test]
+    fn document_symbol_rejects_dotdot_that_stays_inside_the_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("lib.rs");
+        fs::write(&file, "fn documented() {}\n").unwrap();
+        fs::create_dir(workspace.path().join("nested")).unwrap();
+        let uri = format!("file://{}/nested/../lib.rs", workspace.path().display());
+        let parsed = symbol_request(&uri, workspace.path());
+        assert!(parsed.get("result").is_none(), "{parsed}");
+        let message = parsed["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("outside workspace"), "{parsed}");
+        assert!(!parsed.to_string().contains("documented"), "{parsed}");
+    }
+
+    #[test]
+    fn document_symbol_refuses_symlink_that_resolves_outside() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.rs");
+        let body = b"fn zz_symlink_marker() {}\n";
+        fs::write(&secret, body).unwrap();
+        let modified = fs::metadata(&secret).unwrap().modified().unwrap();
+        let link = workspace.path().join("link.rs");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let parsed = symbol_request(&file_uri(&link), workspace.path());
+        assert!(parsed.get("result").is_none(), "{parsed}");
+        let message = parsed["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("outside workspace"), "{parsed}");
+        assert!(!parsed.to_string().contains("zz_symlink_marker"), "{parsed}");
+        assert_secret_unchanged(&secret, body, modified, "symlink");
+
+        let sub = workspace.path().join("sub");
+        std::os::unix::fs::symlink(outside.path(), &sub).unwrap();
+        let escaped = sub.join("secret.rs");
+        let parsed = symbol_request(&file_uri(&escaped), workspace.path());
+        assert!(parsed.get("result").is_none(), "{parsed}");
+        let message = parsed["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("outside workspace"), "{parsed}");
+        assert!(!parsed.to_string().contains("zz_symlink_marker"), "{parsed}");
+        assert_secret_unchanged(&secret, body, modified, "directory symlink");
+    }
+
+    #[test]
+    fn document_symbol_follows_symlink_that_stays_inside() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("lib.rs");
+        fs::write(&file, "fn documented() {}\n").unwrap();
+        let link = workspace.path().join("link.rs");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let parsed = symbol_request(&file_uri(&link), workspace.path());
+        assert!(parsed.get("error").is_none(), "{parsed}");
+        assert!(parsed["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|symbol| { symbol["name"] == "documented" && symbol["kind"] == "fn" }));
+    }
+
+    #[test]
+    fn missing_file_inside_workspace_is_not_an_escape() {
+        let workspace = tempfile::tempdir().unwrap();
+        let missing = workspace.path().join("missing.rs");
+        let parsed = symbol_request(&file_uri(&missing), workspace.path());
+        assert!(parsed.get("result").is_none(), "{parsed}");
+        let message = parsed["error"]["message"].as_str().unwrap_or("");
+        assert!(!message.contains("outside workspace"), "{parsed}");
+    }
+
+    #[test]
+    fn unknown_method_is_jsonrpc_method_not_found() {
+        let workspace = tempfile::tempdir().unwrap();
+        for method in [
+            "textDocument/hover",
+            "textDocument/completion",
+            "textDocument/diagnostic",
+            "textDocument/publishDiagnostics",
+            "beast/notAMethod",
+        ] {
+            let parsed = call(method, json!(9), json!({}), workspace.path());
+            assert!(parsed.get("result").is_none(), "{method}: {parsed}");
+            assert_eq!(parsed["error"]["code"].as_i64(), Some(-32601), "{method}: {parsed}");
+            let message = parsed["error"]["message"].as_str().unwrap_or("");
+            assert!(message.contains("method not found"), "{method}: {message}");
+            assert!(!message.contains("hover text"), "{message}");
+        }
+    }
+
+    fn assert_secret_unchanged(secret: &Path, body: &[u8], modified: SystemTime, context: &str) {
+        assert_eq!(fs::read(secret).unwrap(), body, "{context}");
+        assert_eq!(fs::metadata(secret).unwrap().modified().unwrap(), modified, "{context}");
+    }
+}

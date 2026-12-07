@@ -11,6 +11,7 @@ mod acp;
 mod mcp_server;
 mod experiment;
 pub use experiment::commit_experiment_result;
+mod lsp;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
