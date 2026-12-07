@@ -40,8 +40,9 @@ pub fn commit_experiment_result(
 ///
 /// `name` uses the rules in `beast_tools::create_experiment_worktree`, so `..`
 /// and slashes are rejected. `program` must be a single file name with no `/`
-/// and no whitespace. `sh`, `bash`, and `bwrap` are refused. The child is
-/// `Command::new(program)` with `args` and `current_dir` set to the worktree.
+/// and no whitespace. `sh`, `bash`, `bwrap`, `python`, `python3`, `node`,
+/// `perl`, and `ruby` are refused. The child is `Command::new(program)` with
+/// `args` and `current_dir` set to the worktree.
 /// No shell is used. The summary passed to `commit_experiment_result` contains
 /// the program name and the exit code, along with the revision recorded when
 /// the worktree was created. A primary checkout that moves before that commit
@@ -72,7 +73,8 @@ fn validate_program(program: &str) -> Result<()> {
             "experiment program must be a single file name without '/' or whitespace".into(),
         ));
     }
-    if matches!(program, "sh" | "bash" | "bwrap") {
+    if matches!(program, "sh" | "bash" | "bwrap" | "python" | "python3" | "node" | "perl" | "ruby")
+    {
         return Err(BeastError::Invalid(format!("experiment program '{program}' is refused")));
     }
     Ok(())
@@ -96,7 +98,9 @@ fn run_program(program: &str, args: &[&str], worktree: &Path) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::{Command, Stdio};
 
@@ -180,6 +184,16 @@ mod tests {
             .unwrap();
         let session = store.session("experiment").unwrap();
         (store, session.id)
+    }
+
+    fn write_spawn_marker(directory: &Path, name: &str, marker: &Path) {
+        let program = directory.join(name);
+        let body =
+            format!("#!/bin/sh\nprintf '%s\\n' '{name}' >> '{path}'\n", path = marker.display());
+        fs::write(&program, body).unwrap();
+        let mut permissions = fs::metadata(&program).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&program, permissions).unwrap();
     }
 
     fn event_text(store: &Store, session_id: &str) -> String {
@@ -267,6 +281,11 @@ mod tests {
             ("sh", "refused"),
             ("bash", "refused"),
             ("bwrap", "refused"),
+            ("python", "refused"),
+            ("python3", "refused"),
+            ("node", "refused"),
+            ("perl", "refused"),
+            ("ruby", "refused"),
             ("/bin/true", "single file name"),
             ("my program", "single file name"),
             ("a/b", "single file name"),
@@ -299,5 +318,62 @@ mod tests {
         let text = event_text(&store, &session_id);
         assert!(!text.contains("experiment_result"), "{text}");
         assert!(!text.contains("true"), "{text}");
+    }
+
+    #[test]
+    fn interpreters_are_refused_before_any_child() {
+        if std::env::var_os("BEAST_EXPERIMENT_CHILD").is_some() {
+            assert_interpreters_do_not_spawn();
+            return;
+        }
+        if skip_without_git() {
+            return;
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        init_repo(&repo);
+        let bin = parent.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let marker = parent.path().join("spawned");
+        for name in ["python", "python3", "node", "perl", "ruby", "beast-allowed-probe"] {
+            write_spawn_marker(&bin, name, &marker);
+        }
+        let mut path = OsString::from(bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap());
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("experiment::tests::interpreters_are_refused_before_any_child")
+            .env("BEAST_EXPERIMENT_CHILD", "1")
+            .env("BEAST_WORKSPACE", parent.path())
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "beast-allowed-probe\n");
+    }
+
+    fn assert_interpreters_do_not_spawn() {
+        let workspace = Path::new(&std::env::var("BEAST_WORKSPACE").unwrap()).to_path_buf();
+        let repo = workspace.join("repo");
+        let marker = workspace.join("spawned");
+        let (store, session_id) = open_session(&workspace);
+        for program in ["python", "python3", "node", "perl", "ruby"] {
+            let error = run_checked_experiment(&store, &session_id, &repo, "exp", program, &[])
+                .unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("refused"), "{program}: {message}");
+            assert!(!repo.join(".beast").exists(), "{program}: {message}");
+            assert!(!marker.exists(), "{program} spawned a child");
+        }
+        let text = event_text(&store, &session_id);
+        assert!(!text.contains("experiment_result"), "{text}");
+        run_checked_experiment(&store, &session_id, &repo, "exp", "beast-allowed-probe", &[])
+            .unwrap();
     }
 }
