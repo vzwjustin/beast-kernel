@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The diff a run takes from git includes files the run created. The tree must have no untracked file at the start for the diff to be taken.
 - `beast run --test-command C` runs the tests before and after the run. The failing tests become the baseline and current failure sets the contract is verified with, and a `tests_measured` event records each run. In a git tree that was clean at the start, `git diff HEAD` at the end is the diff for the test-weakening check. A resume measures again with the stored command.
 - New command: `beast test [--command C] [--baseline F] [--write-baseline F]` runs the tests and names new, known, and fixed failures. Its output feeds `verify --baseline-failure` and `--current-failure`.
 - New command: `beast review [--base REV | --diff F]` checks a change for protected paths, weakened tests, and broken crate boundaries without a model. It exits 1 when one is found.

@@ -2010,3 +2010,33 @@ async fn outside_git_the_same_weakened_test_is_not_caught_because_the_run_has_no
     // This documents the limit: without a diff the gate cannot see the change.
     assert_eq!(report.verdict, Verdict::Verified);
 }
+
+#[tokio::test]
+async fn the_diff_a_run_takes_from_git_includes_a_test_file_the_run_created() {
+    let dir = workspace();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init", "-q"]);
+    fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "seed"]);
+    let diff = crate::engine::workspace_diff(dir.path()).unwrap();
+    assert!(diff.trim().is_empty(), "{diff}");
+    fs::create_dir_all(dir.path().join("tests")).unwrap();
+    fs::write(dir.path().join("tests/new_test.rs"), "#[test]\nfn nothing() {\n}\n").unwrap();
+    fs::write(dir.path().join(".gitignore"), ".beast/\ntarget/\n").unwrap();
+    let diff = crate::engine::workspace_diff(dir.path()).unwrap();
+    assert!(diff.contains("+++ b/tests/new_test.rs"), "{diff}");
+    assert!(diff.contains("+fn nothing() {"), "{diff}");
+    assert!(diff.contains("+target/"), "the tracked change is still there: {diff}");
+    assert_eq!(beast_verify::added_tests_without_assertions(&diff), ["nothing"]);
+    assert!(crate::engine::workspace_diff(workspace().path()).is_none());
+}

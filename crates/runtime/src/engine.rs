@@ -97,15 +97,31 @@ pub fn run_test_command(workspace: &std::path::Path, command: &str) -> Result<Te
     })
 }
 
-/// `git diff HEAD` of the workspace, or `None` outside a git repository.
-fn git_diff_head(workspace: &std::path::Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(["diff", "--no-ext-diff", "HEAD", "--"])
-        .output()
-        .ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+/// The change in the workspace against `HEAD` as a unified diff: tracked
+/// files from `git diff HEAD`, then each untracked file that git does not
+/// ignore as an added file. `None` outside a git repository.
+pub(crate) fn workspace_diff(workspace: &std::path::Path) -> Option<String> {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git").arg("-C").arg(workspace).args(args).output().ok()
+    };
+    let tracked = git(&["diff", "--no-ext-diff", "HEAD", "--"])?;
+    if !tracked.status.success() {
+        return None;
+    }
+    let mut diff = String::from_utf8_lossy(&tracked.stdout).into_owned();
+    let listed = git(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+    for name in listed.stdout.split(|byte| *byte == 0).filter(|name| !name.is_empty()) {
+        let name = String::from_utf8_lossy(name);
+        if name.starts_with(".beast/") {
+            continue;
+        }
+        // `--no-index` exits 1 when the files differ, which is every time here.
+        if let Some(added) = git(&["diff", "--no-ext-diff", "--no-index", "--", "/dev/null", &name])
+        {
+            diff.push_str(&String::from_utf8_lossy(&added.stdout));
+        }
+    }
+    Some(diff)
 }
 
 impl RunRequest {
@@ -206,7 +222,7 @@ pub async fn execute(
                 .map_err(|error| BeastError::Invalid(format!("test command: {error}")))??;
             request.baseline_failures = run.failure_set();
             request.diff_from_git = request.diff.is_none()
-                && git_diff_head(&workspace).is_some_and(|diff| diff.trim().is_empty());
+                && workspace_diff(&workspace).is_some_and(|diff| diff.trim().is_empty());
             Some(run)
         }
         None => None,
@@ -1079,7 +1095,7 @@ async fn drive_leased(
         .await?
         .map_err(|error| BeastError::Invalid(format!("test command: {error}")))??;
         record_test_run(store, &session_id, "current", command, &run)?;
-        let diff = if request.diff_from_git { git_diff_head(&workspace) } else { None };
+        let diff = if request.diff_from_git { workspace_diff(&workspace) } else { None };
         measured = Some((run.failure_set(), diff));
     }
     finish_run(
