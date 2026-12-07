@@ -17,6 +17,10 @@ mod skills;
 
 pub use skills::{grant_skill, load_skills, Skill};
 
+mod lesson_prompt;
+
+pub use lesson_prompt::lesson_components;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trust {
     Model = 0,
