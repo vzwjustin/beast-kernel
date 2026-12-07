@@ -159,6 +159,31 @@ pub fn builtin_packs() -> Vec<FilterPack> {
                 drop_line(r"^> Task "),
             ],
         ),
+        pack(
+            "pip",
+            Some(r"(^|\s)pip(\s|$)"),
+            vec![
+                keep_line(r"ERROR"),
+                keep_line(r"Failed"),
+                drop_line(r"Collecting "),
+                drop_line(r"Downloading "),
+            ],
+        ),
+        pack(
+            "maven",
+            Some(r"(^|\s)(mvn|maven)(\s|$)"),
+            vec![
+                keep_line(r"BUILD FAILURE"),
+                keep_line(r"ERROR"),
+                drop_line(r"Downloading from "),
+                drop_line(r"Progress "),
+            ],
+        ),
+        pack(
+            "cmake",
+            Some(r"(^|\s)cmake(\s|$)"),
+            vec![keep_line(r"CMake Error"), keep_line(r"FAILED"), drop_line(r"^-- ")],
+        ),
     ]
 }
 
@@ -534,6 +559,50 @@ error: could not compile `beast` (lib) due to 1 previous error
         "BUILD FAILED in 2s\n",
     );
 
+    const PIP_FAIL: &str = concat!(
+        "Collecting requests\n",
+        "  Downloading requests-2.32.3-py3-none-any.whl (64 kB)\n",
+        "Collecting urllib3<3,>=1.21.1\n",
+        "  Downloading urllib3-2.2.3-py3-none-any.whl (126 kB)\n",
+        "Requirement already satisfied: idna\n",
+        "ERROR: Could not find a version that satisfies the requirement missing==9.9.9\n",
+        "ERROR: No matching distribution found for missing==9.9.9\n",
+        "Failed to build widget\n",
+        "Collecting widget ERROR: hash mismatch\n",
+        "  Downloading widget-1.0.tar.gz Failed\n",
+    );
+
+    const MAVEN_FAIL: &str = concat!(
+        "Downloading from central: https://repo.maven.apache.org/maven2/org/example/app/1.0/app-1.0.pom\n",
+        "Progress (1): 7.2/14 kB\n",
+        "Progress (1): 14 kB\n",
+        "[INFO] Scanning for projects...\n",
+        "[INFO] Building app 1.0-SNAPSHOT\n",
+        "[ERROR] COMPILATION ERROR :\n",
+        "[ERROR] /src/main/java/App.java:[10,8] cannot find symbol\n",
+        "[INFO] BUILD FAILURE\n",
+        "Progress (1): BUILD FAILURE\n",
+        "Downloading from central: ERROR missing artifact\n",
+    );
+
+    const CMAKE_FAIL: &str = concat!(
+        "-- The C compiler identification is GNU 13.2.0\n",
+        "-- Detecting C compiler ABI info\n",
+        "-- Detecting C compiler ABI info - done\n",
+        "-- Configuring done\n",
+        "-- Generating done\n",
+        "-- Build files have been written to: /tmp/build\n",
+        "-- Configuring incomplete, errors occurred!\n",
+        "CMake Error at CMakeLists.txt:3 (add_executable):\n",
+        "  Cannot find source file:\n",
+        "    main.c\n",
+        "CMake Error: The source directory \"/missing\" does not exist.\n",
+        "-- CMake Error: CMAKE_C_COMPILER not set\n",
+        "FAILED: CMakeFiles/app.dir/main.c.o\n",
+        "-- FAILED: ninja build stopped: subcommand failed\n",
+        "[2/5] Building C object CMakeFiles/app.dir/util.c.o\n",
+    );
+
     const HOSTILE_RAW: &str = concat!(
         "routine heartbeat ok\n",
         "thread 'main' panicked at src/lib.rs:3:1:\n",
@@ -695,7 +764,17 @@ regex = "^make: Entering"
     #[test]
     fn new_packs_are_not_empty() {
         let packs = builtin_packs();
-        for id in ["docker", "journalctl", "go-test", "terraform", "kubectl", "gradle"] {
+        for id in [
+            "docker",
+            "journalctl",
+            "go-test",
+            "terraform",
+            "kubectl",
+            "gradle",
+            "pip",
+            "maven",
+            "cmake",
+        ] {
             let pack =
                 packs.iter().find(|pack| pack.id == id).unwrap_or_else(|| panic!("missing {id}"));
             assert!(pack.match_command.is_some(), "{id} missing command");
@@ -824,6 +903,70 @@ regex = "^make: Entering"
                 "Downloading https://services.gradle.org/distributions/gradle-8.7-bin.zip",
                 "> Task :processResources UP-TO-DATE",
                 "> Task :classes",
+            ],
+        );
+    }
+
+    #[test]
+    fn pip_pack_golden() {
+        assert_pack_golden(
+            "pip install -r requirements.txt",
+            PIP_FAIL,
+            &[
+                "ERROR: Could not find a version that satisfies the requirement missing==9.9.9",
+                "ERROR: No matching distribution found for missing==9.9.9",
+                "Failed to build widget",
+                "Collecting widget ERROR: hash mismatch",
+                "Downloading widget-1.0.tar.gz Failed",
+            ],
+            &[
+                "Collecting requests",
+                "Downloading requests-2.32.3-py3-none-any.whl",
+                "Collecting urllib3",
+                "Downloading urllib3-2.2.3-py3-none-any.whl",
+            ],
+        );
+    }
+
+    #[test]
+    fn maven_pack_golden() {
+        assert_pack_golden(
+            "mvn -B package",
+            MAVEN_FAIL,
+            &[
+                "[ERROR] COMPILATION ERROR :",
+                "[ERROR] /src/main/java/App.java:[10,8] cannot find symbol",
+                "[INFO] BUILD FAILURE",
+                "Progress (1): BUILD FAILURE",
+                "Downloading from central: ERROR missing artifact",
+            ],
+            &[
+                "Downloading from central: https://repo.maven.apache.org/maven2/org/example/app/1.0/app-1.0.pom",
+                "Progress (1): 7.2/14 kB",
+                "Progress (1): 14 kB",
+            ],
+        );
+    }
+
+    #[test]
+    fn cmake_pack_golden() {
+        assert_pack_golden(
+            "cmake --build build",
+            CMAKE_FAIL,
+            &[
+                "-- Configuring incomplete, errors occurred!",
+                "CMake Error at CMakeLists.txt:3 (add_executable):",
+                "CMake Error: The source directory \"/missing\" does not exist.",
+                "-- CMake Error: CMAKE_C_COMPILER not set",
+                "FAILED: CMakeFiles/app.dir/main.c.o",
+                "-- FAILED: ninja build stopped: subcommand failed",
+            ],
+            &[
+                "-- The C compiler identification is GNU 13.2.0",
+                "-- Detecting C compiler ABI info",
+                "-- Configuring done",
+                "-- Generating done",
+                "-- Build files have been written to: /tmp/build",
             ],
         );
     }
