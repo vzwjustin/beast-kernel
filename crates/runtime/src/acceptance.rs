@@ -2040,3 +2040,59 @@ async fn the_diff_a_run_takes_from_git_includes_a_test_file_the_run_created() {
     assert_eq!(beast_verify::added_tests_without_assertions(&diff), ["nothing"]);
     assert!(crate::engine::workspace_diff(workspace().path()).is_none());
 }
+
+#[tokio::test]
+async fn the_same_tool_error_with_different_arguments_is_warned_about_once_and_then_stops_the_run()
+{
+    let dir = workspace();
+    let application = app(dir.path());
+    let failing = |n: u32| {
+        tool(
+            "shell",
+            serde_json::json!({"command": format!("echo 'link error: missing symbol' >&2; exit 1 # try {n}")}),
+        )
+    };
+    let mut request = RunRequest::task("fix the build");
+    request.script = Some((1..=8).map(failing).chain([done()]).collect());
+    let report = application.run(request).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Blocked);
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results.len(), 6, "the run stops at the sixth identical error");
+    let warnings = events_of(&application, &report.session_id, "stagnation_warning");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["id"], results[2]["id"]);
+    assert_eq!(events_of(&application, &report.session_id, "stagnation").len(), 1);
+    // A resume rebuilds the transcript with the note on the third result only.
+    let events = application.store.events(&report.session_id).unwrap();
+    let recorded = crate::engine::rebuild_transcript(&events).unwrap();
+    let noted: Vec<bool> = recorded
+        .messages
+        .iter()
+        .filter_map(|message| match &message.blocks[0] {
+            beast_kernel::ContentBlock::ToolResult { output, .. } => {
+                Some(output.contains("[harness] This tool has now failed 3 times"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(noted, [false, false, true, false, false, false]);
+}
+
+#[test]
+fn an_error_streak_resets_on_a_success_and_on_a_different_error() {
+    use crate::engine::{ErrorSignal, ErrorStreak};
+    let mut streak = ErrorStreak::default();
+    assert_eq!(streak.observe("shell", "boom", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "boom", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "ok", false), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "boom", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("read_file", "other", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Warn);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Stop);
+}

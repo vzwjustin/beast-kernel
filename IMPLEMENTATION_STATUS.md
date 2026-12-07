@@ -103,7 +103,7 @@ The brief has 46 sections. This table is the honest state of each build section.
 | 13 Agents | Unimplemented | One agent. `spawn_agent` is denied | Scheduler, roles, lifecycle, queues |
 | 14 Collaboration modes | Unimplemented | | All of it |
 | 15 Scientific debugging | Partial | Hypothesis ledger with file watchpoints in the run loop, delta reduction as a command | Nothing tests a hypothesis. No experiments tied to one. No bisection |
-| 16 Stagnation | Partial | Repeated identical tool call | Every other signal and every intervention except stopping |
+| 16 Stagnation | Partial | Repeated identical tool call. The same tool error three times in a row with different arguments adds a note to the result, and six times stops the run | Signals from tokens, diffs, or test results. Interventions beyond one note and stopping |
 | 17 Native debugging | Unimplemented | DAP and perf are refused | All adapters |
 | 18 Contracts | Partial | `command` and `file_contains` requirements, bound to the session | Scopes, precedence, performance budgets |
 | 19 Verification | Partial | Contract checks, baseline split, test-weakening scan, counterfactual gate when a diff is supplied | Mutation, fuzzing, flaky detection, browser checks |

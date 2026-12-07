@@ -160,6 +160,53 @@ pub struct RunReport {
     pub limitations: Vec<String>,
 }
 
+/// What a run of identical tool errors calls for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ErrorSignal {
+    Fine,
+    /// The same error came back `ERROR_WARN_AT` times. The model is told once.
+    Warn,
+    /// It came back `ERROR_STOP_AT` times. The run stops as blocked.
+    Stop,
+}
+
+const ERROR_WARN_AT: u32 = 3;
+const ERROR_STOP_AT: u32 = 6;
+
+/// The note added to the tool result that triggers [`ErrorSignal::Warn`].
+const ERROR_STREAK_NOTE: &str = "\n[harness] This tool has now failed 3 times in a row with the same error. Repeating it with small changes is not working. Read the error, check your assumption about the cause, and try a different approach.";
+
+/// Counts consecutive tool results that are the same error from the same
+/// tool, whatever the arguments were. Any other result resets the count.
+#[derive(Debug, Default)]
+pub(crate) struct ErrorStreak {
+    key: String,
+    count: u32,
+}
+
+impl ErrorStreak {
+    pub(crate) fn observe(&mut self, tool: &str, output: &str, is_error: bool) -> ErrorSignal {
+        if !is_error {
+            self.count = 0;
+            self.key.clear();
+            return ErrorSignal::Fine;
+        }
+        let head: String = output.chars().take(200).collect();
+        let key = format!("{tool}\n{head}");
+        if key == self.key {
+            self.count += 1;
+        } else {
+            self.key = key;
+            self.count = 1;
+        }
+        match self.count {
+            ERROR_WARN_AT => ErrorSignal::Warn,
+            count if count >= ERROR_STOP_AT => ErrorSignal::Stop,
+            _ => ErrorSignal::Fine,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct StagnationDetector {
     recent: VecDeque<String>,
@@ -700,6 +747,22 @@ pub(crate) fn rebuild_transcript(events: &[beast_kernel::Event]) -> Result<Recor
                     }],
                 });
             }
+            "stagnation_warning" => {
+                // The note the model saw is put back on the same tool result.
+                let target = messages.iter_mut().rev().find_map(|message| {
+                    match message.blocks.first_mut() {
+                        Some(ContentBlock::ToolResult { id, output, .. })
+                            if Some(id.as_str()) == text("id") =>
+                        {
+                            Some(output)
+                        }
+                        _ => None,
+                    }
+                });
+                if let (Some(output), Some(note)) = (target, text("note")) {
+                    output.push_str(note);
+                }
+            }
             "output_truncated" => {
                 if let Some(continuation) = text("continuation") {
                     messages.push(Message::text(Role::User, continuation));
@@ -845,6 +908,7 @@ async fn drive_leased(
     let mut provider_error = None;
     let mut assistant = String::new();
     let mut stagnation = StagnationDetector::default();
+    let mut error_streak = ErrorStreak::default();
     let isolation = network_isolation_available();
     let mut turns = 0u32;
     let names = visible_tool_names(&profile);
@@ -1075,7 +1139,36 @@ async fn drive_leased(
                 extensions: &extensions,
                 isolation,
             };
-            transcript.push(run_tool_call(tools_for_call, &mut usage, id, name, arguments).await?);
+            let mut result = run_tool_call(tools_for_call, &mut usage, id, name, arguments).await?;
+            let signal = match result.blocks.first_mut() {
+                Some(ContentBlock::ToolResult { id, name, output, is_error }) => {
+                    let signal = error_streak.observe(name, output, *is_error);
+                    if signal != ErrorSignal::Fine {
+                        let stopping = signal == ErrorSignal::Stop;
+                        store.append_event(
+                            &session_id,
+                            if stopping { "stagnation" } else { "stagnation_warning" },
+                            serde_json::json!({
+                                "id": id,
+                                "tool": name,
+                                "repeated_error": output.chars().take(200).collect::<String>(),
+                                "note": (!stopping).then_some(ERROR_STREAK_NOTE),
+                            }),
+                        )?;
+                    }
+                    if signal == ErrorSignal::Warn {
+                        output.push_str(ERROR_STREAK_NOTE);
+                    }
+                    signal
+                }
+                _ => ErrorSignal::Fine,
+            };
+            transcript.push(result);
+            if signal == ErrorSignal::Stop {
+                status = TaskStatus::Blocked;
+                stop = true;
+                break;
+            }
         }
         if stop {
             break;
