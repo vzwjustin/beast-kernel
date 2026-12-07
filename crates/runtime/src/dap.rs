@@ -4,8 +4,9 @@
 //! handler never stops, launches, or attaches to a process, and it never
 //! reports a verified breakpoint. `launch` and `attach` are refused even when
 //! `params` names a program. `threads`, `stackTrace`, `scopes`, `next`, and
-//! `continue` are refused the same way. `disconnect` succeeds without starting
-//! anything.
+//! `continue` are refused the same way. `evaluate` and `variables` are refused
+//! without executing an expression or returning a value. `disconnect` succeeds
+//! without starting anything.
 
 // `handle_dap_request` is re-exported from the crate root for the CLI.
 #![allow(dead_code)]
@@ -21,8 +22,8 @@ const SERVER_ERROR: i64 = -32000;
 
 /// Answer one DAP-style JSON-RPC line.
 ///
-/// The request is data. Program names, arguments, and shell commands in
-/// `params` are never executed.
+/// The request is data. Program names, arguments, expressions, and shell
+/// commands in `params` are never executed.
 #[must_use]
 pub fn handle_dap_request(line: &str) -> String {
     let request = match serde_json::from_str::<Value>(line.trim()) {
@@ -39,7 +40,7 @@ pub fn handle_dap_request(line: &str) -> String {
     match method {
         "initialize" => rpc_result(id, initialize_result()),
         "setBreakpoints" | "launch" | "attach" | "threads" | "stackTrace" | "scopes" | "next"
-        | "continue" => unsupported(id, method),
+        | "continue" | "evaluate" | "variables" => unsupported(id, method),
         "disconnect" => rpc_result(id, json!({ "ok": true })),
         _ => rpc_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}")),
     }
@@ -248,15 +249,42 @@ mod tests {
     }
 
     #[test]
+    fn evaluate_and_variables_are_unsupported_and_do_not_create_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        prove_touch_creates_a_file(dir.path());
+        for (method, id) in [("evaluate", json!(21)), ("variables", json!(22))] {
+            let marker = dir.path().join(format!("{method}-marker"));
+            let expression = touch_script(&marker);
+            let mut params = spawn_params(&marker);
+            params["expression"] = json!(expression);
+            params["frameId"] = json!(1);
+            params["context"] = json!("repl");
+            params["variablesReference"] = json!(1);
+            let line = request(method, id.clone(), params);
+            let parsed = call(&line);
+            assert_eq!(parsed["id"], id, "{method}");
+            assert_unsupported(&parsed, method);
+            assert!(parsed.get("body").is_none(), "{method}: {parsed}");
+            assert!(parsed.pointer("/result/result").is_none(), "{parsed}");
+            assert!(parsed.pointer("/result/value").is_none(), "{parsed}");
+            assert!(parsed.pointer("/result/variables").is_none(), "{parsed}");
+            let text = parsed.to_string();
+            assert!(!text.contains("variablesReference"), "{method}: {text}");
+            assert!(!text.contains(&expression), "{method}: {text}");
+            assert_marker_absent(&marker);
+        }
+    }
+
+    #[test]
     fn unknown_method_is_method_not_found() {
-        let line = request("evaluate", json!(3), json!({}));
+        let line = request("stepIn", json!(3), json!({}));
         let parsed = call(&line);
         assert_eq!(parsed["id"], 3);
         assert!(parsed.get("result").is_none());
         assert_eq!(parsed["error"]["code"], -32601);
         let message = parsed["error"]["message"].as_str().unwrap();
         assert!(message.contains("method not found"), "{message}");
-        assert!(message.contains("evaluate"), "{message}");
+        assert!(message.contains("stepIn"), "{message}");
     }
 
     #[test]
