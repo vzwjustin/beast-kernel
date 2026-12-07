@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Standing contracts. Every `*.toml` file in `contracts/protected/` is checked on each run and each `beast verify` in the workspace, with the task's contract or without one. A contract with `paths = [...]` applies when the diff touches a listed prefix and is reported `not_applicable` otherwise. Their requirement ids are prefixed with the contract id. A file that does not parse stops the run before a session is created.
+- Fixed: `write_file` and `apply_patch` could write under `contracts/protected/` and `eval/holdout/`. The default policy denied `WriteEvalCriteria`, and no tool asked for it. Both tools now refuse those paths without it.
 - A failed tool result that contains a stored lesson's signature carries that lesson's invariant, once per lesson per session, and a `lesson_matched` event records it. A resume puts the note back on the same result.
 - Fixed before release: a second test measurement that could not run ended the whole run. It is now recorded in the `recheck` event with its error, and the verdict keeps the first measurement.
 - When `--test-command` shows a failure the baseline did not have, the command runs a second time. A `tests_measured` event with phase `recheck` lists the new failures that did not fail again as `not_reproduced`. They still count as new failures and the verdict does not change.

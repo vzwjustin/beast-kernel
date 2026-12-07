@@ -1986,3 +1986,39 @@ fn output_prints_the_full_text_of_a_shortened_shell_result() {
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("no stored output for call call-2"));
 }
+
+#[test]
+fn verify_checks_the_workspaces_standing_contracts_with_the_supplied_one() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
+    std::fs::write(
+        dir.path().join("contracts/protected/gate.toml"),
+        "id = \"gate\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"notice\"\npath = \"NOTICE\"\ntext = \"reviewed\"\n",
+    )
+    .unwrap();
+    let contract = dir.path().join("task.toml");
+    std::fs::write(
+        &contract,
+        "id = \"t\"\n[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"exit 0\"\nexpect_exit = 0\n",
+    )
+    .unwrap();
+    let arguments = ["verify", "--contract", contract.to_str().unwrap(), "--json"];
+
+    // The supplied contract passes alone. The standing one is unmet.
+    let rejected = beast(dir.path(), &arguments);
+    let body = String::from_utf8(rejected.stdout).unwrap();
+    assert_ne!(rejected.status.code(), Some(0), "{body}");
+    assert!(body.contains(r#""verdict":"rejected""#) && body.contains("gate/notice"), "{body}");
+
+    std::fs::write(dir.path().join("NOTICE"), "reviewed").unwrap();
+    let verified = beast(dir.path(), &arguments);
+    let body = String::from_utf8(verified.stdout).unwrap();
+    assert_eq!(verified.status.code(), Some(0), "{body}");
+    assert!(body.contains(r#""verdict":"verified""#), "{body}");
+
+    // A standing contract that does not parse is an error, not a pass.
+    std::fs::write(dir.path().join("contracts/protected/gate.toml"), "id = 3").unwrap();
+    let broken = beast(dir.path(), &arguments);
+    assert_ne!(broken.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&broken.stderr).contains("contracts/protected/gate.toml"));
+}

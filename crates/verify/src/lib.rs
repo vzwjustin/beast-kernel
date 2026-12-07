@@ -47,6 +47,99 @@ pub struct Contract {
     pub protect_tests: bool,
     #[serde(default)]
     pub requirements: Vec<Requirement>,
+    /// Path prefixes this contract is about, as a standing contract. It
+    /// applies when the change touches one of them. Empty means every change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// The workspace's standing contracts, checked with this one. Filled by
+    /// the harness from `contracts/protected/`, never read from a contract
+    /// file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standing: Vec<Contract>,
+}
+
+/// Where a workspace keeps the contracts every run must satisfy.
+pub const STANDING_CONTRACT_DIRECTORY: &str = "contracts/protected";
+
+/// The standing contracts of `workspace`: every `*.toml` file directly in
+/// `contracts/protected/`, in file-name order.
+///
+/// A file that does not parse is an error that names it, so a broken standing
+/// contract stops the run instead of being skipped. A link is not followed. A
+/// `standing` table inside one of these files is dropped. A workspace without
+/// the directory has none.
+pub fn load_standing_contracts(workspace: &Path) -> Result<Vec<Contract>, String> {
+    let directory = workspace.join(STANDING_CONTRACT_DIRECTORY);
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return Ok(Vec::new());
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "toml"))
+        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|data| data.is_file()))
+        .collect();
+    files.sort();
+    let mut contracts = Vec::new();
+    for file in files {
+        let name = file.file_name().map(|name| name.to_string_lossy().into_owned());
+        let name = format!("{STANDING_CONTRACT_DIRECTORY}/{}", name.unwrap_or_default());
+        let text = std::fs::read_to_string(&file).map_err(|error| format!("{name}: {error}"))?;
+        let mut contract = load_contract(&text).map_err(|error| format!("{name}: {error}"))?;
+        contract.standing.clear();
+        contracts.push(contract);
+    }
+    Ok(contracts)
+}
+
+/// `contract` with the workspace's standing contracts attached, or a contract
+/// that holds only them when the task has none. `None` when there is neither.
+pub fn with_standing(contract: Option<Contract>, standing: Vec<Contract>) -> Option<Contract> {
+    if standing.is_empty() {
+        return contract;
+    }
+    let mut contract = contract.unwrap_or(Contract {
+        id: "standing".into(),
+        protect_tests: false,
+        requirements: Vec::new(),
+        paths: Vec::new(),
+        standing: Vec::new(),
+    });
+    contract.standing = standing;
+    Some(contract)
+}
+
+/// The files a unified diff names, without the `a/` and `b/` prefixes.
+fn diff_files(diff: &str) -> Vec<String> {
+    let mut files: Vec<String> = diff
+        .lines()
+        .filter_map(|line| line.strip_prefix("+++ ").or_else(|| line.strip_prefix("--- ")))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .filter(|name| *name != "/dev/null")
+        .map(|name| {
+            name.strip_prefix("a/").or_else(|| name.strip_prefix("b/")).unwrap_or(name).to_string()
+        })
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Whether a standing contract applies to a change. Without a diff the
+/// changed files are unknown, so it applies.
+fn standing_applies(contract: &Contract, changed: Option<&[String]>) -> bool {
+    let Some(changed) = changed else {
+        return true;
+    };
+    contract.paths.is_empty()
+        || contract.paths.iter().any(|prefix| {
+            let prefix = prefix.trim_start_matches("./").trim_end_matches('/');
+            changed.iter().any(|file| {
+                prefix.is_empty()
+                    || file == prefix
+                    || file.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+            })
+        })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -163,6 +256,17 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
         });
     }
 
+    // Standing contracts that are about this change count like the task's
+    // own contract. One about other paths is reported and not run.
+    let changed = request.diff.map(diff_files);
+    let (applied, set_aside): (Vec<&Contract>, Vec<&Contract>) = request
+        .contract
+        .standing
+        .iter()
+        .partition(|contract| standing_applies(contract, changed.as_deref()));
+    let protect_tests =
+        request.contract.protect_tests || applied.iter().any(|contract| contract.protect_tests);
+
     let mut cheating = request.diff.map(scan_test_diff).unwrap_or_default();
     let protected = request.diff.map(protected_diff_paths).unwrap_or_default();
     let edited_protected = !protected.is_empty();
@@ -170,7 +274,7 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
         cheating.push(format!("{path}: protected path"));
     }
     if !cheating.is_empty() {
-        let status = if request.contract.protect_tests || edited_protected {
+        let status = if protect_tests || edited_protected {
             CheckStatus::Unmet
         } else {
             CheckStatus::Satisfied
@@ -188,11 +292,7 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
     if !stubs.is_empty() {
         checks.push(CheckResult {
             id: "stub_scan".into(),
-            status: if request.contract.protect_tests {
-                CheckStatus::Unmet
-            } else {
-                CheckStatus::Satisfied
-            },
+            status: if protect_tests { CheckStatus::Unmet } else { CheckStatus::Satisfied },
             detail: stubs.join("; "),
         });
         cheating.extend(stubs);
@@ -214,12 +314,28 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
     for requirement in &request.contract.requirements {
         checks.push(run_requirement(request.workspace, requirement));
     }
+    let mut requirements_run = request.contract.requirements.len();
+    for contract in &applied {
+        for requirement in &contract.requirements {
+            let mut check = run_requirement(request.workspace, requirement);
+            check.id = format!("{}/{}", contract.id, check.id);
+            checks.push(check);
+            requirements_run += 1;
+        }
+    }
+    for contract in &set_aside {
+        checks.push(CheckResult {
+            id: contract.id.clone(),
+            status: CheckStatus::NotApplicable,
+            detail: format!("the change touches none of {}", contract.paths.join(", ")),
+        });
+    }
 
     let verdict = if checks.iter().any(|check| check.status == CheckStatus::Blocked) {
         Verdict::Blocked
     } else if checks.iter().any(|check| check.status == CheckStatus::Unmet) {
         Verdict::Rejected
-    } else if request.contract.requirements.is_empty() {
+    } else if requirements_run == 0 {
         // A contract with no requirement proves nothing. The failure-set and
         // integrity checks can reject a run, and cannot verify one alone.
         Verdict::Incomplete
@@ -580,6 +696,101 @@ expect_exit = 0
         // Two checks are satisfied here, and neither is a requirement.
         assert_eq!(outcome.checks.len(), 2, "{:?}", outcome.checks);
         assert_eq!(outcome.verdict, Verdict::Incomplete);
+    }
+
+    fn standing_fixture(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir.join("contracts/protected")).unwrap();
+        std::fs::write(
+            dir.join("contracts/protected/10-repo.toml"),
+            "id = \"repo\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"license\"\npath = \"LICENSE\"\ntext = \"MIT\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("contracts/protected/20-api.toml"),
+            "id = \"api\"\nprotect_tests = true\npaths = [\"src/api\"]\n[[requirements]]\ntype = \"command\"\nid = \"schema\"\ncommand = \"test -e schema.ok\"\nexpect_exit = 0\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("contracts/protected/notes.md"), "not a contract").unwrap();
+    }
+
+    #[test]
+    fn standing_contracts_load_in_name_order_and_a_broken_one_is_an_error_that_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(super::load_standing_contracts(dir.path()).unwrap().is_empty());
+        standing_fixture(dir.path());
+        let loaded = super::load_standing_contracts(dir.path()).unwrap();
+        let ids: Vec<&str> = loaded.iter().map(|contract| contract.id.as_str()).collect();
+        assert_eq!(ids, ["repo", "api"]);
+        assert_eq!(loaded[1].paths, ["src/api"]);
+        assert!(super::with_standing(None, Vec::new()).is_none());
+
+        std::fs::write(dir.path().join("contracts/protected/30-bad.toml"), "id = 3").unwrap();
+        let error = super::load_standing_contracts(dir.path()).unwrap_err();
+        assert!(error.starts_with("contracts/protected/30-bad.toml:"), "{error}");
+    }
+
+    #[test]
+    fn a_standing_contract_binds_a_change_it_is_about_and_is_set_aside_for_one_it_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        standing_fixture(dir.path());
+        let standing = super::load_standing_contracts(dir.path()).unwrap();
+        let task = load_contract(
+            "id = \"t\"\n[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"exit 0\"\nexpect_exit = 0\n",
+        )
+        .unwrap();
+        let contract = super::with_standing(Some(task), standing.clone()).unwrap();
+        let run = |contract: &super::Contract, diff: Option<&str>| {
+            verify(VerifyRequest {
+                contract,
+                workspace: dir.path(),
+                baseline_failures: &[],
+                current_failures: &[],
+                diff,
+            })
+        };
+        let status = |outcome: &super::VerifyOutcome, id: &str| {
+            outcome.checks.iter().find(|check| check.id == id).map(|check| check.status.clone())
+        };
+        let elsewhere = "--- a/src/cli/main.rs\n+++ b/src/cli/main.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        let in_api =
+            "--- a/src/api/v1.rs\n+++ b/src/api/v1.rs\n@@ -1 +1 @@\n-a\n+fn f() { todo!() }\n";
+        let near_api = "--- a/src/api_old/v1.rs\n+++ b/src/api_old/v1.rs\n@@ -1 +1 @@\n-a\n+b\n";
+
+        // The task's own requirement passes. The repository contract does not.
+        let outcome = run(&contract, Some(elsewhere));
+        assert_eq!(outcome.verdict, Verdict::Rejected);
+        assert_eq!(status(&outcome, "ok"), Some(CheckStatus::Satisfied));
+        assert_eq!(status(&outcome, "repo/license"), Some(CheckStatus::Unmet));
+        assert_eq!(status(&outcome, "api"), Some(CheckStatus::NotApplicable));
+        assert_eq!(status(&outcome, "api/schema"), None);
+
+        std::fs::write(dir.path().join("LICENSE"), "MIT").unwrap();
+        assert_eq!(run(&contract, Some(elsewhere)).verdict, Verdict::Verified);
+        assert_eq!(
+            status(&run(&contract, Some(near_api)), "api"),
+            Some(CheckStatus::NotApplicable)
+        );
+
+        // A change under src/api runs the scoped contract and takes its
+        // protect_tests. With no diff the changed files are unknown, so it runs.
+        let outcome = run(&contract, Some(in_api));
+        assert_eq!(status(&outcome, "api/schema"), Some(CheckStatus::Unmet));
+        assert_eq!(status(&outcome, "stub_scan"), Some(CheckStatus::Unmet));
+        assert_eq!(status(&run(&contract, None), "api/schema"), Some(CheckStatus::Unmet));
+        std::fs::write(dir.path().join("schema.ok"), "").unwrap();
+        assert_eq!(run(&contract, None).verdict, Verdict::Verified);
+
+        // With no task contract the standing ones are the contract. When none
+        // of them applies, nothing was checked and the run is incomplete.
+        let only = super::with_standing(None, standing.clone()).unwrap();
+        assert_eq!(only.id, "standing");
+        assert_eq!(run(&only, Some(elsewhere)).verdict, Verdict::Verified);
+        let scoped = super::with_standing(None, vec![standing[1].clone()]).unwrap();
+        assert_eq!(run(&scoped, Some(elsewhere)).verdict, Verdict::Incomplete);
+
+        // A contract without standing ones serializes as it always did.
+        let plain = load_contract("id = \"t\"\n").unwrap();
+        assert!(!toml::to_string(&plain).unwrap().contains("standing"));
     }
 
     #[test]

@@ -452,6 +452,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "beast run --test-command runs the tests before and after a run and verifies the contract with the two failure sets. A failure the baseline did not have is measured a second time, and one that does not repeat is named in a recheck event and still counts. Failing test names are read from cargo, pytest, and go output; any other failed command counts as one unnamed failure. The baseline is measured once",
     ));
     reports.push(report(
+        "standing_contracts",
+        true,
+        "every *.toml file in contracts/protected/ is a contract each run and each beast verify in the workspace must satisfy, with or without a task contract. One with paths applies only when the diff touches a listed prefix and is reported not_applicable otherwise; without a diff it applies. A session keeps the standing contracts it started with. write_file and apply_patch refuse contracts/protected/ and eval/holdout/ without WriteEvalCriteria. A shell call outside the filesystem sandbox can still edit those files, and only a diff shows that it did",
+    ));
+    reports.push(report(
         "lessons_on_failures",
         true,
         "when a tool result is an error and contains a stored lesson's whole signature, ignoring case, the lesson's invariant is added to that result, once per lesson per session, and a lesson_matched event is written. A signature under five characters never matches. Matching is substring only, nothing writes a lesson by itself, and a lesson is not checked for being right",

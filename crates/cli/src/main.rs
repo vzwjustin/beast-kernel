@@ -806,7 +806,14 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             Ok(u8::from(report.state != "succeeded"))
         }
         Commands::Verify { contract, diff, baseline_failures, current_failures } => {
-            let loaded = load_contract_file(&contract)?;
+            // The workspace's standing contracts are checked with the file's.
+            let standing = beast_verify::load_standing_contracts(&workspace)
+                .map_err(beast_kernel::BeastError::Invalid)?;
+            let loaded =
+                beast_verify::with_standing(Some(load_contract_file(&contract)?), standing)
+                    .ok_or_else(|| {
+                        beast_kernel::BeastError::Invalid("no contract to verify".into())
+                    })?;
             let diff = diff.map(std::fs::read_to_string).transpose()?;
             let request = beast_verify::VerifyRequest {
                 contract: &loaded,

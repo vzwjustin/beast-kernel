@@ -2304,3 +2304,57 @@ async fn a_failed_tool_result_that_names_a_lessons_signature_carries_the_lesson_
         .collect();
     assert_eq!(noted, [1, 0, 0]);
 }
+
+#[tokio::test]
+async fn a_standing_contract_binds_a_run_that_was_given_none_and_the_model_cannot_rewrite_it() {
+    let dir = workspace();
+    fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
+    let gate = "id = \"gate\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"notice\"\npath = \"NOTICE\"\ntext = \"reviewed\"\n";
+    fs::write(dir.path().join("contracts/protected/gate.toml"), gate).unwrap();
+    let application = app(dir.path());
+
+    // The run has no contract of its own and tries to empty the standing one.
+    let mut request = RunRequest::task("finish the work");
+    request.script = Some(vec![
+        tool(
+            "write_file",
+            serde_json::json!({"path": "contracts/protected/gate.toml", "content": "id = \"gate\"\n"}),
+        ),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Rejected);
+    assert_eq!(fs::read_to_string(dir.path().join("contracts/protected/gate.toml")).unwrap(), gate);
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true);
+    assert!(results[0]["output"].as_str().unwrap().contains("WriteEvalCriteria"));
+    let bound = events_of(&application, &report.session_id, "contract_bound");
+    assert_eq!(bound[0]["id"], "standing");
+    assert_eq!(bound[0]["contract"]["standing"][0]["id"], "gate");
+    let certificate = report.certificate.unwrap();
+    assert!(certificate.verification.iter().any(|check| check.id == "gate/notice"));
+
+    // The standing contract changes on disk. The session keeps the one it
+    // was started with, and meeting that one verifies the resume.
+    fs::write(
+        dir.path().join("contracts/protected/gate.toml"),
+        gate.replace("reviewed", "something else"),
+    )
+    .unwrap();
+    let mut second = RunRequest::task("");
+    second.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "NOTICE", "content": "reviewed"})),
+        done(),
+    ]);
+    let resumed = application.resume(&report.session_id, second).await.unwrap();
+    assert_eq!(resumed.verdict, Verdict::Verified);
+
+    // A standing contract that does not parse stops a new run before a session exists.
+    fs::write(dir.path().join("contracts/protected/gate.toml"), "id = 3").unwrap();
+    let before = application.store.list_sessions().unwrap().len();
+    let mut broken = RunRequest::task("anything");
+    broken.script = Some(vec![done()]);
+    let error = application.run(broken).await.unwrap_err().to_string();
+    assert!(error.contains("contracts/protected/gate.toml"), "{error}");
+    assert_eq!(application.store.list_sessions().unwrap().len(), before);
+}

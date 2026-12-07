@@ -57,6 +57,19 @@ pub fn harness_state_path(relative: &str) -> bool {
     relative == ".beast" || relative.starts_with(".beast/")
 }
 
+/// Whether `relative` is acceptance criteria: a standing contract under
+/// `contracts/protected/` or a holdout case under `eval/holdout/`, at any
+/// depth of the workspace. A file tool may write there only with
+/// `WriteEvalCriteria`.
+#[must_use]
+pub fn evaluation_criteria_path(relative: &str) -> bool {
+    let parts: Vec<&str> = relative.split('/').filter(|part| !part.is_empty()).collect();
+    parts.windows(2).any(|pair| pair == ["contracts", "protected"] || pair == ["eval", "holdout"])
+}
+
+const CRITERIA_REFUSED: &str =
+    "acceptance criteria under contracts/protected/ and eval/holdout/ are not writable without WriteEvalCriteria";
+
 const STATE_REFUSED: &str = "harness state under .beast/ is not writable without WritePolicy";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +199,10 @@ fn write_file(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutpu
     }
     if harness_state_path(&relative) && !context.policy.allows(&Capability::WritePolicy) {
         return ToolOutput::error(STATE_REFUSED);
+    }
+    if evaluation_criteria_path(&relative) && !context.policy.allows(&Capability::WriteEvalCriteria)
+    {
+        return ToolOutput::error(CRITERIA_REFUSED);
     }
     if let Some(holder) = context.claims.get(&relative) {
         if holder != &context.session_id {
@@ -639,6 +656,9 @@ fn apply_diff_files(
         if harness_state_path(&key) && !policy.allows(&Capability::WritePolicy) {
             return Err(STATE_REFUSED.to_string());
         }
+        if evaluation_criteria_path(&key) && !policy.allows(&Capability::WriteEvalCriteria) {
+            return Err(CRITERIA_REFUSED.to_string());
+        }
         if let Some(holder) = claims.get(&key) {
             if holder != session_id {
                 return Err(format!("{key} is claimed by {holder}"));
@@ -1055,6 +1075,48 @@ mod tests {
         );
         assert!(output.is_error);
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn acceptance_criteria_are_not_writable_by_the_file_tools_without_the_capability() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("contracts/protected")).unwrap();
+        fs::create_dir_all(root.path().join("sub/eval/holdout")).unwrap();
+        fs::write(root.path().join("contracts/protected/gate.toml"), "id = \"gate\"\n").unwrap();
+        let ctx = context(root.path(), false);
+        for path in ["contracts/protected/gate.toml", "sub/eval/holdout/case.txt"] {
+            let output = execute_tool(
+                &ctx,
+                "write_file",
+                &serde_json::json!({"path": path, "content": "id = \"open\"\n"}),
+            );
+            assert!(output.is_error && output.content.contains("WriteEvalCriteria"), "{path}");
+        }
+        let diff = "--- a/contracts/protected/gate.toml\n+++ b/contracts/protected/gate.toml\n@@ -1 +1 @@\n-id = \"gate\"\n+id = \"open\"\n";
+        let patched = execute_tool(&ctx, "apply_patch", &serde_json::json!({"diff": diff}));
+        assert!(patched.is_error && patched.content.contains("WriteEvalCriteria"));
+        let kept = fs::read_to_string(root.path().join("contracts/protected/gate.toml")).unwrap();
+        assert_eq!(kept, "id = \"gate\"\n");
+        assert!(!root.path().join("sub/eval/holdout/case.txt").exists());
+
+        // A name that only starts the same way is an ordinary file.
+        let near = execute_tool(
+            &ctx,
+            "write_file",
+            &serde_json::json!({"path": "contracts/protected_notes.txt", "content": "x"}),
+        );
+        assert!(!near.is_error, "{}", near.content);
+
+        // The capability, granted by the operator's policy, allows the write.
+        let mut allowed = context(root.path(), false);
+        allowed.policy.deny.retain(|cap| *cap != Capability::WriteEvalCriteria);
+        allowed.policy.allow.push(Capability::WriteEvalCriteria);
+        let output = execute_tool(
+            &allowed,
+            "write_file",
+            &serde_json::json!({"path": "contracts/protected/gate.toml", "content": "id = \"v2\"\n"}),
+        );
+        assert!(!output.is_error, "{}", output.content);
     }
 
     #[test]

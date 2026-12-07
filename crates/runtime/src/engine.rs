@@ -268,6 +268,12 @@ pub async fn execute(
 ) -> Result<RunReport> {
     let workspace =
         request.workspace_override.clone().unwrap_or_else(|| PathBuf::from(&config.workspace));
+    // The workspace's standing contracts bind this run with the task's own.
+    // One that does not parse stops the run before anything is recorded.
+    request.contract = beast_verify::with_standing(
+        request.contract.take(),
+        beast_verify::load_standing_contracts(&workspace).map_err(BeastError::Invalid)?,
+    );
     // The baseline is measured before anything is recorded, so the stored
     // verification inputs carry it.
     let baseline_run = match request.test_command.clone() {
@@ -563,7 +569,22 @@ fn resolve_contract(
         return Ok(supplied.cloned());
     };
     let hash = bound.payload.get("sha256").and_then(|value| value.as_str()).unwrap_or("");
-    if let Some(contract) = supplied {
+    let stored = bound
+        .payload
+        .get("contract")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<beast_verify::Contract>(value).ok());
+    // A contract file never holds the standing contracts. The ones the
+    // session was started with are put on the supplied contract before the
+    // two are compared.
+    let supplied = supplied.map(|contract| {
+        let mut contract = contract.clone();
+        if let Some(stored) = &stored {
+            contract.standing.clone_from(&stored.standing);
+        }
+        contract
+    });
+    if let Some(contract) = &supplied {
         if contract_hash(contract) != hash {
             return Err(BeastError::Invalid(format!(
                 "the supplied contract differs from the contract session {session_id} was started with"
@@ -571,12 +592,7 @@ fn resolve_contract(
         }
         return Ok(Some(contract.clone()));
     }
-    let stored = bound
-        .payload
-        .get("contract")
-        .cloned()
-        .and_then(|value| serde_json::from_value::<beast_verify::Contract>(value).ok())
-        .filter(|contract| contract_hash(contract) == hash);
+    let stored = stored.filter(|contract| contract_hash(contract) == hash);
     stored.map(Some).ok_or_else(|| {
         BeastError::Invalid(format!(
             "the contract stored for session {session_id} no longer matches its hash, which happens when redaction changed its text; pass the original contract again"
@@ -1727,6 +1743,22 @@ fn lesson_notes(
     Ok(notes)
 }
 
+/// What the model is told about the contract it is verified against: its
+/// id, and the ids of the workspace's standing contracts.
+fn contract_line(contract: &beast_verify::Contract) -> String {
+    let mut line = format!("acceptance contract {}", contract.id);
+    if !contract.standing.is_empty() {
+        let ids: Vec<&str> =
+            contract.standing.iter().map(|standing| standing.id.as_str()).collect();
+        line.push_str(&format!(
+            ". Standing contracts in {}/ also apply and cannot be edited: {}",
+            beast_verify::STANDING_CONTRACT_DIRECTORY,
+            ids.join(", ")
+        ));
+    }
+    line
+}
+
 /// Why a run stopped at the workspace's daily cost limit.
 fn daily_cost_reason(spent_micros: u64, limit_micros: u64) -> String {
     format!(
@@ -1973,7 +2005,7 @@ pub(crate) fn context_components(
             "contract",
             Trust::Policy,
             true,
-            &format!("acceptance contract {}", contract.id),
+            &contract_line(contract),
         ));
     }
     for record in store.memories(session_id, false)? {
