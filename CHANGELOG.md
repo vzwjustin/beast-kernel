@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Starting an SSH worker retries a "text file busy" error for up to a second.
 - A contract `command` requirement accepts `max_seconds`. A command still running at the limit is killed with its children and the requirement is unmet. A contract without the field serializes as before, so stored contract hashes do not change.
 - Fixed: contract commands ran on the async thread with no lease heartbeat, so a check longer than 60 seconds let the session lease lapse while the run was still verifying. Verification now runs on a blocking thread with the heartbeat.
 - A shell result that a filter shortened is stored in full, redacted, in a `tool_output_raw` event. The shortened result names its call id, and the model can read the full text, or only the lines containing a string, with the new `tool_output` tool. `beast output <session> <call>` prints it.
