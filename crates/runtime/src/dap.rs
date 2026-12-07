@@ -9,6 +9,9 @@
 //! are refused without spawning a process or returning a result body. `pause`
 //! and `terminate` are refused the same way. `disconnect` and `restart` are
 //! refused without spawning a process or returning a result body.
+//! `setExceptionBreakpoints` and `breakpointLocations` are refused the same
+//! way: the error names the method as unsupported, and the handler does not
+//! spawn a process or return a result body.
 
 // `handle_dap_request` is re-exported from the crate root for the CLI.
 #![allow(dead_code)]
@@ -41,9 +44,24 @@ pub fn handle_dap_request(line: &str) -> String {
     };
     match method {
         "initialize" => rpc_result(id, initialize_result()),
-        "setBreakpoints" | "launch" | "attach" | "threads" | "stackTrace" | "scopes" | "next"
-        | "continue" | "evaluate" | "variables" | "stepIn" | "stepOut" | "pause" | "terminate"
-        | "disconnect" | "restart" => unsupported(id, method),
+        "setBreakpoints"
+        | "launch"
+        | "attach"
+        | "threads"
+        | "stackTrace"
+        | "scopes"
+        | "next"
+        | "continue"
+        | "evaluate"
+        | "variables"
+        | "stepIn"
+        | "stepOut"
+        | "pause"
+        | "terminate"
+        | "disconnect"
+        | "restart"
+        | "setExceptionBreakpoints"
+        | "breakpointLocations" => unsupported(id, method),
         _ => rpc_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}")),
     }
 }
@@ -334,6 +352,50 @@ mod tests {
             assert!(parsed.get("result").is_none(), "{method}: {parsed}");
             let text = parsed.to_string();
             assert!(!text.contains(&expression), "{method}: {text}");
+            assert_marker_absent(&marker);
+        }
+    }
+
+    #[test]
+    fn exception_breakpoints_and_locations_are_unsupported_and_do_not_create_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        prove_touch_creates_a_file(dir.path());
+        for (method, id) in
+            [("setExceptionBreakpoints", json!(61)), ("breakpointLocations", json!(62))]
+        {
+            let marker = dir.path().join(format!("{method}-marker"));
+            let expression = touch_script(&marker);
+            let mut params = spawn_params(&marker);
+            params["expression"] = json!(expression);
+            params["filters"] = json!(["uncaught", expression.clone()]);
+            params["filterOptions"] = json!([{
+                "filterId": "uncaught",
+                "condition": expression,
+            }]);
+            params["exceptionOptions"] = json!([{
+                "path": [{"names": [expression]}],
+                "breakMode": "always",
+            }]);
+            params["source"] = json!({
+                "path": expression,
+                "name": "main.rs",
+            });
+            params["line"] = json!(1);
+            params["column"] = json!(1);
+            params["endLine"] = json!(40);
+            params["endColumn"] = json!(1);
+            let line = request(method, id.clone(), params);
+            let parsed = call(&line);
+            assert_eq!(parsed["jsonrpc"], "2.0", "{method}");
+            assert_eq!(parsed["id"], id, "{method}");
+            assert_unsupported(&parsed, method);
+            assert!(parsed.get("body").is_none(), "{method}: {parsed}");
+            assert!(parsed.pointer("/result/body").is_none(), "{method}: {parsed}");
+            assert!(parsed.pointer("/result/breakpoints").is_none(), "{method}: {parsed}");
+            assert!(parsed.get("result").is_none(), "{method}: {parsed}");
+            let text = parsed.to_string();
+            assert!(!text.contains(&expression), "{method}: {text}");
+            assert!(!text.contains("verified"), "{method}: {text}");
             assert_marker_absent(&marker);
         }
     }
