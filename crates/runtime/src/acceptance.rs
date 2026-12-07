@@ -925,3 +925,107 @@ async fn resume_refuses_a_session_another_run_holds_and_writes_nothing() {
     assert_eq!(verified.verdict, Verdict::Verified, "{verified:?}");
     store.acquire_session_lease(&session, "after", beast_kernel::now_ms(), 60_000).unwrap();
 }
+
+/// Serve one SSE response on loopback and hand back the JSON body of the request.
+async fn capture_one_request(
+    sse: &'static str,
+) -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<serde_json::Value>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        let mut buf = vec![0u8; 8192];
+        let body = loop {
+            let read = socket.read(&mut buf).await.unwrap();
+            raw.extend_from_slice(&buf[..read]);
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>())
+                })
+                .unwrap()
+                .unwrap();
+            if body.len() >= length || read == 0 {
+                break body.to_string();
+            }
+        };
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            sse.len()
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(sse.as_bytes()).await;
+        let _ = sender.send(serde_json::from_str(&body).unwrap());
+    });
+    (addr, receiver)
+}
+
+#[tokio::test]
+async fn resume_sends_the_recorded_tool_call_and_result_in_the_anthropic_wire_format() {
+    let dir = workspace();
+    let mut application = app(dir.path());
+    let session = stopped_sum_session(&application, dir.path()).await;
+    let (addr, captured) = capture_one_request(
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Not fixed yet.\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+    )
+    .await;
+    application.config.provider = "anthropic".into();
+    application.config.model = "anthropic-small".into();
+    application.config.base_url = Some(format!("http://{addr}"));
+
+    let report = application.resume(&session, RunRequest::task("")).await.unwrap();
+    assert!(report.provider_error.is_none(), "{report:?}");
+    assert!(report.assistant_text.contains("Not fixed yet."));
+    // The bound contract still decides. The file was not changed.
+    assert_eq!(report.verdict, Verdict::Rejected);
+
+    let body = captured.await.unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3, "{body}");
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+    assert_eq!(messages[1]["content"][0]["id"], "call-1");
+    assert_eq!(messages[1]["content"][0]["input"]["path"], "demo.py");
+    assert_eq!(messages[2]["role"], "user");
+    assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+    assert_eq!(messages[2]["content"][0]["tool_use_id"], "call-1");
+    assert!(messages[2]["content"][0]["content"].as_str().unwrap().contains("return a - b"));
+    // The session was recorded by the mock provider and continued by another one.
+    assert_eq!(application.store.session(&session).unwrap().provider, "anthropic");
+}
+
+#[tokio::test]
+async fn resume_sends_the_recorded_tool_call_and_result_in_the_openai_wire_format() {
+    let dir = workspace();
+    let mut application = app(dir.path());
+    let session = stopped_sum_session(&application, dir.path()).await;
+    let (addr, captured) = capture_one_request(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Not fixed yet.\"}}]}\n\ndata: [DONE]\n\n",
+    )
+    .await;
+    application.config.provider = "openai".into();
+    application.config.model = "openai-small".into();
+    application.config.base_url = Some(format!("http://{addr}/v1"));
+
+    let report = application.resume(&session, RunRequest::task("")).await.unwrap();
+    assert!(report.provider_error.is_none(), "{report:?}");
+    assert!(report.assistant_text.contains("Not fixed yet."));
+
+    let body = captured.await.unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4, "{body}");
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(messages[2]["tool_calls"][0]["id"], "call-1");
+    assert_eq!(messages[2]["tool_calls"][0]["function"]["name"], "read_file");
+    assert_eq!(messages[3]["role"], "tool");
+    assert_eq!(messages[3]["tool_call_id"], "call-1");
+    assert!(messages[3]["content"].as_str().unwrap().contains("return a - b"));
+}

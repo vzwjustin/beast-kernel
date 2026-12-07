@@ -14,6 +14,7 @@
 - If a run stalls past its lease and another run takes the session, the first run stops with an error at its next heartbeat. A tool that was already running in a blocking thread is not cancelled.
 - The lease test uses two SQLite connections in one process. Two `beast` processes were not raced against each other.
 - A resumed session gets a new wall-clock budget and a new loop-turn count. Request, tool-call, token-estimate, and cost-estimate counts continue from the last recorded model response. Filter byte counts recorded after that response are not restored.
+- Anthropic thinking blocks are not parsed, stored, or sent back. Anthropic requests use a fixed `max_tokens` of 1024 and set no thinking or effort field. Neither was checked against api.anthropic.com.
 - The resumed transcript is the redacted one from the event log. A redacted value in an earlier tool call is not restored for the model.
 - The bound contract is stored through the event redactor. If redaction changes its text, the stored copy no longer matches its hash and `beast resume` asks for `--contract` again. Sessions recorded before contracts were bound have no stored contract.
 - Self-improvement is a path denylist, not a trained optimizer.

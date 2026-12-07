@@ -321,6 +321,38 @@ fn openai_message(message: &Message) -> serde_json::Value {
     value
 }
 
+/// Messages API turns for a transcript.
+///
+/// A tool call is a `tool_use` block and a tool result is a `tool_result`
+/// block in a user turn. Consecutive turns of one role are merged, so every
+/// result of one assistant turn lands in the single user turn that follows it.
+/// Empty text is left out, because the API rejects an empty text block.
+fn anthropic_messages(messages: &[Message]) -> Vec<serde_json::Value> {
+    let mut turns: Vec<(&'static str, Vec<serde_json::Value>)> = Vec::new();
+    for message in messages.iter().filter(|message| message.role != Role::System) {
+        let role = if message.role == Role::Assistant { "assistant" } else { "user" };
+        let blocks = message.blocks.iter().filter_map(|block| match block {
+            ContentBlock::Text { text } if text.is_empty() => None,
+            ContentBlock::Text { text } => Some(serde_json::json!({"type": "text", "text": text})),
+            ContentBlock::ToolCall { id, name, arguments } => Some(serde_json::json!({
+                "type": "tool_use", "id": id, "name": name, "input": arguments,
+            })),
+            ContentBlock::ToolResult { id, output, is_error, .. } => Some(serde_json::json!({
+                "type": "tool_result", "tool_use_id": id, "content": output, "is_error": is_error,
+            })),
+        });
+        match turns.last_mut() {
+            Some((last, content)) if *last == role => content.extend(blocks),
+            _ => turns.push((role, blocks.collect())),
+        }
+    }
+    turns
+        .into_iter()
+        .filter(|(_, content)| !content.is_empty())
+        .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
+        .collect()
+}
+
 fn anthropic_body(request: &GenerateRequest) -> serde_json::Value {
     let system = request
         .messages
@@ -329,15 +361,7 @@ fn anthropic_body(request: &GenerateRequest) -> serde_json::Value {
         .map(Message::plain_text)
         .collect::<Vec<_>>()
         .join("\n\n");
-    let messages: Vec<_> = request
-        .messages
-        .iter()
-        .filter(|message| message.role != Role::System)
-        .map(|message| {
-            let role = if message.role == Role::Assistant { "assistant" } else { "user" };
-            serde_json::json!({"role": role, "content": message.plain_text()})
-        })
-        .collect();
+    let messages = anthropic_messages(&request.messages);
     serde_json::json!({
         "model": request.model,
         "max_tokens": 1024,
@@ -361,6 +385,48 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn anthropic_history_carries_tool_use_and_groups_results_in_one_user_turn() {
+        let call = |id: &str| ContentBlock::ToolCall {
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "a.txt"}),
+        };
+        let result = |id: &str, is_error: bool| Message {
+            role: Role::Tool,
+            blocks: vec![ContentBlock::ToolResult {
+                id: id.into(),
+                name: "read_file".into(),
+                output: format!("out-{id}"),
+                is_error,
+            }],
+        };
+        let messages = super::anthropic_messages(&[
+            Message::text(Role::System, "policy"),
+            Message::text(Role::User, "read both"),
+            Message { role: Role::Assistant, blocks: vec![call("t1"), call("t2")] },
+            result("t1", false),
+            result("t2", true),
+            Message::text(Role::User, "Continue the task."),
+            Message::text(Role::Assistant, ""),
+        ]);
+        assert_eq!(
+            serde_json::Value::Array(messages),
+            serde_json::json!([
+                {"role": "user", "content": [{"type": "text", "text": "read both"}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": "a.txt"}},
+                    {"type": "tool_use", "id": "t2", "name": "read_file", "input": {"path": "a.txt"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "out-t1", "is_error": false},
+                    {"type": "tool_result", "tool_use_id": "t2", "content": "out-t2", "is_error": true},
+                    {"type": "text", "text": "Continue the task."},
+                ]},
+            ])
+        );
+    }
 
     fn request(api_key: &str) -> GenerateRequest {
         GenerateRequest {

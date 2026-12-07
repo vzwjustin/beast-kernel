@@ -12,7 +12,7 @@
 10. Leave the macOS app at Implemented until `apps/macos/build-app.sh` has been run on a Mac and the app has been launched. Linux cannot compile the SwiftUI sources. Do not record a `.app` from a Linux tree.
 11. The session lease was tested with two connections in one process. Race two `beast` processes on one session and record the result.
 12. `baseline_failures`, `current_failures`, and `diff` are not stored with the session. A resume verifies the contract without them unless the caller passes them again.
-13. Resume was exercised with the scripted provider only. Run it against the local OpenAI and Anthropic SSE fixtures to confirm both wire formats accept the rebuilt tool-call history.
+13. The Anthropic adapter drops thinking blocks and sends `max_tokens` 1024. Read the current Messages API documentation, then keep thinking blocks in the transcript and take `max_tokens` from the model card. Loopback fixtures cannot show whether the live API accepts a request.
 14. Tests need `bwrap` on PATH. On Ubuntu that is `apt-get install bubblewrap`.
 
 Do not start a swarm, a vector database, or a Kubernetes runner for these tasks.
