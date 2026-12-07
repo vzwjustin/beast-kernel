@@ -335,7 +335,18 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         }
         Commands::Session { action: SessionAction::List } => {
             let application = App::open(&workspace)?;
-            print_value(cli.json, &application.store.list_sessions()?);
+            // Sessions store this canonical `--workspace` path, the same string `App::init` records.
+            let sessions =
+                application.store.sessions_in_workspace(&workspace.display().to_string())?;
+            if cli.json {
+                print_value(true, &sessions);
+            } else if sessions.is_empty() {
+                println!("(none)");
+            } else {
+                for session in &sessions {
+                    println!("{} {}", session.id, session.status);
+                }
+            }
             Ok(0)
         }
         Commands::Model { action: ModelAction::List } => {
