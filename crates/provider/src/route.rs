@@ -213,6 +213,24 @@ pub fn estimate_cost_micros(card: &ModelCard, input_tokens: u64, output_tokens: 
         + output_tokens.saturating_mul(card.output_cost_per_mtok_micros) / 1_000_000
 }
 
+pub fn route_under_ceiling(
+    registry: &[ModelCard],
+    request: &RouteRequest,
+    max_input_micros_per_mtok: u64,
+) -> Result<RouteDecision, String> {
+    let under_ceiling: Vec<ModelCard> = registry
+        .iter()
+        .filter(|card| card.input_cost_per_mtok_micros <= max_input_micros_per_mtok)
+        .cloned()
+        .collect();
+    if under_ceiling.is_empty() {
+        return Err(format!(
+            "no model remains under the input cost ceiling of {max_input_micros_per_mtok} micros per million tokens"
+        ));
+    }
+    route(&under_ceiling, request)
+}
+
 pub fn route(registry: &[ModelCard], request: &RouteRequest) -> Result<RouteDecision, String> {
     let mut eligible: Vec<&ModelCard> = registry
         .iter()
@@ -297,7 +315,8 @@ fn score(card: &ModelCard, stats: &HashMap<String, ModelStat>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        builtin_registry, estimate_cost_micros, load_registry, route, ModelStat, RouteRequest,
+        builtin_registry, estimate_cost_micros, load_registry, route, route_under_ceiling,
+        ModelStat, RouteRequest,
     };
     use beast_kernel::ExecutionProfile;
     use std::collections::HashMap;
@@ -380,6 +399,65 @@ verified_limits = true
         .unwrap();
         let fast = cards.iter().find(|card| card.id == "mock-fast").unwrap();
         assert_eq!(fast.context_window, 100);
+    }
+
+    #[test]
+    fn zero_ceiling_selects_a_free_builtin_card_without_premium_fanout() {
+        let registry = builtin_registry();
+        let mut saw_remote = false;
+        for card in &registry {
+            if card.provider == "mock" {
+                continue;
+            }
+            assert!(!card.verified_limits, "{}", card.id);
+            saw_remote = true;
+        }
+        assert!(saw_remote);
+        let priced_at_zero = registry.iter().any(|card| card.input_cost_per_mtok_micros == 0);
+        let outcome = route_under_ceiling(
+            &registry,
+            &request(ExecutionProfile::Lightweight, HashMap::new()),
+            0,
+        );
+        if priced_at_zero {
+            let decision = outcome.expect("a zero-cost card is at the ceiling");
+            assert!(!decision.parallel_premium);
+            let chosen = registry.iter().find(|card| card.id == decision.model_id).unwrap();
+            assert_eq!(chosen.input_cost_per_mtok_micros, 0);
+            for id in &decision.fallbacks {
+                let card = registry.iter().find(|card| card.id == *id).unwrap();
+                assert_eq!(card.input_cost_per_mtok_micros, 0, "{id}");
+            }
+        } else {
+            let error = outcome.expect_err("no card is priced at zero");
+            assert!(error.contains("ceiling"), "{error}");
+        }
+    }
+
+    #[test]
+    fn ceiling_error_names_ceiling_when_every_card_is_above_it() {
+        let registry: Vec<_> = builtin_registry()
+            .into_iter()
+            .filter(|card| card.input_cost_per_mtok_micros > 0)
+            .collect();
+        assert!(!registry.is_empty());
+        let error =
+            route_under_ceiling(&registry, &request(ExecutionProfile::Standard, HashMap::new()), 0)
+                .unwrap_err();
+        assert!(error.contains("ceiling"), "{error}");
+    }
+
+    #[test]
+    fn ceiling_keeps_cards_priced_exactly_at_the_limit() {
+        let decision = route_under_ceiling(
+            &builtin_registry(),
+            &request(ExecutionProfile::Standard, HashMap::new()),
+            100,
+        )
+        .unwrap();
+        assert_eq!(decision.model_id, "mock-standard");
+        assert!(!decision.parallel_premium);
+        assert!(!decision.fallbacks.iter().any(|id| id == "openai-small"));
     }
 
     #[test]
