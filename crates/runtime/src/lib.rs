@@ -3,6 +3,8 @@
 //! The runtime schedules one agent unless a profile and budget explicitly allow
 //! delegation. Verification is a separate step from the model's last message.
 
+mod ssh_worker;
+pub use ssh_worker::{classify_ssh_result, plan_ssh_worker, run_ssh_worker, SshPlan};
 mod engine;
 mod mcp;
 mod mcp_server;
