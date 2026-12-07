@@ -3,7 +3,7 @@
 //! The view is built from session records. It does not invent a progress percentage.
 
 use beast_runtime::Cockpit;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -46,15 +46,20 @@ pub struct MissionView {
 /// deletes one character, Enter leaves search and keeps the query, and Escape clears
 /// the query and leaves search. `q` quits only when search is closed; during search
 /// it is a query character. `j` and Down scroll down. `k` and Up scroll up. `g`
-/// sets scroll to 0 and `G` sets scroll to [`u16::MAX`]. Tab switches pane. Those
-/// navigation keys apply only when search is closed. Any other key, including a key
-/// release, leaves the view unchanged.
+/// sets scroll to 0 and `G` sets scroll to [`u16::MAX`]. Ctrl-d adds 10 to scroll and
+/// Ctrl-u subtracts 10, both with saturating arithmetic. Plain `d` and `u` do nothing.
+/// Tab switches pane. Those navigation keys apply only when search is closed. During
+/// search, Ctrl-d and Ctrl-u do not change the query, scroll, or quit. Any other key,
+/// including a key release, leaves the view unchanged.
 #[must_use]
 pub fn handle_key(mut state: MissionView, key: KeyEvent) -> MissionView {
     if key.kind == KeyEventKind::Release {
         return state;
     }
     if state.searching {
+        if is_page_key(&key) {
+            return state;
+        }
         match key.code {
             KeyCode::Char(ch) => state.query.push(ch),
             KeyCode::Backspace => {
@@ -69,6 +74,14 @@ pub fn handle_key(mut state: MissionView, key: KeyEvent) -> MissionView {
         }
         return state;
     }
+    if key.code == KeyCode::Char('d') && key.modifiers == KeyModifiers::CONTROL {
+        state.scroll = state.scroll.saturating_add(10);
+        return state;
+    }
+    if key.code == KeyCode::Char('u') && key.modifiers == KeyModifiers::CONTROL {
+        state.scroll = state.scroll.saturating_sub(10);
+        return state;
+    }
     match key.code {
         KeyCode::Char('q') => state.quit = true,
         KeyCode::Char('j') | KeyCode::Down => state.scroll = state.scroll.saturating_add(1),
@@ -80,6 +93,11 @@ pub fn handle_key(mut state: MissionView, key: KeyEvent) -> MissionView {
         _ => {}
     }
     state
+}
+
+fn is_page_key(key: &KeyEvent) -> bool {
+    key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('u'))
 }
 
 #[must_use]
@@ -384,6 +402,10 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::CONTROL)
     }
 
     fn render_mission(cockpit: &Cockpit, view: &MissionView) -> String {
@@ -820,6 +842,74 @@ mod tests {
         assert!(!next.quit);
         assert!(!next.searching);
         assert_eq!(next.query, "");
+    }
+
+    #[test]
+    fn ctrl_u_from_scroll_3_saturates_at_zero() {
+        let view = MissionView { scroll: 3, ..MissionView::default() };
+        let next = handle_key(view, ctrl(KeyCode::Char('u')));
+        assert_eq!(next.scroll, 0);
+        assert!(!next.quit);
+        assert!(!next.searching);
+        assert_eq!(next.query, "");
+        assert_eq!(next.pane, Pane::Events);
+    }
+
+    #[test]
+    fn ctrl_d_from_scroll_0_adds_10() {
+        let next = handle_key(MissionView::default(), ctrl(KeyCode::Char('d')));
+        assert_eq!(next.scroll, 10);
+        assert!(!next.quit);
+        assert!(!next.searching);
+        assert_eq!(next.query, "");
+        assert_eq!(next.pane, Pane::Events);
+    }
+
+    #[test]
+    fn plain_d_and_u_do_not_scroll_when_search_is_closed() {
+        let down = handle_key(MissionView::default(), key(KeyCode::Char('d')));
+        assert_eq!(down.scroll, 0);
+        assert!(!down.quit);
+        assert_eq!(down.query, "");
+        let up = handle_key(
+            MissionView { scroll: 3, ..MissionView::default() },
+            key(KeyCode::Char('u')),
+        );
+        assert_eq!(up.scroll, 3);
+        assert!(!up.quit);
+        assert_eq!(up.query, "");
+    }
+
+    #[test]
+    fn ctrl_d_during_search_leaves_the_query_unchanged_and_does_not_quit() {
+        let searching = handle_key(MissionView::default(), key(KeyCode::Char('/')));
+        let view = handle_key(searching, ctrl(KeyCode::Char('d')));
+        assert_eq!(view.query, "");
+        assert!(!view.quit);
+        assert!(view.searching);
+        assert_eq!(view.scroll, 0);
+
+        let mut typed = handle_key(MissionView::default(), key(KeyCode::Char('/')));
+        typed = handle_key(typed, key(KeyCode::Char('s')));
+        let scroll = MissionView { scroll: 4, ..typed };
+        let view = handle_key(scroll, ctrl(KeyCode::Char('d')));
+        assert_eq!(view.query, "s");
+        assert!(!view.quit);
+        assert!(view.searching);
+        assert_eq!(view.scroll, 4);
+        let view = handle_key(view, ctrl(KeyCode::Char('u')));
+        assert_eq!(view.query, "s");
+        assert!(!view.quit);
+        assert!(view.searching);
+        assert_eq!(view.scroll, 4);
+    }
+
+    #[test]
+    fn ctrl_d_saturates_at_u16_max() {
+        let view = MissionView { scroll: u16::MAX - 3, ..MissionView::default() };
+        let next = handle_key(view, ctrl(KeyCode::Char('d')));
+        assert_eq!(next.scroll, u16::MAX);
+        assert!(!next.quit);
     }
 
     #[test]
