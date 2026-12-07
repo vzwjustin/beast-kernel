@@ -20,6 +20,16 @@
 - Anthropic thinking blocks are not parsed, stored, or sent back. Anthropic requests use a fixed `max_tokens` of 1024 and set no thinking or effort field. Neither was checked against api.anthropic.com.
 - The resumed transcript is the redacted one from the event log. A redacted value in an earlier tool call is not restored for the model.
 - The bound contract is stored through the event redactor. If redaction changes its text, the stored copy no longer matches its hash and `beast resume` asks for `--contract` again. Sessions recorded before contracts were bound have no stored contract.
+- These public functions still have no caller outside their own tests: `active_memories`, `apply_watch` and the hypothesis ledger's `support`, `card_ignoring_unverified_snapshot`, `fetch_native_text`, `fingerprint`, `load_plugin`, `relative_manifest`, `task_status`, `timeline_selection`, `verdict_is_success`, `workspace_file`, `counterfactual_is_not_a_verdict`, `mined_assertions_are_not_a_verdict`, and `network_denied_is_not_success`. The hypothesis ledger has no producer in the run loop. There is no plugin runtime for `load_plugin` to feed.
+- Hooks and filter packs live in `.beast/`, inside the workspace. File tools cannot write there. A shell call can, unless `filesystem_sandbox = true`. A hook therefore runs with the shell's network isolation, deny-list, and a 20 second limit, and has no more reach than a shell call.
+- A hook receives no arguments or environment that name the tool call. It can refuse every call or none.
+- A file claim lasts for one run. Two sessions that run one after the other do not see each other's claims. Shell writes are not claimed, because the shell tool does not report the files it touched.
+- File observations are recorded only for `read_file`. A file the model saw through `search` or the shell is not tracked.
+- `.beast/models.toml` changes routing and reports. The run loop's cost estimate and provider selection still use the built-in cards and the config.
+- `beast session set-model` changes the stored row only. The next `resume` uses the configured model.
+- `beast mcp-tools` starts the program it is given without a policy check. `beast mcp-call` checks the policy first, and the default policy denies every MCP tool because it denies the network.
+- Import cycles resolve an import to a file by matching a path segment to a unique file stem. Two files with one stem are skipped, so a cycle through them is missed.
+- `beast run --isolated` ignores `.beast/config.toml`. It still uses the workspace database, hooks, and filter packs.
 - Self-improvement is a path denylist, not a trained optimizer.
 - The redactor covers common assignment and token shapes. It will miss a secret that does not match those patterns.
 - HTTPS tool requests are refused with an unavailable result. There is no TLS client in the tool.

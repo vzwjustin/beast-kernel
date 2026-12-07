@@ -6,10 +6,13 @@ use beast_kernel::{
     delegation_ceiling, infer_profile, sha256_hex, BeastError, ExecutionProfile, Message, Result,
     Role,
 };
-use beast_provider::{builtin_registry, route, RouteRequest};
+use beast_provider::{
+    load_registry, require_provider, require_window, route_named, route_nonzero_window,
+    route_under_ceiling, ModelStat, RouteRequest,
+};
 use serde_json::{json, Value};
 
-use crate::engine::{mandatory_lines, rebuild_transcript, visible_tool_names};
+use crate::engine::{context_components, mandatory_lines, rebuild_transcript, visible_tool_names};
 use crate::App;
 
 impl App {
@@ -176,6 +179,118 @@ impl App {
             .collect())
     }
 
+    /// The built-in model cards with `.beast/models.toml` laid over them.
+    ///
+    /// A card in the file replaces the built-in card with the same id, and a
+    /// new id is added. No file means the built-in registry.
+    pub fn registry(&self) -> Result<Vec<beast_provider::ModelCard>> {
+        let path = Path::new(&self.config.workspace).join(".beast/models.toml");
+        let overlay = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let invalid = |error: String| BeastError::Invalid(format!(".beast/models.toml: {error}"));
+        let cards = load_registry(overlay.as_deref()).map_err(invalid)?;
+        for card in &cards {
+            require_provider(card)
+                .map_err(|error| invalid(format!("model {}: {error}", card.id)))?;
+        }
+        Ok(cards)
+    }
+
+    /// Record `model` on a stored session.
+    ///
+    /// The id must be a registry card with a context window, because the
+    /// transcript budget is meaningless without one.
+    pub fn set_session_model(&self, session_id: &str, model: &str) -> Result<()> {
+        let card = route_named(&self.registry()?, model).map_err(BeastError::Invalid)?;
+        require_window(&card)
+            .map_err(|error| BeastError::Invalid(format!("model {model}: {error}")))?;
+        self.switch_model(session_id, model)
+    }
+
+    /// The context window known for every registry model.
+    ///
+    /// `catalog` is a `{"models":[{"id":..,"context_window":..}]}` body. A
+    /// registry model the catalog does not name is listed with a window of
+    /// zero. No row is a live limit.
+    pub fn limit_rows(&self, catalog: &str) -> Result<Vec<beast_kernel::LimitSnapshot>> {
+        let mut rows = beast_kernel::parse_limit_snapshot(catalog);
+        if rows.is_empty() {
+            return Err(BeastError::Invalid(
+                "the file is not a catalog of the form {\"models\":[{\"id\":..,\"context_window\":..}]}"
+                    .into(),
+            ));
+        }
+        for card in self.registry()? {
+            if !rows.iter().any(|row| row.model_id == card.id) {
+                rows.push(beast_kernel::unprobed_limit(&card.id));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Recorded attempts, successes, and mean latency for each registry model
+    /// this store has seen a request for.
+    pub fn route_stats(&self) -> Result<std::collections::HashMap<String, ModelStat>> {
+        let mut stats = std::collections::HashMap::new();
+        for card in self.registry()? {
+            if let Ok(row) = self.store.model_stat(&card.id) {
+                stats.insert(
+                    card.id,
+                    ModelStat {
+                        attempts: row.attempts,
+                        successes: row.successes,
+                        avg_latency_ms: row.total_latency_ms / u64::from(row.attempts.max(1)),
+                    },
+                );
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Ask the router for a model, using this workspace's registry and the
+    /// request outcomes recorded in its store.
+    ///
+    /// `max_input_micros_per_mtok` drops every card priced above it first.
+    pub fn route_decision(
+        &self,
+        profile: ExecutionProfile,
+        estimated_tokens: u32,
+        max_input_micros_per_mtok: Option<u64>,
+    ) -> Result<beast_provider::RouteDecision> {
+        let registry = self.registry()?;
+        let request = RouteRequest {
+            profile,
+            needs_tools: true,
+            estimated_tokens,
+            stats: self.route_stats()?,
+            allow_parallel_premium: false,
+        };
+        match max_input_micros_per_mtok {
+            Some(ceiling) => route_under_ceiling(&registry, &request, ceiling),
+            // A card with no context window cannot be budgeted, so it is never picked.
+            None => route_nonzero_window(&registry, &request),
+        }
+        .map_err(BeastError::Invalid)
+    }
+
+    /// The compiled context of a session with the diagnostics a person needs
+    /// to see why a component was kept, dropped, or is suspect.
+    pub fn context_report(&self, session_id: &str) -> Result<Value> {
+        self.store.session(session_id)?;
+        let components = context_components(&self.store, session_id, "continue", &None)?;
+        let compiled = beast_context::compile(&components, 8_000);
+        Ok(json!({
+            "context": crate::explain_session(&self.store, session_id)?,
+            "selection": beast_context::explain(&compiled),
+            "lint": beast_context::lint(&components),
+            "duplicate_bodies": beast_context::duplicate_bodies(&components),
+            "topic_conflicts": beast_context::topic_conflicts(&components),
+        }))
+    }
+
     /// How a task would be run, decided without calling a model or creating a session.
     pub fn plan(
         &self,
@@ -186,15 +301,10 @@ impl App {
         let profile = infer_profile(task, profile.or(self.config.profile.clone()));
         let mut budget = self.config.budget.clone();
         budget.max_delegations = delegation_ceiling(&profile, &budget);
-        let decision = route(
-            &builtin_registry(),
-            &RouteRequest {
-                profile: profile.clone(),
-                needs_tools: true,
-                estimated_tokens: beast_kernel::estimate_tokens(task).saturating_add(512),
-                stats: std::collections::HashMap::new(),
-                allow_parallel_premium: false,
-            },
+        let decision = self.route_decision(
+            profile.clone(),
+            beast_kernel::estimate_tokens(task).saturating_add(512),
+            None,
         );
         Ok(json!({
             "task": beast_kernel::redact(task),
@@ -205,7 +315,7 @@ impl App {
             "configured_model": {"provider": self.config.provider, "model": self.config.model},
             "router_suggestion": match decision {
                 Ok(decision) => json!(decision),
-                Err(error) => json!({"error": error}),
+                Err(error) => json!({"error": error.to_string()}),
             },
             "verification": match contract {
                 Some(contract) => json!({

@@ -8,8 +8,10 @@ pub use ssh_worker::{classify_ssh_result, plan_ssh_worker, run_ssh_worker, SshPl
 mod dap;
 pub use dap::handle_dap_request;
 mod acp;
+pub use acp::{handle_acp_request, AcpState};
 mod engine;
 mod experiment;
+mod extensions;
 mod mcp;
 mod mcp_server;
 mod report;
@@ -18,7 +20,6 @@ mod lsp;
 pub use lsp::handle_lsp_request;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -40,7 +41,7 @@ pub use beast_provider::{ModelCard, RouteDecision, ScriptStep};
 pub use engine::{
     execute, explain_session, visible_tool_names, RunReport, RunRequest, StagnationDetector,
 };
-pub use mcp::{mcp_call_tool, McpCall};
+pub use mcp::{mcp_call_tool, mcp_list_tools, McpCall};
 pub use mcp_server::handle_mcp_request;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,6 +65,10 @@ pub struct BeastConfig {
     /// turns are dropped. The system message and the task are not counted.
     #[serde(default = "default_transcript_budget")]
     pub transcript_token_budget: u32,
+    /// Run the shell tool inside the bubblewrap filesystem sandbox. A shell
+    /// call is refused when the sandbox cannot start.
+    #[serde(default)]
+    pub filesystem_sandbox: bool,
 }
 
 fn yes() -> bool {
@@ -88,6 +93,7 @@ impl BeastConfig {
             require_os_network_isolation: true,
             fail_closed: true,
             transcript_token_budget: default_transcript_budget(),
+            filesystem_sandbox: false,
         }
     }
 
@@ -148,6 +154,28 @@ impl App {
     /// Continue a stored session. See [`engine::resume`] for what is and is not restored.
     pub async fn resume(&self, session_id: &str, request: RunRequest) -> Result<RunReport> {
         engine::resume(&self.store, &self.config, session_id, request).await
+    }
+
+    /// Write `.beast/contracts/<kind>.toml` from a built-in example.
+    ///
+    /// `kind` is `library` or `service`. An existing file is not overwritten.
+    pub fn write_contract_template(workspace: &Path, kind: &str) -> Result<PathBuf> {
+        let text = match kind {
+            "library" => beast_verify::library_contract_example(),
+            "service" => beast_verify::service_contract_example(),
+            other => {
+                return Err(BeastError::Invalid(format!(
+                    "unknown contract template {other}; use library or service"
+                )))
+            }
+        };
+        let path = workspace.join(".beast/contracts").join(format!("{kind}.toml"));
+        if path.exists() {
+            return Err(BeastError::Conflict(format!("{} already exists", path.display())));
+        }
+        fs::create_dir_all(workspace.join(".beast/contracts"))?;
+        fs::write(&path, text.trim_start())?;
+        Ok(path)
     }
 
     pub async fn run_isolated(workspace: &Path, request: RunRequest) -> Result<RunReport> {
@@ -273,6 +301,37 @@ impl App {
     pub fn record_lesson(&self, lesson: &Lesson) -> Result<()> {
         self.store.put_lesson(lesson)
     }
+
+    /// Record a lesson under a one-word signature. A task that contains that
+    /// word gets `invariant` in its compiled context.
+    pub fn add_lesson(
+        &self,
+        signature: &str,
+        invariant: &str,
+        root_cause: &str,
+        test_name: Option<String>,
+    ) -> Result<Lesson> {
+        if signature.split_whitespace().count() != 1 {
+            return Err(BeastError::Invalid("signature must be one word".into()));
+        }
+        let lesson = Lesson {
+            id: Uuid::new_v4().to_string(),
+            root_cause: beast_kernel::redact(root_cause),
+            invariant_text: beast_kernel::redact(invariant),
+            signature: signature.to_string(),
+            test_name,
+        };
+        self.record_lesson(&lesson)?;
+        Ok(lesson)
+    }
+
+    /// Copy lessons from another workspace's database file.
+    pub fn import_lessons(&self, database: &Path) -> Result<usize> {
+        if !database.is_file() {
+            return Err(BeastError::NotFound(database.display().to_string()));
+        }
+        self.store.import_lessons(&Store::open(database)?)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -304,42 +363,6 @@ pub fn authorize_mcp_tool(policy: &Policy, tool: &str) -> Decision {
         Capability::Network
     };
     authorize(policy, &AuthRequest { capability, path: None, detail: format!("mcp:{tool}") })
-}
-
-pub fn mcp_list_tools(program: &str, args: &[String]) -> Result<Vec<String>> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdin =
-        child.stdin.take().ok_or_else(|| BeastError::Tool("mcp stdin missing".into()))?;
-    let stdout =
-        child.stdout.take().ok_or_else(|| BeastError::Tool("mcp stdout missing".into()))?;
-    let mut reader = BufReader::new(stdout);
-    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#)?;
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#)?;
-    line.clear();
-    reader.read_line(&mut line)?;
-    let value: serde_json::Value =
-        serde_json::from_str(line.trim()).map_err(|error| BeastError::Tool(error.to_string()))?;
-    let names = value
-        .pointer("/result/tools")
-        .and_then(|tools| tools.as_array())
-        .map(|tools| {
-            tools
-                .iter()
-                .filter_map(|tool| {
-                    tool.get("name").and_then(|name| name.as_str()).map(str::to_string)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let _ = child.wait();
-    Ok(names)
 }
 
 pub fn apply_improvement(workspace: &Path, relative: &str, bytes: &[u8]) -> Result<()> {
@@ -389,6 +412,21 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     let sandbox = beast_tools::probe_filesystem_sandbox("bwrap");
     reports.push(report("filesystem_sandbox", sandbox.available, &sandbox.detail));
     reports.push(report(
+        "shell_in_filesystem_sandbox",
+        sandbox.available && BeastConfig::load(workspace).is_ok_and(|config| config.filesystem_sandbox),
+        "off unless filesystem_sandbox = true in .beast/config.toml. When on, a shell call is refused if bwrap cannot start",
+    ));
+    reports.push(report(
+        "workspace_hooks",
+        true,
+        "pre_tool and post_tool programs from .beast/hooks.toml, under the shell's network isolation and a 20 second limit. A hook is not told which tool ran. A shell call outside the filesystem sandbox can edit the hook file",
+    ));
+    reports.push(report(
+        "hypothesis_ledger_in_run_loop",
+        false,
+        "the ledger and its watchpoints are a library. The run loop records file observations and invalidates them, and creates no hypotheses",
+    ));
+    reports.push(report(
         "landlock",
         false,
         "doctor does not restrict this process. beast-landlock-probe enforces a write ruleset in a child when the kernel allows it",
@@ -426,7 +464,6 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         let available = matches!(name, "tree_sitter" | "language_server");
         reports.push(report(name, available, detail));
     }
-    let _ = workspace;
     reports
 }
 

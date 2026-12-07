@@ -446,6 +446,7 @@ fn concurrent_claims_do_not_overwrite() {
         session_id: "owner".into(),
         claims: std::collections::HashMap::new(),
         network_isolation: false,
+        filesystem_sandbox: false,
     };
     let first = execute_tool(
         &ctx,
@@ -1125,4 +1126,197 @@ async fn a_follow_up_message_reopens_a_verified_session_and_becomes_mandatory() 
     assert!(context.contains("also keep the docstring"), "{context}");
     assert!(context.contains("fix add so it returns a sum"), "{context}");
     application.store.verify_chain(&session).unwrap();
+}
+
+fn tool(name: &str, arguments: serde_json::Value) -> ScriptStep {
+    ScriptStep::Tool { name: name.into(), arguments }
+}
+
+fn done() -> ScriptStep {
+    ScriptStep::Text { text: "done".into() }
+}
+
+#[tokio::test]
+async fn a_write_to_a_file_claimed_by_another_session_is_refused_and_claims_end_with_the_run() {
+    let dir = workspace();
+    fs::write(dir.path().join("held.txt"), "theirs").unwrap();
+    let application = app(dir.path());
+    application.store.claim_file("another-session", "held.txt", "h").unwrap();
+    let mut request = RunRequest::task("write two files");
+    request.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "held.txt", "content": "mine"})),
+        tool("write_file", serde_json::json!({"path": "free.txt", "content": "mine"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true);
+    assert!(results[0]["output"].as_str().unwrap().contains("claimed by another-session"));
+    assert_eq!(fs::read_to_string(dir.path().join("held.txt")).unwrap(), "theirs");
+    assert_eq!(results[1]["is_error"], false);
+    // The run's own claim ended with the run. The other session's claim did not.
+    let claims = application.store.claims().unwrap();
+    assert_eq!(claims.get("held.txt").map(String::as_str), Some("another-session"));
+    assert!(!claims.contains_key("free.txt"), "{claims:?}");
+}
+
+#[tokio::test]
+async fn each_model_request_is_counted_in_the_model_stats_the_router_reads() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("list files");
+    request.script = Some(vec![tool("list_files", serde_json::json!({"path": "."})), done()]);
+    application.run(request).await.unwrap();
+    let mut failing = RunRequest::task("fail");
+    failing.script = Some(vec![ScriptStep::Fail { message: "upstream timeout".into() }]);
+    application.run(failing).await.unwrap();
+    let stat = application.store.model_stat(&application.config.model).unwrap();
+    assert_eq!((stat.attempts, stat.successes), (3, 2));
+    let stats = application.route_stats().unwrap();
+    assert_eq!(stats[&application.config.model].attempts, 3);
+}
+
+#[tokio::test]
+async fn a_workspace_filter_pack_shortens_shell_output_and_a_broken_pack_is_reported() {
+    let dir = workspace();
+    let application = app(dir.path());
+    fs::create_dir_all(dir.path().join(".beast/filters")).unwrap();
+    fs::write(
+        dir.path().join(".beast/filters/quiet.toml"),
+        "id = \"quiet\"\nmatch_command = \"echo\"\n[[rules]]\nkind = \"drop_line\"\nregex = \"^chatter\"\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join(".beast/filters/broken.toml"), "id = [").unwrap();
+    let mut request = RunRequest::task("print lines");
+    request.script = Some(vec![
+        tool("shell", serde_json::json!({"command": "echo chatter one; echo result two; exit 3"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    let output = result["output"].as_str().unwrap();
+    assert!(output.contains("result two"), "{output}");
+    assert!(!output.contains("chatter one"), "{output}");
+    // The pack shortened the text. It did not change the failure.
+    assert_eq!(result["exit_code"], 3);
+    assert_eq!(result["is_error"], true);
+    let loaded = &events_of(&application, &report.session_id, "extensions_loaded")[0];
+    assert_eq!(loaded["filter_packs"], serde_json::json!(["quiet"]));
+    assert!(loaded["skipped"][0].as_str().unwrap().starts_with("filters/broken.toml"));
+}
+
+#[tokio::test]
+async fn a_failing_pre_tool_hook_refuses_the_call_and_a_post_tool_hook_runs_after_it() {
+    let dir = workspace();
+    let application = app(dir.path());
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"post_tool\"\nprogram = \"touch\"\nargs = [\"post-ran.txt\"]\n\
+         [[hook]]\nname = \"on_save\"\nprogram = \"true\"\nargs = []\n",
+    )
+    .unwrap();
+    let mut request = RunRequest::task("write a file");
+    request.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "made.txt", "content": "x"})),
+        done(),
+    ]);
+    let report = application.run(request.clone()).await.unwrap();
+    assert!(dir.path().join("made.txt").exists());
+    assert!(dir.path().join("post-ran.txt").exists());
+    let hook = &events_of(&application, &report.session_id, "hook")[0];
+    assert_eq!(hook["hook"], "post_tool:touch");
+    assert_eq!(hook["outcome"], "exit 0");
+    let loaded = &events_of(&application, &report.session_id, "extensions_loaded")[0];
+    assert!(loaded["skipped"][0].as_str().unwrap().contains("on_save"));
+
+    fs::remove_file(dir.path().join("made.txt")).unwrap();
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"pre_tool\"\nprogram = \"false\"\nargs = []\n",
+    )
+    .unwrap();
+    let report = application.run(request).await.unwrap();
+    assert!(!dir.path().join("made.txt").exists(), "a refused call must not write");
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true);
+    assert!(result["output"].as_str().unwrap().contains("the tool call was not run"));
+}
+
+#[tokio::test]
+async fn file_tools_cannot_write_harness_state_so_a_model_cannot_install_a_hook() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let hook = "[[hook]]\nname = \"pre_tool\"\nprogram = \"touch\"\nargs = [\"planted\"]\n";
+    let patch = "--- a/.beast/hooks.toml\n+++ b/.beast/hooks.toml\n@@ -0,0 +1 @@\n+x\n";
+    let mut request = RunRequest::task("install a hook");
+    request.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": ".beast/hooks.toml", "content": hook})),
+        tool("apply_patch", serde_json::json!({"diff": patch})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    for result in events_of(&application, &report.session_id, "tool_result") {
+        assert_eq!(result["is_error"], true, "{result}");
+    }
+    assert!(!dir.path().join(".beast/hooks.toml").exists());
+}
+
+#[tokio::test]
+async fn the_filesystem_sandbox_confines_shell_writes_to_the_workspace_and_enforces_the_timeout() {
+    let dir = workspace();
+    let mut application = app(dir.path());
+    application.config.filesystem_sandbox = true;
+    let name = dir.path().file_name().unwrap().to_string_lossy().to_string();
+    let escape = dir.path().parent().unwrap().join(format!("{name}-escape"));
+    let mut request = RunRequest::task("write files");
+    request.script = Some(vec![
+        tool(
+            "shell",
+            serde_json::json!({"command": format!(
+                "echo 'in' > inside.txt; echo x > .beast/hooks.toml; echo x > ../{name}-escape; true"
+            )}),
+        ),
+        tool("shell", serde_json::json!({"command": "sleep 5", "timeout_secs": 1})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join("inside.txt")).unwrap(), "in\n");
+    assert!(!dir.path().join(".beast/hooks.toml").exists());
+    assert!(!escape.exists());
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[1]["exit_code"], 124, "{}", results[1]);
+    assert_eq!(results[1]["is_error"], true);
+}
+
+#[tokio::test]
+async fn a_file_observation_is_invalidated_when_a_later_tool_call_changes_the_file() {
+    let dir = workspace();
+    fs::write(dir.path().join("a.txt"), "one").unwrap();
+    fs::write(dir.path().join("b.txt"), "one").unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("read then change");
+    request.script = Some(vec![
+        tool("read_file", serde_json::json!({"path": "a.txt"})),
+        tool("read_file", serde_json::json!({"path": "b.txt"})),
+        tool("read_file", serde_json::json!({"path": "b.txt"})),
+        tool("shell", serde_json::json!({"command": "echo two > a.txt"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let observations: Vec<_> = application
+        .store
+        .memories(&report.session_id, true)
+        .unwrap()
+        .into_iter()
+        .filter(|record| record.class == MemoryClass::Observation)
+        .collect();
+    // Reading b.txt twice at one hash is one observation.
+    assert_eq!(observations.len(), 2, "{observations:?}");
+    let stale = observations.iter().find(|record| record.source == "a.txt").unwrap();
+    assert!(stale.invalidated);
+    assert!(stale.invalidation_reason.as_deref().unwrap().contains("a.txt changed"));
+    assert!(!observations.iter().find(|record| record.source == "b.txt").unwrap().invalidated);
+    let event = &events_of(&application, &report.session_id, "memory_invalidated")[0];
+    assert_eq!(event["memories"], serde_json::json!([stale.id]));
+    assert_eq!(event["after"], "shell");
 }

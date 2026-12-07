@@ -27,7 +27,16 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Transcript compaction in the run loop | Verified | The loop drops the oldest turns when the transcript is over `transcript_token_budget`. A kept tool result keeps its call. Mandatory memories are repeated verbatim. Acceptance test with five large reads. The dropped turns are not summarized |
 | Follow-up messages | Verified | `beast resume --message` and `beast chat` add a mandatory user instruction and reopen a verified session, which is verified again. Scripted provider only |
 | Report commands | Verified | `tokens`, `inspect`, `compare`, `memory`, `tasks`, `compact`, `plan`, `skills`. CLI tests. They write no event and call no model |
-| Stale memory invalidation | Verified | context tests |
+| Stale memory invalidation | Verified | context tests. In the run loop a successful `read_file` records an observation with the file's SHA-256, and after every tool call each observed file is hashed again. A write, a patch, or a shell command that changed the file invalidates the observation and writes `memory_invalidated`. Acceptance test |
+| File claims between sessions | Verified | A written file is claimed for the session until the run ends. A write to a file another session holds is refused and the file is unchanged. Tested with a claim placed in the store by hand, not with two live runs |
+| Model request statistics | Verified | Each model request records success and latency per model id. `beast plan` and `beast model route` pass them to the router. Scripted provider only |
+| Workspace filter packs | Verified | `.beast/filters/*.toml` packs are applied to shell output in the run loop. A pack that does not parse is skipped and named in `extensions_loaded`. The exit code is unchanged |
+| Tool hooks in the run loop | Verified | `.beast/hooks.toml` hooks named `pre_tool` and `post_tool`. A `pre_tool` hook that exits non-zero or cannot start refuses the call. Hooks run under `unshare --net` when the policy denies the network, are refused when isolation is required and missing, and are killed after 20 seconds. The hook is not told which tool is running |
+| Harness state write guard | Verified | `write_file` and `apply_patch` refuse a path under `.beast/` without `WritePolicy`. The shell tool is stopped only by the filesystem sandbox |
+| Shell in the filesystem sandbox | Verified | `filesystem_sandbox = true` in the config runs each shell call in bubblewrap with `.beast/` read-only and a `timeout` inside the sandbox. Off by default. Acceptance test: a write to the parent directory and to `.beast/` did not land, and `sleep 5` with a 1 second limit exited 124 |
+| Counterfactual gate in the run loop | Verified | With a diff, the run loop and `beast verify --diff` reject a baseline failure that disappears through a test-only change. CLI test. A run gets a diff only when the caller passes one |
+| Model registry overlay | Verified | `.beast/models.toml` replaces or adds model cards for `plan`, `model route`, `model limits`, and `session set-model`. The run loop's cost estimate still reads the built-in cards |
+| Wiring commands | Verified | `context` prints selection, lint, duplicate, and topic-conflict diagnostics. `graph --impact`, `--cycles`, `--definitions`. `model route --max-input-price`, `model limits`. `session import`, `session set-model`, fork parent check in `session show`. `lessons add`, `find`, `import`. `contradict`. `rewind` without an id. `acp`. `mcp-call`, `mcp-tools`. `eval`. `mission --find`, `--timeline`. `init --contract`. `run --isolated`. One CLI test each |
 | Token filters | Verified | filter tests; benchmark preserves exit 101 |
 | Contracts and verdicts | Verified | verify tests |
 | Baseline versus new failures | Verified | verify tests |
@@ -75,7 +84,7 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Protected diff gate | Verified | `verify` rejects a diff that touches holdout, protected contracts, security, or scorer paths |
 | Specification mining | Verified | `mine_assertions` finds `assert_eq!` and `assert!`. A mined line does not make a failing contract verified |
 | Counterfactual class | Verified | A disappeared failure whose diff only edits tests is `not_a_fix`. A source-only diff is `possible_fix`. Neither class verifies the contract |
-| Policy-checked hooks | Verified | A hook without Exec is not spawned. `sh`, `bash`, and `bwrap` are refused |
+| Policy-checked hooks | Verified | A hook without Exec is not spawned. `sh`, `bash`, `bwrap`, and any command line the shell deny-list refuses are refused |
 
 ## Coverage of the original brief
 
@@ -84,36 +93,36 @@ The brief has 46 sections. This table is the honest state of each build section.
 | Section | State | What exists | What does not |
 | --- | --- | --- | --- |
 | 6 Providers | Partial | OpenAI-compatible and Anthropic adapters, tested on loopback | Any live call, multimodal input, structured output, capability negotiation, native Gemini, Bedrock, Hugging Face |
-| 7 Router | Partial | Profile and record based choice of one model | Escalation in the run loop, cross-provider review, Pareto optimizer |
-| 8 Virtual memory | Partial | Typed memories, invalidation, compaction | Paging levels, prefetch, symbol-level retrieval |
+| 7 Router | Partial | Profile and record based choice of one model, fed by recorded request outcomes, a registry overlay, and a price ceiling | Escalation in the run loop, cross-provider review, Pareto optimizer |
+| 8 Virtual memory | Partial | Typed memories, compaction, file observations invalidated by the run loop when the file changes | Paging levels, prefetch, symbol-level retrieval |
 | 9 Context compiler | Integrated | Trust order, budget, provenance, lint | Cacheable prefix tracking |
-| 10 Token filters | Partial | Filter packs for about fifteen tools, exit code kept | Tokenizer-measured savings, stored raw output with retention |
-| 11 Code intelligence | Partial | Tree-sitter symbols for five languages, content search, callers | Call graph, data flow, LSP client, incremental index, impact analysis |
+| 10 Token filters | Partial | Filter packs for about fifteen tools, workspace packs loaded by the run loop, exit code kept | Tokenizer-measured savings, stored raw output with retention |
+| 11 Code intelligence | Partial | Tree-sitter symbols for five languages, content search, callers, import-based impact and cycles | Call graph, data flow, LSP client, incremental index |
 | 12 Architecture genome | Partial | Declared crate boundary check | Drift detection, inferred rules, archaeology |
 | 13 Agents | Unimplemented | One agent. `spawn_agent` is denied | Scheduler, roles, lifecycle, queues |
 | 14 Collaboration modes | Unimplemented | | All of it |
-| 15 Scientific debugging | Partial | Hypothesis ledger, delta reduction | Neither is used by the run loop. No bisection |
+| 15 Scientific debugging | Partial | Hypothesis ledger, delta reduction | Neither is used by the run loop. `doctor` says so. No bisection |
 | 16 Stagnation | Partial | Repeated identical tool call | Every other signal and every intervention except stopping |
 | 17 Native debugging | Unimplemented | DAP and perf are refused | All adapters |
 | 18 Contracts | Partial | `command` and `file_contains` requirements, bound to the session | Scopes, precedence, performance budgets |
-| 19 Verification | Partial | Contract checks, baseline split, test-weakening scan | Mutation, fuzzing, flaky detection, browser checks |
+| 19 Verification | Partial | Contract checks, baseline split, test-weakening scan, counterfactual gate when a diff is supplied | Mutation, fuzzing, flaky detection, browser checks |
 | 20 Evidence | Integrated | Hash-chained events and a hashed certificate | Signatures, an evidence graph |
 | 21 Anti-cheating | Partial | Protected paths, weakened-test scan | Stub and hardcoded-output detection |
 | 22 Digital twin | Partial | Git worktree experiments with a base check | Containers, VMs, competing patches |
 | 23 Time travel | Partial | Replay, fork, checkpoint, resume, compare | Bisect, re-execution |
-| 24 Failure immunity | Partial | Lessons by signature in the prompt | Similarity warnings, regression test selection |
+| 24 Failure immunity | Partial | Lessons by signature in the prompt, `beast lessons` to add, find, and import them | Similarity warnings, regression test selection |
 | 25 Behavioral fingerprinting | Unimplemented | | All of it |
 | 26 Tools | Partial | Files, patch, search, shell, git read, compose | PTY sessions, browser, databases, HTTPS |
 | 27 Intent tracking | Partial | Follow-up messages become mandatory instructions | Drift detection, requirement versions |
-| 28 Extensibility | Partial | MCP on stdio, skills, hooks, plugin manifest check | WASM runtime, signed manifests, importers |
-| 29 Security | Partial | Path jail, policy, bubblewrap, redaction | Secret store, tenant isolation |
+| 28 Extensibility | Partial | MCP on stdio, skills, `pre_tool` and `post_tool` hooks in the run loop, plugin manifest check with no caller | WASM runtime, signed manifests, importers |
+| 29 Security | Partial | Path jail, policy, redaction, a write guard on `.beast/`, shell in bubblewrap when the config asks for it | Secret store, tenant isolation |
 | 30 Distributed | Partial | Local worker, SSH supervision of four commands | Worker registration, artifact transfer |
 | 31 Self-improvement | Unimplemented | A path lock on protected files | Any optimizer or experiment |
 | 32 Optimization compiler | Partial | Profile inference, `beast plan` | Profile transitions, measured feature value |
-| 33 Semantic merge | Partial | File claims | Symbol-level conflicts |
-| 34 Benchmark lab | Unimplemented | A filter timing fixture | SWE-bench, Terminal-Bench, ablations |
+| 33 Semantic merge | Partial | File claims held for the length of a run | Symbol-level conflicts |
+| 34 Benchmark lab | Unimplemented | A filter timing fixture, `beast eval` that records no official score | SWE-bench, Terminal-Bench, ablations |
 | 35 Resource governor | Partial | Per-session request, tool, token, cost, and wall limits | CPU, memory, disk, daily and per-project budgets |
 | 36 Mission control | Partial | One Ratatui view and a status page | Live streaming, the macOS app is unbuilt |
-| 37 CLI | Partial | 43 commands | `debug`, `test`, `review`, `plugins` |
+| 37 CLI | Partial | 50 commands | `debug`, `test`, `review`, `plugins` |
 | 38 Research features | Unimplemented | Specification mining, counterfactual class | The rest |
 | 43 Release | Unimplemented | | Packaging, SBOM, signatures, migrations |

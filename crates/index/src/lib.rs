@@ -698,8 +698,41 @@ pub fn definitions_named(index: &CodeIndex, name: &str) -> Vec<String> {
     hits
 }
 
+/// Groups of indexed files that import each other, directly or through others.
+///
+/// An import target is text such as `crate::b`, not a path. It is resolved to
+/// an indexed file when exactly one file's stem equals one of the target's
+/// segments, split on `::`, `/`, and `.`. A target that names no indexed file,
+/// or more than one, adds no edge, so an external import or an ambiguous name
+/// cannot produce a cycle. The result is inferred from text, like the edges.
 #[must_use]
 pub fn import_cycles(index: &CodeIndex) -> Vec<Vec<String>> {
+    let mut files: Vec<&str> = index
+        .imports
+        .iter()
+        .map(|edge| edge.from.as_str())
+        .chain(index.symbols.iter().map(|symbol| symbol.path.as_str()))
+        .collect();
+    files.sort_unstable();
+    files.dedup();
+    let stem = |file: &str| {
+        Path::new(file).file_stem().and_then(|stem| stem.to_str()).unwrap_or(file).to_string()
+    };
+    let resolve = |target: &str| -> Option<&str> {
+        let mut found = None;
+        for segment in target.split([':', '/', '.']) {
+            if segment.is_empty() {
+                continue;
+            }
+            for file in files.iter().filter(|file| stem(file) == segment) {
+                if found.is_some_and(|known| known != *file) {
+                    return None;
+                }
+                found = Some(*file);
+            }
+        }
+        found
+    };
     let mut graph = DiGraph::<String, ()>::new();
     let mut nodes = std::collections::HashMap::<String, petgraph::graph::NodeIndex>::new();
     let node = |graph: &mut DiGraph<String, ()>,
@@ -708,22 +741,26 @@ pub fn import_cycles(index: &CodeIndex) -> Vec<Vec<String>> {
         *nodes.entry(name.to_string()).or_insert_with(|| graph.add_node(name.to_string()))
     };
     for edge in &index.imports {
+        let Some(target) = resolve(&edge.target) else {
+            continue;
+        };
         let from = node(&mut graph, &mut nodes, &edge.from);
-        let to = node(&mut graph, &mut nodes, &edge.target);
+        let to = node(&mut graph, &mut nodes, target);
         graph.add_edge(from, to, ());
     }
-    let mut cycles = Vec::new();
-    petgraph::algo::tarjan_scc(&graph)
+    let mut cycles: Vec<Vec<String>> = petgraph::algo::tarjan_scc(&graph)
         .into_iter()
         .filter(|component| component.len() > 1)
-        .for_each(|component| {
-            cycles.push(
-                component
-                    .into_iter()
-                    .filter_map(|index| graph.node_weight(index).cloned())
-                    .collect(),
-            );
-        });
+        .map(|component| {
+            let mut names: Vec<String> = component
+                .into_iter()
+                .filter_map(|index| graph.node_weight(index).cloned())
+                .collect();
+            names.sort();
+            names
+        })
+        .collect();
+    cycles.sort();
     cycles
 }
 

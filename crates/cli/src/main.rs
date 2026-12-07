@@ -12,9 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use beast_kernel::ExecutionProfile;
-use beast_provider::{
-    builtin_registry, probe_subscriptions, provider_presets, route, subscription_spec, RouteRequest,
-};
+use beast_provider::{builtin_registry, probe_subscriptions, provider_presets, subscription_spec};
 use beast_runtime::{
     doctor, load_contract_file, run_benchmark, visible_tool_names, App, BeastConfig, RunRequest,
 };
@@ -38,7 +36,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Create .beast/ config, contract stub, and database.
-    Init,
+    Init {
+        /// Also write `.beast/contracts/<name>.toml` from a built-in example: `library` or `service`.
+        #[arg(long)]
+        contract: Option<String>,
+    },
     /// Run one non-interactive task.
     Run {
         #[arg(long)]
@@ -55,6 +57,9 @@ enum Commands {
         base_url: Option<String>,
         #[arg(long)]
         profile: Option<String>,
+        /// Ignore `.beast/config.toml` and run with the built-in defaults.
+        #[arg(long, conflicts_with_all = ["provider", "model", "base_url"])]
+        isolated: bool,
     },
     /// Continue a stored session from its recorded events. This calls the model again.
     ///
@@ -143,8 +148,20 @@ enum Commands {
         #[command(subcommand)]
         action: CheckpointAction,
     },
-    /// Restore the named checkpoint.
-    Rewind { session: String, checkpoint: String },
+    /// Restore a checkpoint. Without an id, the session's latest checkpoint is used.
+    Rewind { session: String, checkpoint: Option<String> },
+    /// Mark a memory contradicted by an observation, so it leaves the compiled context.
+    Contradict {
+        /// Memory id, as printed by `beast memory`.
+        memory: String,
+        #[arg(long)]
+        observation: String,
+    },
+    /// Record, find, or import lessons. A lesson whose signature matches a task word is added to the context.
+    Lessons {
+        #[command(subcommand)]
+        action: LessonAction,
+    },
     /// Run a local worker command and record the outcome.
     Workers {
         session: String,
@@ -155,6 +172,30 @@ enum Commands {
     Verify {
         #[arg(long)]
         contract: PathBuf,
+        /// Unified diff of the change. Enables the test-weakening and not-a-fix checks.
+        #[arg(long)]
+        diff: Option<PathBuf>,
+        /// A test that failed before the change. Repeat for each one.
+        #[arg(long = "baseline-failure")]
+        baseline_failures: Vec<String>,
+        /// A test that fails after the change. Repeat for each one.
+        #[arg(long = "current-failure")]
+        current_failures: Vec<String>,
+    },
+    /// Check whether a dataset run can be recorded. Official datasets are never downloaded or scored.
+    Eval {
+        /// `local-fixture`, `swe-bench`, or `terminal-bench`.
+        #[arg(long)]
+        dataset: String,
+        #[arg(long, default_value = "")]
+        version: String,
+        #[arg(long, default_value = "")]
+        license: String,
+        /// Program run for `local-fixture`.
+        #[arg(long, default_value = "true")]
+        program: String,
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Run the local filter benchmark.
     Benchmark,
@@ -178,12 +219,27 @@ enum Commands {
         /// Run the key loop when stdin is a terminal.
         #[arg(long)]
         interactive: bool,
+        /// Render the events that contain this text instead of the mission view.
+        #[arg(long, conflicts_with_all = ["interactive", "keys", "timeline"])]
+        find: Option<String>,
+        /// Render the event timeline with this row selected.
+        #[arg(long, conflicts_with_all = ["interactive", "keys"])]
+        timeline: Option<usize>,
     },
     /// Index the workspace and print symbol counts.
     Graph {
         /// Print files whose inferred imports reference this path.
         #[arg(long)]
         importers: Option<String>,
+        /// Print files a change to this file can affect.
+        #[arg(long)]
+        impact: Option<String>,
+        /// Print import cycles.
+        #[arg(long)]
+        cycles: bool,
+        /// Print where a symbol with this name is defined.
+        #[arg(long)]
+        definitions: Option<String>,
     },
     /// Print source lines that contain a literal query.
     Search {
@@ -222,6 +278,30 @@ enum Commands {
     },
     /// Read newline-delimited JSON-RPC from stdin and write one JSON line per request.
     Mcp,
+    /// Call one tool on an MCP server started as a child process. The policy decides first.
+    McpCall {
+        /// Server program.
+        #[arg(long)]
+        program: String,
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+        #[arg(long)]
+        tool: String,
+        /// Tool arguments as a JSON object.
+        #[arg(long, default_value = "{}")]
+        arguments: String,
+    },
+    /// List the tools an MCP server started as a child process offers.
+    McpTools {
+        #[arg(long)]
+        program: String,
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Read ACP JSON-RPC from stdin and write one response line per request.
+    ///
+    /// Stops at EOF. File, terminal, and permission requests are refused.
+    Acp,
     /// Record an experiment result when the primary checkout still matches.
     Experiment {
         #[command(subcommand)]
@@ -242,7 +322,38 @@ enum Commands {
 #[derive(Subcommand)]
 enum SessionAction {
     List,
-    Show { id: String },
+    Show {
+        id: String,
+    },
+    /// Store a session from a `beast export` file. The event chain must verify.
+    Import {
+        file: PathBuf,
+    },
+    /// Change the model a stored session records. The next `resume` still uses the configured model.
+    SetModel {
+        id: String,
+        model: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum LessonAction {
+    /// Record a lesson.
+    Add {
+        /// One word. A task that contains it gets the invariant in its context.
+        #[arg(long)]
+        signature: String,
+        #[arg(long)]
+        invariant: String,
+        #[arg(long)]
+        root_cause: String,
+        #[arg(long)]
+        test: Option<String>,
+    },
+    /// Print lessons relevant to a text.
+    Find { text: String },
+    /// Copy lessons from another workspace's `.beast/beast.db`.
+    Import { db: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -251,6 +362,13 @@ enum ModelAction {
     Route {
         #[arg(long, default_value = "standard")]
         profile: String,
+        /// Drop models whose input price per million tokens, in micro-dollars, is above this.
+        #[arg(long)]
+        max_input_price: Option<u64>,
+    },
+    /// Print the context windows in a model catalog file. Rows are offline, never live limits.
+    Limits {
+        file: PathBuf,
     },
 }
 
@@ -334,20 +452,30 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> beast_kernel::Result<u8> {
     let workspace = cli.workspace.canonicalize().unwrap_or(cli.workspace.clone());
     match cli.command {
-        Commands::Init => {
+        Commands::Init { contract } => {
             let application = App::init(&workspace)?;
+            let template =
+                contract.map(|kind| App::write_contract_template(&workspace, &kind)).transpose()?;
             print_value(
                 cli.json,
-                &serde_json::json!({"workspace": workspace, "model": application.config.model}),
+                &serde_json::json!({
+                    "workspace": workspace,
+                    "model": application.config.model,
+                    "contract": template,
+                }),
             );
             Ok(0)
         }
-        Commands::Run { task, script, contract, provider, model, base_url, profile } => {
-            let mut application = App::open(&workspace)?;
-            apply_model_flags(&mut application, provider, model, base_url);
+        Commands::Run { task, script, contract, provider, model, base_url, profile, isolated } => {
             let mut request = scripted_request(task, script, contract)?;
             request.profile = profile.as_deref().map(parse_profile).transpose()?;
-            let report = application.run(request).await?;
+            let report = if isolated {
+                App::run_isolated(&workspace, request).await?
+            } else {
+                let mut application = App::open(&workspace)?;
+                apply_model_flags(&mut application, provider, model, base_url);
+                application.run(request).await?
+            };
             print_report(cli.json, &report);
             Ok(exit_for_verdict(&report.verdict))
         }
@@ -415,7 +543,61 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Session { action: SessionAction::Show { id: session } } => {
             let application = App::open(&workspace)?;
             let row = application.store.session(&session)?;
-            print_value(cli.json, &row);
+            if row.parent_id.is_none() {
+                print_value(cli.json, &row);
+                return Ok(0);
+            }
+            // A fork is only as trustworthy as the session it was copied from.
+            let parent = application.store.fork_parent_chain_ok(&session);
+            print_value(
+                cli.json,
+                &serde_json::json!({
+                    "session": row,
+                    "parent_chain": match &parent {
+                        Ok(()) => "intact".to_string(),
+                        Err(error) => error.to_string(),
+                    },
+                }),
+            );
+            Ok(if parent.is_ok() { 0 } else { 5 })
+        }
+        Commands::Session { action: SessionAction::Import { file } } => {
+            let application = App::open(&workspace)?;
+            let value: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&file)?)
+                    .map_err(|error| beast_kernel::BeastError::Invalid(error.to_string()))?;
+            let id = application.store.import_session_export(&value)?;
+            print_value(cli.json, &serde_json::json!({"session_id": id}));
+            Ok(0)
+        }
+        Commands::Session { action: SessionAction::SetModel { id, model } } => {
+            let application = App::open(&workspace)?;
+            application.set_session_model(&id, &model)?;
+            print_value(cli.json, &application.store.session(&id)?);
+            Ok(0)
+        }
+        Commands::Contradict { memory, observation } => {
+            let application = App::open(&workspace)?;
+            application.store.contradict_memory(&memory, &beast_kernel::redact(&observation))?;
+            print_value(cli.json, &serde_json::json!({"memory": memory, "state": "contradicted"}));
+            Ok(0)
+        }
+        Commands::Lessons { action } => {
+            let application = App::open(&workspace)?;
+            match action {
+                LessonAction::Add { signature, invariant, root_cause, test } => {
+                    let lesson =
+                        application.add_lesson(&signature, &invariant, &root_cause, test)?;
+                    print_value(cli.json, &lesson);
+                }
+                LessonAction::Find { text } => {
+                    print_value(cli.json, &application.relevant_lessons(&text)?);
+                }
+                LessonAction::Import { db } => {
+                    let imported = application.import_lessons(&db)?;
+                    print_value(cli.json, &serde_json::json!({"imported": imported}));
+                }
+            }
             Ok(0)
         }
         Commands::Session { action: SessionAction::List } => {
@@ -449,19 +631,17 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             );
             Ok(0)
         }
-        Commands::Model { action: ModelAction::Route { profile } } => {
-            let decision = route(
-                &builtin_registry(),
-                &RouteRequest {
-                    profile: parse_profile(&profile)?,
-                    needs_tools: true,
-                    estimated_tokens: 512,
-                    stats: std::collections::HashMap::new(),
-                    allow_parallel_premium: false,
-                },
-            )
-            .map_err(beast_kernel::BeastError::Invalid)?;
+        Commands::Model { action: ModelAction::Route { profile, max_input_price } } => {
+            let application = App::open(&workspace)?;
+            let decision =
+                application.route_decision(parse_profile(&profile)?, 512, max_input_price)?;
             print_value(cli.json, &decision);
+            Ok(0)
+        }
+        Commands::Model { action: ModelAction::Limits { file } } => {
+            let application = App::open(&workspace)?;
+            let rows = application.limit_rows(&std::fs::read_to_string(&file)?)?;
+            print_value(cli.json, &rows);
             Ok(0)
         }
         Commands::Agents => {
@@ -482,8 +662,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         }
         Commands::Context { session } => {
             let application = App::open(&workspace)?;
-            let text = beast_runtime::explain_session(&application.store, &session)?;
-            print_value(cli.json, &serde_json::json!({"context": text}));
+            print_value(cli.json, &application.context_report(&session)?);
             Ok(0)
         }
         Commands::Replay { session } => {
@@ -524,6 +703,14 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         },
         Commands::Rewind { session, checkpoint } => {
             let application = App::open(&workspace)?;
+            let checkpoint = match checkpoint {
+                Some(id) => id,
+                None => application.store.latest_checkpoint(&session)?.ok_or_else(|| {
+                    beast_kernel::BeastError::NotFound(format!(
+                        "session {session} has no checkpoint"
+                    ))
+                })?,
+            };
             let files = application.restore(&session, &checkpoint, &workspace)?;
             print_value(cli.json, &files);
             Ok(0)
@@ -541,23 +728,55 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             );
             Ok(u8::from(report.state != "succeeded"))
         }
-        Commands::Verify { contract } => {
+        Commands::Verify { contract, diff, baseline_failures, current_failures } => {
             let loaded = load_contract_file(&contract)?;
-            let outcome = beast_verify::verify(beast_verify::VerifyRequest {
+            let diff = diff.map(std::fs::read_to_string).transpose()?;
+            let request = beast_verify::VerifyRequest {
                 contract: &loaded,
                 workspace: &workspace,
-                baseline_failures: &[],
-                current_failures: &[],
-                diff: None,
-            });
+                baseline_failures: &baseline_failures,
+                current_failures: &current_failures,
+                diff: diff.as_deref(),
+            };
+            let outcome = match diff.as_deref() {
+                Some(diff) => beast_verify::verify_with_counterfactual(
+                    request,
+                    &baseline_failures,
+                    &current_failures,
+                    diff,
+                ),
+                None => beast_verify::verify(request),
+            };
             print_value(
                 cli.json,
                 &serde_json::json!({
                     "verdict": outcome.verdict.to_string(),
                     "checks": outcome.checks,
+                    "cheating": outcome.cheating,
+                    // A text scan of the diff. It informs the reader and is not part of the verdict.
+                    "added_tests_without_assertions": diff
+                        .as_deref()
+                        .map(beast_verify::added_tests_without_assertions)
+                        .unwrap_or_default(),
                 }),
             );
             Ok(exit_for_verdict(&outcome.verdict))
+        }
+        Commands::Eval { dataset, version, license, program, args } => {
+            let mut command = std::process::Command::new(&program);
+            command.args(&args).current_dir(&workspace);
+            let plan = beast_verify::eval_gate(&dataset, &version, &license, &mut command)
+                .map_err(beast_kernel::BeastError::Invalid)?;
+            print_value(
+                cli.json,
+                &serde_json::json!({
+                    "dataset": dataset,
+                    "ran": plan.ran,
+                    "official_score": null,
+                    "note": "official datasets are not downloaded, run, or scored",
+                }),
+            );
+            Ok(u8::from(dataset == "local-fixture" && !plan.ran))
         }
         Commands::Benchmark => {
             let report = run_benchmark();
@@ -580,9 +799,17 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &config);
             Ok(0)
         }
-        Commands::Mission { session, keys, interactive } => {
+        Commands::Mission { session, keys, interactive, find, timeline } => {
             let application = App::open(&workspace)?;
             let cockpit = application.cockpit(&session)?;
+            if let Some(query) = find {
+                println!("{}", mission::render_find(&cockpit, &query));
+                return Ok(0);
+            }
+            if let Some(selected) = timeline {
+                println!("{}", mission::render_timeline(&cockpit, selected));
+                return Ok(0);
+            }
             if interactive {
                 return mission::run_interactive(&cockpit);
             }
@@ -594,11 +821,16 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             println!("{}", cockpit_text(&cockpit));
             Ok(0)
         }
-        Commands::Graph { importers } => {
-            let index =
-                beast_index::index_path(&workspace).map_err(beast_kernel::BeastError::Invalid)?;
+        Commands::Graph { importers, impact, cycles, definitions } => {
+            let index = beast_runtime::index_workspace(&workspace)?;
             if let Some(target) = importers {
                 print_value(cli.json, &beast_index::importers_of(&index, &target));
+            } else if let Some(file) = impact {
+                print_value(cli.json, &beast_index::impact(&index, &file));
+            } else if cycles {
+                print_value(cli.json, &beast_index::import_cycles(&index));
+            } else if let Some(name) = definitions {
+                print_value(cli.json, &beast_index::definitions_named(&index, &name));
             } else {
                 print_value(
                     cli.json,
@@ -632,6 +864,28 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Mcp => {
             let policy = mcp_serve::load_policy(&workspace)?;
             mcp_serve::serve_stdio(&policy)
+        }
+        Commands::McpCall { program, args, tool, arguments } => {
+            let policy = mcp_serve::load_policy(&workspace)?;
+            let call = beast_runtime::mcp_call_tool(&program, &args, &policy, &tool, &arguments)?;
+            print_value(
+                cli.json,
+                &serde_json::json!({
+                    "denied": call.denied,
+                    "reason": call.reason,
+                    "result": call.result,
+                }),
+            );
+            Ok(u8::from(call.denied) * 3)
+        }
+        Commands::McpTools { program, args } => {
+            print_value(cli.json, &beast_runtime::mcp_list_tools(&program, &args)?);
+            Ok(0)
+        }
+        Commands::Acp => {
+            let policy = mcp_serve::load_policy(&workspace)?;
+            let mut state = beast_runtime::AcpState::default();
+            serve_stdio_lines(|line| beast_runtime::handle_acp_request(line, &mut state, &policy))
         }
         Commands::Experiment { action } => experiment_command(&workspace, cli.json, action),
         Commands::Lsp => {
@@ -687,7 +941,7 @@ fn callers_command(workspace: &Path, name: &str) -> beast_kernel::Result<u8> {
     if name.is_empty() {
         return Err(beast_kernel::BeastError::Invalid("callers name must not be empty".into()));
     }
-    let index = beast_index::index_path(workspace).map_err(beast_kernel::BeastError::Invalid)?;
+    let index = beast_runtime::index_workspace(workspace)?;
     let hits = beast_index::callers_of(&index, name);
     if hits.is_empty() {
         println!("(none)");

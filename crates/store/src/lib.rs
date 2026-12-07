@@ -744,6 +744,23 @@ impl Store {
         Ok(holder)
     }
 
+    /// Every claimed path and the session that holds it.
+    pub fn claims(&self) -> Result<std::collections::HashMap<String, String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT path, session_id FROM claims").map_err(storage)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(storage)?;
+        rows.collect::<std::result::Result<_, _>>().map_err(storage)
+    }
+
+    /// Drop every claim `session_id` holds. Returns how many were dropped.
+    pub fn release_claims(&self, session_id: &str) -> Result<usize> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM claims WHERE session_id = ?1", params![session_id])
+            .map_err(storage)
+    }
+
     pub fn lease_job(&self, session_id: &str, command: &str) -> Result<String> {
         let conn = self.lock()?;
         let id = Uuid::new_v4().to_string();

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Wired into the run loop: file claims, per-model request statistics, workspace filter packs from `.beast/filters/`, `pre_tool` and `post_tool` hooks from `.beast/hooks.toml`, file observations with invalidation when the file changes, and the counterfactual gate when a diff is supplied. Each was library code with no caller before.
+- `filesystem_sandbox = true` in the config runs shell calls in bubblewrap. `.beast/` is read-only inside it.
+- `write_file` and `apply_patch` refuse paths under `.beast/` without `WritePolicy`. Before this change a model could rewrite the config.
+- Hooks run under the shell's network isolation and deny-list and are killed after 20 seconds. `run_hook` takes an `isolate_net` argument.
+- New commands: `acp`, `mcp-call`, `mcp-tools`, `eval`, `lessons`, `contradict`. New flags: `graph --impact --cycles --definitions`, `model route --max-input-price`, `model limits`, `session import`, `session set-model`, `mission --find --timeline`, `verify --diff --baseline-failure --current-failure`, `init --contract`, `run --isolated`. `rewind` without a checkpoint id uses the latest one.
+- `beast context` prints why each component was selected and the lint, duplicate, and topic-conflict diagnostics.
+- `.beast/models.toml` overlays the model registry for routing and reports.
+- Fixed: `import_cycles` compared file paths with import text and never found a cycle. It now resolves an import to an indexed file.
+- Fixed: `mcp_list_tools` waited for the server to exit while holding its stdin open, and hung on a server that reads until EOF. It now uses the session helper with read timeouts.
+- Removed `tool_result_body`, a stub nothing called, and the duplicate `status_label`.
 - The run loop compacts the transcript when it is over `transcript_token_budget` (default 60000 estimated tokens). Before this change `compact` was called only by its own test.
 - `beast resume --message` and `beast chat` send a follow-up message into a session. It is stored as a mandatory instruction.
 - New read-only commands: `plan`, `tasks`, `memory`, `compact`, `tokens`, `inspect`, `compare`, `skills`.

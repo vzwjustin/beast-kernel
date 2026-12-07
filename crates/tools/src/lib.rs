@@ -43,7 +43,21 @@ pub struct ToolContext {
     pub session_id: String,
     pub claims: HashMap<String, String>,
     pub network_isolation: bool,
+    /// Run shell commands inside the bubblewrap filesystem sandbox. The call
+    /// is refused when the sandbox cannot start.
+    pub filesystem_sandbox: bool,
 }
+
+/// True for a workspace-relative path under `.beast/`.
+///
+/// The directory holds the session database, configuration, hooks, and
+/// filter packs. A file tool may write there only with `WritePolicy`.
+#[must_use]
+pub fn harness_state_path(relative: &str) -> bool {
+    relative == ".beast" || relative.starts_with(".beast/")
+}
+
+const STATE_REFUSED: &str = "harness state under .beast/ is not writable without WritePolicy";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolOutput {
@@ -54,7 +68,7 @@ pub struct ToolOutput {
 }
 
 impl ToolOutput {
-    fn error(content: impl Into<String>) -> Self {
+    pub fn error(content: impl Into<String>) -> Self {
         Self { content: content.into(), is_error: true, exit_code: Some(1), files_touched: vec![] }
     }
 }
@@ -166,6 +180,9 @@ fn write_file(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutpu
     let relative = relative_key(&context.policy.workspace, &full);
     if secret_path(&relative) {
         return ToolOutput::error("secret path refused");
+    }
+    if harness_state_path(&relative) && !context.policy.allows(&Capability::WritePolicy) {
+        return ToolOutput::error(STATE_REFUSED);
     }
     if let Some(holder) = context.claims.get(&relative) {
         if holder != &context.session_id {
@@ -302,12 +319,16 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
     let timeout = Duration::from_secs(
         arguments.get("timeout_secs").and_then(|value| value.as_u64()).unwrap_or(20).min(60),
     );
-    match run_shell(
-        command,
-        &context.policy.workspace,
-        timeout,
-        isolate && context.network_isolation,
-    ) {
+    let ran = if context.filesystem_sandbox {
+        // `timeout` runs inside the sandbox, so the limit holds without a
+        // host-side supervisor. The sandbox always unshares the network.
+        let quoted = command.replace('\'', "'\\''");
+        let wrapped = format!("timeout -k 2 {} sh -c '{quoted}'", timeout.as_secs());
+        run_sandboxed("bwrap", &context.policy.workspace, &wrapped)
+    } else {
+        run_shell(command, &context.policy.workspace, timeout, isolate && context.network_isolation)
+    };
+    match ran {
         Ok((exit, output)) => ToolOutput {
             content: redact(&output),
             is_error: exit != 0,
@@ -324,7 +345,7 @@ fn run_shell(
     timeout: Duration,
     isolate_net: bool,
 ) -> Result<(i32, String), String> {
-    let mut cmd = if isolate_net {
+    let cmd = if isolate_net {
         let mut wrapped = Command::new("unshare");
         wrapped.args(["--net", "--map-root-user", "--", "sh", "-c", command]);
         wrapped
@@ -333,6 +354,13 @@ fn run_shell(
         wrapped.arg("-c").arg(command);
         wrapped
     };
+    run_command(cmd, cwd, timeout)
+}
+
+/// Run `cmd` in `cwd` in its own process group, killing the group at `timeout`.
+///
+/// Exit code 124 means the limit was reached.
+fn run_command(mut cmd: Command, cwd: &Path, timeout: Duration) -> Result<(i32, String), String> {
     cmd.current_dir(cwd).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
     #[cfg(unix)]
     {
@@ -510,6 +538,7 @@ fn apply_diff_files(
                 session_id: session_id.to_string(),
                 claims: claims.clone(),
                 network_isolation: false,
+                filesystem_sandbox: false,
             },
             Capability::WriteFile,
             Path::new(&relative),
@@ -517,6 +546,9 @@ fn apply_diff_files(
         )
         .map_err(|output| output.content)?;
         let key = relative_key(&policy.workspace, &full);
+        if harness_state_path(&key) && !policy.allows(&Capability::WritePolicy) {
+            return Err(STATE_REFUSED.to_string());
+        }
         if let Some(holder) = claims.get(&key) {
             if holder != session_id {
                 return Err(format!("{key} is claimed by {holder}"));
@@ -788,6 +820,7 @@ mod tests {
             session_id: "s".into(),
             claims: HashMap::new(),
             network_isolation: network_isolation_available(),
+            filesystem_sandbox: false,
         }
     }
 

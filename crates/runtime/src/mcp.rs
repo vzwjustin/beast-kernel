@@ -93,6 +93,31 @@ pub fn mcp_call_tool(
     })
 }
 
+/// Names of the tools an MCP server started as a child process offers.
+///
+/// Listing grants nothing. Each read waits at most `MCP_IO_TIMEOUT`, and the
+/// child is stopped when this returns, so a server that keeps reading stdin or
+/// never answers cannot hold the caller.
+pub fn mcp_list_tools(program: &str, args: &[String]) -> Result<Vec<String>> {
+    let mut session = McpSession::spawn(program, args)?;
+    session.send_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)?;
+    parse_rpc_message(&session.response_line()?)?;
+    session.send_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)?;
+    let listed = parse_rpc_message(&session.response_line()?)?;
+    Ok(listed
+        .pointer("/result/tools")
+        .and_then(|tools| tools.as_array())
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| {
+                    tool.get("name").and_then(|name| name.as_str()).map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 fn parse_rpc_message(line: &str) -> Result<serde_json::Value> {
     serde_json::from_str(line.trim())
         .map_err(|error| BeastError::Tool(format!("malformed mcp json: {error}")))

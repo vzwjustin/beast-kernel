@@ -111,6 +111,27 @@ fn render(cockpit: &Cockpit, view: &MissionView) -> String {
     buffer_text(terminal.backend().buffer())
 }
 
+/// Draw the events that contain `query`, as the find view shows them.
+#[must_use]
+pub(crate) fn render_find(cockpit: &Cockpit, query: &str) -> String {
+    let backend = TestBackend::new(SCREEN_WIDTH, SCREEN_HEIGHT);
+    let mut terminal = Terminal::new(backend).expect("test backend");
+    terminal.draw(|frame| beast_tui::draw_find(frame, cockpit, query)).expect("draw find");
+    buffer_text(terminal.backend().buffer())
+}
+
+/// Draw the event timeline with row `selected` marked. A row past the end
+/// selects the last event.
+#[must_use]
+pub(crate) fn render_timeline(cockpit: &Cockpit, selected: usize) -> String {
+    let backend = TestBackend::new(SCREEN_WIDTH, SCREEN_HEIGHT);
+    let mut terminal = Terminal::new(backend).expect("test backend");
+    terminal
+        .draw(|frame| beast_tui::draw_timeline(frame, cockpit, selected))
+        .expect("draw timeline");
+    buffer_text(terminal.backend().buffer())
+}
+
 fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
     let width = usize::from(buffer.area.width);
     if width == 0 {

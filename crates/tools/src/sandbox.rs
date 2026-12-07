@@ -125,6 +125,14 @@ fn bwrap_arguments(cwd: &Path, command: &str) -> Result<Vec<String>, String> {
     args.push("--bind".to_string());
     args.push(cwd_text.clone());
     args.push(cwd_text.clone());
+    // Harness state stays readable and is not writable from the sandbox.
+    let state = cwd.join(".beast");
+    if state.is_dir() {
+        let state_text = path_text(&state)?;
+        args.push("--ro-bind".to_string());
+        args.push(state_text.clone());
+        args.push(state_text);
+    }
     args.push("--chdir".to_string());
     args.push(cwd_text.clone());
     args.push("--clearenv".to_string());

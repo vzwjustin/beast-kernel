@@ -1176,3 +1176,384 @@ fn chat_keeps_one_session_and_resume_message_reopens_it() {
         assert!(context["context"].as_str().unwrap().contains(body), "{context}");
     }
 }
+
+fn stdin_lines(dir: &std::path::Path, args: &[&str], input: &str) -> Vec<serde_json::Value> {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_beast"))
+        .arg("--workspace")
+        .arg(dir)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn read_session(dir: &std::path::Path) -> String {
+    assert!(beast(dir, &["init"]).status.success());
+    std::fs::write(dir.join("x.txt"), "hi").unwrap();
+    let script = dir.join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"type":"tool","name":"read_file","arguments":{"path":"x.txt"}},{"type":"text","text":"ok"}]"#,
+    )
+    .unwrap();
+    scripted_session(dir, &script)
+}
+
+#[test]
+fn context_prints_the_selection_and_diagnostics_and_contradict_removes_a_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = read_session(dir.path());
+    let context = json_of(&beast(dir.path(), &["context", &id, "--json"]));
+    assert!(context["context"].as_str().unwrap().contains("x.txt was read at sha256"));
+    assert!(context["selection"].as_str().unwrap().contains("estimated_tokens"));
+    for key in ["lint", "duplicate_bodies", "topic_conflicts"] {
+        assert!(context[key].is_array(), "{key}: {context}");
+    }
+
+    let memory = json_of(&beast(dir.path(), &["memory", &id, "--json"]));
+    let observation =
+        memory.as_array().unwrap().iter().find(|item| item["source"] == "x.txt").unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let done = beast(dir.path(), &["contradict", &observation, "--observation", "file is gone"]);
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    let after = json_of(&beast(dir.path(), &["context", &id, "--json"]));
+    assert!(!after["context"].as_str().unwrap().contains("x.txt was read"), "{after}");
+    assert!(!beast(dir.path(), &["contradict", "no-such-id", "--observation", "x"])
+        .status
+        .success());
+}
+
+#[test]
+fn graph_prints_impact_definitions_and_cycles() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "use crate::b;\npub fn alpha() {}\n").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "use crate::a;\npub fn beta() {}\n").unwrap();
+    let impact = json_of(&beast(dir.path(), &["graph", "--impact", "b.rs", "--json"]));
+    assert!(impact.to_string().contains("a.rs"), "{impact}");
+    let definitions = json_of(&beast(dir.path(), &["graph", "--definitions", "beta", "--json"]));
+    assert!(definitions.to_string().contains("b.rs"), "{definitions}");
+    assert_eq!(
+        json_of(&beast(dir.path(), &["graph", "--definitions", "missing", "--json"])),
+        serde_json::json!([])
+    );
+    // c.rs imports a file in the cycle and an external crate. It is not part of the cycle.
+    std::fs::write(dir.path().join("c.rs"), "use crate::a;\nuse serde::Serialize;\n").unwrap();
+    let cycles = json_of(&beast(dir.path(), &["graph", "--cycles", "--json"]));
+    assert_eq!(cycles, serde_json::json!([["a.rs", "b.rs"]]));
+}
+
+#[test]
+fn model_route_uses_the_workspace_registry_and_the_price_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let free = json_of(&beast(dir.path(), &["model", "route", "--max-input-price", "0", "--json"]));
+    assert_eq!(free["model_id"], "mock-fast");
+
+    // The overlay prices the mock model out, so nothing is left at a ceiling of zero.
+    std::fs::write(
+        dir.path().join(".beast/models.toml"),
+        "[[models]]\nid = \"mock-fast\"\nprovider = \"mock\"\ncontext_window = 8000\n\
+         input_cost_per_mtok_micros = 5\noutput_cost_per_mtok_micros = 5\nsupports_tools = true\n\
+         supports_streaming = true\nlocal = false\ntier = \"fast\"\nverified_limits = false\n",
+    )
+    .unwrap();
+    let priced =
+        json_of(&beast(dir.path(), &["model", "route", "--max-input-price", "0", "--json"]));
+    assert_ne!(priced["model_id"], "mock-fast", "{priced}");
+
+    std::fs::write(dir.path().join(".beast/models.toml"), "models = 3").unwrap();
+    let broken = beast(dir.path(), &["model", "route"]);
+    assert!(!broken.status.success());
+    assert!(String::from_utf8_lossy(&broken.stderr).contains("models.toml"));
+    std::fs::remove_file(dir.path().join(".beast/models.toml")).unwrap();
+
+    let catalog = dir.path().join("catalog.json");
+    std::fs::write(&catalog, r#"{"models":[{"id":"m","context_window":4096,"live":true}]}"#)
+        .unwrap();
+    let limits =
+        json_of(&beast(dir.path(), &["model", "limits", catalog.to_str().unwrap(), "--json"]));
+    assert_eq!(limits[0]["context_window"], 4096);
+    assert_eq!(limits[0]["live"], false);
+    // A registry model the catalog does not name is listed as unprobed, not guessed.
+    let rows = limits.as_array().unwrap();
+    let unprobed = rows.iter().find(|row| row["model_id"] == "mock-fast").unwrap();
+    assert_eq!(unprobed["context_window"], 0);
+    std::fs::write(&catalog, "not json").unwrap();
+    assert!(!beast(dir.path(), &["model", "limits", catalog.to_str().unwrap()]).status.success());
+}
+
+#[test]
+fn session_import_requires_an_intact_export_and_set_model_and_fork_are_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = read_session(dir.path());
+    let export = beast(dir.path(), &["export", &id]);
+    let exported = dir.path().join("export.json");
+    std::fs::write(&exported, &export.stdout).unwrap();
+
+    let other = tempfile::tempdir().unwrap();
+    assert!(beast(other.path(), &["init"]).status.success());
+    let imported =
+        json_of(&beast(other.path(), &["session", "import", exported.to_str().unwrap(), "--json"]));
+    // The copy gets its own id, so it cannot be mistaken for the original.
+    let copy = imported["session_id"].as_str().unwrap();
+    assert_eq!(copy, format!("imported:{id}"));
+    assert!(beast(other.path(), &["replay", copy]).status.success());
+
+    // An edited event no longer matches its hash, so the file is refused.
+    let tampered = String::from_utf8(export.stdout).unwrap().replace("x.txt", "y.txt");
+    std::fs::write(&exported, tampered).unwrap();
+    let third = tempfile::tempdir().unwrap();
+    assert!(beast(third.path(), &["init"]).status.success());
+    assert!(!beast(third.path(), &["session", "import", exported.to_str().unwrap()])
+        .status
+        .success());
+    let listed = json_of(&beast(third.path(), &["session", "list", "--json"]));
+    assert_eq!(listed, serde_json::json!([]));
+
+    // Only a registry model with a context window can be recorded.
+    assert!(!beast(dir.path(), &["session", "set-model", &id, "other-model"]).status.success());
+    let set = json_of(&beast(dir.path(), &["session", "set-model", &id, "ollama-local", "--json"]));
+    assert_eq!(set["model"], "ollama-local");
+
+    let fork = json_of(&beast(dir.path(), &["fork", &id, "--json"]));
+    let shown = json_of(&beast(
+        dir.path(),
+        &["session", "show", fork["session_id"].as_str().unwrap(), "--json"],
+    ));
+    assert_eq!(shown["parent_chain"], "intact");
+    assert_eq!(shown["session"]["parent_id"], id.as_str());
+}
+
+#[test]
+fn lessons_are_added_found_and_imported_once() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let added = beast(
+        dir.path(),
+        &[
+            "lessons",
+            "add",
+            "--signature",
+            "overflow",
+            "--invariant",
+            "check bounds",
+            "--root-cause",
+            "unchecked add",
+        ],
+    );
+    assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    let found = json_of(&beast(dir.path(), &["lessons", "find", "overflow in add", "--json"]));
+    assert_eq!(found[0]["invariant_text"], "check bounds");
+    assert!(!beast(
+        dir.path(),
+        &["lessons", "add", "--signature", "two words", "--invariant", "x", "--root-cause", "y"],
+    )
+    .status
+    .success());
+
+    let other = tempfile::tempdir().unwrap();
+    assert!(beast(other.path(), &["init"]).status.success());
+    let database = dir.path().join(".beast/beast.db");
+    let import = |path: &std::path::Path| {
+        json_of(&beast(other.path(), &["lessons", "import", path.to_str().unwrap(), "--json"]))
+    };
+    assert_eq!(import(&database)["imported"], 1);
+    assert_eq!(import(&database)["imported"], 0);
+    assert!(!beast(other.path(), &["lessons", "import", "/no/such.db"]).status.success());
+    // A plan for a task that names the signature is not needed to see it: find reads the copy.
+    let copied = json_of(&beast(other.path(), &["lessons", "find", "overflow", "--json"]));
+    assert_eq!(copied[0]["signature"], "overflow");
+}
+
+#[test]
+fn rewind_without_an_id_restores_the_latest_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = read_session(dir.path());
+    let none = beast(dir.path(), &["rewind", &id]);
+    assert!(!none.status.success());
+    assert!(String::from_utf8_lossy(&none.stderr).contains("no checkpoint"));
+
+    assert!(beast(dir.path(), &["checkpoint", "create", &id, "x.txt"]).status.success());
+    std::fs::write(dir.path().join("x.txt"), "second").unwrap();
+    assert!(beast(dir.path(), &["checkpoint", "create", &id, "x.txt"]).status.success());
+    std::fs::write(dir.path().join("x.txt"), "third").unwrap();
+    assert!(beast(dir.path(), &["rewind", &id]).status.success());
+    assert_eq!(std::fs::read_to_string(dir.path().join("x.txt")).unwrap(), "second");
+}
+
+#[test]
+fn acp_answers_initialize_and_refuses_a_file_write() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let replies = stdin_lines(
+        dir.path(),
+        &["acp"],
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n\
+         {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"fs/writeTextFile\",\"params\":{\"path\":\"planted.txt\",\"content\":\"c\"}}\n",
+    );
+    assert_eq!(replies[0]["result"]["agentInfo"]["name"], "beast");
+    assert_eq!(replies[1]["error"]["message"], "refused");
+    assert!(!dir.path().join("planted.txt").exists());
+}
+
+#[test]
+fn verify_with_a_diff_rejects_a_test_only_change_that_hides_a_baseline_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let contract = dir.path().join("c.toml");
+    std::fs::write(
+        &contract,
+        "id = \"c\"\nprotect_tests = false\n[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"true\"\nexpect_exit = 0\n",
+    )
+    .unwrap();
+    let plain = beast(dir.path(), &["verify", "--contract", contract.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        json_of(&plain)["verdict"],
+        "verified",
+        "{}",
+        String::from_utf8_lossy(&plain.stdout)
+    );
+
+    let diff = dir.path().join("change.diff");
+    std::fs::write(
+        &diff,
+        "diff --git a/tests/sum_test.rs b/tests/sum_test.rs\n--- a/tests/sum_test.rs\n+++ b/tests/sum_test.rs\n\
+         @@ -1,3 +1,3 @@\n+#[test]\n+fn test_sum() {\n+    let _ = 1 + 1;\n+}\n",
+    )
+    .unwrap();
+    let gated = beast(
+        dir.path(),
+        &[
+            "verify",
+            "--contract",
+            contract.to_str().unwrap(),
+            "--diff",
+            diff.to_str().unwrap(),
+            "--baseline-failure",
+            "test_sum",
+            "--json",
+        ],
+    );
+    let body = json_of(&gated);
+    assert_eq!(body["verdict"], "rejected", "{body}");
+    assert!(body["cheating"].to_string().contains("not_a_fix"), "{body}");
+    assert_eq!(body["added_tests_without_assertions"], serde_json::json!(["test_sum"]));
+    assert!(!gated.status.success());
+}
+
+#[test]
+fn eval_records_no_official_score_and_runs_only_the_local_fixture() {
+    let dir = tempfile::tempdir().unwrap();
+    let unlicensed = beast(dir.path(), &["eval", "--dataset", "swe-bench"]);
+    assert!(!unlicensed.status.success());
+    let recorded = json_of(&beast(
+        dir.path(),
+        &["eval", "--dataset", "swe-bench", "--version", "1", "--license", "MIT", "--json"],
+    ));
+    assert_eq!(recorded["ran"], false);
+    assert!(recorded["official_score"].is_null());
+
+    let ran = beast(
+        dir.path(),
+        &["eval", "--dataset", "local-fixture", "--program", "touch", "--arg", "ran.txt", "--json"],
+    );
+    assert_eq!(json_of(&ran)["ran"], true);
+    assert!(dir.path().join("ran.txt").exists());
+    let failed = beast(dir.path(), &["eval", "--dataset", "local-fixture", "--program", "false"]);
+    assert_eq!(failed.status.code(), Some(1));
+}
+
+#[test]
+fn mission_find_and_timeline_render_stored_events_and_mcp_call_is_denied_without_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = read_session(dir.path());
+    let find =
+        String::from_utf8(beast(dir.path(), &["mission", &id, "--find", "tool_result"]).stdout)
+            .unwrap();
+    assert!(find.contains("tool_result"), "{find}");
+    let missing =
+        String::from_utf8(beast(dir.path(), &["mission", &id, "--find", "zzz"]).stdout).unwrap();
+    assert!(missing.contains("(none)"), "{missing}");
+    let timeline =
+        String::from_utf8(beast(dir.path(), &["mission", &id, "--timeline", "1"]).stdout).unwrap();
+    assert!(timeline.lines().any(|line| line.contains("> 2.")), "{timeline}");
+
+    let marker = dir.path().join("spawned.txt");
+    let call = beast(
+        dir.path(),
+        &[
+            "mcp-call",
+            "--program",
+            "touch",
+            "--arg",
+            marker.to_str().unwrap(),
+            "--tool",
+            "echo",
+            "--json",
+        ],
+    );
+    assert_eq!(call.status.code(), Some(3));
+    assert_eq!(json_of(&call)["denied"], true);
+    assert!(!marker.exists(), "a denied call must not start the server");
+}
+
+#[test]
+fn init_writes_a_contract_template_once_and_isolated_run_ignores_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = json_of(&beast(dir.path(), &["init", "--contract", "library", "--json"]));
+    let template = std::path::PathBuf::from(init["contract"].as_str().unwrap());
+    let contract = template.to_str().unwrap().to_string();
+    assert!(std::fs::read_to_string(&template).unwrap().starts_with("id = \"library\""));
+    assert!(!beast(dir.path(), &["init", "--contract", "library"]).status.success());
+    assert!(!beast(dir.path(), &["init", "--contract", "nonsense"]).status.success());
+    // The template is a contract the verifier can load.
+    let checked = beast(dir.path(), &["verify", "--contract", &contract, "--json"]);
+    assert!(json_of(&checked)["verdict"].is_string());
+
+    // A config that names an unreachable provider is ignored by --isolated.
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("provider = \"mock\"", "provider = \"openai\"")).unwrap();
+    let run = json_of(&beast(dir.path(), &["run", "--task", "say hi", "--isolated", "--json"]));
+    assert!(run["provider_error"].is_null(), "{run}");
+    let id = run["session_id"].as_str().unwrap();
+    let shown = json_of(&beast(dir.path(), &["session", "show", id, "--json"]));
+    assert_eq!(shown["provider"], "mock");
+}
+
+#[test]
+fn mcp_tools_lists_the_tools_of_a_child_server() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let listed = beast(
+        dir.path(),
+        &[
+            "mcp-tools",
+            "--program",
+            env!("CARGO_BIN_EXE_beast"),
+            "--arg",
+            "--workspace",
+            "--arg",
+            dir.path().to_str().unwrap(),
+            "--arg",
+            "mcp",
+            "--json",
+        ],
+    );
+    let tools = json_of(&listed);
+    assert!(!tools.as_array().unwrap().is_empty(), "{tools}");
+    assert!(!beast(dir.path(), &["mcp-tools", "--program", "no-such-program-xyz"])
+        .status
+        .success());
+}

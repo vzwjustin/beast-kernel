@@ -1,10 +1,10 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use beast_context::{compile, component_from_text, Trust};
-use beast_filters::{apply, FilterMode};
+use beast_filters::{apply, FilterMode, FilterPack};
 use beast_kernel::{
     delegation_ceiling, estimate_tokens, infer_profile, now_ms, now_rfc3339, redact, sha256_hex,
     BeastError, Budget, CheckResult, ContentBlock, EvidenceCertificate, ExecutionProfile,
@@ -18,9 +18,10 @@ use beast_provider::{
 };
 use beast_store::Store;
 use beast_tools::{execute_tool, network_isolation_available, tool_specs, ToolContext};
-use beast_verify::{verify, VerifyRequest};
+use beast_verify::{verify, verify_with_counterfactual, VerifyRequest};
 use uuid::Uuid;
 
+use crate::extensions::{load_extensions, record_file_effects, run_with_hooks};
 use crate::BeastConfig;
 
 #[derive(Clone, Debug)]
@@ -129,19 +130,11 @@ pub async fn execute(
     let mut budget = request.budget.clone().unwrap_or_else(|| config.budget.clone());
     budget.max_delegations = delegation_ceiling(&profile, &budget);
     let policy = request.policy_override.clone().unwrap_or_else(|| config.policy_for(&workspace));
-    let session_id = Uuid::new_v4().to_string();
+    let row = crate::new_session_row(&workspace, &config.provider, &config.model);
+    let session_id = row.id.clone();
     let task_id = Uuid::new_v4().to_string();
-    let now = now_rfc3339();
-    store.create_session(&beast_store::SessionRow {
-        id: session_id.clone(),
-        created_at: now.clone(),
-        updated_at: now.clone(),
-        provider: config.provider.clone(),
-        model: config.model.clone(),
-        status: "running".into(),
-        workspace: workspace.display().to_string(),
-        parent_id: None,
-    })?;
+    let now = row.created_at.clone();
+    store.create_session(&row)?;
     store.put_task(&Task {
         id: task_id.clone(),
         session_id: session_id.clone(),
@@ -589,8 +582,12 @@ async fn drive(
     let session_id = prepared.session_id.clone();
     let owner = prepared.lease_owner.clone();
     let result = drive_leased(store, config, request, prepared).await;
+    // Claims guard files against a second run in the same workspace while
+    // this one is live. They end with the run, like the lease.
+    let unclaimed = store.release_claims(&session_id);
     let released = store.release_session_lease(&session_id, &owner);
     let report = result?;
+    unclaimed?;
     released?;
     Ok(report)
 }
@@ -624,6 +621,19 @@ async fn drive_leased(
     let mut turns = 0u32;
     let names = visible_tool_names(&profile);
     let tools = tool_definitions(&names);
+    let extensions = std::sync::Arc::new(load_extensions(&workspace));
+    if !extensions.is_empty() {
+        store.append_event(
+            &session_id,
+            "extensions_loaded",
+            serde_json::json!({
+                "filter_packs": extensions.packs.iter().map(|pack| &pack.id).collect::<Vec<_>>(),
+                "pre_tool_hooks": extensions.pre_tool.iter().map(|hook| &hook.program).collect::<Vec<_>>(),
+                "post_tool_hooks": extensions.post_tool.iter().map(|hook| &hook.program).collect::<Vec<_>>(),
+                "skipped": extensions.problems,
+            }),
+        )?;
+    }
     let compiled = compile_context(store, &session_id, &request.task, &request.contract)?;
     let report = redact(&beast_context::budget_report(&compiled, 8_000));
     store.append_event(&session_id, "context_budget", serde_json::json!({ "text": report }))?;
@@ -690,14 +700,17 @@ async fn drive_leased(
                 "tools": names,
             }),
         )?;
-        let generated = match keep_lease(
+        let asked = Instant::now();
+        let answer = keep_lease(
             store,
             &session_id,
             &lease_owner,
             provider.generate(generate_request(config, &transcript, &tools, &api_key)),
         )
-        .await?
-        {
+        .await?;
+        let latency = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
+        store.record_model_stat(&config.model, answer.is_ok(), latency)?;
+        let generated = match answer {
             Ok(response) => response,
             Err(error) => {
                 match take_failover(&mut failover_pending, config, &transcript, &tools, &api_key)
@@ -802,22 +815,57 @@ async fn drive_leased(
             let context = ToolContext {
                 policy: policy.clone(),
                 session_id: session_id.clone(),
-                claims: HashMap::new(),
+                claims: store.claims()?,
                 network_isolation: isolation,
+                filesystem_sandbox: config.filesystem_sandbox,
             };
             let tool_name = name.clone();
             let tool_args = arguments.clone();
-            let output = keep_lease(
+            let hooks = extensions.clone();
+            let (output, hook_outcomes) = keep_lease(
                 store,
                 &session_id,
                 &lease_owner,
-                tokio::task::spawn_blocking(move || execute_tool(&context, &tool_name, &tool_args)),
+                tokio::task::spawn_blocking(move || {
+                    run_with_hooks(&context.policy, &hooks, isolation, || {
+                        execute_tool(&context, &tool_name, &tool_args)
+                    })
+                }),
             )
             .await?
             .map_err(|error| BeastError::Tool(error.to_string()))?;
+            for (hook, outcome) in hook_outcomes {
+                store.append_event(
+                    &session_id,
+                    "hook",
+                    serde_json::json!({"hook": hook, "tool": name, "outcome": outcome}),
+                )?;
+            }
+            let effects =
+                record_file_effects(store, &session_id, &workspace, &name, &arguments, &output)?;
+            if !effects.claim_conflicts.is_empty() {
+                store.append_event(
+                    &session_id,
+                    "claim_conflict",
+                    serde_json::json!({"paths": effects.claim_conflicts}),
+                )?;
+            }
+            if !effects.invalidated.is_empty() {
+                store.append_event(
+                    &session_id,
+                    "memory_invalidated",
+                    serde_json::json!({"memories": effects.invalidated, "after": name}),
+                )?;
+            }
             let redacted = redact(&output.content);
             let (stored, exit_code) = if name == "shell" {
-                filter_shell(&command, &redacted, output.exit_code.unwrap_or(1), &mut usage)
+                filter_shell(
+                    &command,
+                    &redacted,
+                    output.exit_code.unwrap_or(1),
+                    &mut usage,
+                    &extensions.packs,
+                )
             } else {
                 (redacted, output.exit_code.unwrap_or(0))
             };
@@ -855,13 +903,24 @@ async fn drive_leased(
         {
             None
         } else {
-            Some(verify(VerifyRequest {
+            let verify_request = VerifyRequest {
                 contract,
                 workspace: &workspace,
                 baseline_failures: &request.baseline_failures,
                 current_failures: &request.current_failures,
                 diff: request.diff.as_deref(),
-            }))
+            };
+            // With a diff, a baseline failure that disappears through a
+            // test-only change is rejected as not a fix.
+            Some(match request.diff.as_deref() {
+                Some(diff) => verify_with_counterfactual(
+                    verify_request,
+                    &request.baseline_failures,
+                    &request.current_failures,
+                    diff,
+                ),
+                None => verify(verify_request),
+            })
         }
     } else {
         None
@@ -979,7 +1038,12 @@ async fn drive_leased(
         status: status.clone(),
         acceptance: certificate.acceptance.clone(),
     })?;
-    store.update_session(&session_id, status_label(&status), &config.model, &config.provider)?;
+    store.update_session(
+        &session_id,
+        crate::status_name(&status),
+        &config.model,
+        &config.provider,
+    )?;
     Ok(RunReport {
         session_id,
         task_id,
@@ -996,19 +1060,6 @@ async fn drive_leased(
 
 fn tool_call_limit_reason(max: u32) -> String {
     format!("tool call limit {max} reached")
-}
-
-fn status_label(status: &TaskStatus) -> &'static str {
-    match status {
-        TaskStatus::Pending => "pending",
-        TaskStatus::Running => "running",
-        TaskStatus::Blocked => "blocked",
-        TaskStatus::Verified => "verified",
-        TaskStatus::Rejected => "rejected",
-        TaskStatus::Failed => "failed",
-        TaskStatus::BudgetExhausted => "budget_exhausted",
-        TaskStatus::Interrupted => "interrupted",
-    }
 }
 
 fn build_provider(config: &BeastConfig, script: Option<Vec<ScriptStep>>) -> Box<dyn ModelProvider> {
@@ -1088,8 +1139,14 @@ fn account_usage(
     }
 }
 
-fn filter_shell(command: &str, text: &str, exit_code: i32, usage: &mut Usage) -> (String, i32) {
-    let filtered = apply(command, text, exit_code, FilterMode::Adaptive, &[]);
+fn filter_shell(
+    command: &str,
+    text: &str,
+    exit_code: i32,
+    usage: &mut Usage,
+    packs: &[FilterPack],
+) -> (String, i32) {
+    let filtered = apply(command, text, exit_code, FilterMode::Adaptive, packs);
     usage.filter_bytes_in = usage.filter_bytes_in.saturating_add(filtered.bytes_in as u64);
     usage.filter_bytes_out = usage.filter_bytes_out.saturating_add(filtered.bytes_out as u64);
     (filtered.text, filtered.exit_code)
@@ -1101,6 +1158,16 @@ fn compile_context(
     task: &str,
     contract: &Option<beast_verify::Contract>,
 ) -> Result<beast_context::CompiledContext> {
+    Ok(compile(&context_components(store, session_id, task, contract)?, 8_000))
+}
+
+/// The components a request for `session_id` is compiled from, before selection.
+pub(crate) fn context_components(
+    store: &Store,
+    session_id: &str,
+    task: &str,
+    contract: &Option<beast_verify::Contract>,
+) -> Result<Vec<beast_context::Component>> {
     let mut components = vec![component_from_text(
         "policy",
         "policy",
@@ -1142,7 +1209,7 @@ fn compile_context(
         .map(|lesson| (lesson.signature.as_str(), lesson.invariant_text.as_str()))
         .collect::<Vec<_>>();
     components.extend(beast_context::lesson_components(&lesson_pairs));
-    Ok(compile(&components, 8_000))
+    Ok(components)
 }
 
 /// Bodies of the session's mandatory memories that are still in force.

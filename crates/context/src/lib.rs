@@ -402,17 +402,6 @@ pub fn component_from_text(
     }
 }
 
-/// Referenced so tool-result blocks stay part of the public composition story.
-#[must_use]
-pub fn tool_result_body(name: &str, output: &str, is_error: bool) -> ContentBlock {
-    ContentBlock::ToolResult {
-        id: name.to_string(),
-        name: name.to_string(),
-        output: output.to_string(),
-        is_error,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
