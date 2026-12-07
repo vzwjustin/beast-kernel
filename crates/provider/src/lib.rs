@@ -5,6 +5,7 @@
 //! on those protocols, or explicitly unavailable.
 
 mod fixtures;
+mod native;
 mod parse;
 mod route;
 mod subscription;
@@ -20,6 +21,10 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 pub use fixtures::{ANTHROPIC_MESSAGES_TEXT_DELTA, OPENAI_CHAT_COMPLETION_CHUNK};
+pub use native::{
+    parse_bedrock_converse, parse_gemini_generate_content, parse_huggingface_token,
+    BEDROCK_CONVERSE, GEMINI_GENERATE_CONTENT, GEMINI_GENERATE_CONTENT_SSE, HUGGINGFACE_TOKEN,
+};
 pub use parse::{parse_anthropic_sse, parse_openai_sse};
 pub use route::{
     builtin_registry, estimate_cost_micros, load_registry, provider_presets, route, ModelCard,
