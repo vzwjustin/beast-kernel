@@ -45,9 +45,10 @@ pub struct MissionView {
 /// `/` enters search. While searching, character keys append to the query, Backspace
 /// deletes one character, Enter leaves search and keeps the query, and Escape clears
 /// the query and leaves search. `q` quits only when search is closed; during search
-/// it is a query character. `j` and Down scroll down. `k` and Up scroll up. Tab
-/// switches pane. Those navigation keys apply only when search is closed. Any other
-/// key, including a key release, leaves the view unchanged.
+/// it is a query character. `j` and Down scroll down. `k` and Up scroll up. `g`
+/// sets scroll to 0 and `G` sets scroll to [`u16::MAX`]. Tab switches pane. Those
+/// navigation keys apply only when search is closed. Any other key, including a key
+/// release, leaves the view unchanged.
 #[must_use]
 pub fn handle_key(mut state: MissionView, key: KeyEvent) -> MissionView {
     if key.kind == KeyEventKind::Release {
@@ -72,6 +73,8 @@ pub fn handle_key(mut state: MissionView, key: KeyEvent) -> MissionView {
         KeyCode::Char('q') => state.quit = true,
         KeyCode::Char('j') | KeyCode::Down => state.scroll = state.scroll.saturating_add(1),
         KeyCode::Char('k') | KeyCode::Up => state.scroll = state.scroll.saturating_sub(1),
+        KeyCode::Char('g') => state.scroll = 0,
+        KeyCode::Char('G') => state.scroll = u16::MAX,
         KeyCode::Tab => state.pane = state.pane.toggle(),
         KeyCode::Char('/') => state.searching = true,
         _ => {}
@@ -799,5 +802,40 @@ mod tests {
         assert!(!rendered.contains("second-event-fixture"), "{rendered}");
         assert!(!rendered.contains('%'), "{rendered}");
         assert_eq!(cockpit.events, original);
+    }
+
+    #[test]
+    fn g_from_scroll_4_sets_scroll_to_zero() {
+        let view = MissionView { scroll: 4, ..MissionView::default() };
+        let next = handle_key(view, key(KeyCode::Char('g')));
+        assert_eq!(next.scroll, 0);
+        assert!(!next.quit);
+        assert!(!next.searching);
+    }
+
+    #[test]
+    fn uppercase_g_from_scroll_0_sets_scroll_to_u16_max() {
+        let next = handle_key(MissionView::default(), key(KeyCode::Char('G')));
+        assert_eq!(next.scroll, u16::MAX);
+        assert!(!next.quit);
+        assert!(!next.searching);
+        assert_eq!(next.query, "");
+    }
+
+    #[test]
+    fn g_during_search_appends_to_the_query_and_leaves_quit_false() {
+        let searching = MissionView { scroll: 4, searching: true, ..MissionView::default() };
+        let view = handle_key(searching, key(KeyCode::Char('g')));
+        assert_eq!(view.query, "g");
+        assert!(!view.quit);
+        assert!(view.searching);
+        assert_eq!(view.scroll, 4);
+
+        let searching = MissionView { searching: true, ..MissionView::default() };
+        let view = handle_key(searching, key(KeyCode::Char('G')));
+        assert_eq!(view.query, "G");
+        assert!(!view.quit);
+        assert!(view.searching);
+        assert_eq!(view.scroll, 0);
     }
 }
