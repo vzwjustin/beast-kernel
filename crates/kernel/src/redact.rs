@@ -19,6 +19,8 @@ static REDACTORS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"\bglpat-[A-Za-z0-9-]{20,}",
         // Hugging Face access tokens: hf_ plus at least 20 letters, digits, or underscores.
         r"\bhf_[A-Za-z0-9_]{20,}\b",
+        // npm access tokens: npm_ plus at least 20 letters, digits, or underscores.
+        r"\bnpm_[A-Za-z0-9_]{20,}\b",
     ]
     .into_iter()
     .map(|pattern| Regex::new(pattern).expect("redaction pattern"))
@@ -268,6 +270,37 @@ mod tests {
         assert_eq!(redact(sentence), sentence);
         assert_eq!(redact("hf_short"), "hf_short");
         let short = format!("hf_{}", "a".repeat(19));
+        assert_eq!(redact(&short), short);
+    }
+
+    #[test]
+    fn npm_tokens_are_removed() {
+        let secret = "npm_aaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(secret, format!("npm_{}", "a".repeat(20)));
+        let cleaned = redact(&format!("see {secret} now"));
+        assert!(!cleaned.contains(secret));
+        assert!(cleaned.contains("[REDACTED]"));
+        assert_eq!(cleaned, "see [REDACTED] now");
+
+        let mixed = format!("npm_{}", "Ab_12".repeat(4));
+        let cleaned = redact(&format!("see {mixed} now"));
+        assert!(!cleaned.contains(&mixed));
+        assert!(cleaned.contains("[REDACTED]"));
+        assert_eq!(cleaned, "see [REDACTED] now");
+
+        let underscores = format!("npm_{}", "_".repeat(20));
+        let cleaned = redact(&format!("see {underscores} now"));
+        assert!(!cleaned.contains(&underscores));
+        assert_eq!(cleaned, "see [REDACTED] now");
+    }
+
+    #[test]
+    fn npm_word_without_token_survives() {
+        assert_eq!(redact("npm"), "npm");
+        let sentence = "A sentence that merely says npm is unchanged.";
+        assert_eq!(redact(sentence), sentence);
+        assert_eq!(redact("npm_short"), "npm_short");
+        let short = format!("npm_{}", "a".repeat(19));
         assert_eq!(redact(&short), short);
     }
 }
