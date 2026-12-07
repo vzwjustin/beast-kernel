@@ -34,6 +34,14 @@ pub fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// The time `hours` hours ago, in the format `now_rfc3339` writes. Two such
+/// strings order the same way as the times they name.
+#[must_use]
+pub fn rfc3339_hours_ago(hours: i64) -> String {
+    (chrono::Utc::now() - chrono::Duration::hours(hours))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::chain_hash;

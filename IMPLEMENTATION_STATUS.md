@@ -122,8 +122,8 @@ The brief has 46 sections. This table is the honest state of each build section.
 | 32 Optimization compiler | Partial | Profile inference, `beast plan` | Profile transitions, measured feature value |
 | 33 Semantic merge | Partial | File claims held for the length of a run | Symbol-level conflicts |
 | 34 Benchmark lab | Unimplemented | A filter timing fixture, `beast eval` that records no official score | SWE-bench, Terminal-Bench, ablations |
-| 35 Resource governor | Partial | Per-session request, tool, token, cost, and wall limits | CPU, memory, disk, daily and per-project budgets |
+| 35 Resource governor | Partial | Per-session request, tool, token, cost, and wall limits. A cost limit over 24 hours for the workspace's database | CPU, memory, disk. A budget across workspaces |
 | 36 Mission control | Partial | One Ratatui view and a status page | Live streaming, the macOS app is unbuilt |
-| 37 CLI | Partial | 52 commands | `debug`, `test`, `review` |
+| 37 CLI | Partial | 54 commands, `test` and `review` among them | `debug` |
 | 38 Research features | Unimplemented | Specification mining, counterfactual class | The rest |
 | 43 Release | Unimplemented | | Packaging, SBOM, signatures, migrations |

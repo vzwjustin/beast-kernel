@@ -447,6 +447,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         ".beast/models.toml sets the run loop's cost estimate and lowers the transcript budget to three quarters of the card's window. It does not select the provider, and nothing probes the numbers in it",
     ));
     reports.push(report(
+        "daily_cost_limit",
+        true,
+        "a run stops with budget_exhausted when the estimated cost of every session in this workspace's database over the last 24 hours passes budget.max_cost_micros_per_day, 25 dollars by default; zero sets no limit. The cost is the harness's estimate from the model card, not a bill. A run that is live in another process is counted only after it has written a reply, and other workspaces are not counted",
+    ));
+    reports.push(report(
         "diff_scans",
         true,
         "verify and beast review read the diff as text for weakened tests, edits to protected paths, todo!( and unimplemented!( added to source, and source that holds two values one test assertion also holds next to a comparison. The last one also lists a lookup table its test checks, so it is recorded and never rejects. Nothing is compiled, an assertion spread over several lines is not read, and outside git a run has no diff to scan",

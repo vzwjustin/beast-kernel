@@ -930,6 +930,12 @@ async fn drive_leased(
     let mut error_streak = ErrorStreak::default();
     let isolation = network_isolation_available();
     let mut turns = 0u32;
+    // What the whole workspace spent over the last day, and this session's
+    // share of it so far. Another run that is live now is not seen until it
+    // has written its replies, so two runs can pass the limit together by at
+    // most what each spends in one reply.
+    let day_cost_before = store.cost_since(&beast_kernel::rfc3339_hours_ago(24))?;
+    let session_cost_before = usage.estimated_cost_micros;
     let names = visible_tool_names(&profile);
     let tools = tool_definitions(&names);
     let extensions = std::sync::Arc::new(load_extensions(&workspace));
@@ -974,7 +980,12 @@ async fn drive_leased(
         let exhaustion = if turns >= budget.max_loop_turns {
             Some(String::from("loop turn limit"))
         } else {
-            usage.check(&budget, now_ms()).err()
+            let day_cost = day_cost_before
+                .saturating_add(usage.estimated_cost_micros.saturating_sub(session_cost_before));
+            usage.check(&budget, now_ms()).err().or_else(|| {
+                (budget.max_cost_micros_per_day > 0 && day_cost > budget.max_cost_micros_per_day)
+                    .then(|| daily_cost_reason(day_cost, budget.max_cost_micros_per_day))
+            })
         };
         if let Some(reason) = exhaustion {
             status = TaskStatus::BudgetExhausted;
@@ -1610,6 +1621,13 @@ struct ToolCallEnv<'a> {
     lease_owner: &'a str,
     extensions: &'a std::sync::Arc<crate::extensions::Extensions>,
     isolation: bool,
+}
+
+/// Why a run stopped at the workspace's daily cost limit.
+fn daily_cost_reason(spent_micros: u64, limit_micros: u64) -> String {
+    format!(
+        "daily cost limit: this workspace's sessions spent an estimated {spent_micros} of {limit_micros} millionths of a dollar in the last 24 hours"
+    )
 }
 
 /// Run one tool call and return the message that answers it.

@@ -327,6 +327,50 @@ impl Store {
         Ok(rows)
     }
 
+    /// Estimated cost, in millionths of a dollar, that model replies stamped
+    /// at or after `since` added across every session in this database.
+    ///
+    /// Each `model_response` event carries its session's running total, so a
+    /// reply's cost is its total less the one before it. `since` is a
+    /// `now_rfc3339` string. Imported sessions are skipped: their events keep
+    /// the time of the run they were copied from.
+    pub fn cost_since(&self, since: &str) -> Result<u64> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id, ts, json_extract(payload, '$.usage.estimated_cost_micros')
+                 FROM events
+                 WHERE kind = 'model_response' AND session_id NOT LIKE 'imported:%'
+                 ORDER BY session_id, id",
+            )
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        let mut total = 0u64;
+        let mut previous: Option<(String, u64)> = None;
+        for (session, ts, cost) in rows {
+            let cost = cost.and_then(|cost| u64::try_from(cost).ok()).unwrap_or(0);
+            let before = match &previous {
+                Some((last, running)) if *last == session => *running,
+                _ => 0,
+            };
+            if ts.as_str() >= since {
+                total = total.saturating_add(cost.saturating_sub(before));
+            }
+            previous = Some((session, cost.max(before)));
+        }
+        Ok(total)
+    }
+
     /// Counts of events in `session_id`, grouped by kind and sorted by kind.
     ///
     /// A missing session returns the same not-found error as `session`. An
@@ -1113,6 +1157,58 @@ mod tests {
     use super::{db_path, Lesson, SessionRow, Store};
     use beast_kernel::{now_rfc3339, MemoryClass, MemoryRecord, VerificationState};
     use std::fs;
+
+    #[test]
+    fn cost_since_adds_each_replys_share_and_skips_old_replies_and_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        for id in ["a", "b", "imported:c"] {
+            store
+                .create_session(&SessionRow {
+                    id: id.into(),
+                    created_at: now_rfc3339(),
+                    updated_at: now_rfc3339(),
+                    provider: "mock".into(),
+                    model: "mock-fast".into(),
+                    status: "running".into(),
+                    workspace: "/w".into(),
+                    parent_id: None,
+                })
+                .unwrap();
+        }
+        let reply = |session: &str, total: u64| {
+            let usage = serde_json::json!({"usage": {"estimated_cost_micros": total}});
+            store.append_event(session, "model_response", usage).unwrap();
+        };
+        // Running totals: a spends 100 then 150 more, b spends 40.
+        reply("a", 100);
+        reply("b", 40);
+        reply("a", 250);
+        reply("imported:c", 9_000);
+        store.append_event("a", "model_response", serde_json::json!({"text": "no usage"})).unwrap();
+        store
+            .append_event(
+                "b",
+                "tool_result",
+                serde_json::json!({"usage": {"estimated_cost_micros": 7}}),
+            )
+            .unwrap();
+        assert_eq!(store.cost_since("2000-01-01T00:00:00.000Z").unwrap(), 290);
+        assert_eq!(store.cost_since("2999-01-01T00:00:00.000Z").unwrap(), 0);
+
+        // The first reply of a moves to last year. Its 100 no longer counts,
+        // and the second reply still counts only its own 150.
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE events SET ts = '2025-01-01T00:00:00.000Z'
+                 WHERE id = (SELECT MIN(id) FROM events WHERE session_id = 'a')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(store.cost_since(&beast_kernel::rfc3339_hours_ago(24)).unwrap(), 190);
+    }
 
     #[test]
     fn task_listing_skips_a_session_without_a_task_and_fails_on_an_unreadable_one() {

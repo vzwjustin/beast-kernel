@@ -12,6 +12,14 @@ pub struct Budget {
     pub max_delegations: u32,
     pub max_wall_ms: u64,
     pub max_loop_turns: u32,
+    /// The most estimated cost every session in this workspace's database may
+    /// add up to over 24 hours. Zero sets no limit.
+    #[serde(default = "default_daily_cost")]
+    pub max_cost_micros_per_day: u64,
+}
+
+fn default_daily_cost() -> u64 {
+    25_000_000
 }
 
 impl Default for Budget {
@@ -25,6 +33,7 @@ impl Default for Budget {
             max_delegations: 0,
             max_wall_ms: 600_000,
             max_loop_turns: 12,
+            max_cost_micros_per_day: default_daily_cost(),
         }
     }
 }

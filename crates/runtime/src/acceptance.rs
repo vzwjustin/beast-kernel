@@ -2163,3 +2163,48 @@ async fn a_session_stops_keeping_full_output_once_its_allowance_is_spent() {
     let results = events_of(&none, &report.session_id, "tool_result");
     assert!(results[0]["output"].as_str().unwrap().contains("The full text was not kept"));
 }
+
+#[tokio::test]
+async fn a_run_stops_before_its_first_request_when_the_workspace_spent_its_daily_limit() {
+    let dir = workspace();
+    let application = app(dir.path());
+    fs::write(
+        dir.path().join(".beast/models.toml"),
+        "[[models]]\nid = \"mock-fast\"\nprovider = \"mock\"\ncontext_window = 8192\n\
+         input_cost_per_mtok_micros = 9000000\noutput_cost_per_mtok_micros = 9000000\n\
+         supports_tools = true\nsupports_streaming = true\nlocal = true\ntier = \"fast\"\n\
+         verified_limits = false\n",
+    )
+    .unwrap();
+    let request = |per_day: u64| {
+        let mut request = RunRequest::task("say something");
+        request.script = Some(vec![ScriptStep::Text { text: "a reply with words".into() }]);
+        request.budget = Some(beast_kernel::Budget {
+            max_cost_micros_per_day: per_day,
+            ..beast_kernel::Budget::default()
+        });
+        request
+    };
+    // The first run is under the limit when it starts, so it gets its reply.
+    let first = application.run(request(1)).await.unwrap();
+    let spent = first.usage.estimated_cost_micros;
+    assert!(spent > 1, "{:?}", first.usage);
+    assert_eq!(events_of(&application, &first.session_id, "model_request").len(), 1);
+
+    // A second session in the same workspace is over it before it asks.
+    let second = application.run(request(1)).await.unwrap();
+    assert_eq!(second.status, TaskStatus::BudgetExhausted);
+    assert!(events_of(&application, &second.session_id, "model_request").is_empty());
+    let reason = events_of(&application, &second.session_id, "budget_exhausted");
+    let reason = reason[0]["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("daily cost limit") && reason.contains(&spent.to_string()),
+        "{reason}"
+    );
+
+    // A limit above what was spent, and no limit, both let a run ask.
+    for per_day in [spent + 1, 0] {
+        let run = application.run(request(per_day)).await.unwrap();
+        assert_eq!(events_of(&application, &run.session_id, "model_request").len(), 1);
+    }
+}
