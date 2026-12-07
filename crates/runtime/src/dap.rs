@@ -5,7 +5,7 @@
 //! reports a verified breakpoint. `launch` and `attach` are refused even when
 //! `params` names a program. `disconnect` succeeds without starting anything.
 
-// The crate root only declares `mod dap` and does not re-export these items.
+// `handle_dap_request` is re-exported from the crate root for the CLI.
 #![allow(dead_code)]
 
 use serde_json::{json, Value};

@@ -6,7 +6,7 @@ mod mcp_serve;
 mod mission;
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -142,6 +142,19 @@ enum Commands {
     },
     /// Read newline-delimited JSON-RPC from stdin and write one JSON line per request.
     Mcp,
+    /// Record an experiment result when the primary checkout still matches.
+    Experiment {
+        #[command(subcommand)]
+        action: ExperimentAction,
+    },
+    /// Read LSP JSON-RPC from stdin and write one response line per request.
+    ///
+    /// Stops at EOF. Does not open a socket.
+    Lsp,
+    /// Read DAP JSON-RPC from stdin and write one response line per request.
+    ///
+    /// Stops at EOF. Does not open a socket.
+    Dap,
     /// Print shell completions.
     Completions { shell: String },
 }
@@ -165,6 +178,28 @@ enum ModelAction {
 enum CheckpointAction {
     Create { session: String, path: String },
     Restore { session: String, checkpoint: String },
+}
+
+#[derive(Subcommand)]
+enum ExperimentAction {
+    /// Append an experiment result when the primary checkout still matches the revision.
+    Commit {
+        /// Session that stores the event.
+        #[arg(long)]
+        session: String,
+        /// Primary git checkout.
+        #[arg(long)]
+        repo: PathBuf,
+        /// Experiment worktree.
+        #[arg(long)]
+        worktree: PathBuf,
+        /// Revision the primary checkout must still match.
+        #[arg(long)]
+        revision: String,
+        /// Summary stored when the revision matches.
+        #[arg(long)]
+        summary: String,
+    },
 }
 
 #[tokio::main]
@@ -439,6 +474,11 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             let policy = mcp_serve::load_policy(&workspace)?;
             mcp_serve::serve_stdio(&policy)
         }
+        Commands::Experiment { action } => commit_experiment(&workspace, cli.json, action),
+        Commands::Lsp => {
+            serve_stdio_lines(|line| beast_runtime::handle_lsp_request(line, &workspace))
+        }
+        Commands::Dap => serve_stdio_lines(beast_runtime::handle_dap_request),
         Commands::Completions { shell } => {
             let shell = match shell.as_str() {
                 "bash" => Shell::Bash,
@@ -455,6 +495,46 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             Ok(0)
         }
     }
+}
+
+fn commit_experiment(
+    workspace: &Path,
+    json: bool,
+    action: ExperimentAction,
+) -> beast_kernel::Result<u8> {
+    let ExperimentAction::Commit { session, repo, worktree, revision, summary } = action;
+    let application = App::open(workspace)?;
+    beast_runtime::commit_experiment_result(
+        &application.store,
+        &session,
+        &repo,
+        &worktree,
+        &revision,
+        &summary,
+    )?;
+    print_value(
+        json,
+        &serde_json::json!({
+            "session": session,
+            "revision": revision,
+            "summary": summary,
+        }),
+    );
+    Ok(0)
+}
+
+/// Read one JSON-RPC request per line and write that request's response line.
+///
+/// Reading stops at EOF. This does not open a socket.
+fn serve_stdio_lines(mut respond: impl FnMut(&str) -> String) -> beast_kernel::Result<u8> {
+    let stdin = io::stdin();
+    let mut output = io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let response = respond(&line?);
+        writeln!(output, "{response}")?;
+        output.flush()?;
+    }
+    Ok(0)
 }
 
 fn serve(bind: &str, workspace: &std::path::Path) -> beast_kernel::Result<()> {

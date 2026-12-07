@@ -338,6 +338,216 @@ fn mcp_stdio_denies_echo_names_beast_and_stops_at_eof() {
     assert!(stdout.contains(&reason), "{stdout}");
 }
 
+#[test]
+fn experiment_commit_records_the_summary_and_rejects_a_moved_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = beast(dir.path(), &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+
+    let repo = dir.path().join("repo");
+    init_repo(&repo);
+    let worktree = repo.join(".beast").join("worktrees").join("exp");
+    git_ok(&repo, &["worktree", "add", "--detach", worktree.to_str().unwrap(), "HEAD"]);
+    let revision = git_stdout(&repo, &["rev-parse", "HEAD"]);
+    let summary = "land the experiment";
+
+    let committed = beast(
+        dir.path(),
+        &[
+            "experiment",
+            "commit",
+            "--session",
+            "exp-session",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--worktree",
+            worktree.to_str().unwrap(),
+            "--revision",
+            &revision,
+            "--summary",
+            summary,
+        ],
+    );
+    assert!(committed.status.success(), "{}", String::from_utf8_lossy(&committed.stderr));
+
+    let replay = beast(dir.path(), &["replay", "exp-session"]);
+    assert!(replay.status.success(), "{}", String::from_utf8_lossy(&replay.stderr));
+    let text = String::from_utf8(replay.stdout).unwrap();
+    assert!(text.contains("experiment_result"), "{text}");
+    assert!(text.contains(summary), "{text}");
+
+    std::fs::write(repo.join("README"), "two\n").unwrap();
+    commit_all(&repo, "second");
+
+    let failed = beast(
+        dir.path(),
+        &[
+            "experiment",
+            "commit",
+            "--session",
+            "exp-session",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--worktree",
+            worktree.to_str().unwrap(),
+            "--revision",
+            &revision,
+            "--summary",
+            "stored success",
+        ],
+    );
+    let failed_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&failed.stdout),
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert!(!failed.status.success(), "{failed_text}");
+    assert!(failed_text.contains("base revision moved"), "{failed_text}");
+    assert!(!failed_text.contains("stored success"), "{failed_text}");
+
+    let replay_after = beast(dir.path(), &["replay", "exp-session"]);
+    assert!(replay_after.status.success(), "{}", String::from_utf8_lossy(&replay_after.stderr));
+    let stored = String::from_utf8(replay_after.stdout).unwrap();
+    assert!(stored.contains(summary), "{stored}");
+    assert!(!stored.contains("stored success"), "{stored}");
+    assert_eq!(stored.matches("experiment_result").count(), 1, "{stored}");
+}
+
+#[test]
+fn lsp_initialize_names_beast_and_advertises_document_symbols() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_beast"))
+        .arg("--workspace")
+        .arg(dir.path())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("beast binary");
+    let mut stdin = child.stdin.take().expect("stdin");
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    )
+    .unwrap();
+    drop(stdin);
+
+    let output = stop_at_eof(child);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{stdout}");
+    assert!(stdout.contains("beast"), "{stdout}");
+    assert!(stdout.contains("documentSymbolProvider"), "{stdout}");
+}
+
+#[test]
+fn dap_set_breakpoints_reports_unsupported() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_beast"))
+        .arg("--workspace")
+        .arg(dir.path())
+        .arg("dap")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("beast binary");
+    let mut stdin = child.stdin.take().expect("stdin");
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "setBreakpoints",
+            "params": {
+                "source": {"path": "src/main.rs"},
+                "breakpoints": [{"line": 10}],
+            },
+        })
+    )
+    .unwrap();
+    drop(stdin);
+
+    let output = stop_at_eof(child);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{stdout}");
+    assert!(stdout.contains("unsupported"), "{stdout}");
+}
+
+fn stop_at_eof(mut child: std::process::Child) -> std::process::Output {
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().expect("wait"),
+            Ok(None) if start.elapsed() > std::time::Duration::from_secs(8) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("beast did not stop at EOF");
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(error) => panic!("try_wait failed: {error}"),
+        }
+    }
+}
+
+fn git_ok(repo: &std::path::Path, args: &[&str]) {
+    let output =
+        Command::new("git").arg("-C").arg(repo).args(args).output().expect("git binary is missing");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn git_stdout(repo: &std::path::Path, args: &[&str]) -> String {
+    let output =
+        Command::new("git").arg("-C").arg(repo).args(args).output().expect("git binary is missing");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+fn commit_all(repo: &std::path::Path, message: &str) {
+    git_ok(repo, &["add", "-A"]);
+    git_ok(
+        repo,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.email=beast@example.com",
+            "-c",
+            "user.name=BEAST",
+            "commit",
+            "-m",
+            message,
+        ],
+    );
+}
+
+fn init_repo(path: &std::path::Path) {
+    std::fs::create_dir_all(path).unwrap();
+    git_ok(path, &["init"]);
+    std::fs::write(path.join("README"), "one\n").unwrap();
+    commit_all(path, "first");
+}
+
 fn json_string_field(body: &str, key: &str) -> String {
     let marker = format!("\"{key}\":\"");
     let rest = body.split(&marker).nth(1).unwrap_or_else(|| panic!("missing {key} in {body}"));
