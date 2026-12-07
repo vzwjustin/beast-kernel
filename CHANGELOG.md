@@ -18,7 +18,7 @@ Bug hunt, run loop and store:
 Bug hunt, verification, filters, and provider streams:
 
 - Fixed: the protected-path and test-weakening checks read only `+++ b/` lines. A deleted test file, a rename, a mode change, a quoted file name, and a diff made with `--no-prefix` were not seen. They are read now, and a deleted test file is a finding.
-- Fixed: a removed line starting with `-- ` or an added line starting with `++ ` was read as a file header, which moved later findings to the wrong file or lost them.
+- Fixed: a removed line starting with `-- ` or an added line starting with `++ ` was read as a file header, which moved later findings to the wrong file or lost them. A hunk's content is counted from its `@@` line, so the two together are content too.
 - Fixed: the test-weakening check missed `#[ignore = "..."]`, `@pytest.mark.skipif`, `it.skip(`, `t.Skip(`, and an assertion replaced by `assert!(true)`. An assertion inside a comment no longer counts as one.
 - Fixed: `src/websecurity/` was treated as the protected `security/` directory, and `contest.rs` and `latest.py` as test files. Paths are compared by component.
 - Fixed: a `file_contains` requirement with an empty text was met by any file, and it read a path through a symbolic link that left the workspace.

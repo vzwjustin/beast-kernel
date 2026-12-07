@@ -126,7 +126,9 @@ fn diff_files(diff: &str) -> Vec<String> {
 /// are left as written.
 fn diff_paths(diff: &str) -> Vec<String> {
     let mut paths = Vec::new();
-    for line in diff.lines() {
+    let lines: Vec<&str> = diff.lines().collect();
+    let body = hunk_body(&lines);
+    for (line, _) in lines.iter().zip(&body).filter(|(_, body)| !**body) {
         let line = line.trim_end_matches('\r');
         if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some((left, right)) = git_header_paths(rest) {
@@ -146,6 +148,49 @@ fn diff_paths(diff: &str) -> Vec<String> {
         }
     }
     paths
+}
+
+/// For each line of a diff, whether it is inside the body of a hunk.
+///
+/// The body is counted from the hunk's `@@ -a,b +c,d @@` line, so a removed
+/// line whose text starts with `-- ` and an added one starting with `++ `
+/// stay content, though they are written `--- ...` and `+++ ...` like a file
+/// header. A hunk line that cannot be read marks no body.
+fn hunk_body(lines: &[&str]) -> Vec<bool> {
+    let mut body = vec![false; lines.len()];
+    let (mut old_left, mut new_left) = (0u64, 0u64);
+    for (index, line) in lines.iter().enumerate() {
+        if old_left == 0 && new_left == 0 {
+            if let Some(counts) = hunk_line_counts(line) {
+                (old_left, new_left) = counts;
+            }
+            continue;
+        }
+        body[index] = true;
+        match line.as_bytes().first() {
+            Some(b'-') => old_left = old_left.saturating_sub(1),
+            Some(b'+') => new_left = new_left.saturating_sub(1),
+            // "\ No newline at end of file" is no line of either side.
+            Some(b'\\') => {}
+            _ => {
+                old_left = old_left.saturating_sub(1);
+                new_left = new_left.saturating_sub(1);
+            }
+        }
+    }
+    body
+}
+
+/// The old and new line counts on a `@@ -a,b +c,d @@` line. A count that is
+/// left out is 1.
+fn hunk_line_counts(line: &str) -> Option<(u64, u64)> {
+    let (old, rest) = line.strip_prefix("@@ -")?.split_once(" +")?;
+    let (new, _) = rest.split_once(" @@")?;
+    let count = |range: &str| match range.split_once(',') {
+        Some((_, count)) => count.parse::<u64>().ok(),
+        None => Some(1),
+    };
+    Some((count(old)?, count(new)?))
 }
 
 /// `name` without the double quotes git puts around a name with special
@@ -600,11 +645,17 @@ pub fn scan_test_diff(diff: &str) -> Vec<String> {
     let mut added_asserts = 0i32;
     let mut in_hunk = false;
     let lines: Vec<&str> = diff.lines().collect();
+    let body = hunk_body(&lines);
     for (index, line) in lines.iter().enumerate() {
-        // A `---` line directly followed by a `+++` line starts a file. A
-        // lone `+++ x` inside a hunk is an added line whose text is `++ x`.
+        // A `---` line directly followed by a `+++` line starts a file, unless
+        // the hunk's own line counts say both are still its content.
         let next = lines.get(index + 1).copied().unwrap_or("");
-        if let (Some(old), Some(new)) = (line.strip_prefix("--- "), next.strip_prefix("+++ ")) {
+        let header = if body[index] {
+            (None, None)
+        } else {
+            (line.strip_prefix("--- "), next.strip_prefix("+++ "))
+        };
+        if let (Some(old), Some(new)) = header {
             flush_assert_delta(&current, removed_asserts, added_asserts, &mut findings);
             removed_asserts = 0;
             added_asserts = 0;
@@ -624,7 +675,7 @@ pub fn scan_test_diff(diff: &str) -> Vec<String> {
             continue;
         }
         let previous = index.checked_sub(1).map_or("", |before| lines[before]);
-        if line.starts_with("+++ ") && previous.starts_with("--- ") && !in_hunk {
+        if line.starts_with("+++ ") && previous.starts_with("--- ") && !in_hunk && !body[index] {
             continue;
         }
         if line.starts_with("diff --git ") {
@@ -1238,6 +1289,23 @@ expect_exit = 0
             outcome.checks[0].detail.contains("127")
                 || outcome.checks[0].status == beast_kernel::CheckStatus::Unmet
         );
+    }
+
+    #[test]
+    fn a_removed_and_an_added_line_inside_a_hunk_are_never_a_file_header() {
+        // A SQL comment edited in place: the removed line is written `--- ...`
+        // and the added one `+++ ...`, exactly like a file header.
+        let diff = "--- a/tests/query_test.rs\n+++ b/tests/query_test.rs\n@@ -1,3 +1,2 @@\n--- eval/holdout/old note\n+++ src/new note\n-assert_eq!(rows, 3);\n context\n";
+        let findings = scan_test_diff(diff);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].starts_with("tests/query_test.rs: "), "{findings:?}");
+        assert!(protected_diff_paths(diff).is_empty(), "{:?}", protected_diff_paths(diff));
+        // A second file of a plain `diff -u`, with no `diff --git` line
+        // between the hunks, is still a new file.
+        let two = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n--- a/tests/a_test.rs\n+++ b/tests/a_test.rs\n@@ -1 +0,0 @@\n-assert!(ok);\n";
+        let findings = scan_test_diff(two);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].starts_with("tests/a_test.rs: "), "{findings:?}");
     }
 
     #[test]
