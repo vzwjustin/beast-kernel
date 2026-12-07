@@ -7,6 +7,7 @@ mod ssh_worker;
 pub use ssh_worker::{classify_ssh_result, plan_ssh_worker, run_ssh_worker, SshPlan};
 mod engine;
 mod mcp;
+mod acp;
 mod mcp_server;
 mod experiment;
 pub use experiment::commit_experiment_result;
