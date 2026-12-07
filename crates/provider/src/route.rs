@@ -242,6 +242,18 @@ pub fn route_under_ceiling(
     route(&under_ceiling, request)
 }
 
+pub fn route_nonzero_window(
+    registry: &[ModelCard],
+    request: &RouteRequest,
+) -> Result<RouteDecision, String> {
+    let nonzero: Vec<ModelCard> =
+        registry.iter().filter(|card| card.context_window != 0).cloned().collect();
+    if nonzero.is_empty() {
+        return Err("no model remains with a nonzero context window".into());
+    }
+    route(&nonzero, request)
+}
+
 pub fn route(registry: &[ModelCard], request: &RouteRequest) -> Result<RouteDecision, String> {
     let mut eligible: Vec<&ModelCard> = registry
         .iter()
@@ -327,7 +339,7 @@ fn score(card: &ModelCard, stats: &HashMap<String, ModelStat>) -> f64 {
 mod tests {
     use super::{
         builtin_registry, card_ignoring_unverified_snapshot, estimate_cost_micros, load_registry,
-        route, route_under_ceiling, ModelCard, ModelStat, RouteRequest,
+        route, route_nonzero_window, route_under_ceiling, ModelCard, ModelStat, RouteRequest,
     };
     use beast_kernel::ExecutionProfile;
     use std::collections::HashMap;
@@ -503,6 +515,70 @@ verified_limits = true
                 assert_eq!(next.context_window, card.context_window, "{}", card.id);
                 assert!(!next.verified_limits, "{}", card.id);
             }
+        }
+        assert!(saw_remote);
+    }
+
+    fn card_with_window(id: &str, window: u32) -> ModelCard {
+        ModelCard {
+            id: id.into(),
+            provider: "openai".into(),
+            context_window: window,
+            input_cost_per_mtok_micros: 150,
+            output_cost_per_mtok_micros: 600,
+            supports_tools: true,
+            supports_streaming: true,
+            local: false,
+            tier: "standard".into(),
+            verified_limits: false,
+        }
+    }
+
+    #[test]
+    fn zero_window_registry_returns_window_error() {
+        let registry = vec![card_with_window("empty-window", 0)];
+        let mut ask = request(ExecutionProfile::Lightweight, HashMap::new());
+        ask.estimated_tokens = 0;
+        let error = route_nonzero_window(&registry, &ask).unwrap_err();
+        assert!(error.contains("window"), "{error}");
+        assert!(!registry[0].verified_limits);
+    }
+
+    #[test]
+    fn window_1000_returns_that_card_id() {
+        let registry = vec![card_with_window("window-1000", 1_000)];
+        let decision = route_nonzero_window(
+            &registry,
+            &request(ExecutionProfile::Lightweight, HashMap::new()),
+        )
+        .unwrap();
+        assert_eq!(decision.model_id, "window-1000");
+        assert!(!registry[0].verified_limits);
+    }
+
+    #[test]
+    fn zero_window_card_is_dropped_before_routing() {
+        let mut empty = card_with_window("empty-window", 0);
+        empty.input_cost_per_mtok_micros = 0;
+        let fits = card_with_window("window-1000", 1_000);
+        let registry = vec![empty, fits];
+        let mut ask = request(ExecutionProfile::Lightweight, HashMap::new());
+        ask.estimated_tokens = 0;
+        let decision = route_nonzero_window(&registry, &ask).unwrap();
+        assert_eq!(decision.model_id, "window-1000");
+        assert!(!decision.fallbacks.iter().any(|id| id == "empty-window"));
+        assert!(!registry.iter().any(|card| card.verified_limits));
+    }
+
+    #[test]
+    fn builtin_remote_cards_stay_unverified() {
+        let mut saw_remote = false;
+        for card in builtin_registry() {
+            if card.local {
+                continue;
+            }
+            saw_remote = true;
+            assert!(!card.verified_limits, "{}", card.id);
         }
         assert!(saw_remote);
     }
