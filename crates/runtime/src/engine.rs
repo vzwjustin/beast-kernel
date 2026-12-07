@@ -296,8 +296,7 @@ pub async fn execute(
             }
         });
     if let Err(error) = recorded {
-        store.release_session_lease(&session_id, &lease_owner)?;
-        return Err(error);
+        return Err(release_after(store, &session_id, &lease_owner, error));
     }
     let prepared = Prepared {
         workspace,
@@ -355,6 +354,19 @@ fn record_new_session(
     record_verification_inputs(store, session_id, request)
 }
 
+/// Give the lease back after `error` stopped a run before its loop, and
+/// return `error`. A release that fails too is added to the message, so the
+/// first failure is never replaced by the second. The lease then lapses at
+/// its deadline.
+fn release_after(store: &Store, session_id: &str, owner: &str, error: BeastError) -> BeastError {
+    match store.release_session_lease(session_id, owner) {
+        Ok(()) => error,
+        Err(release) => BeastError::Invalid(format!(
+            "{error}; the session lease could not be released either ({release}) and lapses on its own"
+        )),
+    }
+}
+
 /// Continue a stored session from its recorded events.
 ///
 /// The transcript is rebuilt from `model_response`, `tool_result`, and
@@ -395,8 +407,7 @@ pub async fn resume(
     {
         Ok(prepared) => prepared,
         Err(error) => {
-            store.release_session_lease(session_id, &lease_owner)?;
-            return Err(error);
+            return Err(release_after(store, session_id, &lease_owner, error));
         }
     };
     request.task = prepared.objective;
@@ -408,8 +419,7 @@ pub async fn resume(
         restore_verification_inputs(store, session_id, &mut request)
     };
     if let Err(error) = kept {
-        store.release_session_lease(session_id, &lease_owner)?;
-        return Err(error);
+        return Err(release_after(store, session_id, &lease_owner, error));
     }
     drive(store, config, &request, prepared.state).await
 }
