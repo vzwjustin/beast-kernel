@@ -170,6 +170,8 @@ dependencies = [
  "beast-verify",
  "clap",
  "clap_complete",
+ "crossterm",
+ "ratatui",
  "serde",
  "serde_json",
  "tempfile",

@@ -2,6 +2,8 @@
 //!
 //! Commands here call the runtime. A command that is not implemented is not advertised.
 
+mod mission;
+
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
@@ -111,8 +113,16 @@ enum Commands {
     },
     /// Print the active config.
     Config,
-    /// Render mission control once from a stored session.
-    Mission { session: String },
+    /// Render mission control from a stored session.
+    Mission {
+        session: String,
+        /// Replay `j`, `k`, `q`, and the word `tab`. Other characters are ignored.
+        #[arg(long, conflicts_with = "interactive")]
+        keys: Option<String>,
+        /// Run the key loop when stdin is a terminal.
+        #[arg(long)]
+        interactive: bool,
+    },
     /// Index the workspace and print symbol counts.
     Graph,
     /// Check declared crate boundaries.
@@ -381,9 +391,17 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &config);
             Ok(0)
         }
-        Commands::Mission { session } => {
+        Commands::Mission { session, keys, interactive } => {
             let application = App::open(&workspace)?;
             let cockpit = application.cockpit(&session)?;
+            if interactive {
+                return mission::run_interactive(&cockpit);
+            }
+            if let Some(encoded) = keys {
+                let frame = mission::replay_keys(&cockpit, &mission::parse_keys(&encoded));
+                println!("{}", frame.text);
+                return Ok(0);
+            }
             println!("{}", cockpit_text(&cockpit));
             Ok(0)
         }

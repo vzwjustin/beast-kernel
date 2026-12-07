@@ -162,6 +162,42 @@ fn section_after<'a>(body: &'a str, id: &str) -> &'a str {
     rest.split("\"id\":").next().unwrap_or(rest)
 }
 
+#[test]
+fn mission_without_keys_prints_the_objective() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = beast(dir.path(), &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+
+    let script = dir.path().join("script.json");
+    std::fs::write(&script, r#"[{"type":"text","text":"no code change"}]"#).unwrap();
+    let task = "paint the mission objective";
+    let run =
+        beast(dir.path(), &["run", "--task", task, "--script", script.to_str().unwrap(), "--json"]);
+    let body = String::from_utf8(run.stdout).unwrap();
+    assert!(
+        body.contains("\"session_id\""),
+        "stdout {body}\nstderr {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let session = json_string_field(&body, "session_id");
+
+    let mission = beast(dir.path(), &["mission", &session]);
+    assert!(mission.status.success(), "{}", String::from_utf8_lossy(&mission.stderr));
+    let text = String::from_utf8(mission.stdout).unwrap();
+    assert!(text.contains(&format!("objective: {task}")), "{text}");
+
+    let replay = beast(dir.path(), &["mission", &session, "--keys", "jq"]);
+    assert!(replay.status.success(), "{}", String::from_utf8_lossy(&replay.stderr));
+    let replay_text = String::from_utf8(replay.stdout).unwrap();
+    assert!(replay_text.contains(&session), "{replay_text}");
+}
+
+fn json_string_field(body: &str, key: &str) -> String {
+    let marker = format!("\"{key}\":\"");
+    let rest = body.split(&marker).nth(1).unwrap_or_else(|| panic!("missing {key} in {body}"));
+    rest.split('"').next().unwrap_or_else(|| panic!("unterminated {key} in {body}")).to_string()
+}
+
 fn write_exe(path: &std::path::Path, body: &str) {
     std::fs::write(path, body).unwrap();
     #[cfg(unix)]
