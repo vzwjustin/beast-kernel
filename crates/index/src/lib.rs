@@ -1,11 +1,11 @@
 //! Repository index.
 //!
-//! Rust function, struct, enum, trait, and impl type names come from Tree-sitter
-//! and are marked [`ParserKind::TreeSitter`]. Python, TypeScript, and Go stay on
-//! the grammar-light line parser ([`ParserKind::Line`], [`Relationship::Parsed`]).
-//! If Tree-sitter returns no syntax tree, Rust uses that same line parser and
-//! those symbols stay [`ParserKind::Line`]. Import edges are
-//! [`Relationship::Inferred`]. This crate does not claim compiler-verified call graphs.
+//! Function, class, struct, and type names for Rust, Python, TypeScript, TSX,
+//! and Go come from Tree-sitter and are marked [`ParserKind::TreeSitter`].
+//! If Tree-sitter returns no syntax tree, that file uses the grammar-light line
+//! parser and those symbols stay [`ParserKind::Line`]. Import, `from`, and `use`
+//! edges are [`Relationship::Inferred`]. This crate does not claim
+//! compiler-verified call graphs.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,13 +23,14 @@ pub enum Relationship {
 
 /// Which parser produced a symbol.
 ///
-/// Tree-sitter is recorded only when a Rust syntax tree was actually returned.
-/// Regex hits from the line parser are always [`ParserKind::Line`].
+/// Tree-sitter is recorded only when a syntax tree was actually returned.
+/// Hits from the line parser are always [`ParserKind::Line`], including the
+/// fallback used when Tree-sitter returns no tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParserKind {
-    /// Grammar-light line parser, including the Rust fallback.
+    /// Grammar-light line parser, including a missing Tree-sitter tree.
     Line,
-    /// Tree-sitter syntax tree for Rust.
+    /// A Tree-sitter syntax tree was returned for this file.
     TreeSitter,
 }
 
@@ -96,95 +97,156 @@ fn language(path: &Path) -> Option<&'static str> {
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("rs") => Some("rust"),
         Some("py") => Some("python"),
-        Some("ts" | "js" | "tsx" | "jsx") => Some("typescript"),
+        // `.ts` and `.js` use the TypeScript grammar. `.tsx` and `.jsx` use TSX.
+        Some("ts" | "js") => Some("typescript"),
+        Some("tsx" | "jsx") => Some("tsx"),
         Some("go") => Some("go"),
         _ => None,
     }
 }
 
 fn parse_file(path: &str, language: &str, text: &str, index: &mut CodeIndex) {
-    if language == "rust" {
-        parse_rust(path, text, index);
-        return;
-    }
-    for (offset, line) in text.lines().enumerate() {
-        let line_no = u32::try_from(offset + 1).unwrap_or(u32::MAX);
-        let trimmed = line.trim().trim_start_matches("pub ").trim_start_matches("async ");
-        match language {
-            "python" => {
-                capture_prefix(path, line_no, trimmed, &["def ", "class "], index);
-                if let Some(rest) =
-                    trimmed.strip_prefix("import ").or_else(|| trimmed.strip_prefix("from "))
-                {
-                    index.imports.push(ImportEdge {
-                        from: path.to_string(),
-                        target: rest.to_string(),
-                        relationship: Relationship::Inferred,
-                    });
-                }
-            }
-            "typescript" => {
-                capture_prefix(
-                    path,
-                    line_no,
-                    trimmed,
-                    &["function ", "class ", "export function ", "export class "],
-                    index,
-                );
-                if trimmed.starts_with("import ") {
-                    index.imports.push(ImportEdge {
-                        from: path.to_string(),
-                        target: trimmed.to_string(),
-                        relationship: Relationship::Inferred,
-                    });
-                }
-            }
-            "go" => {
-                capture_prefix(path, line_no, trimmed, &["func "], index);
-                if trimmed.starts_with("import ") {
-                    index.imports.push(ImportEdge {
-                        from: path.to_string(),
-                        target: trimmed.to_string(),
-                        relationship: Relationship::Inferred,
-                    });
-                }
-            }
-            _ => {}
-        }
+    match language {
+        "rust" => parse_rust(path, text, index),
+        "python" => parse_python(path, text, index),
+        "typescript" => parse_typescript(path, text, index),
+        "tsx" => parse_tsx(path, text, index),
+        "go" => parse_go(path, text, index),
+        _ => {}
     }
 }
 
 fn parse_rust(path: &str, text: &str, index: &mut CodeIndex) {
-    if let Some(tree) = rust_syntax_tree(text) {
-        collect_rust_symbols(path, text.as_bytes(), tree.root_node(), index);
+    if let Some(tree) = syntax_tree(text, tree_sitter_rust::LANGUAGE.into()) {
+        collect_named_symbols(path, text.as_bytes(), tree.root_node(), index, &rust_symbol);
         capture_rust_uses(path, text, index);
     } else {
         parse_rust_lines(path, text, index);
     }
 }
 
-/// Load Rust through `tree_sitter_rust::LANGUAGE`.
+fn parse_python(path: &str, text: &str, index: &mut CodeIndex) {
+    if let Some(tree) = syntax_tree(text, tree_sitter_python::LANGUAGE.into()) {
+        collect_named_symbols(path, text.as_bytes(), tree.root_node(), index, &python_symbol);
+        capture_python_imports(path, text, index);
+    } else {
+        parse_python_lines(path, text, index);
+    }
+}
+
+fn parse_typescript(path: &str, text: &str, index: &mut CodeIndex) {
+    parse_typescript_with(path, text, index, tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into());
+}
+
+fn parse_tsx(path: &str, text: &str, index: &mut CodeIndex) {
+    parse_typescript_with(path, text, index, tree_sitter_typescript::LANGUAGE_TSX.into());
+}
+
+fn parse_typescript_with(
+    path: &str,
+    text: &str,
+    index: &mut CodeIndex,
+    language: tree_sitter::Language,
+) {
+    if let Some(tree) = syntax_tree(text, language) {
+        collect_named_symbols(path, text.as_bytes(), tree.root_node(), index, &typescript_symbol);
+        capture_typescript_imports(path, text, index);
+    } else {
+        parse_typescript_lines(path, text, index);
+    }
+}
+
+fn parse_go(path: &str, text: &str, index: &mut CodeIndex) {
+    if let Some(tree) = syntax_tree(text, tree_sitter_go::LANGUAGE.into()) {
+        collect_named_symbols(path, text.as_bytes(), tree.root_node(), index, &go_symbol);
+        capture_go_imports(path, text, index);
+    } else {
+        parse_go_lines(path, text, index);
+    }
+}
+
+/// Parse `text` with a grammar loaded through tree-sitter 0.24's safe API.
 ///
-/// That constant is the grammar crate's safe language value. This crate keeps
-/// `unsafe_code` denied and does not touch the raw grammar pointer.
-fn rust_syntax_tree(text: &str) -> Option<tree_sitter::Tree> {
+/// Callers pass a grammar crate's `LANGUAGE` constant (`LANGUAGE_TYPESCRIPT` or
+/// `LANGUAGE_TSX` for TypeScript). Those constants are safe language values.
+/// This crate keeps `unsafe_code` denied and does not touch the raw grammar
+/// pointer. tree-sitter 0.24 accepts ABI 13..=14, and the pinned 0.23 grammar
+/// crates emit ABI 14. A 0.25 grammar emits ABI 15, [`Parser::set_language`]
+/// fails, and this returns [`None`]. Callers then keep the line parser, whose
+/// symbols stay [`ParserKind::Line`].
+fn syntax_tree(text: &str, language: tree_sitter::Language) -> Option<tree_sitter::Tree> {
     let mut parser = Parser::new();
-    let language = tree_sitter::Language::from(tree_sitter_rust::LANGUAGE);
     parser.set_language(&language).ok()?;
     parser.parse(text, None)
 }
 
-fn collect_rust_symbols(path: &str, source: &[u8], node: Node<'_>, index: &mut CodeIndex) {
-    if let Some(kind) = rust_symbol_kind(node.kind()) {
-        if let Some(name) = rust_symbol_name(node, source) {
-            push_parsed_symbol(index, name, kind, path, node_line(node), ParserKind::TreeSitter);
-        }
+fn collect_named_symbols(
+    path: &str,
+    source: &[u8],
+    node: Node<'_>,
+    index: &mut CodeIndex,
+    symbol: &impl Fn(Node<'_>, &[u8]) -> Option<(String, &'static str)>,
+) {
+    if let Some((name, kind)) = symbol(node, source) {
+        push_parsed_symbol(index, name, kind, path, node_line(node), ParserKind::TreeSitter);
     }
     for child_index in 0..node.named_child_count() {
         if let Some(child) = node.named_child(child_index) {
-            collect_rust_symbols(path, source, child, index);
+            collect_named_symbols(path, source, child, index, symbol);
         }
     }
+}
+
+fn rust_symbol(node: Node<'_>, source: &[u8]) -> Option<(String, &'static str)> {
+    let kind = rust_symbol_kind(node.kind())?;
+    rust_symbol_name(node, source).map(|name| (name, kind))
+}
+
+fn python_symbol(node: Node<'_>, source: &[u8]) -> Option<(String, &'static str)> {
+    let kind = match node.kind() {
+        "function_definition" => "def",
+        "class_definition" => "class",
+        _ => return None,
+    };
+    field_text(node, source, "name").map(|name| (name, kind))
+}
+
+fn typescript_symbol(node: Node<'_>, source: &[u8]) -> Option<(String, &'static str)> {
+    let kind = match node.kind() {
+        "function_declaration"
+        | "generator_function_declaration"
+        | "function_signature"
+        | "method_definition"
+        | "method_signature"
+        | "abstract_method_signature" => "function",
+        "class_declaration" | "abstract_class_declaration" => "class",
+        "interface_declaration" => "interface",
+        "type_alias_declaration" => "type",
+        "enum_declaration" => "enum",
+        _ => return None,
+    };
+    let name = node.child_by_field_name("name")?;
+    if !matches!(name.kind(), "identifier" | "type_identifier" | "property_identifier") {
+        return None;
+    }
+    node_text(name, source).map(|text| (text, kind))
+}
+
+fn go_symbol(node: Node<'_>, source: &[u8]) -> Option<(String, &'static str)> {
+    let kind = match node.kind() {
+        "function_declaration" | "method_declaration" => "func",
+        "type_spec" | "type_alias" => match node.child_by_field_name("type").map(|ty| ty.kind()) {
+            Some("struct_type") => "struct",
+            Some("interface_type") => "interface",
+            _ => "type",
+        },
+        _ => return None,
+    };
+    field_text(node, source, "name").map(|name| (name, kind))
+}
+
+fn field_text(node: Node<'_>, source: &[u8], field: &str) -> Option<String> {
+    node.child_by_field_name(field).and_then(|child| node_text(child, source))
 }
 
 fn rust_symbol_kind(kind: &str) -> Option<&'static str> {
@@ -231,8 +293,10 @@ fn node_line(node: Node<'_>) -> u32 {
     u32::try_from(node.start_position().row.saturating_add(1)).unwrap_or(u32::MAX)
 }
 
+/// Line-parser symbols for Rust. Used when Tree-sitter returns no tree.
+/// Every symbol recorded here is [`ParserKind::Line`].
 fn parse_rust_lines(path: &str, text: &str, index: &mut CodeIndex) {
-    for_rust_lines(text, |line_no, trimmed| {
+    for_trimmed_lines(text, |line_no, trimmed| {
         capture_prefix(
             path,
             line_no,
@@ -244,11 +308,44 @@ fn parse_rust_lines(path: &str, text: &str, index: &mut CodeIndex) {
     });
 }
 
-fn capture_rust_uses(path: &str, text: &str, index: &mut CodeIndex) {
-    for_rust_lines(text, |_line_no, trimmed| capture_rust_use(path, trimmed, index));
+/// Line-parser symbols for Python. Used when Tree-sitter returns no tree.
+/// Every symbol recorded here is [`ParserKind::Line`].
+fn parse_python_lines(path: &str, text: &str, index: &mut CodeIndex) {
+    for_trimmed_lines(text, |line_no, trimmed| {
+        capture_prefix(path, line_no, trimmed, &["def ", "class "], index);
+    });
+    capture_python_imports(path, text, index);
 }
 
-fn for_rust_lines(text: &str, mut visit: impl FnMut(u32, &str)) {
+/// Line-parser symbols for TypeScript and TSX. Used when Tree-sitter returns no
+/// tree. Every symbol recorded here is [`ParserKind::Line`].
+fn parse_typescript_lines(path: &str, text: &str, index: &mut CodeIndex) {
+    for_trimmed_lines(text, |line_no, trimmed| {
+        capture_prefix(
+            path,
+            line_no,
+            trimmed,
+            &["function ", "class ", "export function ", "export class "],
+            index,
+        );
+    });
+    capture_typescript_imports(path, text, index);
+}
+
+/// Line-parser symbols for Go. Used when Tree-sitter returns no tree.
+/// Every symbol recorded here is [`ParserKind::Line`].
+fn parse_go_lines(path: &str, text: &str, index: &mut CodeIndex) {
+    for_trimmed_lines(text, |line_no, trimmed| {
+        capture_prefix(path, line_no, trimmed, &["func "], index);
+    });
+    capture_go_imports(path, text, index);
+}
+
+fn capture_rust_uses(path: &str, text: &str, index: &mut CodeIndex) {
+    for_trimmed_lines(text, |_line_no, trimmed| capture_rust_use(path, trimmed, index));
+}
+
+fn for_trimmed_lines(text: &str, mut visit: impl FnMut(u32, &str)) {
     for (offset, line) in text.lines().enumerate() {
         let line_no = u32::try_from(offset + 1).unwrap_or(u32::MAX);
         let trimmed = line.trim().trim_start_matches("pub ").trim_start_matches("async ");
@@ -260,9 +357,39 @@ fn capture_rust_use(path: &str, trimmed: &str, index: &mut CodeIndex) {
     let Some(rest) = trimmed.strip_prefix("use ") else {
         return;
     };
+    push_import(index, path, rest.trim_end_matches(';'));
+}
+
+fn capture_python_imports(path: &str, text: &str, index: &mut CodeIndex) {
+    for_trimmed_lines(text, |_line_no, trimmed| {
+        if let Some(rest) =
+            trimmed.strip_prefix("import ").or_else(|| trimmed.strip_prefix("from "))
+        {
+            push_import(index, path, rest);
+        }
+    });
+}
+
+fn capture_typescript_imports(path: &str, text: &str, index: &mut CodeIndex) {
+    capture_statement_imports(path, text, index);
+}
+
+fn capture_go_imports(path: &str, text: &str, index: &mut CodeIndex) {
+    capture_statement_imports(path, text, index);
+}
+
+fn capture_statement_imports(path: &str, text: &str, index: &mut CodeIndex) {
+    for_trimmed_lines(text, |_line_no, trimmed| {
+        if trimmed.starts_with("import ") {
+            push_import(index, path, trimmed);
+        }
+    });
+}
+
+fn push_import(index: &mut CodeIndex, path: &str, target: &str) {
     index.imports.push(ImportEdge {
         from: path.to_string(),
-        target: rest.trim_end_matches(';').to_string(),
+        target: target.to_string(),
         relationship: Relationship::Inferred,
     });
 }
@@ -408,8 +535,8 @@ pub fn relative_manifest(root: &Path, crate_name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_workspace_boundaries, impact, index_path, parse_rust_lines, Boundary, CodeIndex,
-        ParserKind, Relationship,
+        check_workspace_boundaries, impact, index_path, parse_go_lines, parse_python_lines,
+        parse_rust_lines, parse_typescript_lines, Boundary, CodeIndex, ParserKind, Relationship,
     };
     use std::fs;
 
@@ -514,17 +641,229 @@ mod tests {
     }
 
     #[test]
-    fn python_symbols_are_not_tree_sitter_hits() {
+    fn python_tree_sitter_finds_function_and_class() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("sample.py"), "def documented():\n    return 1\n").unwrap();
+        fs::write(
+            dir.path().join("sample.py"),
+            "\
+def documented():
+    return 1
+
+class Crate:
+    pass
+
+@decorator
+def wrapped():
+    return 3
+
+import os
+from os import path
+",
+        )
+        .unwrap();
         let index = index_path(dir.path()).unwrap();
         let documented = index
             .symbols
             .iter()
             .find(|symbol| symbol.name == "documented" && symbol.kind == "def")
             .expect("def documented");
+        assert_eq!(documented.line, 1);
         assert_eq!(documented.relationship, Relationship::Parsed);
-        assert_eq!(documented.parser, ParserKind::Line);
+        assert_eq!(documented.parser, ParserKind::TreeSitter);
+        assert_eq!(
+            symbol_keys(&index),
+            vec![
+                ("Crate".into(), "class".into()),
+                ("documented".into(), "def".into()),
+                ("wrapped".into(), "def".into()),
+            ]
+        );
+        assert!(index.symbols.iter().all(|symbol| symbol.parser == ParserKind::TreeSitter));
+        assert_eq!(import_targets(&index), vec!["os".to_string(), "os import path".to_string()]);
+    }
+
+    #[test]
+    fn typescript_tree_sitter_finds_function_class_and_type() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("sample.ts"),
+            "\
+function documented() { return 1; }
+export function exported() {}
+class Crate { method() { return 2; } }
+abstract class Base {}
+interface Named {}
+type Alias = string;
+enum Color { Red }
+import x from \"./x\";
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("sample.js"),
+            "function documented() { return 1; }\nclass Crate {}\nimport x from \"./x\";\n",
+        )
+        .unwrap();
+        let index = index_path(dir.path()).unwrap();
+        let documented = index
+            .symbols
+            .iter()
+            .find(|symbol| {
+                symbol.path == "sample.ts"
+                    && symbol.name == "documented"
+                    && symbol.kind == "function"
+            })
+            .expect("function documented");
+        assert_eq!(documented.line, 1);
+        assert_eq!(documented.relationship, Relationship::Parsed);
+        assert_eq!(documented.parser, ParserKind::TreeSitter);
+        assert_eq!(
+            symbol_keys_in(&index, "sample.ts"),
+            vec![
+                ("Alias".into(), "type".into()),
+                ("Base".into(), "class".into()),
+                ("Color".into(), "enum".into()),
+                ("Crate".into(), "class".into()),
+                ("Named".into(), "interface".into()),
+                ("documented".into(), "function".into()),
+                ("exported".into(), "function".into()),
+                ("method".into(), "function".into()),
+            ]
+        );
+        assert_eq!(
+            symbol_keys_in(&index, "sample.js"),
+            vec![("Crate".into(), "class".into()), ("documented".into(), "function".into()),]
+        );
+        assert!(index.symbols.iter().all(|symbol| symbol.parser == ParserKind::TreeSitter));
+        assert!(index.imports.iter().all(|edge| edge.relationship == Relationship::Inferred));
+        assert!(index.imports.iter().any(|edge| edge.target == "import x from \"./x\";"));
+    }
+
+    #[test]
+    fn tsx_tree_sitter_finds_function() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("sample.tsx"),
+            "function documented() { return <b>ok</b>; }\nclass Crate {}\nimport x from \"./x\";\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("sample.jsx"), "function documented() { return <b>ok</b>; }\n")
+            .unwrap();
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(
+            symbol_keys_in(&index, "sample.tsx"),
+            vec![("Crate".into(), "class".into()), ("documented".into(), "function".into()),]
+        );
+        assert_eq!(
+            symbol_keys_in(&index, "sample.jsx"),
+            vec![("documented".into(), "function".into())]
+        );
+        let documented = index
+            .symbols
+            .iter()
+            .find(|symbol| symbol.path == "sample.tsx" && symbol.name == "documented")
+            .expect("function documented");
+        assert_eq!(documented.line, 1);
+        assert_eq!(documented.parser, ParserKind::TreeSitter);
+        assert!(index.symbols.iter().all(|symbol| symbol.parser == ParserKind::TreeSitter));
+        assert!(index.imports.iter().any(|edge| {
+            edge.from == "sample.tsx"
+                && edge.target == "import x from \"./x\";"
+                && edge.relationship == Relationship::Inferred
+        }));
+    }
+
+    #[test]
+    fn go_tree_sitter_finds_function_and_type() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("sample.go"),
+            "\
+package sample
+
+import \"fmt\"
+
+func Documented() {}
+
+type Crate struct{}
+
+type Reader interface {
+}
+
+type Name string
+
+func (c Crate) Method() {}
+",
+        )
+        .unwrap();
+        let index = index_path(dir.path()).unwrap();
+        let documented = index
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "Documented" && symbol.kind == "func")
+            .expect("func Documented");
+        assert_eq!(documented.line, 5);
+        assert_eq!(documented.relationship, Relationship::Parsed);
+        assert_eq!(documented.parser, ParserKind::TreeSitter);
+        assert_eq!(
+            symbol_keys(&index),
+            vec![
+                ("Crate".into(), "struct".into()),
+                ("Documented".into(), "func".into()),
+                ("Method".into(), "func".into()),
+                ("Name".into(), "type".into()),
+                ("Reader".into(), "interface".into()),
+            ]
+        );
+        assert!(index.symbols.iter().all(|symbol| symbol.parser == ParserKind::TreeSitter));
+        assert_eq!(import_targets(&index), vec!["import \"fmt\"".to_string()]);
+        assert!(index.imports.iter().all(|edge| edge.relationship == Relationship::Inferred));
+    }
+
+    /// Line parsers are the fallback when Tree-sitter returns no tree.
+    /// Their symbols stay [`ParserKind::Line`] for sources that would be
+    /// Tree-sitter hits if a syntax tree had been returned. This does not
+    /// relabel a line-parser hit as Tree-sitter.
+    #[test]
+    fn python_typescript_and_go_line_fallback_is_not_a_tree_sitter_hit() {
+        let mut index = CodeIndex::default();
+        parse_python_lines(
+            "sample.py",
+            "def documented():\n    return 1\nclass Crate:\n    pass\nimport os\n",
+            &mut index,
+        );
+        parse_typescript_lines(
+            "sample.ts",
+            "function documented() {}\nexport class Crate {}\nimport x from \"./x\";\n",
+            &mut index,
+        );
+        parse_go_lines("sample.go", "func Documented() {}\nimport \"fmt\"\n", &mut index);
+        assert!(index.symbols.iter().any(|symbol| {
+            symbol.name == "documented" && symbol.kind == "def" && symbol.parser == ParserKind::Line
+        }));
+        assert!(index.symbols.iter().any(|symbol| {
+            symbol.name == "Crate" && symbol.kind == "class" && symbol.parser == ParserKind::Line
+        }));
+        assert!(index.symbols.iter().any(|symbol| {
+            symbol.name == "documented"
+                && symbol.kind == "function"
+                && symbol.parser == ParserKind::Line
+        }));
+        assert!(index.symbols.iter().any(|symbol| {
+            symbol.name == "Crate"
+                && symbol.kind == "export class"
+                && symbol.parser == ParserKind::Line
+        }));
+        assert!(index.symbols.iter().any(|symbol| {
+            symbol.name == "Documented"
+                && symbol.kind == "func"
+                && symbol.parser == ParserKind::Line
+        }));
+        assert!(index.symbols.iter().all(|symbol| symbol.parser == ParserKind::Line));
+        assert!(index.imports.iter().all(|edge| edge.relationship == Relationship::Inferred));
+        assert!(index.imports.iter().any(|edge| edge.target == "os"));
+        assert!(index.imports.iter().any(|edge| edge.target == "import x from \"./x\";"));
+        assert!(index.imports.iter().any(|edge| edge.target == "import \"fmt\""));
     }
 
     #[test]
@@ -560,5 +899,29 @@ mod tests {
         assert!(index.imports.iter().any(|edge| {
             edge.target == "std::fs" && edge.relationship == Relationship::Inferred
         }));
+    }
+
+    fn symbol_keys(index: &CodeIndex) -> Vec<(String, String)> {
+        let mut keys: Vec<_> =
+            index.symbols.iter().map(|symbol| (symbol.name.clone(), symbol.kind.clone())).collect();
+        keys.sort();
+        keys
+    }
+
+    fn symbol_keys_in(index: &CodeIndex, path: &str) -> Vec<(String, String)> {
+        let mut keys: Vec<_> = index
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.path == path)
+            .map(|symbol| (symbol.name.clone(), symbol.kind.clone()))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    fn import_targets(index: &CodeIndex) -> Vec<String> {
+        let mut targets: Vec<_> = index.imports.iter().map(|edge| edge.target.clone()).collect();
+        targets.sort();
+        targets
     }
 }
