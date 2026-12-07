@@ -1214,17 +1214,28 @@ fn serve_stdio_lines(mut respond: impl FnMut(&str) -> String) -> beast_kernel::R
     Ok(0)
 }
 
-fn serve(bind: &str, workspace: &std::path::Path) -> beast_kernel::Result<()> {
-    // The page has no sign-in, so it is served to this machine only.
-    let address: std::net::SocketAddr = bind
-        .parse()
-        .map_err(|_| beast_kernel::BeastError::Invalid(format!("{bind} is not an address:port")))?;
-    if !address.ip().is_loopback() {
+/// The addresses `bind` names, which may be a host name such as
+/// `localhost:8080`. The page has no sign-in, so every one of them must be
+/// a loopback address: a name that also resolves elsewhere is refused.
+fn loopback_addresses(bind: &str) -> beast_kernel::Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    let addresses: Vec<_> = bind
+        .to_socket_addrs()
+        .map_err(|error| {
+            beast_kernel::BeastError::Invalid(format!("{bind} is not a host:port: {error}"))
+        })?
+        .collect();
+    if addresses.is_empty() || addresses.iter().any(|address| !address.ip().is_loopback()) {
         return Err(beast_kernel::BeastError::Invalid(format!(
             "{bind} is not a loopback address; the status page has no sign-in and is not served to other machines"
         )));
     }
-    let listener = TcpListener::bind(address)?;
+    Ok(addresses)
+}
+
+fn serve(bind: &str, workspace: &std::path::Path) -> beast_kernel::Result<()> {
+    let addresses = loopback_addresses(bind)?;
+    let listener = TcpListener::bind(addresses.as_slice())?;
     eprintln!("beast serve {bind}");
     for stream in listener.incoming() {
         // One bad connection does not end the server, and a client that
@@ -1612,7 +1623,7 @@ fn print_report(json: bool, report: &beast_runtime::RunReport) {
 
 #[cfg(test)]
 mod tests {
-    use super::{serve, status_body, status_response};
+    use super::{loopback_addresses, serve, status_body, status_response};
 
     #[test]
     fn the_status_page_has_three_routes_and_writes_details_as_text() {
@@ -1627,6 +1638,15 @@ mod tests {
         assert!(page.contains("textContent=r.detail") && !page.contains("innerHTML"));
         // No detail can end the script element: the only `</script>` is the page's own.
         assert_eq!(page.matches("</script>").count(), 1);
+    }
+
+    #[test]
+    fn a_host_name_for_this_machine_is_an_address_to_serve_on() {
+        for bind in ["localhost:8080", "127.0.0.1:0", "[::1]:9"] {
+            let addresses = loopback_addresses(bind).unwrap();
+            assert!(!addresses.is_empty(), "{bind}");
+            assert!(addresses.iter().all(|address| address.ip().is_loopback()));
+        }
     }
 
     #[test]
