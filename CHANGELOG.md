@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+Wiring existing parts into the run:
+
+- Added: `model = "auto"` in `.beast/config.toml`, or `--model auto`, lets the router choose the model for a run. Candidates are the registry cards of the configured provider, with `.beast/models.toml` applied and recorded request outcomes as statistics. The choice is stored as a `model_routed` event with its reasons and fallbacks.
+- Added: when a model request fails with a provider error, a routed run moves to the next model in its route, records `provider_failover`, and continues. A user stop does not fail over. A resumed session keeps its stored model and has no fallbacks.
+- Added: the `code_index` tool. The model can ask for the definitions of a name, its callers, and the files a change to it reaches. It was reachable only through `beast index` and `beast lsp`.
+- Removed: `spawn_agent` from the tools offered to the model. The default policy denies it and nothing schedules a second agent, so every call failed.
+- Added: `[policy]` in `.beast/config.toml` with `allow` and `deny` lists of capability names. The run's policy was the built-in default with no way to change it. A name in both lists is denied.
+- Fixed: a shell command could rewrite `.beast/config.toml`, hooks, filter packs, contracts, `contracts/protected`, and `eval/holdout`, which the file tools refuse. Those files are recorded before a shell call and put back after it, and the call is marked failed, unless the policy grants `write_policy` or `write_eval_criteria`.
+
 Bug hunt, run loop and store:
 
 - Fixed: a run that weakened a test and committed the change was verified. The diff was taken with `git diff HEAD` at the end, which a commit empties. It is taken against the revision the run started at.

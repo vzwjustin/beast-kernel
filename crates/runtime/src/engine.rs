@@ -313,7 +313,9 @@ pub fn visible_tool_names(profile: &ExecutionProfile) -> Vec<&'static str> {
             "apply_patch",
             "http_request",
             "compose",
-            "spawn_agent",
+            // `spawn_agent` is not offered: no scheduler can launch a child,
+            // so the tool could only fail and end the run as blocked.
+            crate::code_index::CODE_INDEX,
             crate::hypotheses::HYPOTHESIS,
             crate::raw_output::TOOL_OUTPUT,
         ]
@@ -358,6 +360,11 @@ pub async fn execute(
         request.diff_from_git = request.diff_base.is_some();
     }
     let profile = infer_profile(&request.task, request.profile.clone().or(config.profile.clone()));
+    let routed = route_model(store, config, &workspace, &profile, &request.task)?;
+    let (config, decision) = match &routed {
+        Some((config, decision)) => (config, Some(decision)),
+        None => (config, None),
+    };
     let mut budget = request.budget.clone().unwrap_or_else(|| config.budget.clone());
     budget.max_delegations = delegation_ceiling(&profile, &budget);
     let policy = request.policy_override.clone().unwrap_or_else(|| config.policy_for(&workspace));
@@ -369,14 +376,27 @@ pub async fn execute(
     // that sees the new session cannot resume it ahead of this run.
     let lease_owner = Uuid::new_v4().to_string();
     store.acquire_session_lease(&session_id, &lease_owner, now_ms(), LEASE_TTL_MS)?;
-    let recorded =
-        record_new_session(store, &request, &row, &task_id, &profile, &now).and_then(|()| {
-            match (&baseline_run, &request.test_command) {
-                (Some(run), Some(command)) => {
-                    record_test_run(store, &session_id, "baseline", command, run)
-                }
-                _ => Ok(()),
+    let recorded = record_new_session(store, &request, &row, &task_id, &profile, &now)
+        .and_then(|()| match (&baseline_run, &request.test_command) {
+            (Some(run), Some(command)) => {
+                record_test_run(store, &session_id, "baseline", command, run)
             }
+            _ => Ok(()),
+        })
+        .and_then(|()| match decision {
+            Some(decision) => store
+                .append_event(
+                    &session_id,
+                    "model_routed",
+                    serde_json::json!({
+                        "model": decision.model_id,
+                        "provider": decision.provider,
+                        "fallbacks": decision.fallbacks,
+                        "reasons": decision.reasons,
+                    }),
+                )
+                .map(|_| ()),
+            None => Ok(()),
         });
     if let Err(error) = recorded {
         return Err(release_after(store, &session_id, &lease_owner, error));
@@ -392,8 +412,66 @@ pub async fn execute(
         usage: Usage { started_ms: now_ms(), ..Usage::default() },
         allowance: Usage::default(),
         lease_owner,
+        fallbacks: decision.map(|decision| decision.fallbacks.clone()).unwrap_or_default(),
     };
     drive(store, config, &request, prepared).await
+}
+
+/// The model name that asks the router to choose.
+pub const AUTO_MODEL: &str = "auto";
+
+/// Choose the model of a new run when the configured model is `auto`.
+///
+/// The candidates are the registry cards of the configured provider, so the
+/// run keeps its base URL and API key. The router picks one by profile, price,
+/// and the request outcomes recorded in this workspace; the others it lists
+/// are tried in order when the provider fails. `None` when a model is named.
+fn route_model(
+    store: &Store,
+    config: &BeastConfig,
+    workspace: &std::path::Path,
+    profile: &ExecutionProfile,
+    task: &str,
+) -> Result<Option<(BeastConfig, beast_provider::RouteDecision)>> {
+    if config.model != AUTO_MODEL {
+        return Ok(None);
+    }
+    let candidates: Vec<ModelCard> = crate::report::workspace_registry(workspace)?
+        .into_iter()
+        .filter(|card| card.provider == config.provider)
+        .collect();
+    if candidates.is_empty() {
+        return Err(BeastError::Invalid(format!(
+            "model = \"auto\" needs a model card for provider {}: add one to .beast/models.toml or name a model",
+            config.provider
+        )));
+    }
+    let mut stats = std::collections::HashMap::new();
+    for card in &candidates {
+        if let Ok(row) = store.model_stat(&card.id) {
+            stats.insert(
+                card.id.clone(),
+                beast_provider::ModelStat {
+                    attempts: row.attempts,
+                    successes: row.successes,
+                    avg_latency_ms: row.total_latency_ms / u64::from(row.attempts.max(1)),
+                },
+            );
+        }
+    }
+    let asked = beast_provider::RouteRequest {
+        profile: profile.clone(),
+        needs_tools: true,
+        // The task and room for the system text. The transcript is compacted
+        // to the chosen model's window afterwards.
+        estimated_tokens: beast_kernel::estimate_tokens(task).saturating_add(2_000),
+        stats,
+        allow_parallel_premium: false,
+    };
+    let decision = beast_provider::route_nonzero_window(&candidates, &asked)
+        .map_err(|error| BeastError::Invalid(format!("model = \"auto\": {error}")))?;
+    let chosen = BeastConfig { model: decision.model_id.clone(), ..config.clone() };
+    Ok(Some((chosen, decision)))
 }
 
 /// Write the session row, the task, the instruction, the contract, and the
@@ -478,6 +556,10 @@ pub async fn resume(
     let renamed = subscription_config(config, &request);
     let config = renamed.as_ref().unwrap_or(config);
     let session = store.session(session_id)?;
+    // A session the router chose a model for keeps that model.
+    let kept = (config.model == AUTO_MODEL && session.model != AUTO_MODEL)
+        .then(|| BeastConfig { model: session.model.clone(), ..config.clone() });
+    let config = kept.as_ref().unwrap_or(config);
     let workspace =
         request.workspace_override.clone().unwrap_or_else(|| PathBuf::from(&config.workspace));
     if session.workspace != workspace.display().to_string() {
@@ -761,6 +843,7 @@ fn prepare_resume(
         allowance: if follow_up.is_some() { recorded.usage.clone() } else { Usage::default() },
         usage: Usage { started_ms: now_ms(), ..recorded.usage },
         lease_owner: lease_owner.to_string(),
+        fallbacks: Vec::new(),
     };
     Ok(PreparedResume { state, objective, contract })
 }
@@ -950,6 +1033,9 @@ struct Prepared {
     allowance: Usage,
     /// Holder of the session lease. `drive` releases it.
     lease_owner: String,
+    /// Models the router listed after its choice, tried in order when the
+    /// provider fails. Empty when the model was named.
+    fallbacks: Vec<String>,
 }
 
 /// How long a lease outlives its last heartbeat. A crashed run blocks a
@@ -1015,7 +1101,11 @@ async fn drive_leased(
         mut usage,
         allowance,
         lease_owner,
+        fallbacks,
     } = prepared;
+    let mut fallbacks = std::collections::VecDeque::from(fallbacks);
+    // The configuration after a failover to another model, when there was one.
+    let mut switched: Option<BeastConfig> = None;
     let granted_before = policy.allow.clone();
     let api_key = read_api_key(config);
     let provider = build_provider(config, &workspace, request.script.clone());
@@ -1048,7 +1138,7 @@ async fn drive_leased(
             }),
         )?;
     }
-    let card = match model_card(config) {
+    let mut card = match model_card(config) {
         Ok(card) => card,
         Err(error) => {
             // A broken overlay must not stop a run. The built-in cards are used.
@@ -1060,7 +1150,8 @@ async fn drive_leased(
             builtin_registry().into_iter().find(|card| card.id == config.model)
         }
     };
-    let transcript_budget = transcript_budget(config.transcript_token_budget, card.as_ref());
+    let mut transcript_budget =
+        self::transcript_budget(config.transcript_token_budget, card.as_ref());
     let compiled = compile_context(store, &session_id, &request.task, &request.contract)?;
     let report = redact(&beast_context::budget_report(&compiled, 8_000));
     store.append_event(
@@ -1074,6 +1165,8 @@ async fn drive_leased(
     )?;
 
     loop {
+        // After a failover the run goes on with the model it moved to.
+        let config = switched.as_ref().unwrap_or(config);
         let exhaustion = if turns >= budget.max_loop_turns {
             Some(String::from("loop turn limit"))
         } else {
@@ -1155,6 +1248,26 @@ async fn drive_leased(
         let generated = match ask_model(asking, provider.as_ref(), &mut failover_pending).await? {
             Ok(response) => response,
             Err(error) => {
+                // The user's stop is not a provider failure and moves nowhere.
+                let stopped =
+                    request.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed));
+                let next = if stopped { None } else { fallbacks.pop_front() };
+                if let Some(next) = next {
+                    // The router listed another model. The same turn is asked
+                    // again there, with the transcript as it stands.
+                    store.append_event(
+                        &session_id,
+                        "provider_failover",
+                        serde_json::json!({"from": config.model, "to": next}),
+                    )?;
+                    let moved = BeastConfig { model: next, ..config.clone() };
+                    store.update_session(&session_id, "running", &moved.model, &moved.provider)?;
+                    card = model_card(&moved).ok().flatten();
+                    transcript_budget =
+                        self::transcript_budget(moved.transcript_token_budget, card.as_ref());
+                    switched = Some(moved);
+                    continue;
+                }
                 provider_error = Some(error);
                 status = TaskStatus::Failed;
                 break;
@@ -1312,6 +1425,7 @@ async fn drive_leased(
         }
     }
 
+    let config = switched.as_ref().unwrap_or(config);
     debug_assert_eq!(policy.allow, granted_before);
     let mut measured = None;
     if let Some(command) = &request.test_command {
@@ -1957,9 +2071,12 @@ async fn run_tool_call(
         claim_before_write(store, session_id, workspace, &name, &arguments, &context.claims)?;
     let (output, hook_outcomes) = if let PreClaim::Refused(message) = &pre_claim {
         (beast_tools::ToolOutput::error(message.clone()), vec![])
-    } else if name == crate::hypotheses::HYPOTHESIS || name == crate::raw_output::TOOL_OUTPUT {
-        // Both tools read and write session state only, so the run loop
-        // answers them itself. They touch no file and run no process. Hooks
+    } else if name == crate::hypotheses::HYPOTHESIS
+        || name == crate::raw_output::TOOL_OUTPUT
+        || name == crate::code_index::CODE_INDEX
+    {
+        // These tools read session state or the code index, so the run loop
+        // answers them itself. They change no file and run no process. Hooks
         // still run around it, off the async thread, as for any tool.
         let (before, policy) = (extensions.clone(), context.policy.clone());
         let (hook_tool, hook_env) = (tool_name.clone(), detail.clone());
@@ -1974,6 +2091,15 @@ async fn run_tool_call(
             None => {
                 let answer = if name == crate::hypotheses::HYPOTHESIS {
                     crate::hypotheses::handle(store, session_id, workspace, &arguments)?
+                } else if name == crate::code_index::CODE_INDEX {
+                    // Indexing reads the whole tree, so it runs off the async thread.
+                    let (dir, asked) = (workspace.to_path_buf(), arguments.clone());
+                    let indexing = tokio::task::spawn_blocking(move || {
+                        crate::code_index::handle(&dir, &asked)
+                    });
+                    keep_lease(store, session_id, lease_owner, indexing)
+                        .await?
+                        .map_err(|error| BeastError::Tool(error.to_string()))?
                 } else {
                     crate::raw_output::handle(store, session_id, &arguments)?
                 };
@@ -2312,9 +2438,14 @@ fn tool_definitions(names: &[&str]) -> Vec<ToolSpec> {
         "description": crate::raw_output::DESCRIPTION,
         "parameters": crate::raw_output::schema(),
     });
+    let index_tool = serde_json::json!({
+        "name": crate::code_index::CODE_INDEX,
+        "description": crate::code_index::DESCRIPTION,
+        "parameters": crate::code_index::schema(),
+    });
     tool_specs(true)
         .into_iter()
-        .chain([ledger_tool, output_tool])
+        .chain([ledger_tool, output_tool, index_tool])
         .filter_map(|spec| {
             let name = spec.get("name")?.as_str()?.to_string();
             if !names.iter().any(|candidate| *candidate == name) {

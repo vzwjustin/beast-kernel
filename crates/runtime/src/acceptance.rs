@@ -1235,6 +1235,129 @@ async fn token_estimates_count_tool_call_arguments_and_the_transcript_sent_back(
 }
 
 #[tokio::test]
+async fn the_policy_section_of_the_config_grants_and_denies_capabilities_for_a_run() {
+    let dir = workspace();
+    let _ = app(dir.path());
+    let path = dir.path().join(".beast/config.toml");
+    let base = fs::read_to_string(&path).unwrap();
+    // A denial wins over a grant of the same name.
+    assert!(base.contains("[policy]\nallow = []\ndeny = []"), "{base}");
+    let granted = base
+        .replace("allow = []", "allow = [\"network\", \"exec\"]")
+        .replace("deny = []", "deny = [\"exec\"]");
+    fs::write(&path, granted).unwrap();
+    let application = App::open(dir.path()).unwrap();
+    let policy = application.config.policy_for(dir.path());
+    assert!(policy.allows(&Capability::Network));
+    assert!(!policy.allows(&Capability::Exec));
+    assert!(policy.allows(&Capability::WriteFile));
+    let mut request = RunRequest::task("try the shell");
+    request.script = Some(vec![
+        tool("shell", serde_json::json!({"command": "echo ran > ran.txt"})),
+        tool("write_file", serde_json::json!({"path": "ok.txt", "content": "x"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true, "{}", results[0]);
+    assert!(!dir.path().join("ran.txt").exists());
+    assert_eq!(results[1]["is_error"], false, "{}", results[1]);
+
+    // A name that is not a capability is an error, not a silent default.
+    fs::write(&path, base.replace("allow = []", "allow = [\"everything\"]")).unwrap();
+    assert!(App::open(dir.path()).is_err());
+}
+
+#[tokio::test]
+async fn with_model_auto_the_router_picks_the_model_and_a_failure_moves_to_the_next() {
+    let dir = workspace();
+    let mut application = app(dir.path());
+    application.config.model = "auto".into();
+    let mut request = RunRequest::task("say hello");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        ScriptStep::Fail { message: "overloaded".into() },
+        ScriptStep::Text { text: "hello".into() },
+    ]);
+    let report = application.run(request).await.unwrap();
+    let routed = &events_of(&application, &report.session_id, "model_routed")[0];
+    let chosen = routed["model"].as_str().unwrap().to_string();
+    let fallbacks: Vec<String> = serde_json::from_value(routed["fallbacks"].clone()).unwrap();
+    assert!(chosen.starts_with("mock-"), "{routed}");
+    assert!(!fallbacks.is_empty() && !fallbacks.contains(&chosen), "{routed}");
+    assert!(!routed["reasons"].as_array().unwrap().is_empty());
+    // The first request went to the chosen model and failed. The run moved
+    // to the first fallback and finished there.
+    let requests = events_of(&application, &report.session_id, "model_request");
+    assert_eq!(requests[0]["model"], chosen.as_str());
+    assert_eq!(requests[1]["model"], fallbacks[0].as_str());
+    let moved = &events_of(&application, &report.session_id, "provider_failover")[0];
+    assert_eq!(moved["from"], chosen.as_str());
+    assert_eq!(moved["to"], fallbacks[0].as_str());
+    assert_eq!(report.assistant_text, "hello");
+    assert!(report.provider_error.is_none());
+    let session = application.store.session(&report.session_id).unwrap();
+    assert_eq!(session.model, fallbacks[0]);
+    // The failure counts against the model that failed, for the next choice.
+    assert_eq!(application.store.model_stat(&chosen).unwrap().successes, 0);
+    assert_eq!(application.store.model_stat(&fallbacks[0]).unwrap().successes, 1);
+
+    // A named model is never routed, and its failure ends the run.
+    application.config.model = "mock-fast".into();
+    let mut named = RunRequest::task("say hello");
+    named.script = Some(vec![ScriptStep::Fail { message: "overloaded".into() }]);
+    let report = application.run(named).await.unwrap();
+    assert!(events_of(&application, &report.session_id, "model_routed").is_empty());
+    assert_eq!(report.status, TaskStatus::Failed);
+}
+
+#[tokio::test]
+async fn the_model_can_ask_the_code_index_during_a_run() {
+    let dir = workspace();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("src/math.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/main.rs"),
+        "mod math;\nuse math::add;\nfn main() {\n    let sum = add(1, 2);\n    println!(\"{sum}\");\n}\n",
+    )
+    .unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("find where add is defined and used");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        tool("code_index", serde_json::json!({"query": "definitions", "name": "add"})),
+        tool("code_index", serde_json::json!({"query": "callers", "name": "add"})),
+        tool("code_index", serde_json::json!({"query": "definitions", "name": "no_such_name"})),
+        tool("code_index", serde_json::json!({"query": "nonsense", "name": "add"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], false, "{}", results[0]);
+    assert!(results[0]["output"].as_str().unwrap().contains("src/math.rs:1 add"), "{}", results[0]);
+    assert!(results[1]["output"].as_str().unwrap().contains("src/main.rs:4 add"), "{}", results[1]);
+    assert!(results[2]["output"].as_str().unwrap().contains("no match"), "{}", results[2]);
+    assert_eq!(results[3]["is_error"], true, "{}", results[3]);
+}
+
+#[test]
+fn a_tool_that_can_only_fail_is_not_offered_to_the_model() {
+    for profile in [
+        ExecutionProfile::Lightweight,
+        ExecutionProfile::Standard,
+        ExecutionProfile::Deep,
+        ExecutionProfile::Critical,
+    ] {
+        assert!(!visible_tool_names(&profile).contains(&"spawn_agent"), "{profile:?}");
+    }
+    assert!(visible_tool_names(&ExecutionProfile::Standard).contains(&"code_index"));
+}
+
+#[tokio::test]
 async fn a_claim_left_by_a_run_that_crashed_does_not_block_the_next_run() {
     let dir = workspace();
     fs::write(dir.path().join("held.txt"), "theirs").unwrap();

@@ -1,5 +1,11 @@
 # Known issues
 
+- `model = "auto"` routes among the cards of the configured provider only. It does not move a run to another provider. With no recorded history the router picks the cheapest eligible card, also for the `critical` profile. A resumed session does not fail over.
+- Failover was tested with the scripted provider. No live provider error has driven it.
+- The `code_index` tool indexes the whole workspace on every call. Its callers are bare-name calls: a method call, a path call such as `math::add()`, and a call inside a macro are not recorded.
+- The shell guard for policy and acceptance files does not cover `.git/`, a `contracts/protected` or `eval/holdout` directory below the top level, a file over 1 MiB, files past 16 MiB or 2,000 files in total, or a background process that writes after the command returns.
+- The `compose` tool runs nested tool calls that hooks and file claims do not see.
+
 - Model context windows in the built-in registry are placeholders. `verified_limits` is true only for the mock cards this repository owns. Live cards must be treated as unverified.
 - Token counts are `(chars + 3) / 4` unless the provider returns usage. Cost is estimated from the card and is separate from a provider invoice. The current estimator uses `div_ceil`.
 - Shell network isolation is `unshare --net --map-root-user` on Linux, the Seatbelt profile under `sandbox-exec` on macOS, or a fail-closed refusal. On macOS it denies loopback too, so a test that serves on `127.0.0.1` fails under the shell tool. The macOS profile allows everything else by default: it denies Apple events and LaunchServices opens, the known ways out, but other mach services stay reachable, so it is weaker than a network namespace. Tests that need bubblewrap run only on Linux, and the `setsid` half of `a_job_left_in_the_background_does_not_hold_the_call_past_its_end` is skipped on macOS, which does not ship `setsid`. The filesystem sandbox is bubblewrap when `bwrap` is installed. Without it the sandboxed run is refused, and on Linux the test `bwrap_run_creates_cwd_file_and_leaves_host_parent_untouched` fails; on macOS the bubblewrap tests do not run. The probe result is whatever `doctor` prints on that machine.

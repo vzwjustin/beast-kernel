@@ -9,6 +9,7 @@ mod dap;
 pub use dap::handle_dap_request;
 mod acp;
 pub use acp::{handle_acp_request, AcpState};
+mod code_index;
 mod engine;
 mod experiment;
 mod extensions;
@@ -79,6 +80,30 @@ pub struct BeastConfig {
     /// Zero keeps none.
     #[serde(default = "default_raw_output_bytes")]
     pub raw_output_bytes: u64,
+    /// The user's changes to the default policy.
+    #[serde(default)]
+    pub policy: PolicyConfig,
+}
+
+/// Capabilities the user grants or takes away in `.beast/config.toml`:
+///
+/// ```toml
+/// [policy]
+/// allow = ["network"]
+/// deny = ["exec", "git_write"]
+/// ```
+///
+/// The names are `read_file`, `write_file`, `exec`, `network`, `git_write`,
+/// `read_secret`, `write_policy`, `write_eval_criteria`, and `spawn_agent`.
+/// A name in both lists is denied. The file is the user's: the agent cannot
+/// write it through a file tool, and a shell change to it is undone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyConfig {
+    #[serde(default)]
+    pub allow: Vec<Capability>,
+    #[serde(default)]
+    pub deny: Vec<Capability>,
 }
 
 fn default_max_output_tokens() -> u32 {
@@ -114,6 +139,7 @@ impl BeastConfig {
             filesystem_sandbox: false,
             max_output_tokens: default_max_output_tokens(),
             raw_output_bytes: default_raw_output_bytes(),
+            policy: PolicyConfig::default(),
         }
     }
 
@@ -122,6 +148,19 @@ impl BeastConfig {
         let mut policy = Policy::workspace_default(workspace.to_path_buf());
         policy.require_os_network_isolation = self.require_os_network_isolation;
         policy.fail_closed = self.fail_closed;
+        for capability in &self.policy.allow {
+            policy.deny.retain(|denied| denied != capability);
+            if !policy.allow.contains(capability) {
+                policy.allow.push(capability.clone());
+            }
+        }
+        // A denial is applied last, so it wins over a grant of the same name.
+        for capability in &self.policy.deny {
+            policy.allow.retain(|allowed| allowed != capability);
+            if !policy.deny.contains(capability) {
+                policy.deny.push(capability.clone());
+            }
+        }
         policy
     }
 
@@ -459,7 +498,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "model_overlay_in_run_loop",
         true,
-        ".beast/models.toml sets the run loop's cost estimate and lowers the transcript budget to three quarters of the card's window. It does not select the provider, and nothing probes the numbers in it",
+        ".beast/models.toml sets the run loop's cost estimate and lowers the transcript budget to three quarters of the card's window. With model = \"auto\" its cards are the candidates the router picks from. It does not select the provider, and nothing probes the numbers in it",
     ));
     reports.push(report(
         "measured_failure_sets",
@@ -475,6 +514,26 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "subscription_runs",
         true,
         "beast run --provider claude drives Claude Code as a model only: its built-in tools, MCP servers, slash commands, and the user's CLAUDE.md, hooks, plugins, and skills are off, and it asks for BEAST's tools in <tool_call> blocks that BEAST runs under its own policy, path jail, hooks, and budget. Claude ran real BEAST-driven tasks on 2026-12-07. Codex, Gemini, and Cursor still run their own agents with their own permissions, outside BEAST's path jail, and were run only as fakes. Runs are recorded under the name <id>-cli; the CLI's own token count and cost are shown live but not recorded",
+    ));
+    reports.push(report(
+        "model_routing_in_run_loop",
+        true,
+        "model = \"auto\" (or --model auto) lets the router pick the model for a run from the registry cards of the configured provider, and a provider error moves the run to the next card in the route. It does not cross providers, a resumed session has no fallbacks, and with no recorded history the cheapest eligible card is chosen",
+    ));
+    reports.push(report(
+        "code_index_tool",
+        true,
+        "the model can ask code_index for definitions, callers, and impact during a run. Each call indexes the whole workspace again. Callers are bare-name calls only: method calls, path calls such as math::add(), and calls inside macros are not recorded",
+    ));
+    reports.push(report(
+        "policy_from_config",
+        true,
+        "[policy] allow and deny in .beast/config.toml add to or remove from the default capabilities for a run. A name in both is denied",
+    ));
+    reports.push(report(
+        "shell_cannot_keep_protected_changes",
+        true,
+        "a shell command that changes .beast/*.toml, .beast/filters, skills, plugins, or contracts, or top-level contracts/protected or eval/holdout, has the change undone and the call marked failed, unless the policy grants the matching write. Not covered: .git/, nested copies of those directories, files over 1 MiB or past 16 MiB in total, and a background process that writes after the command returns",
     ));
     reports.push(report(
         "lessons_on_failures",

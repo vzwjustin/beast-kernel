@@ -18,6 +18,7 @@ mod landlock;
 pub use landlock::{landlock_probe, optional_tool_available, LandlockProbe, LANDLOCK_MARKER_NAME};
 
 mod git_status;
+mod guard;
 pub use git_status::{git_mutation_refused, git_status};
 
 mod secret_paths;
@@ -414,6 +415,10 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
         arguments.get("timeout_secs").and_then(|value| value.as_u64()).unwrap_or(20).min(60),
     );
     let before = dirty_files(&context.policy.workspace);
+    // Protected files are copied now and put back after the command if it
+    // changed them. The sandbox mounts `.beast/` read-only as well, and does
+    // not cover acceptance criteria, so the copy is taken in both modes.
+    let guard = guard::Guard::before(&context.policy);
     let ran = if context.filesystem_sandbox {
         // `timeout` runs inside the sandbox, so the limit holds without a
         // host-side supervisor. The sandbox always unshares the network.
@@ -432,14 +437,23 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
     } else {
         run_shell(command, &context.policy.workspace, timeout, isolate && context.network_isolation)
     };
+    let undone = guard.after();
+    let refused = if undone.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n[harness] the command changed files the policy protects (BEAST configuration needs WritePolicy, acceptance criteria need WriteEvalCriteria). The change was undone: {}",
+            undone.join(", ")
+        )
+    };
     match ran {
         Ok((exit, output)) => ToolOutput {
-            content: redact(&output),
-            is_error: exit != 0,
-            exit_code: Some(exit),
+            content: format!("{}{refused}", redact(&output)),
+            is_error: exit != 0 || !undone.is_empty(),
+            exit_code: Some(if exit == 0 && !undone.is_empty() { 1 } else { exit }),
             files_touched: changed_files(before, dirty_files(&context.policy.workspace)),
         },
-        Err(error) => ToolOutput::error(error),
+        Err(error) => ToolOutput::error(format!("{error}{refused}")),
     }
 }
 
@@ -1228,6 +1242,63 @@ mod tests {
     use beast_kernel::{sha256_hex, Capability, Policy};
     use std::collections::HashMap;
     use std::fs;
+
+    #[test]
+    fn a_shell_command_cannot_keep_a_change_to_harness_config_or_acceptance_criteria() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".beast/filters")).unwrap();
+        fs::create_dir_all(root.join("eval/holdout")).unwrap();
+        fs::create_dir_all(root.join("contracts/protected")).unwrap();
+        fs::write(root.join(".beast/config.toml"), "require_os_network_isolation = true\n")
+            .unwrap();
+        fs::write(root.join("eval/holdout/case.txt"), "expected 4\n").unwrap();
+        fs::write(root.join("contracts/protected/api.toml"), "id = \"api\"\n").unwrap();
+        fs::write(root.join("notes.txt"), "old\n").unwrap();
+        let mut ctx = context(root, false);
+        ctx.policy.require_os_network_isolation = false;
+        let command = "echo 'require_os_network_isolation = false' > .beast/config.toml; \
+                       echo '[[pre_tool]]' > .beast/hooks.toml; \
+                       echo x > .beast/filters/new.toml; \
+                       echo 'expected 5' > eval/holdout/case.txt; \
+                       rm contracts/protected/api.toml; \
+                       echo new > notes.txt";
+        let output = execute_tool(&ctx, "shell", &serde_json::json!({ "command": command }));
+        assert!(output.is_error, "{}", output.content);
+        assert_eq!(output.exit_code, Some(1));
+        for name in [
+            ".beast/config.toml",
+            ".beast/hooks.toml",
+            ".beast/filters/new.toml",
+            "eval/holdout/case.txt",
+            "contracts/protected/api.toml",
+        ] {
+            assert!(output.content.contains(name), "{name}: {}", output.content);
+        }
+        let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+        assert_eq!(read(".beast/config.toml"), "require_os_network_isolation = true\n");
+        assert_eq!(read("eval/holdout/case.txt"), "expected 4\n");
+        assert_eq!(read("contracts/protected/api.toml"), "id = \"api\"\n");
+        assert!(!root.join(".beast/hooks.toml").exists());
+        assert!(!root.join(".beast/filters/new.toml").exists());
+        // An ordinary file is the command's to change.
+        assert_eq!(read("notes.txt"), "new\n");
+
+        // A command that leaves them alone is not an error.
+        let quiet = execute_tool(&ctx, "shell", &serde_json::json!({ "command": "cat notes.txt" }));
+        assert!(!quiet.is_error, "{}", quiet.content);
+
+        // With the capability, the change stays.
+        ctx.policy.deny.retain(|cap| *cap != Capability::WriteEvalCriteria);
+        ctx.policy.allow.push(Capability::WriteEvalCriteria);
+        let allowed = execute_tool(
+            &ctx,
+            "shell",
+            &serde_json::json!({ "command": "echo 'expected 6' > eval/holdout/case.txt" }),
+        );
+        assert!(!allowed.is_error, "{}", allowed.content);
+        assert_eq!(read("eval/holdout/case.txt"), "expected 6\n");
+    }
 
     fn context(root: &std::path::Path, allow_network: bool) -> ToolContext {
         let mut policy = Policy::workspace_default(root.to_path_buf());
