@@ -383,6 +383,8 @@ enum LessonAction {
         #[arg(long)]
         test: Option<String>,
     },
+    /// Print every lesson stored in this workspace.
+    List,
     /// Print lessons relevant to a text.
     Find { text: String },
     /// Copy lessons from another workspace's `.beast/beast.db`.
@@ -656,6 +658,9 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                     let lesson =
                         application.add_lesson(&signature, &invariant, &root_cause, test)?;
                     print_value(cli.json, &lesson);
+                }
+                LessonAction::List => {
+                    print_value(cli.json, &application.store.lessons()?);
                 }
                 LessonAction::Find { text } => {
                     print_value(cli.json, &application.relevant_lessons(&text)?);
