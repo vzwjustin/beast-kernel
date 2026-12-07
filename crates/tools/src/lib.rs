@@ -23,6 +23,8 @@ pub use git_status::{git_mutation_refused, git_status};
 mod secret_paths;
 use secret_paths::secret_path;
 
+mod shell_policy;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
@@ -276,6 +278,9 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
     let Some(command) = arguments.get("command").and_then(|value| value.as_str()) else {
         return ToolOutput::error("shell requires command");
     };
+    if let Some(reason) = shell_policy::shell_refused(command) {
+        return ToolOutput::error(reason);
+    }
     if authorize(
         &context.policy,
         &AuthRequest {
