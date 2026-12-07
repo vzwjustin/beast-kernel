@@ -12,8 +12,9 @@ use beast_kernel::{
     Usage, Verdict, VerificationState,
 };
 use beast_provider::{
-    builtin_registry, estimate_cost_micros, GenerateRequest, GenerateResponse, HttpProvider,
-    ModelProvider, Protocol, ScriptStep, ScriptedProvider, ToolSpec,
+    builtin_registry, estimate_cost_micros, subscription_spec, GenerateRequest, GenerateResponse,
+    HttpProvider, ModelProvider, Protocol, ScriptStep, ScriptedProvider, SubscriptionProvider,
+    ToolSpec,
 };
 use beast_store::Store;
 use beast_tools::{execute_tool, network_isolation_available, tool_specs, ToolContext};
@@ -422,6 +423,11 @@ pub async fn execute(
     if provider_error.is_some() {
         limitations.push("the provider failed; the session was kept".into());
     }
+    if request.script.is_none() && subscription_spec(&config.provider).is_some() {
+        limitations.push(
+            "this turn was executed by the official subscription CLI. BEAST did not read its tokens. That CLI applies its own permission prompts and sandbox, which are outside BEAST's path jail.".into(),
+        );
+    }
     store.append_event(
         &session_id,
         "verification",
@@ -527,6 +533,9 @@ fn status_label(status: &TaskStatus) -> &'static str {
 fn build_provider(config: &BeastConfig, script: Option<Vec<ScriptStep>>) -> Box<dyn ModelProvider> {
     if script.is_some() || config.provider == "mock" {
         return Box::new(ScriptedProvider::new(script.unwrap_or_default()));
+    }
+    if subscription_spec(&config.provider).is_some() {
+        return Box::new(SubscriptionProvider::new(config.provider.clone()));
     }
     let base =
         config.base_url.clone().filter(|url| !url.is_empty()).unwrap_or_else(|| {

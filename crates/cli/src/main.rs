@@ -5,11 +5,13 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
 
 use beast_kernel::ExecutionProfile;
-use beast_provider::{builtin_registry, provider_presets, route, RouteRequest};
+use beast_provider::{
+    builtin_registry, probe_subscriptions, provider_presets, route, subscription_spec, RouteRequest,
+};
 use beast_runtime::{
     doctor, load_contract_file, run_benchmark, visible_tool_names, App, BeastConfig, RunRequest,
 };
@@ -100,6 +102,13 @@ enum Commands {
     Benchmark,
     /// Report available and unavailable capabilities.
     Doctor,
+    /// Probe official subscription CLIs on PATH.
+    Subscriptions,
+    /// Start the vendor's official login flow.
+    Connect {
+        /// Subscription id: claude, codex, gemini, or cursor.
+        id: String,
+    },
     /// Print the active config.
     Config,
     /// Render mission control once from a stored session.
@@ -361,6 +370,12 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &reports);
             Ok(0)
         }
+        Commands::Subscriptions => {
+            let path = std::env::var("PATH").unwrap_or_default();
+            print_value(cli.json, &probe_subscriptions(&path));
+            Ok(0)
+        }
+        Commands::Connect { id } => connect_subscription(&workspace, &id, cli.json),
         Commands::Config => {
             let config = BeastConfig::load(&workspace)?;
             print_value(cli.json, &config);
@@ -455,6 +470,62 @@ document.getElementById('rows').innerHTML='<table>'+rows.map(r=>'<tr><td class=\
         let _ = stream.write_all(body.as_bytes());
     }
     Ok(())
+}
+
+fn connect_subscription(workspace: &Path, id: &str, json: bool) -> beast_kernel::Result<u8> {
+    let spec = subscription_spec(id)
+        .ok_or_else(|| beast_kernel::BeastError::Invalid(format!("unknown subscription {id}")))?;
+    let path = std::env::var("PATH").unwrap_or_default();
+    let report = probe_subscriptions(&path)
+        .into_iter()
+        .find(|item| item.id == id)
+        .ok_or_else(|| beast_kernel::BeastError::Invalid(format!("unknown subscription {id}")))?;
+    if !report.installed {
+        return Err(beast_kernel::BeastError::Unavailable(format!(
+            "{} CLI is not on PATH. {}",
+            spec.name, spec.note
+        )));
+    }
+    let Some((program, args)) = report.login_command.split_first() else {
+        return Err(beast_kernel::BeastError::Invalid(spec.note.to_string()));
+    };
+    let log_dir = workspace.join(".beast");
+    fs::create_dir_all(&log_dir)?;
+    let log_path = log_dir.join(format!("connect-{}.log", spec.id));
+    let stdout_log = open_connect_log(&log_path)?;
+    let stderr_log = stdout_log.try_clone()?;
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::null()).stdout(stdout_log).stderr(stderr_log);
+    for key in spec.env_remove {
+        command.env_remove(key);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    // Detached: dropping the handle does not kill the login CLI, and its output stays in the log.
+    drop(command.spawn()?);
+    print_value(
+        json,
+        &serde_json::json!({
+            "started": true,
+            "command": report.login_command,
+            "note": spec.note,
+        }),
+    );
+    Ok(0)
+}
+
+fn open_connect_log(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 fn parse_profile(value: &str) -> beast_kernel::Result<ExecutionProfile> {

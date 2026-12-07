@@ -6,6 +6,7 @@
 
 mod parse;
 mod route;
+mod subscription;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -21,6 +22,10 @@ pub use parse::{parse_anthropic_sse, parse_openai_sse};
 pub use route::{
     builtin_registry, estimate_cost_micros, load_registry, provider_presets, route, ModelCard,
     ModelStat, ProviderPreset, RouteDecision, RouteRequest,
+};
+pub use subscription::{
+    parse_subscription_output, probe_subscriptions, subscription_spec, SubscriptionProvider,
+    SubscriptionReport, SubscriptionSpec,
 };
 
 #[derive(Clone, Debug)]

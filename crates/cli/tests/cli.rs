@@ -40,3 +40,135 @@ fn doctor_reports_unavailable_capabilities_and_a_scripted_run_stays_single_agent
     );
     assert!(body.contains("Incomplete") || body.contains("incomplete"));
 }
+
+#[test]
+fn subscriptions_probe_official_clis_and_connect_does_not_spawn_an_empty_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    write_exe(
+        &bin.join("claude"),
+        r#"#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  echo "logged in"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  echo "login-started"
+  exit 0
+fi
+if [ "$1" = "-p" ]; then
+  if [ -n "$ANTHROPIC_API_KEY" ] || [ -n "$ANTHROPIC_AUTH_TOKEN" ]; then
+    echo "api key leaked" >&2
+    exit 3
+  fi
+  printf '%s\n' '{"result":"claude says hi"}'
+  exit 0
+fi
+echo "unexpected claude $*" >&2
+exit 1
+"#,
+    );
+    write_exe(
+        &bin.join("codex"),
+        "#!/bin/sh\nif [ \"$1\" = login ] && [ \"$2\" = status ]; then exit 0; fi\nexit 0\n",
+    );
+    write_exe(&bin.join("gemini"), "#!/bin/sh\nexit 0\n");
+    write_exe(
+        &bin.join("agent"),
+        "#!/bin/sh\nif [ \"$1\" = --help ]; then echo 'Usage: agent chat'; exit 0; fi\nexit 1\n",
+    );
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
+    );
+    let subscriptions = beast_at(dir.path(), &path, &["subscriptions", "--json"]);
+    assert!(subscriptions.status.success(), "{}", String::from_utf8_lossy(&subscriptions.stderr));
+    let body = String::from_utf8(subscriptions.stdout).unwrap();
+    assert!(!body.contains("\"reads_token_files\":true"), "{body}");
+    let claude = section_after(&body, "claude");
+    assert!(claude.contains("\"installed\":true"), "{body}");
+    assert!(claude.contains("\"signed_in\":true"), "{body}");
+    assert!(claude.contains("\"can_run\":true"), "{body}");
+    let gemini = section_after(&body, "gemini");
+    assert!(gemini.contains("\"signed_in\":null"), "{body}");
+    assert!(gemini.contains("\"login_command\":[]"), "{body}");
+    let cursor = section_after(&body, "cursor");
+    assert!(cursor.contains("\"can_run\":false"), "{body}");
+    assert!(cursor.contains("BEAST will not guess a private protocol."), "{body}");
+
+    let gemini_login = beast_at(dir.path(), &path, &["connect", "gemini"]);
+    assert_eq!(
+        gemini_login.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&gemini_login.stderr)
+    );
+    let gemini_err = String::from_utf8_lossy(&gemini_login.stderr);
+    assert!(gemini_err.contains("Sign in with Google"), "{gemini_err}");
+    assert!(!dir.path().join(".beast/connect-gemini.log").exists());
+
+    let missing =
+        beast_at(dir.path(), "/nonexistent-beast-subscription-path", &["connect", "claude"]);
+    assert_eq!(missing.status.code(), Some(7), "{}", String::from_utf8_lossy(&missing.stderr));
+    let unknown = beast_at(dir.path(), &path, &["connect", "nosuch"]);
+    assert_eq!(unknown.status.code(), Some(2));
+
+    let started = beast_at(dir.path(), &path, &["connect", "claude", "--json"]);
+    assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
+    let started_body = String::from_utf8(started.stdout).unwrap();
+    assert!(started_body.contains("\"started\":true"), "{started_body}");
+    assert!(started_body.contains("auth"), "{started_body}");
+    assert!(started_body.contains("login"), "{started_body}");
+    assert!(!started_body.contains("login-started"), "{started_body}");
+    assert!(dir.path().join(".beast/connect-claude.log").is_file());
+
+    let init = beast(dir.path(), &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let mut run_command = std::process::Command::new(env!("CARGO_BIN_EXE_beast"));
+    run_command
+        .env("PATH", &path)
+        .env("ANTHROPIC_API_KEY", "sk-should-not-leak")
+        .env("ANTHROPIC_AUTH_TOKEN", "sk-should-not-leak")
+        .arg("--workspace")
+        .arg(dir.path())
+        .args(["run", "--provider", "claude", "--task", "say hello", "--json"]);
+    let run = run_command.output().expect("beast binary");
+    let run_body = String::from_utf8(run.stdout).unwrap();
+    assert!(
+        run_body.contains("claude says hi"),
+        "stdout {run_body}\nstderr {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(run_body.contains("\"provider_error\":null"), "{run_body}");
+    assert!(
+        run_body.contains("this turn was executed by the official subscription CLI. BEAST did not read its tokens."),
+        "{run_body}"
+    );
+    assert!(!run_body.contains("sk-should-not-leak"), "{run_body}");
+}
+
+fn beast_at(dir: &std::path::Path, path: &str, args: &[&str]) -> std::process::Output {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_beast"));
+    command.env("PATH", path).arg("--workspace").arg(dir).args(args);
+    command.output().expect("beast binary")
+}
+
+fn section_after<'a>(body: &'a str, id: &str) -> &'a str {
+    let marker = format!("\"id\":\"{id}\"");
+    let rest = body.split(&marker).nth(1).unwrap_or_else(|| panic!("missing {id} in {body}"));
+    rest.split("\"id\":").next().unwrap_or(rest)
+}
+
+fn write_exe(path: &std::path::Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+}
