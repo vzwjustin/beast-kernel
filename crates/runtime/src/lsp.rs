@@ -3,9 +3,10 @@
 //! There is no socket and no editor. `initialize` advertises document symbols
 //! and no other capability. `textDocument/documentSymbol` returns the symbols
 //! `beast_index::index_path` found for a `file://` path only after that path
-//! is inside the workspace. A path that contains `..` or resolves outside is
-//! refused before any file outside the workspace is read. Hover text,
-//! diagnostics, and completions are not produced.
+//! is inside the workspace. `textDocument/definition` returns that index's
+//! 0-based line for `params.name` in the same jailed file. A path that contains
+//! `..` or resolves outside is refused before any file outside the workspace is
+//! read. Hover text, diagnostics, and completions are not produced.
 
 // The crate root only declares `mod lsp` and does not re-export these items.
 #![allow(dead_code)]
@@ -28,8 +29,8 @@ const OUTSIDE_WORKSPACE: &str = "outside workspace";
 
 /// Answer one LSP JSON-RPC line.
 ///
-/// `workspace` is the jail for `textDocument/documentSymbol`. `initialize` and
-/// `shutdown` do not read it.
+/// `workspace` is the jail for `textDocument/documentSymbol` and
+/// `textDocument/definition`. `initialize` and `shutdown` do not read it.
 #[must_use]
 pub fn handle_lsp_request(line: &str, workspace: &Path) -> String {
     let request = match serde_json::from_str::<Value>(line.trim()) {
@@ -47,6 +48,7 @@ pub fn handle_lsp_request(line: &str, workspace: &Path) -> String {
         "initialize" => rpc_result(id, initialize_result()),
         "shutdown" => rpc_result(id, Value::Null),
         "textDocument/documentSymbol" => document_symbol(&request, id, workspace),
+        "textDocument/definition" => document_definition(&request, id, workspace),
         _ => rpc_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}")),
     }
 }
@@ -63,38 +65,104 @@ fn initialize_result() -> Value {
 }
 
 fn document_symbol(request: &Value, id: Value, workspace: &Path) -> String {
-    let Some(uri) = request
-        .get("params")
-        .and_then(|value| value.get("textDocument"))
-        .and_then(|value| value.get("uri"))
-        .and_then(Value::as_str)
-    else {
-        return rpc_error(
-            id,
-            INVALID_PARAMS,
-            "invalid params: textDocument/documentSymbol requires textDocument.uri",
-        );
-    };
-    let path = match file_uri_path(uri) {
-        Ok(path) => path,
-        Err(message) => return rpc_error(id, INVALID_PARAMS, &message),
-    };
-    let resolved = match jail_document(workspace, &path) {
-        Ok(path) => path,
-        Err(message) => {
-            let code = if message == OUTSIDE_WORKSPACE { INVALID_PARAMS } else { SERVER_ERROR };
-            return rpc_error(id, code, &message);
-        }
-    };
-    if !resolved.is_file() {
-        return rpc_error(id, INVALID_PARAMS, "invalid params: textDocument uri is not a file");
-    }
+    let resolved =
+        match resolve_text_document(request, &id, workspace, "textDocument/documentSymbol") {
+            Ok(path) => path,
+            Err(response) => return response,
+        };
     // The path is inside the workspace. `index_path` reads only that file.
     let indexed = match beast_index::index_path(&resolved) {
         Ok(index) => index,
         Err(error) => return rpc_error(id, SERVER_ERROR, &error),
     };
     rpc_result(id, symbols_value(&indexed))
+}
+
+/// `textDocument/definition` params, the only accepted shape:
+/// `{ "textDocument": { "uri": "file://..." }, "name": "symbol" }`.
+///
+/// `position` is not required and is ignored. The result is an array of
+/// `{ "uri": "file://...", "line": <0-based> }` taken from
+/// `beast_index::index_path` for each symbol with that `name` in the file.
+/// `line` is the indexer's 1-based line minus one. An unknown name returns
+/// `[]`, not an error. This response has no documentation text.
+fn document_definition(request: &Value, id: Value, workspace: &Path) -> String {
+    let resolved = match resolve_text_document(request, &id, workspace, "textDocument/definition") {
+        Ok(path) => path,
+        Err(response) => return response,
+    };
+    let Some(name) =
+        request.get("params").and_then(|value| value.get("name")).and_then(Value::as_str)
+    else {
+        return rpc_error(
+            id,
+            INVALID_PARAMS,
+            "invalid params: textDocument/definition requires name",
+        );
+    };
+    // The path is inside the workspace. `index_path` reads only that file.
+    let indexed = match beast_index::index_path(&resolved) {
+        Ok(index) => index,
+        Err(error) => return rpc_error(id, SERVER_ERROR, &error),
+    };
+    rpc_result(id, definition_locations(&resolved, &indexed, name))
+}
+
+/// `Err` is a finished JSON-RPC error line. The file is not read here.
+fn resolve_text_document(
+    request: &Value,
+    id: &Value,
+    workspace: &Path,
+    method: &str,
+) -> Result<PathBuf, String> {
+    let Some(uri) = request
+        .get("params")
+        .and_then(|value| value.get("textDocument"))
+        .and_then(|value| value.get("uri"))
+        .and_then(Value::as_str)
+    else {
+        return Err(rpc_error(
+            id.clone(),
+            INVALID_PARAMS,
+            &format!("invalid params: {method} requires textDocument.uri"),
+        ));
+    };
+    let path = match file_uri_path(uri) {
+        Ok(path) => path,
+        Err(message) => return Err(rpc_error(id.clone(), INVALID_PARAMS, &message)),
+    };
+    let resolved = match jail_document(workspace, &path) {
+        Ok(path) => path,
+        Err(message) => {
+            let code = if message == OUTSIDE_WORKSPACE { INVALID_PARAMS } else { SERVER_ERROR };
+            return Err(rpc_error(id.clone(), code, &message));
+        }
+    };
+    if !resolved.is_file() {
+        return Err(rpc_error(
+            id.clone(),
+            INVALID_PARAMS,
+            "invalid params: textDocument uri is not a file",
+        ));
+    }
+    Ok(resolved)
+}
+
+fn definition_locations(path: &Path, index: &beast_index::CodeIndex, name: &str) -> Value {
+    let uri = format!("file://{}", path.display());
+    Value::Array(
+        index
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.name == name)
+            .map(|symbol| {
+                json!({
+                    "uri": uri.as_str(),
+                    "line": symbol.line.saturating_sub(1),
+                })
+            })
+            .collect(),
+    )
 }
 
 fn file_uri_path(uri: &str) -> Result<PathBuf, String> {
@@ -480,6 +548,163 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let missing = workspace.path().join("missing.rs");
         let parsed = symbol_request(&file_uri(&missing), workspace.path());
+        assert!(parsed.get("result").is_none(), "{parsed}");
+        let message = parsed["error"]["message"].as_str().unwrap_or("");
+        assert!(!message.contains("outside workspace"), "{parsed}");
+    }
+
+    fn definition_request(uri: &str, name: &str, workspace: &Path) -> Value {
+        call(
+            "textDocument/definition",
+            json!(2),
+            json!({ "textDocument": { "uri": uri }, "name": name }),
+            workspace,
+        )
+    }
+
+    #[test]
+    fn definition_returns_indexed_line_for_params_name_without_position() {
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path().join("my dir");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("lib.rs");
+        fs::write(&file, "fn first() {}\nstruct Second {}\n").unwrap();
+        let uri = format!("file://{}/my%20dir/lib.rs", workspace.path().display());
+        let parsed = definition_request(&uri, "Second", workspace.path());
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], 2);
+        assert!(parsed.get("error").is_none(), "{parsed}");
+
+        let resolved = file.canonicalize().unwrap();
+        let indexed = beast_index::index_path(&resolved).unwrap();
+        let expected: Vec<_> =
+            indexed.symbols.iter().filter(|symbol| symbol.name == "Second").collect();
+        assert!(!expected.is_empty(), "indexer should record Second");
+        let found = parsed["result"].as_array().expect("location array");
+        assert_eq!(found.len(), expected.len());
+        for (symbol, location) in expected.iter().zip(found) {
+            assert_eq!(location["uri"], file_uri(&resolved));
+            assert_eq!(location["line"], symbol.line.saturating_sub(1));
+            assert!(location.get("documentation").is_none(), "{location}");
+            assert_eq!(location.as_object().unwrap().len(), 2, "{location}");
+        }
+        assert!(found.iter().any(|location| location["line"] == 1), "{found:?}");
+
+        let with_position = call(
+            "textDocument/definition",
+            json!(3),
+            json!({
+                "textDocument": { "uri": uri },
+                "name": "Second",
+                "position": { "line": 0, "character": 0 },
+            }),
+            workspace.path(),
+        );
+        assert!(with_position.get("error").is_none(), "{with_position}");
+        assert_eq!(with_position["result"], parsed["result"]);
+
+        let missing_name = call(
+            "textDocument/definition",
+            json!(4),
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 1, "character": 0 },
+            }),
+            workspace.path(),
+        );
+        assert!(missing_name.get("result").is_none(), "{missing_name}");
+        assert_eq!(missing_name["error"]["code"].as_i64(), Some(-32602), "{missing_name}");
+        let message = missing_name["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("requires name"), "{missing_name}");
+    }
+
+    #[test]
+    fn definition_unknown_name_returns_empty_result() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("lib.rs");
+        fs::write(&file, "fn documented() {}\n").unwrap();
+        let parsed = definition_request(&file_uri(&file), "not_in_file", workspace.path());
+        assert!(parsed.get("error").is_none(), "{parsed}");
+        assert_eq!(parsed["result"], json!([]));
+        assert!(!parsed.to_string().contains("documented"), "{parsed}");
+    }
+
+    #[test]
+    fn definition_does_not_read_a_file_outside_the_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.rs");
+        let body = b"fn zz_outside_marker() {}\n";
+        fs::write(&secret, body).unwrap();
+        let modified = fs::metadata(&secret).unwrap().modified().unwrap();
+
+        let uris = [
+            file_uri(&secret),
+            format!("file://{}/nested/../secret.rs", outside.path().display()),
+            format!("file://{}/nested/%2e%2e/secret.rs", outside.path().display()),
+            format!("file://{}/nested/%2E%2E/secret.rs", outside.path().display()),
+        ];
+        for uri in uris {
+            let response = handle_lsp_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "textDocument/definition",
+                    "params": {
+                        "textDocument": { "uri": uri },
+                        "name": "zz_outside_marker",
+                    },
+                })
+                .to_string(),
+                workspace.path(),
+            );
+            let parsed = parse_line(&response);
+            assert!(parsed.get("result").is_none(), "{uri}: {parsed}");
+            let message = parsed["error"]["message"].as_str().unwrap_or("");
+            assert!(message.contains("outside workspace"), "{uri}: {parsed}");
+            assert!(!response.contains("zz_outside_marker"), "{uri}: {response}");
+            assert_secret_unchanged(&secret, body, modified, &uri);
+        }
+    }
+
+    #[test]
+    fn definition_rejects_dotdot_that_stays_inside_the_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("lib.rs");
+        fs::write(&file, "fn documented() {}\n").unwrap();
+        fs::create_dir(workspace.path().join("nested")).unwrap();
+        let uri = format!("file://{}/nested/../lib.rs", workspace.path().display());
+        let parsed = definition_request(&uri, "documented", workspace.path());
+        assert!(parsed.get("result").is_none(), "{parsed}");
+        let message = parsed["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("outside workspace"), "{parsed}");
+        assert!(!parsed.to_string().contains("documented"), "{parsed}");
+    }
+
+    #[test]
+    fn definition_refuses_symlink_that_resolves_outside() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.rs");
+        let body = b"fn zz_symlink_marker() {}\n";
+        fs::write(&secret, body).unwrap();
+        let modified = fs::metadata(&secret).unwrap().modified().unwrap();
+        let link = workspace.path().join("link.rs");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let parsed = definition_request(&file_uri(&link), "zz_symlink_marker", workspace.path());
+        assert!(parsed.get("result").is_none(), "{parsed}");
+        let message = parsed["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("outside workspace"), "{parsed}");
+        assert!(!parsed.to_string().contains("zz_symlink_marker"), "{parsed}");
+        assert_secret_unchanged(&secret, body, modified, "symlink");
+    }
+
+    #[test]
+    fn definition_missing_file_inside_workspace_is_not_an_escape() {
+        let workspace = tempfile::tempdir().unwrap();
+        let missing = workspace.path().join("missing.rs");
+        let parsed = definition_request(&file_uri(&missing), "documented", workspace.path());
         assert!(parsed.get("result").is_none(), "{parsed}");
         let message = parsed["error"]["message"].as_str().unwrap_or("");
         assert!(!message.contains("outside workspace"), "{parsed}");
