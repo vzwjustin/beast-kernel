@@ -185,6 +185,9 @@ name = "beast-context"
 version = "0.1.0"
 dependencies = [
  "beast-kernel",
+ "serde",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]

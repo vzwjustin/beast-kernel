@@ -11,6 +11,10 @@ mod hypothesis;
 
 pub use hypothesis::{Hypothesis, HypothesisError, HypothesisLedger, HypothesisStatus};
 
+mod skills;
+
+pub use skills::{grant_skill, load_skills, Skill};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trust {
     Model = 0,
