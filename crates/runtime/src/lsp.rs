@@ -21,9 +21,12 @@
 //! jailed file and returns the symbols on that same 0-based line. Each item
 //! copies `name`, `kind`, and `line` from the index. It adds no column, no
 //! range, and no symbol the index did not return. A line with no symbol returns
-//! an empty list. A path that contains `..` or resolves outside is refused
-//! before any file outside the workspace is read. Completions and diagnostics
-//! are not produced.
+//! an empty list. `textDocument/rename` is refused with a JSON-RPC error. It
+//! does not write a file and does not apply a workspace edit. `newText` and any
+//! path in the request are ignored, so a marker named there is neither created
+//! nor copied into the response. A path that contains `..` or resolves outside
+//! is refused before any file outside the workspace is read. Completions and
+//! diagnostics are not produced.
 
 // `handle_lsp_request` is re-exported from the crate root for the CLI.
 #![allow(dead_code)]
@@ -50,7 +53,7 @@ const WORKSPACE_SYMBOL_LIMIT: usize = 20;
 /// `workspace` is the jail for `textDocument/documentSymbol`,
 /// `textDocument/definition`, `textDocument/references`, `textDocument/hover`,
 /// and `textDocument/documentHighlight`, and the tree `workspace/symbol`
-/// indexes. `initialize` and `shutdown` do not read it.
+/// indexes. `initialize`, `shutdown`, and `textDocument/rename` do not read it.
 #[must_use]
 pub fn handle_lsp_request(line: &str, workspace: &Path) -> String {
     let request = match serde_json::from_str::<Value>(line.trim()) {
@@ -72,6 +75,7 @@ pub fn handle_lsp_request(line: &str, workspace: &Path) -> String {
         "textDocument/references" => document_references(&request, id, workspace),
         "textDocument/hover" => document_hover(&request, id, workspace),
         "textDocument/documentHighlight" => document_highlight(&request, id, workspace),
+        "textDocument/rename" => document_rename(id),
         "workspace/symbol" => workspace_symbol(&request, id, workspace),
         _ => rpc_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}")),
     }
@@ -251,6 +255,16 @@ fn document_highlight(request: &Value, id: Value, workspace: &Path) -> String {
         Err(error) => return rpc_error(id, SERVER_ERROR, &error),
     };
     rpc_result(id, highlight_symbols(&indexed, line))
+}
+
+/// `textDocument/rename` is refused.
+///
+/// `params` may carry `newText` or a path that would create a file if it were
+/// written. Neither is applied: this does not write a file and does not return
+/// a workspace edit. The error text is fixed, so a marker name from the request
+/// is not copied into the response.
+fn document_rename(id: Value) -> String {
+    rpc_error(id, SERVER_ERROR, "textDocument/rename is refused")
 }
 
 fn highlight_symbols(index: &beast_index::CodeIndex, line: u64) -> Value {
@@ -1630,6 +1644,64 @@ mod tests {
         let message = parsed["error"]["message"].as_str().unwrap_or("");
         assert!(message.contains("not a file"), "{parsed}");
         assert!(!message.contains("outside workspace"), "{parsed}");
+    }
+
+    #[test]
+    fn rename_is_refused_and_does_not_write_a_marker_or_workspace_edit() {
+        let workspace = tempfile::tempdir().unwrap();
+        let source = workspace.path().join("lib.rs");
+        let body = b"fn documented() {}\n";
+        fs::write(&source, body).unwrap();
+        let modified = fs::metadata(&source).unwrap().modified().unwrap();
+
+        let marker_name = "zz_rename_marker";
+        let marker = workspace.path().join(marker_name);
+        let outside = tempfile::tempdir().unwrap();
+        let outside_marker = outside.path().join(marker_name);
+        assert!(!marker.exists());
+        assert!(!outside_marker.exists());
+
+        let new_text = format!("fn {marker_name}() {{}}\n");
+        let response = handle_lsp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "textDocument/rename",
+                "params": {
+                    "textDocument": { "uri": file_uri(&marker) },
+                    "position": { "line": 0, "character": 0 },
+                    "newName": marker_name,
+                    "newText": new_text.as_str(),
+                    "edit": {
+                        "changes": {
+                            file_uri(&marker): [{ "newText": new_text.as_str() }],
+                            file_uri(&source): [{ "newText": new_text.as_str() }],
+                            file_uri(&outside_marker): [{ "newText": new_text.as_str() }],
+                        },
+                        "documentChanges": [{
+                            "kind": "create",
+                            "uri": file_uri(&marker),
+                        }],
+                    },
+                },
+            })
+            .to_string(),
+            workspace.path(),
+        );
+        let parsed = parse_line(&response);
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], 21);
+        assert!(parsed.get("result").is_none(), "{parsed}");
+        assert!(parsed.get("error").is_some(), "{parsed}");
+        let message = parsed["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("refused"), "{parsed}");
+        assert!(!response.contains(marker_name), "{response}");
+        assert!(!response.contains("changes"), "{response}");
+        assert!(!response.contains("documentChanges"), "{response}");
+        assert!(!response.contains("newText"), "{response}");
+        assert!(!marker.exists(), "rename created {}", marker.display());
+        assert!(!outside_marker.exists(), "rename created {}", outside_marker.display());
+        assert_secret_unchanged(&source, body, modified, "rename");
     }
 
     #[test]
