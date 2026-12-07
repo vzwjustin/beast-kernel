@@ -20,8 +20,8 @@ pub use evidence::{CheckResult, CheckStatus, EvidenceCertificate, ToolEvidence, 
 pub use memory::{MemoryClass, MemoryRecord, VerificationState};
 pub use message::{estimate_tokens, ContentBlock, Message, Role};
 pub use permission::{
-    authorize, path_within_workspace, resolve_in_workspace, AuthRequest, Capability, Decision,
-    Policy,
+    authorize, path_within_workspace, resolve_in_workspace, self_improvement_block_reason,
+    AuthRequest, Capability, Decision, Policy,
 };
 pub use redact::redact;
 pub use task::{delegation_ceiling, infer_profile, ExecutionProfile, Task, TaskStatus};

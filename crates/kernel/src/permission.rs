@@ -95,6 +95,46 @@ pub fn authorize(policy: &Policy, request: &AuthRequest) -> Decision {
     Decision::Allow
 }
 
+/// Lexical reason self-improvement must not write `relative`.
+///
+/// `\\` is normalized to `/`. Empty and `.` components are ignored. This does
+/// not read the filesystem.
+#[must_use]
+pub fn self_improvement_block_reason(relative: &str) -> Option<&'static str> {
+    let slashed = relative.replace('\\', "/");
+    let ends_with_separator = slashed.ends_with('/');
+    let components: Vec<&str> =
+        slashed.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
+
+    if security_directory(&components, ends_with_separator) {
+        return Some("security/ is protected from self-improvement");
+    }
+    if has_sequence(&components, &["eval", "holdout"]) {
+        return Some("eval/holdout is protected from self-improvement");
+    }
+    if has_sequence(&components, &["contracts", "protected"]) {
+        return Some("contracts/protected is protected from self-improvement");
+    }
+    if components.contains(&"scorer.rs") {
+        return Some("scorer.rs is protected from self-improvement");
+    }
+    if components.contains(&"scorer") {
+        return Some("scorer is protected from self-improvement");
+    }
+    None
+}
+
+fn security_directory(components: &[&str], ends_with_separator: bool) -> bool {
+    components.iter().enumerate().any(|(index, part)| {
+        *part == "security" && (index + 1 < components.len() || ends_with_separator)
+    })
+}
+
+fn has_sequence(components: &[&str], sequence: &[&str]) -> bool {
+    let width = sequence.len();
+    width > 0 && components.windows(width).any(|window| window == sequence)
+}
+
 /// Join `user_path` to the workspace when it is relative, then jail it.
 pub fn resolve_in_workspace(workspace: &Path, user_path: &Path) -> Result<PathBuf, String> {
     if user_path.as_os_str().is_empty() {
@@ -142,8 +182,8 @@ impl From<String> for BeastError {
 #[cfg(test)]
 mod tests {
     use super::{
-        authorize, path_within_workspace, resolve_in_workspace, AuthRequest, Capability, Decision,
-        Policy,
+        authorize, path_within_workspace, resolve_in_workspace, self_improvement_block_reason,
+        AuthRequest, Capability, Decision, Policy,
     };
     use std::fs;
 
@@ -214,6 +254,78 @@ mod tests {
         assert!(
             error.contains("escapes") || error.contains("traversal") || error.contains("workspace"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn self_improvement_allows_ordinary_sources() {
+        assert_eq!(self_improvement_block_reason("src/lib.rs"), None);
+        assert_eq!(self_improvement_block_reason("crates/verify/src/lib.rs"), None);
+        assert_eq!(self_improvement_block_reason("holdout_notes.txt"), None);
+        assert_eq!(self_improvement_block_reason("not_scorer.rs"), None);
+        assert_eq!(self_improvement_block_reason("eval/holdout_notes.txt"), None);
+        assert_eq!(self_improvement_block_reason("notsecurity/policy.toml"), None);
+        assert_eq!(self_improvement_block_reason("foo/security"), None);
+        assert_eq!(self_improvement_block_reason("contracts/protected_notes.txt"), None);
+    }
+
+    #[test]
+    fn self_improvement_blocks_protected_paths() {
+        assert_eq!(
+            self_improvement_block_reason("eval/holdout/cases.json"),
+            Some("eval/holdout is protected from self-improvement")
+        );
+        assert_eq!(
+            self_improvement_block_reason("src/scorer.rs"),
+            Some("scorer.rs is protected from self-improvement")
+        );
+        assert_eq!(
+            self_improvement_block_reason("eval/scorer/weights.txt"),
+            Some("scorer is protected from self-improvement")
+        );
+        assert_eq!(
+            self_improvement_block_reason("security/policy.toml"),
+            Some("security/ is protected from self-improvement")
+        );
+        assert_eq!(
+            self_improvement_block_reason("contracts/protected/schema.json"),
+            Some("contracts/protected is protected from self-improvement")
+        );
+        assert_eq!(
+            self_improvement_block_reason("security/eval/holdout/scorer.rs"),
+            Some("security/ is protected from self-improvement")
+        );
+    }
+
+    #[test]
+    fn self_improvement_normalizes_backslashes_and_dot_segments() {
+        assert_eq!(
+            self_improvement_block_reason("eval\\holdout\\cases.json"),
+            self_improvement_block_reason("eval/holdout/cases.json")
+        );
+        assert_eq!(
+            self_improvement_block_reason("src\\scorer.rs"),
+            self_improvement_block_reason("src/scorer.rs")
+        );
+        assert_eq!(
+            self_improvement_block_reason("eval\\scorer\\weights.txt"),
+            self_improvement_block_reason("eval/scorer/weights.txt")
+        );
+        assert_eq!(
+            self_improvement_block_reason("security\\policy.toml"),
+            self_improvement_block_reason("security/policy.toml")
+        );
+        assert_eq!(
+            self_improvement_block_reason("security/./policy.toml"),
+            self_improvement_block_reason("security/policy.toml")
+        );
+        assert_eq!(
+            self_improvement_block_reason("eval/./holdout/cases.json"),
+            self_improvement_block_reason("eval/holdout/cases.json")
+        );
+        assert_eq!(
+            self_improvement_block_reason("security/"),
+            Some("security/ is protected from self-improvement")
         );
     }
 }
