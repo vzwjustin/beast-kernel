@@ -4,9 +4,12 @@
 //! and no other capability. `textDocument/documentSymbol` returns the symbols
 //! `beast_index::index_path` found for a `file://` path only after that path
 //! is inside the workspace. `textDocument/definition` returns that index's
-//! 0-based line for `params.name` in the same jailed file. A path that contains
-//! `..` or resolves outside is refused before any file outside the workspace is
-//! read. Hover text, diagnostics, and completions are not produced.
+//! 0-based line for `params.name` in the same jailed file.
+//! `textDocument/references` returns `beast_index::importers_of` for `params.file`
+//! or `params.name` after that same jail. Each item is a file URI and the string
+//! `inferred`, with no line. A path that contains `..` or resolves outside is
+//! refused before any file outside the workspace is read. Hover text, diagnostics,
+//! and completions are not produced.
 
 // `handle_lsp_request` is re-exported from the crate root for the CLI.
 #![allow(dead_code)]
@@ -29,8 +32,9 @@ const OUTSIDE_WORKSPACE: &str = "outside workspace";
 
 /// Answer one LSP JSON-RPC line.
 ///
-/// `workspace` is the jail for `textDocument/documentSymbol` and
-/// `textDocument/definition`. `initialize` and `shutdown` do not read it.
+/// `workspace` is the jail for `textDocument/documentSymbol`,
+/// `textDocument/definition`, and `textDocument/references`. `initialize` and
+/// `shutdown` do not read it.
 #[must_use]
 pub fn handle_lsp_request(line: &str, workspace: &Path) -> String {
     let request = match serde_json::from_str::<Value>(line.trim()) {
@@ -49,6 +53,7 @@ pub fn handle_lsp_request(line: &str, workspace: &Path) -> String {
         "shutdown" => rpc_result(id, Value::Null),
         "textDocument/documentSymbol" => document_symbol(&request, id, workspace),
         "textDocument/definition" => document_definition(&request, id, workspace),
+        "textDocument/references" => document_references(&request, id, workspace),
         _ => rpc_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}")),
     }
 }
@@ -106,6 +111,67 @@ fn document_definition(request: &Value, id: Value, workspace: &Path) -> String {
         Err(error) => return rpc_error(id, SERVER_ERROR, &error),
     };
     rpc_result(id, definition_locations(&resolved, &indexed, name))
+}
+
+/// `textDocument/references` params, either shape:
+/// `{ "textDocument": { "uri": "file://..." }, "file": "b" }` or the same object
+/// with `name` instead of `file`.
+///
+/// The uri is jailed to the workspace before that workspace is indexed. A
+/// non-empty `file` is the path passed to `beast_index::importers_of`; otherwise
+/// `name` is that path. `position` is ignored. Each item is
+/// `{ "uri": "file://...", "relationship": "inferred" }` and has no line. An
+/// unknown file returns `[]`, not an error.
+fn document_references(request: &Value, id: Value, workspace: &Path) -> String {
+    if let Err(response) = resolve_text_document(request, &id, workspace, "textDocument/references")
+    {
+        return response;
+    }
+    let Some(target) = reference_file(request) else {
+        return rpc_error(
+            id,
+            INVALID_PARAMS,
+            "invalid params: textDocument/references requires name or file",
+        );
+    };
+    let root = match workspace.canonicalize() {
+        Ok(path) => path,
+        Err(error) => return rpc_error(id, SERVER_ERROR, &format!("workspace: {error}")),
+    };
+    // The uri is inside the workspace. Index that workspace, not a path outside it.
+    let indexed = match beast_index::index_path(&root) {
+        Ok(index) => index,
+        Err(error) => return rpc_error(id, SERVER_ERROR, &error),
+    };
+    rpc_result(id, reference_locations(&root, &beast_index::importers_of(&indexed, target)))
+}
+
+/// `file` when it is a non-empty string, otherwise `name`.
+fn reference_file(request: &Value) -> Option<&str> {
+    let params = request.get("params")?;
+    for key in ["file", "name"] {
+        if let Some(value) = params.get(key).and_then(Value::as_str) {
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn reference_locations(root: &Path, importers: &[String]) -> Value {
+    Value::Array(
+        importers
+            .iter()
+            .map(|from| {
+                let path = root.join(from);
+                json!({
+                    "uri": format!("file://{}", path.display()),
+                    "relationship": "inferred",
+                })
+            })
+            .collect(),
+    )
 }
 
 /// `Err` is a finished JSON-RPC error line. The file is not read here.
@@ -707,6 +773,198 @@ mod tests {
         let parsed = definition_request(&file_uri(&missing), "documented", workspace.path());
         assert!(parsed.get("result").is_none(), "{parsed}");
         let message = parsed["error"]["message"].as_str().unwrap_or("");
+        assert!(!message.contains("outside workspace"), "{parsed}");
+    }
+
+    fn references_request(uri: &str, key: &str, target: &str, workspace: &Path) -> Value {
+        call(
+            "textDocument/references",
+            json!(5),
+            json!({ "textDocument": { "uri": uri }, key: target }),
+            workspace,
+        )
+    }
+
+    fn assert_inferred_reference(location: &Value, path: &Path) {
+        assert_eq!(location["uri"], file_uri(path));
+        assert_eq!(location["relationship"], "inferred");
+        assert!(location.get("line").is_none(), "{location}");
+        assert!(location.get("range").is_none(), "{location}");
+        assert!(location.get("character").is_none(), "{location}");
+        assert!(location.get("documentation").is_none(), "{location}");
+        assert_eq!(location.as_object().unwrap().len(), 2, "{location}");
+    }
+
+    #[test]
+    fn references_returns_importers_for_name_or_file_without_a_line() {
+        let workspace = tempfile::tempdir().unwrap();
+        let src = workspace.path().join("src");
+        fs::create_dir(&src).unwrap();
+        let importer = src.join("a.rs");
+        fs::write(&importer, "use crate::b;\n").unwrap();
+        fs::write(workspace.path().join("c.rs"), "use crate::b;\nuse crate::b;\n").unwrap();
+        let target = workspace.path().join("b.rs");
+        fs::write(&target, "fn documented() {}\n").unwrap();
+        let uri = file_uri(&target);
+
+        let root = workspace.path().canonicalize().unwrap();
+        let indexed = beast_index::index_path(&root).unwrap();
+        let expected = beast_index::importers_of(&indexed, "b");
+        assert!(expected.len() >= 2, "{expected:?}");
+
+        let parsed = references_request(&uri, "name", "b", workspace.path());
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], 5);
+        assert!(parsed.get("error").is_none(), "{parsed}");
+        let found = parsed["result"].as_array().expect("reference array");
+        assert_eq!(found.len(), expected.len());
+        for (from, location) in expected.iter().zip(found) {
+            assert_inferred_reference(location, &root.join(from));
+        }
+        assert!(!parsed.to_string().contains("\"line\""), "{parsed}");
+
+        let by_file = references_request(&uri, "file", "b", workspace.path());
+        assert!(by_file.get("error").is_none(), "{by_file}");
+        assert_eq!(by_file["result"], parsed["result"]);
+
+        let file_wins = call(
+            "textDocument/references",
+            json!(6),
+            json!({
+                "textDocument": { "uri": uri },
+                "name": "not-imported",
+                "file": "b",
+            }),
+            workspace.path(),
+        );
+        assert!(file_wins.get("error").is_none(), "{file_wins}");
+        assert_eq!(file_wins["result"], parsed["result"]);
+
+        let with_position = call(
+            "textDocument/references",
+            json!(7),
+            json!({
+                "textDocument": { "uri": uri },
+                "name": "b",
+                "position": { "line": 4, "character": 2 },
+            }),
+            workspace.path(),
+        );
+        assert!(with_position.get("error").is_none(), "{with_position}");
+        assert_eq!(with_position["result"], parsed["result"]);
+        assert!(with_position["result"][0].get("line").is_none(), "{with_position}");
+
+        let missing_target = call(
+            "textDocument/references",
+            json!(8),
+            json!({ "textDocument": { "uri": uri } }),
+            workspace.path(),
+        );
+        assert!(missing_target.get("result").is_none(), "{missing_target}");
+        assert_eq!(missing_target["error"]["code"].as_i64(), Some(-32602), "{missing_target}");
+        let message = missing_target["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("requires name or file"), "{missing_target}");
+    }
+
+    #[test]
+    fn references_unknown_file_returns_empty_result() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("lonely.rs");
+        fs::write(&file, "fn unused() {}\n").unwrap();
+        fs::write(workspace.path().join("a.rs"), "use crate::b;\n").unwrap();
+        let parsed = references_request(&file_uri(&file), "file", "lonely", workspace.path());
+        assert!(parsed.get("error").is_none(), "{parsed}");
+        assert_eq!(parsed["result"], json!([]));
+        let by_name =
+            references_request(&file_uri(&file), "name", "not-imported", workspace.path());
+        assert!(by_name.get("error").is_none(), "{by_name}");
+        assert_eq!(by_name["result"], json!([]));
+        assert!(!parsed.to_string().contains("\"line\""), "{parsed}");
+    }
+
+    #[test]
+    fn references_does_not_read_a_file_outside_the_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.rs");
+        let body = b"fn zz_outside_marker() {}\n";
+        fs::write(&secret, body).unwrap();
+        let modified = fs::metadata(&secret).unwrap().modified().unwrap();
+
+        let uris = [
+            file_uri(&secret),
+            format!("file://{}/nested/../secret.rs", outside.path().display()),
+            format!("file://{}/nested/%2e%2e/secret.rs", outside.path().display()),
+            format!("file://{}/nested/%2E%2E/secret.rs", outside.path().display()),
+        ];
+        for uri in uris {
+            let response = handle_lsp_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "textDocument/references",
+                    "params": {
+                        "textDocument": { "uri": uri },
+                        "name": "zz_outside_marker",
+                        "file": "secret.rs",
+                    },
+                })
+                .to_string(),
+                workspace.path(),
+            );
+            let parsed = parse_line(&response);
+            assert!(parsed.get("result").is_none(), "{uri}: {parsed}");
+            let message = parsed["error"]["message"].as_str().unwrap_or("");
+            assert!(message.contains("outside workspace"), "{uri}: {parsed}");
+            assert!(!response.contains("zz_outside_marker"), "{uri}: {response}");
+            assert_secret_unchanged(&secret, body, modified, &uri);
+        }
+    }
+
+    #[test]
+    fn references_rejects_dotdot_that_stays_inside_the_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("lib.rs");
+        fs::write(&file, "fn documented() {}\n").unwrap();
+        fs::write(workspace.path().join("a.rs"), "use crate::lib;\n").unwrap();
+        fs::create_dir(workspace.path().join("nested")).unwrap();
+        let uri = format!("file://{}/nested/../lib.rs", workspace.path().display());
+        let parsed = references_request(&uri, "name", "lib", workspace.path());
+        assert!(parsed.get("result").is_none(), "{parsed}");
+        let message = parsed["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("outside workspace"), "{parsed}");
+        assert!(!parsed.to_string().contains("documented"), "{parsed}");
+    }
+
+    #[test]
+    fn references_refuses_symlink_that_resolves_outside() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.rs");
+        let body = b"fn zz_symlink_marker() {}\n";
+        fs::write(&secret, body).unwrap();
+        let modified = fs::metadata(&secret).unwrap().modified().unwrap();
+        let link = workspace.path().join("link.rs");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let parsed = references_request(&file_uri(&link), "file", "secret", workspace.path());
+        assert!(parsed.get("result").is_none(), "{parsed}");
+        let message = parsed["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("outside workspace"), "{parsed}");
+        assert!(!parsed.to_string().contains("zz_symlink_marker"), "{parsed}");
+        assert_secret_unchanged(&secret, body, modified, "symlink");
+    }
+
+    #[test]
+    fn references_missing_file_inside_workspace_is_not_an_escape() {
+        let workspace = tempfile::tempdir().unwrap();
+        let missing = workspace.path().join("missing.rs");
+        let parsed =
+            references_request(&file_uri(&missing), "name", "documented", workspace.path());
+        assert!(parsed.get("result").is_none(), "{parsed}");
+        assert_eq!(parsed["error"]["code"].as_i64(), Some(-32602), "{parsed}");
+        let message = parsed["error"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("not a file"), "{parsed}");
         assert!(!message.contains("outside workspace"), "{parsed}");
     }
 
