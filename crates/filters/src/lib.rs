@@ -217,6 +217,18 @@ pub fn builtin_packs() -> Vec<FilterPack> {
                 drop_line(r"^make: Leaving directory\b"),
             ],
         ),
+        pack(
+            "vitest",
+            Some(r"(^|\s)vitest(\s|$)"),
+            vec![
+                keep_line(r"FAIL"),
+                keep_line(r"failed"),
+                keep_line(r"Error"),
+                keep_line(r"AssertionError"),
+                drop_line(r"^\s*[✓✔√]\s+\S.*$"),
+                drop_line(r"^\s*PASS\s+\S.*$"),
+            ],
+        ),
     ]
 }
 
@@ -760,6 +772,25 @@ error: could not compile `beast` (lib) due to 1 previous error
         "make: Leaving directory '/src/quiet'\n",
     );
 
+    const VITEST_FAIL: &str = concat!(
+        " RUN  v3.2.4 /work/web\n",
+        " \u{2713} src/math.test.ts > adds numbers\n",
+        " \u{2714} src/math.test.ts > adds zero\n",
+        " \u{221a} src/math.test.ts > adds empty\n",
+        "PASS src/pure.test.ts > adds blank\n",
+        " PASS src/math.test.ts > adds spaced\n",
+        " \u{2713} src/quiet.test.ts > renders title\n",
+        "PASS src/overlap.test.ts > FAIL stays\n",
+        " \u{2713} src/mixed.test.ts > FAIL still shown\n",
+        "PASS src/setup.test.ts > failed early\n",
+        " \u{2713} src/err.test.ts > Error path\n",
+        "PASS src/assert.test.ts > AssertionError case\n",
+        " FAIL  src/math.test.ts > rejects bad input\n",
+        "AssertionError: expected 1 to be 2\n",
+        " Test Files  1 failed | 2 passed (3)\n",
+        "Error: snapshot mismatch\n",
+    );
+
     const HOSTILE_RAW: &str = concat!(
         "routine heartbeat ok\n",
         "thread 'main' panicked at src/lib.rs:3:1:\n",
@@ -935,6 +966,7 @@ regex = "^make: Entering"
             "clippy",
             "rustfmt",
             "make",
+            "vitest",
         ] {
             let pack =
                 packs.iter().find(|pack| pack.id == id).unwrap_or_else(|| panic!("missing {id}"));
@@ -1194,6 +1226,64 @@ regex = "^make: Entering"
             ],
             &["make: Entering directory '/src/quiet'", "make: Leaving directory '/src/quiet'"],
         );
+    }
+
+    #[test]
+    fn vitest_pack_golden() {
+        assert_pack_golden(
+            "npx vitest run",
+            VITEST_FAIL,
+            &[
+                "PASS src/overlap.test.ts > FAIL stays",
+                "\u{2713} src/mixed.test.ts > FAIL still shown",
+                "PASS src/setup.test.ts > failed early",
+                "\u{2713} src/err.test.ts > Error path",
+                "PASS src/assert.test.ts > AssertionError case",
+                "FAIL  src/math.test.ts > rejects bad input",
+                "AssertionError: expected 1 to be 2",
+                "Test Files  1 failed | 2 passed (3)",
+                "Error: snapshot mismatch",
+            ],
+            &[
+                "\u{2713} src/math.test.ts > adds numbers",
+                "\u{2714} src/math.test.ts > adds zero",
+                "\u{221a} src/math.test.ts > adds empty",
+                "PASS src/pure.test.ts > adds blank",
+                "PASS src/math.test.ts > adds spaced",
+                "\u{2713} src/quiet.test.ts > renders title",
+            ],
+        );
+    }
+
+    #[test]
+    fn vitest_pack_matches_only_its_own_word() {
+        let raw = " \u{2713} src/math.test.ts > adds numbers\nPASS src/pure.test.ts > adds blank\n";
+        for command in ["myvitest run", "cargo test", "vitest-ui", "notvitest"] {
+            let filtered = apply(command, raw, 0, FilterMode::Compact, &[]);
+            assert_eq!(filtered.exit_code, 0, "{command}");
+            assert!(filtered.text.contains("adds numbers"), "{command}\n{}", filtered.text);
+            assert!(filtered.text.contains("adds blank"), "{command}\n{}", filtered.text);
+            assert!(!filtered.text.contains("failure_preserved"), "{command}");
+        }
+        for command in ["vitest", "npx vitest", "pnpm exec vitest run"] {
+            for mode in [FilterMode::Compact, FilterMode::Adaptive] {
+                let filtered = apply(command, raw, 0, mode, &[]);
+                assert_eq!(filtered.exit_code, 0, "{command} {mode:?}");
+                assert!(
+                    !filtered.text.contains("adds numbers"),
+                    "{command} {mode:?}\n{}",
+                    filtered.text
+                );
+                assert!(
+                    !filtered.text.contains("adds blank"),
+                    "{command} {mode:?}\n{}",
+                    filtered.text
+                );
+            }
+            let raw_out = apply(command, raw, 127, FilterMode::Raw, &[]);
+            assert_eq!(raw_out.exit_code, 127, "{command}");
+            assert_eq!(raw_out.text, raw, "{command}");
+        }
     }
 
     #[test]
