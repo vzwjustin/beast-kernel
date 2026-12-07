@@ -27,6 +27,9 @@ pub use assert_gap::tests_without_assertions;
 mod weak_diff;
 
 pub use weak_diff::added_tests_without_assertions;
+mod assertion_count;
+
+pub use assertion_count::assertion_count;
 mod counterfactual_gate;
 
 pub use counterfactual_gate::verify_with_counterfactual;
