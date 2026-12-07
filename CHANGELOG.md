@@ -1,0 +1,20 @@
+# Changelog
+
+## 0.1.0
+
+First working slice.
+
+- Cargo workspace, edition 2021, stable toolchain.
+- Permission checks, path jail, budgets, secret redaction.
+- SQLite event chain, checkpoints, session fork and export.
+- Scripted provider plus OpenAI chat and Anthropic Messages streaming.
+- Router with a single-model choice per profile. Parallel premium models are not launched.
+- Filesystem, shell, patch, search, git read, HTTP, and compose tools.
+- Context compiler, compaction, invalidation, and a linter for contradictions.
+- Declarative token filters and built-in packs.
+- Contracts, baseline versus new failures, test-weakening detection, evidence certificates.
+- One-agent runtime, local worker subprocess, stagnation detector, architecture boundary check.
+- CLI, one-shot mission-control view, and a local status page.
+- Acceptance tests for the behaviors listed in `TESTING.md`.
+
+Not in this version: OS sandbox beyond `unshare --net`, Tree-sitter, LSP, Tantivy, MCP tool calls, ACP, remote workers, SWE-bench, and a formal verifier.

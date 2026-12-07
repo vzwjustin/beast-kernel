@@ -1,0 +1,53 @@
+# Feature matrix
+
+This is a reading of public pages, not a bake-off. BEAST did not run those products. A cell is "documented" when the cited page says it, and "not surveyed" when this session did not open a current source. Nothing here is a parity claim.
+
+Sources, with the dates they print:
+
+- Index Agentica, "Terminal coding agents compared", last verified 2026-10-02. https://indexagentica.com/compare/coding-agent-harnesses/
+- Loams, "Coding-agent harnesses, taken apart", 2026-10-18. https://loams.dev/blog/coding-agent-harnesses
+- Secondary excerpts used only where noted: https://llms-technical-reviews.com/compare/coding-agents/ and https://romankryvolapov.com/en/ai-agent-harnesses/ (2026-10-30).
+
+Versions below are the ones those pages named. They go stale. Check the project before relying on a version.
+
+## Surveyed products
+
+| Product | Version named in the source | License named in the source | Documented strengths | Documented limits | BEAST today |
+| --- | --- | --- | --- | --- | --- |
+| Claude Code | v2.1.287 (2026-10-01) | Proprietary | Permission modes, OS Bash sandbox on macOS/Linux/WSL2, MCP client, skills, `claude -p`, checkpoints, subagents, reads `CLAUDE.md` and `AGENTS.md` | Sandbox off by default. File tools, MCP, and hooks run outside it. Native Windows unsandboxed. Auto mode is a classifier, not the boundary | No Claude subscription adapter. Anthropic Messages SSE is implemented against a local fixture. Permissions are code, default deny for network. No OS filesystem sandbox. No MCP server. No skills loader |
+| OpenAI Codex CLI | rust-v0.160.0 (2026-10-01) | Apache-2.0 | Sandbox on by default (Seatbelt / bubblewrap), `codex exec`, MCP client, skills, `AGENTS.md` | `danger-full-access` removes limits. The `codex mcp-server` command was removed per the Agentica page | No Codex app-server client. OpenAI chat SSE is implemented. Sandbox is `unshare --net` or refuse. `AGENTS.md` is a repo rule file, not an importer |
+| Gemini CLI | v0.62.0 (2026-09-29) | Apache-2.0 | Opt-in sandbox (Seatbelt, Docker, Podman, gVisor, LXC), `gemini -p`, MCP, skills, `GEMINI.md` | Sandbox is opt-in | Gemini has no adapter. `doctor` marks it unavailable |
+| GitHub Copilot CLI | v1.0.91 (2026-10-01) | Proprietary | Several models, `copilot -p`, MCP, skills, instruction files including `AGENTS.md` | Needs a Copilot subscription. Sandbox called a public preview in the Agentica page | No Copilot adapter |
+| OpenCode | v1.18.34 (2026-09-30); site mentioned v2 | MIT | Many providers, `opencode run` and `serve`, per-tool allow/ask/deny, plan agent, MCP, skills | No OS sandbox in the sources used by Agentica | Per-tool policy is a fixed capability list, not a glob config importer |
+| Cline | desktop-v0.0.42 around 2026-10-02; CLI separate | Apache-2.0 | Many providers, plan/act, MCP, skills, headless `--json` | CLI auto-approves by default per Agentica. Loams: native tools since 3.35; no OS sandbox | Default policy does not auto-approve network or spawn |
+| goose | v1.52.0 (2026-09-23) | Apache-2.0 in the repo; docs conflict noted by Agentica | Extensions are MCP servers, many providers, skills | Default autonomous approval. No OS sandbox in the Loams reading | MCP client lists tools and does not grant them |
+| Aider | v0.86.0 (2025-08-09) | Apache-2.0 | Git commit per edit, lint/test loop, repo map | No sandbox. No MCP or skills in the Agentica row. Last release they listed is August 2025 | Git writes are refused. Repo map is a regex index, not tree-sitter |
+| Cursor agent | not pinned | proprietary, not re-read as a license file | Auto-review plus sandbox, allowlist, worktrees, MCP ask-by-default (Loams, 2026-10-18) | Terminal approvals described as best-effort. Linux sandbox needs Landlock v3 | No Cursor rules importer. No worktree scheduler |
+| Roo Code | docs still online; Loams says shut down May 2026 | not recorded here | Orchestrator delegated subtasks; ignore file was not a sandbox | Product shutdown reported by Loams | Not a goal to clone a shut-down product |
+
+Loams also describes the shared loop: the model proposes tool calls, the harness gates them, compaction rewrites context, and checkpoints are undo rather than prevention. BEAST follows that split. The gate is `authorize`. Compaction keeps mandatory strings. Checkpoints restore file bytes only.
+
+## Capability rows
+
+| Capability | Where it showed up | BEAST | Status |
+| --- | --- | --- | --- |
+| Tool loop with structured calls | Claude Code, Codex, Cline after 3.35 (Loams) | `execute` plus tool schemas | Verified with the scripted provider and local SSE fixtures |
+| Permission gate outside the model | All of the surveyed harnesses, with different defaults | `authorize`, default deny network and spawn | Verified |
+| OS sandbox | Codex on by default; Claude Code and Gemini opt-in; Cursor Landlock/Seatbelt (Loams, Agentica) | `unshare --net` or refuse | Partial. Not a filesystem sandbox |
+| MCP client | Every harness in the Agentica table | `initialize` and `tools/list` only | Partial. Calls are not implemented |
+| Skills and hooks | Claude Code, Codex, Gemini, Copilot, OpenCode, Cline, goose | Not loaded | Unimplemented |
+| Subagents | Claude Code, OpenCode, goose, Roo (Loams) | `spawn_agent` denied; lightweight ceiling 0 | Implemented as a refusal, verified |
+| Checkpoints / rewind | Claude Code, Cursor, Cline, OpenCode (Loams) | File-byte checkpoints | Verified for bytes, not for shell side effects |
+| Repo map / retrieval | Aider tree-sitter map; Continue FTS plus embeddings (secondary excerpt) | Regex symbols, inferred imports | Integrated, not semantic search |
+| Headless CLI | `claude -p`, `codex exec`, `gemini -p`, `copilot -p`, `opencode run` | `beast run --json` | Implemented |
+| Instruction files | `AGENTS.md`, `CLAUDE.md`, and others | `AGENTS.md` is documentation for humans and agents. It is not injected into every prompt | By design for this slice |
+
+## Named and not re-verified here
+
+Devin, Windsurf, Amp, Kiro, Qwen Code, Zed AI, JetBrains AI, Junie, Amazon Q Developer, SWE-agent, AutoGPT, AutoGen, LangGraph, CrewAI, RTK, Pi, and OpenHands were named in the build brief. This session did not open current official docs for each of them, so they have no capability cells. OpenHands appears in the secondary comparison as a control plane that can delegate to an ACP agent. ACP itself is unimplemented in BEAST.
+
+RTK is the public inspiration for filtering command output. BEAST filters are original: declarative packs, a safety keep for failures, and an exit code that the filter cannot change. That is not a claim about RTK's license or internals.
+
+## Licensing
+
+BEAST is MIT OR Apache-2.0. Adapters speak published HTTP protocols. They do not reuse another product's source, prompt text, or authentication client. Proprietary products in the table are described from secondary write-ups of their docs. Do not copy their prompts or clients into this tree.

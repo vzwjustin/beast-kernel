@@ -1,0 +1,19 @@
+[package]
+name = "beast-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Independent verification authority, contracts, and anti-cheat checks"
+publish.workspace = true
+
+[dependencies]
+beast-kernel.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,46 @@
+# Implementation status
+
+Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings` passed on this tree. "Verified" means a test in this repository exercises the behavior. It does not mean the behavior is proven for every input.
+
+| Capability | State | Evidence |
+| --- | --- | --- |
+| Kernel types, budgets, redaction | Verified | `beast-kernel` tests |
+| Path jail and default deny list | Verified | kernel and tools tests |
+| SQLite event hash chain | Verified | `chain_roundtrip_and_tamper_detection` |
+| Checkpoints of file bytes | Verified | store and acceptance tests |
+| Scripted provider | Verified | provider and acceptance tests |
+| OpenAI chat SSE tool calls | Verified | local TCP fixture, not api.openai.com |
+| Anthropic Messages SSE | Verified | local TCP fixture |
+| OpenAI-compatible presets | Implemented | presets share the OpenAI parser; limits unverified |
+| Gemini, Bedrock, Hugging Face native adapters | Unimplemented | `doctor` reports them unavailable |
+| Router, no parallel premium | Verified | route tests; `parallel_premium` stays false |
+| Files, patch, search, git read | Verified | tools tests |
+| Shell with unshare or fail-closed | Verified | tools and acceptance tests accept either outcome |
+| HTTP deny without Network | Verified | tools and acceptance tests |
+| Compose cannot escape the jail | Verified | tools and acceptance tests |
+| Context compiler and compaction | Verified | context tests and model-switch acceptance test |
+| Stale memory invalidation | Verified | context tests |
+| Token filters | Verified | filter tests; benchmark preserves exit 101 |
+| Contracts and verdicts | Verified | verify tests |
+| Baseline versus new failures | Verified | verify tests |
+| Test weakening detection | Verified | verify tests |
+| Evidence certificates | Verified | acceptance path saves a certificate whose hash matches the body |
+| One-agent fast path | Verified | lightweight delegation ceiling and CLI test |
+| Stagnation detector | Verified | acceptance test; stress signatures get a higher threshold |
+| Local worker subprocess | Verified | failure does not mark the session verified |
+| Concurrent claims | Verified | acceptance test |
+| MCP tools/list without grants | Verified | acceptance test |
+| Self-improvement path lock | Verified | acceptance test |
+| Architecture boundary check | Implemented | `beast contracts` reads `.beast/architecture.toml` |
+| CLI command set in `main.rs` | Implemented | CLI integration test covers doctor, init, run |
+| Mission-control text and one Ratatui frame | Verified | TUI tests |
+| Local status page | Implemented | `beast serve`; no browser test in CI |
+| Interactive TUI | Unimplemented | |
+| Full-text and tree-sitter index | Unimplemented | regex index is integrated and labeled inferred for imports |
+| LSP, DAP, rr, perf, eBPF | Unimplemented | |
+| ACP | Unimplemented | |
+| MCP tools/call and MCP server | Unimplemented | |
+| Remote workers | Unimplemented | local supervise only |
+| SWE-bench and harness-versus-harness eval | Unimplemented | filter microbenchmark only |
+| Formal verification | Unimplemented | certificates say they are empirical |
+| OS filesystem sandbox | Unimplemented | network namespace only, when `unshare` exists |

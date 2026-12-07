@@ -1,0 +1,857 @@
+//! Local event store.
+//!
+//! Sessions are an append-only hash chain plus relational rows for memories,
+//! checkpoints, jobs, and certificates. Replay reads the chain. It does not
+//! re-execute model calls.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use beast_kernel::{
+    chain_hash, now_rfc3339, sha256_hex, BeastError, Event, EvidenceCertificate, MemoryClass,
+    MemoryRecord, Result, Task, VerificationState,
+};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+INSERT OR IGNORE INTO meta(key, value) VALUES ('schema', '1');
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    status TEXT NOT NULL,
+    workspace TEXT NOT NULL,
+    parent_id TEXT
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    prev_hash TEXT NOT NULL,
+    hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memories (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    class TEXT NOT NULL,
+    body TEXT NOT NULL,
+    source TEXT NOT NULL,
+    source_hash TEXT,
+    scope TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    verification TEXT NOT NULL,
+    mandatory INTEGER NOT NULL,
+    invalidated INTEGER NOT NULL,
+    invalidation_reason TEXT,
+    created_at TEXT NOT NULL,
+    symbols TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    objective TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    status TEXT NOT NULL,
+    acceptance TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS blobs (
+    hash TEXT PRIMARY KEY,
+    bytes BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS checkpoints (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    files_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS certificates (
+    task_id TEXT PRIMARY KEY,
+    body TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS claims (
+    path TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    command TEXT NOT NULL,
+    state TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS model_stats (
+    model_id TEXT PRIMARY KEY,
+    attempts INTEGER NOT NULL,
+    successes INTEGER NOT NULL,
+    total_latency_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS lessons (
+    id TEXT PRIMARY KEY,
+    root_cause TEXT NOT NULL,
+    invariant_text TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    test_name TEXT,
+    created_at TEXT NOT NULL
+);
+"#;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionRow {
+    pub id: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub provider: String,
+    pub model: String,
+    pub status: String,
+    pub workspace: String,
+    pub parent_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobRow {
+    pub id: String,
+    pub session_id: String,
+    pub command: String,
+    pub state: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Lesson {
+    pub id: String,
+    pub root_cause: String,
+    pub invariant_text: String,
+    pub signature: String,
+    pub test_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelStatRow {
+    pub model_id: String,
+    pub attempts: u32,
+    pub successes: u32,
+    pub total_latency_ms: u64,
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path).map_err(storage)?;
+        conn.execute_batch(SCHEMA).map_err(storage)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")
+            .map_err(storage)?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.conn.lock().map_err(|_| BeastError::Storage("store lock poisoned".into()))
+    }
+
+    pub fn create_session(&self, session: &SessionRow) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO sessions (id, created_at, updated_at, provider, model, status, workspace, parent_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                session.id,
+                session.created_at,
+                session.updated_at,
+                session.provider,
+                session.model,
+                session.status,
+                session.workspace,
+                session.parent_id
+            ],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    pub fn update_session(
+        &self,
+        id: &str,
+        status: &str,
+        model: &str,
+        provider: &str,
+    ) -> Result<()> {
+        let conn = self.lock()?;
+        let updated = now_rfc3339();
+        let changed = conn
+            .execute(
+                "UPDATE sessions SET status = ?1, model = ?2, provider = ?3, updated_at = ?4 WHERE id = ?5",
+                params![status, model, provider, updated, id],
+            )
+            .map_err(storage)?;
+        if changed == 0 {
+            return Err(BeastError::NotFound(format!("session {id}")));
+        }
+        Ok(())
+    }
+
+    pub fn session(&self, id: &str) -> Result<SessionRow> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, created_at, updated_at, provider, model, status, workspace, parent_id FROM sessions WHERE id = ?1",
+            params![id],
+            map_session,
+        )
+        .map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => BeastError::NotFound(format!("session {id}")),
+            other => storage(other),
+        })
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<SessionRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT id, created_at, updated_at, provider, model, status, workspace, parent_id FROM sessions ORDER BY created_at")
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([], map_session)
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        Ok(rows)
+    }
+
+    pub fn append_event(
+        &self,
+        session_id: &str,
+        kind: &str,
+        payload: serde_json::Value,
+    ) -> Result<Event> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(storage)?;
+        let prev: String = tx
+            .query_row(
+                "SELECT hash FROM events WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|_| "genesis".into());
+        let hash = chain_hash(&prev, &payload);
+        let ts = now_rfc3339();
+        tx.execute(
+            "INSERT INTO events (session_id, ts, kind, payload, prev_hash, hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![session_id, ts, kind, payload.to_string(), prev, hash],
+        )
+        .map_err(storage)?;
+        let id = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
+        tx.execute("UPDATE sessions SET updated_at = ?1 WHERE id = ?2", params![ts, session_id])
+            .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(Event {
+            id,
+            session_id: session_id.to_string(),
+            ts,
+            kind: kind.to_string(),
+            payload,
+            prev_hash: prev,
+            hash,
+        })
+    }
+
+    pub fn events(&self, session_id: &str) -> Result<Vec<Event>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, session_id, ts, kind, payload, prev_hash, hash FROM events WHERE session_id = ?1 ORDER BY id",
+            )
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                let payload: String = row.get(4)?;
+                let id: i64 = row.get(0)?;
+                Ok(Event {
+                    id: u64::try_from(id).unwrap_or(0),
+                    session_id: row.get(1)?,
+                    ts: row.get(2)?,
+                    kind: row.get(3)?,
+                    payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
+                    prev_hash: row.get(5)?,
+                    hash: row.get(6)?,
+                })
+            })
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        Ok(rows)
+    }
+
+    pub fn verify_chain(&self, session_id: &str) -> Result<()> {
+        let events = self.events(session_id)?;
+        let mut prev = "genesis".to_string();
+        for event in events {
+            if event.prev_hash != prev {
+                return Err(BeastError::Storage(format!(
+                    "event {} breaks the hash chain",
+                    event.id
+                )));
+            }
+            let expected = chain_hash(&prev, &event.payload);
+            if expected != event.hash {
+                return Err(BeastError::Storage(format!(
+                    "event {} payload hash mismatch",
+                    event.id
+                )));
+            }
+            prev = event.hash;
+        }
+        Ok(())
+    }
+
+    pub fn put_memory(&self, memory: &MemoryRecord) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO memories (
+                id, session_id, class, body, source, source_hash, scope, confidence, verification,
+                mandatory, invalidated, invalidation_reason, created_at, symbols
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                memory.id,
+                memory.session_id,
+                serde_json::to_string(&memory.class).unwrap_or_else(|_| "\"fact\"".into()),
+                memory.body,
+                memory.source,
+                memory.source_hash,
+                memory.scope,
+                memory.confidence,
+                serde_json::to_string(&memory.verification)
+                    .unwrap_or_else(|_| "\"unverified\"".into()),
+                i64::from(memory.mandatory),
+                i64::from(memory.invalidated),
+                memory.invalidation_reason,
+                memory.created_at,
+                serde_json::to_string(&memory.symbols).unwrap_or_else(|_| "[]".into())
+            ],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    pub fn memories(
+        &self,
+        session_id: &str,
+        include_invalidated: bool,
+    ) -> Result<Vec<MemoryRecord>> {
+        let conn = self.lock()?;
+        let sql = if include_invalidated {
+            "SELECT id, session_id, class, body, source, source_hash, scope, confidence, verification, mandatory, invalidated, invalidation_reason, created_at, symbols FROM memories WHERE session_id = ?1 ORDER BY created_at"
+        } else {
+            "SELECT id, session_id, class, body, source, source_hash, scope, confidence, verification, mandatory, invalidated, invalidation_reason, created_at, symbols FROM memories WHERE session_id = ?1 AND invalidated = 0 ORDER BY created_at"
+        };
+        let mut stmt = conn.prepare(sql).map_err(storage)?;
+        let rows = stmt
+            .query_map(params![session_id], map_memory)
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        Ok(rows)
+    }
+
+    pub fn contradict_memory(&self, id: &str, observation: &str) -> Result<()> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE memories SET verification = ?1, invalidation_reason = ?2, invalidated = 0 WHERE id = ?3",
+                params![
+                    serde_json::to_string(&VerificationState::Contradicted).unwrap_or_default(),
+                    observation,
+                    id
+                ],
+            )
+            .map_err(storage)?;
+        if changed == 0 {
+            return Err(BeastError::NotFound(format!("memory {id}")));
+        }
+        Ok(())
+    }
+
+    pub fn save_checkpoint(&self, session_id: &str, files: &[(String, Vec<u8>)]) -> Result<String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(storage)?;
+        let mut map = serde_json::Map::new();
+        for (path, bytes) in files {
+            let hash = sha256_hex(bytes);
+            tx.execute(
+                "INSERT OR IGNORE INTO blobs (hash, bytes) VALUES (?1, ?2)",
+                params![hash, bytes],
+            )
+            .map_err(storage)?;
+            map.insert(path.clone(), serde_json::Value::String(hash));
+        }
+        let id = Uuid::new_v4().to_string();
+        let created = now_rfc3339();
+        tx.execute(
+            "INSERT INTO checkpoints (id, session_id, created_at, files_json) VALUES (?1, ?2, ?3, ?4)",
+            params![id, session_id, created, serde_json::Value::Object(map).to_string()],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(id)
+    }
+
+    pub fn latest_checkpoint(&self, session_id: &str) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        let id = conn
+            .query_row(
+                "SELECT id FROM checkpoints WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                params![session_id],
+                |row| row.get::<_, String>(0),
+            )
+            .ok();
+        Ok(id)
+    }
+
+    pub fn restore_checkpoint(&self, checkpoint_id: &str, workspace: &Path) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let files_json: String = conn
+            .query_row(
+                "SELECT files_json FROM checkpoints WHERE id = ?1",
+                params![checkpoint_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| BeastError::NotFound(format!("checkpoint {checkpoint_id}")))?;
+        let files: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&files_json)
+                .map_err(|error| BeastError::Storage(error.to_string()))?;
+        let mut restored = Vec::new();
+        for (relative, hash) in files {
+            let Some(hash) = hash.as_str() else {
+                continue;
+            };
+            let bytes: Vec<u8> = conn
+                .query_row("SELECT bytes FROM blobs WHERE hash = ?1", params![hash], |row| {
+                    row.get(0)
+                })
+                .map_err(|_| BeastError::Storage(format!("missing blob {hash}")))?;
+            let path = beast_kernel::resolve_in_workspace(workspace, Path::new(&relative))
+                .map_err(BeastError::PermissionDenied)?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&path, bytes)?;
+            restored.push(relative);
+        }
+        Ok(restored)
+    }
+
+    pub fn save_certificate(&self, certificate: &EvidenceCertificate) -> Result<()> {
+        let conn = self.lock()?;
+        let body = serde_json::to_string(certificate)
+            .map_err(|error| BeastError::Storage(error.to_string()))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO certificates (task_id, body) VALUES (?1, ?2)",
+            params![certificate.task_id, body],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    pub fn certificate(&self, task_id: &str) -> Result<Option<EvidenceCertificate>> {
+        let conn = self.lock()?;
+        let body = conn
+            .query_row(
+                "SELECT body FROM certificates WHERE task_id = ?1",
+                params![task_id],
+                |row| row.get::<_, String>(0),
+            )
+            .ok();
+        match body {
+            Some(body) => {
+                let certificate = serde_json::from_str(&body)
+                    .map_err(|error| BeastError::Storage(error.to_string()))?;
+                Ok(Some(certificate))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn put_task(&self, task: &Task) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO tasks (id, session_id, objective, profile, status, acceptance) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                task.id,
+                task.session_id,
+                task.objective,
+                serde_json::to_string(&task.profile).unwrap_or_default(),
+                serde_json::to_string(&task.status).unwrap_or_default(),
+                serde_json::to_string(&task.acceptance).unwrap_or_else(|_| "[]".into())
+            ],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    pub fn task_status(&self, id: &str) -> Result<String> {
+        let conn = self.lock()?;
+        conn.query_row("SELECT status FROM tasks WHERE id = ?1", params![id], |row| row.get(0))
+            .map_err(|_| BeastError::NotFound(format!("task {id}")))
+    }
+
+    pub fn claim_file(&self, session_id: &str, path: &str, hash: &str) -> Result<()> {
+        let conn = self.lock()?;
+        let existing: Option<(String, String)> = conn
+            .query_row(
+                "SELECT session_id, hash FROM claims WHERE path = ?1",
+                params![path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        if let Some((holder, _)) = existing {
+            if holder != session_id {
+                return Err(BeastError::Conflict(format!("{path} is claimed by session {holder}")));
+            }
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO claims (path, session_id, hash) VALUES (?1, ?2, ?3)",
+            params![path, session_id, hash],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    pub fn claim_holder(&self, path: &str) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        let holder = conn
+            .query_row("SELECT session_id FROM claims WHERE path = ?1", params![path], |row| {
+                row.get::<_, String>(0)
+            })
+            .ok();
+        Ok(holder)
+    }
+
+    pub fn lease_job(&self, session_id: &str, command: &str) -> Result<String> {
+        let conn = self.lock()?;
+        let id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO jobs (id, session_id, command, state, detail, created_at) VALUES (?1, ?2, ?3, 'leased', '', ?4)",
+            params![id, session_id, command, now_rfc3339()],
+        )
+        .map_err(storage)?;
+        Ok(id)
+    }
+
+    pub fn finish_job(&self, job_id: &str, state: &str, detail: &str) -> Result<()> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE jobs SET state = ?1, detail = ?2 WHERE id = ?3",
+                params![state, detail, job_id],
+            )
+            .map_err(storage)?;
+        if changed == 0 {
+            return Err(BeastError::NotFound(format!("job {job_id}")));
+        }
+        Ok(())
+    }
+
+    pub fn job(&self, job_id: &str) -> Result<JobRow> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT id, session_id, command, state, detail FROM jobs WHERE id = ?1",
+            params![job_id],
+            |row| {
+                Ok(JobRow {
+                    id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    command: row.get(2)?,
+                    state: row.get(3)?,
+                    detail: row.get(4)?,
+                })
+            },
+        )
+        .map_err(|_| BeastError::NotFound(format!("job {job_id}")))
+    }
+
+    pub fn record_model_stat(&self, model: &str, success: bool, latency_ms: u64) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO model_stats (model_id, attempts, successes, total_latency_ms) VALUES (?1, 1, ?2, ?3)
+             ON CONFLICT(model_id) DO UPDATE SET
+                attempts = attempts + 1,
+                successes = successes + ?2,
+                total_latency_ms = total_latency_ms + ?3",
+            params![model, i64::from(success), latency_ms as i64],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    pub fn model_stat(&self, model: &str) -> Result<ModelStatRow> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT model_id, attempts, successes, total_latency_ms FROM model_stats WHERE model_id = ?1",
+            params![model],
+            |row| {
+                Ok(ModelStatRow {
+                    model_id: row.get(0)?,
+                    attempts: row.get::<_, i64>(1)? as u32,
+                    successes: row.get::<_, i64>(2)? as u32,
+                    total_latency_ms: row.get::<_, i64>(3)? as u64,
+                })
+            },
+        )
+        .map_err(|_| BeastError::NotFound(format!("stat {model}")))
+    }
+
+    pub fn put_lesson(&self, lesson: &Lesson) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO lessons (id, root_cause, invariant_text, signature, test_name, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                lesson.id,
+                lesson.root_cause,
+                lesson.invariant_text,
+                lesson.signature,
+                lesson.test_name,
+                now_rfc3339()
+            ],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    pub fn relevant_lessons(&self, text: &str) -> Result<Vec<Lesson>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT id, root_cause, invariant_text, signature, test_name FROM lessons")
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(Lesson {
+                    id: row.get(0)?,
+                    root_cause: row.get(1)?,
+                    invariant_text: row.get(2)?,
+                    signature: row.get(3)?,
+                    test_name: row.get(4)?,
+                })
+            })
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        let lower = text.to_lowercase();
+        Ok(rows
+            .into_iter()
+            .filter(|lesson| {
+                lesson
+                    .signature
+                    .split_whitespace()
+                    .any(|word| word.len() >= 5 && lower.contains(&word.to_lowercase()))
+            })
+            .collect())
+    }
+
+    pub fn fork_session(&self, parent_id: &str) -> Result<String> {
+        let parent = self.session(parent_id)?;
+        let memories = self.memories(parent_id, true)?;
+        let id = Uuid::new_v4().to_string();
+        let now = now_rfc3339();
+        self.create_session(&SessionRow {
+            id: id.clone(),
+            created_at: now.clone(),
+            updated_at: now,
+            provider: parent.provider,
+            model: parent.model,
+            status: "forked".into(),
+            workspace: parent.workspace,
+            parent_id: Some(parent_id.to_string()),
+        })?;
+        for memory in memories {
+            let mut copied = memory;
+            copied.id = Uuid::new_v4().to_string();
+            copied.session_id = id.clone();
+            self.put_memory(&copied)?;
+        }
+        self.append_event(&id, "fork", serde_json::json!({"parent": parent_id}))?;
+        Ok(id)
+    }
+}
+
+fn map_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
+    Ok(SessionRow {
+        id: row.get(0)?,
+        created_at: row.get(1)?,
+        updated_at: row.get(2)?,
+        provider: row.get(3)?,
+        model: row.get(4)?,
+        status: row.get(5)?,
+        workspace: row.get(6)?,
+        parent_id: row.get(7)?,
+    })
+}
+
+fn map_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
+    let class: String = row.get(2)?;
+    let verification: String = row.get(8)?;
+    let symbols: String = row.get(13)?;
+    Ok(MemoryRecord {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        class: serde_json::from_str(&class).unwrap_or(MemoryClass::Fact),
+        body: row.get(3)?,
+        source: row.get(4)?,
+        source_hash: row.get(5)?,
+        scope: row.get(6)?,
+        confidence: row.get::<_, f64>(7)? as f32,
+        verification: serde_json::from_str(&verification).unwrap_or(VerificationState::Unverified),
+        mandatory: row.get::<_, i64>(9)? != 0,
+        invalidated: row.get::<_, i64>(10)? != 0,
+        invalidation_reason: row.get(11)?,
+        created_at: row.get(12)?,
+        symbols: serde_json::from_str(&symbols).unwrap_or_default(),
+    })
+}
+
+fn storage(error: rusqlite::Error) -> BeastError {
+    BeastError::Storage(error.to_string())
+}
+
+#[must_use]
+pub fn db_path(workspace: &Path) -> PathBuf {
+    workspace.join(".beast").join("beast.db")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{db_path, Lesson, SessionRow, Store};
+    use beast_kernel::{now_rfc3339, MemoryClass, MemoryRecord, VerificationState};
+    use std::fs;
+
+    #[test]
+    fn chain_roundtrip_and_tamper_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let now = now_rfc3339();
+        store
+            .create_session(&SessionRow {
+                id: "s".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                provider: "mock".into(),
+                model: "mock-fast".into(),
+                status: "running".into(),
+                workspace: dir.path().display().to_string(),
+                parent_id: None,
+            })
+            .unwrap();
+        store.append_event("s", "user_instruction", serde_json::json!({"text": "fix"})).unwrap();
+        store.append_event("s", "note", serde_json::json!({"text": "next"})).unwrap();
+        store.verify_chain("s").unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "UPDATE events SET payload = '{\"text\":\"tampered\"}' WHERE kind = 'note'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(store.verify_chain("s").is_err());
+    }
+
+    #[test]
+    fn checkpoint_restores_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let now = now_rfc3339();
+        store
+            .create_session(&SessionRow {
+                id: "s".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                provider: "mock".into(),
+                model: "mock".into(),
+                status: "running".into(),
+                workspace: dir.path().display().to_string(),
+                parent_id: None,
+            })
+            .unwrap();
+        let id =
+            store.save_checkpoint("s", &[("src/demo.txt".into(), b"original".to_vec())]).unwrap();
+        let file = dir.path().join("src/demo.txt");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "changed").unwrap();
+        store.restore_checkpoint(&id, dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+    }
+
+    #[test]
+    fn contradicted_hypothesis_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let now = now_rfc3339();
+        store
+            .create_session(&SessionRow {
+                id: "s".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                provider: "mock".into(),
+                model: "mock".into(),
+                status: "running".into(),
+                workspace: dir.path().display().to_string(),
+                parent_id: None,
+            })
+            .unwrap();
+        store
+            .put_memory(&MemoryRecord {
+                id: "h".into(),
+                session_id: "s".into(),
+                class: MemoryClass::Hypothesis,
+                body: "the bug is in add".into(),
+                source: "investigation".into(),
+                source_hash: None,
+                scope: "task".into(),
+                confidence: 0.4,
+                verification: VerificationState::Unverified,
+                mandatory: false,
+                invalidated: false,
+                invalidation_reason: None,
+                created_at: now,
+                symbols: vec![],
+            })
+            .unwrap();
+        store.contradict_memory("h", "experiment showed subtract").unwrap();
+        let memories = store.memories("s", true).unwrap();
+        assert_eq!(memories.len(), 1);
+        assert_eq!(memories[0].verification, VerificationState::Contradicted);
+        assert!(memories[0].body.contains("bug is in add"));
+    }
+
+    #[test]
+    fn lessons_inform_but_do_not_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        store
+            .put_lesson(&Lesson {
+                id: "l".into(),
+                root_cause: "missed overflow".into(),
+                invariant_text: "addition must wrap-check".into(),
+                signature: "overflow addition".into(),
+                test_name: Some("add_overflow".into()),
+            })
+            .unwrap();
+        let hits = store.relevant_lessons("change addition path").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(store.relevant_lessons("rename a comment").unwrap().is_empty());
+    }
+}

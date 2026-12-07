@@ -1,0 +1,391 @@
+use std::collections::HashMap;
+
+use beast_kernel::ExecutionProfile;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ModelCard {
+    pub id: String,
+    pub provider: String,
+    pub context_window: u32,
+    pub input_cost_per_mtok_micros: u64,
+    pub output_cost_per_mtok_micros: u64,
+    pub supports_tools: bool,
+    pub supports_streaming: bool,
+    pub local: bool,
+    pub tier: String,
+    /// False when the window and price are a registry seed, not a live probe.
+    pub verified_limits: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ModelStat {
+    pub attempts: u32,
+    pub successes: u32,
+    pub avg_latency_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RouteRequest {
+    pub profile: ExecutionProfile,
+    pub needs_tools: bool,
+    pub estimated_tokens: u32,
+    pub stats: HashMap<String, ModelStat>,
+    pub allow_parallel_premium: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RouteDecision {
+    pub model_id: String,
+    pub provider: String,
+    pub fallbacks: Vec<String>,
+    pub parallel_premium: bool,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProviderPreset {
+    pub name: &'static str,
+    pub protocol: &'static str,
+    pub default_base_url: &'static str,
+    pub implemented: bool,
+}
+
+#[must_use]
+pub fn provider_presets() -> Vec<ProviderPreset> {
+    vec![
+        preset("openai", "openai-chat", "https://api.openai.com/v1", true),
+        preset("openrouter", "openai-chat", "https://openrouter.ai/api/v1", true),
+        preset("groq", "openai-chat", "https://api.groq.com/openai/v1", true),
+        preset("together", "openai-chat", "https://api.together.xyz/v1", true),
+        preset("fireworks", "openai-chat", "https://api.fireworks.ai/inference/v1", true),
+        preset("deepseek", "openai-chat", "https://api.deepseek.com/v1", true),
+        preset("mistral", "openai-chat", "https://api.mistral.ai/v1", true),
+        preset("xai", "openai-chat", "https://api.x.ai/v1", true),
+        preset("ollama", "openai-chat", "http://127.0.0.1:11434/v1", true),
+        preset("lmstudio", "openai-chat", "http://127.0.0.1:1234/v1", true),
+        preset("vllm", "openai-chat", "http://127.0.0.1:8000/v1", true),
+        preset("custom", "openai-chat", "", true),
+        preset("anthropic", "anthropic-messages", "https://api.anthropic.com", true),
+        preset("azure", "openai-chat", "", true),
+        preset("gemini", "unavailable", "https://generativelanguage.googleapis.com", false),
+        preset("bedrock", "unavailable", "", false),
+        preset("huggingface", "unavailable", "https://api-inference.huggingface.co", false),
+    ]
+}
+
+fn preset(
+    name: &'static str,
+    protocol: &'static str,
+    url: &'static str,
+    implemented: bool,
+) -> ProviderPreset {
+    ProviderPreset { name, protocol, default_base_url: url, implemented }
+}
+
+#[must_use]
+pub fn builtin_registry() -> Vec<ModelCard> {
+    vec![
+        card(CardSeed {
+            id: "mock-fast",
+            provider: "mock",
+            window: 8_192,
+            input: 0,
+            output: 0,
+            tier: "fast",
+            local: true,
+            verified: true,
+        }),
+        card(CardSeed {
+            id: "mock-standard",
+            provider: "mock",
+            window: 32_000,
+            input: 100,
+            output: 200,
+            tier: "standard",
+            local: true,
+            verified: true,
+        }),
+        card(CardSeed {
+            id: "mock-premium",
+            provider: "mock",
+            window: 128_000,
+            input: 5_000,
+            output: 15_000,
+            tier: "premium",
+            local: true,
+            verified: true,
+        }),
+        card(CardSeed {
+            id: "openai-small",
+            provider: "openai",
+            window: 128_000,
+            input: 150,
+            output: 600,
+            tier: "standard",
+            local: false,
+            verified: false,
+        }),
+        card(CardSeed {
+            id: "openai-premium",
+            provider: "openai",
+            window: 128_000,
+            input: 5_000,
+            output: 15_000,
+            tier: "premium",
+            local: false,
+            verified: false,
+        }),
+        card(CardSeed {
+            id: "anthropic-messages",
+            provider: "anthropic",
+            window: 200_000,
+            input: 3_000,
+            output: 15_000,
+            tier: "premium",
+            local: false,
+            verified: false,
+        }),
+        card(CardSeed {
+            id: "ollama-local",
+            provider: "ollama",
+            window: 8_192,
+            input: 0,
+            output: 0,
+            tier: "fast",
+            local: true,
+            verified: false,
+        }),
+    ]
+}
+
+struct CardSeed<'a> {
+    id: &'a str,
+    provider: &'a str,
+    window: u32,
+    input: u64,
+    output: u64,
+    tier: &'a str,
+    local: bool,
+    verified: bool,
+}
+
+fn card(seed: CardSeed<'_>) -> ModelCard {
+    ModelCard {
+        id: seed.id.into(),
+        provider: seed.provider.into(),
+        context_window: seed.window,
+        input_cost_per_mtok_micros: seed.input,
+        output_cost_per_mtok_micros: seed.output,
+        supports_tools: true,
+        supports_streaming: true,
+        local: seed.local,
+        tier: seed.tier.into(),
+        verified_limits: seed.verified,
+    }
+}
+
+#[derive(Deserialize)]
+struct RegistryFile {
+    #[serde(default)]
+    models: Vec<ModelCard>,
+}
+
+pub fn load_registry(overlay: Option<&str>) -> Result<Vec<ModelCard>, String> {
+    let mut cards = builtin_registry();
+    let Some(text) = overlay else {
+        return Ok(cards);
+    };
+    let file: RegistryFile = toml::from_str(text).map_err(|error| error.to_string())?;
+    for card in file.models {
+        if let Some(existing) = cards.iter_mut().find(|item| item.id == card.id) {
+            *existing = card;
+        } else {
+            cards.push(card);
+        }
+    }
+    Ok(cards)
+}
+
+#[must_use]
+pub fn estimate_cost_micros(card: &ModelCard, input_tokens: u64, output_tokens: u64) -> u64 {
+    input_tokens.saturating_mul(card.input_cost_per_mtok_micros) / 1_000_000
+        + output_tokens.saturating_mul(card.output_cost_per_mtok_micros) / 1_000_000
+}
+
+pub fn route(registry: &[ModelCard], request: &RouteRequest) -> Result<RouteDecision, String> {
+    let mut eligible: Vec<&ModelCard> = registry
+        .iter()
+        .filter(|card| card.context_window >= request.estimated_tokens)
+        .filter(|card| !request.needs_tools || card.supports_tools)
+        .collect();
+    if eligible.is_empty() {
+        return Err("no model satisfies the context and tool requirements".into());
+    }
+    eligible.sort_by_key(|card| card.input_cost_per_mtok_micros);
+    let chosen = match request.profile {
+        ExecutionProfile::Lightweight => pick_lightweight(&eligible, &request.stats),
+        ExecutionProfile::Standard | ExecutionProfile::Deep => pick_standard(&eligible),
+        ExecutionProfile::Critical => pick_critical(&eligible, &request.stats),
+    };
+    let fallbacks =
+        eligible.iter().filter(|card| card.id != chosen.id).map(|card| card.id.clone()).collect();
+    Ok(RouteDecision {
+        model_id: chosen.id.clone(),
+        provider: chosen.provider.clone(),
+        fallbacks,
+        parallel_premium: false,
+        reasons: vec![format!(
+            "profile {:?} selected {} ({}) at {} micros per million input tokens; limits verified={}; parallel premium requested={} and not used",
+            request.profile,
+            chosen.id,
+            chosen.tier,
+            chosen.input_cost_per_mtok_micros,
+            chosen.verified_limits,
+            request.allow_parallel_premium
+        )],
+    })
+}
+
+fn pick_lightweight<'a>(
+    eligible: &[&'a ModelCard],
+    stats: &HashMap<String, ModelStat>,
+) -> &'a ModelCard {
+    let cheapest = eligible[0];
+    if let Some(stat) = stats.get(&cheapest.id) {
+        if stat.attempts >= 3 && stat.successes == 0 {
+            return eligible.get(1).copied().unwrap_or(cheapest);
+        }
+    }
+    cheapest
+}
+
+fn pick_standard<'a>(eligible: &[&'a ModelCard]) -> &'a ModelCard {
+    let non_premium: Vec<&&ModelCard> =
+        eligible.iter().filter(|card| card.tier != "premium").collect();
+    let pool: Vec<&&ModelCard> =
+        if non_premium.is_empty() { eligible.iter().collect() } else { non_premium };
+    pool.iter()
+        .copied()
+        .find(|card| card.tier == "standard")
+        .or_else(|| pool.first().copied())
+        .copied()
+        .unwrap_or(eligible[0])
+}
+
+fn pick_critical<'a>(
+    eligible: &[&'a ModelCard],
+    stats: &HashMap<String, ModelStat>,
+) -> &'a ModelCard {
+    eligible
+        .iter()
+        .copied()
+        .max_by(|left, right| score(left, stats).total_cmp(&score(right, stats)))
+        .unwrap_or(eligible[0])
+}
+
+fn score(card: &ModelCard, stats: &HashMap<String, ModelStat>) -> f64 {
+    let stat = stats.get(&card.id);
+    let success = match stat {
+        Some(stat) if stat.attempts > 0 => f64::from(stat.successes) / f64::from(stat.attempts),
+        _ => 0.5,
+    };
+    let cost = f64::from(u32::try_from(card.input_cost_per_mtok_micros / 100).unwrap_or(u32::MAX));
+    success * 1000.0 - cost
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        builtin_registry, estimate_cost_micros, load_registry, route, ModelStat, RouteRequest,
+    };
+    use beast_kernel::ExecutionProfile;
+    use std::collections::HashMap;
+
+    fn request(profile: ExecutionProfile, stats: HashMap<String, ModelStat>) -> RouteRequest {
+        RouteRequest {
+            profile,
+            needs_tools: true,
+            estimated_tokens: 100,
+            stats,
+            allow_parallel_premium: true,
+        }
+    }
+
+    #[test]
+    fn lightweight_stays_on_the_cheap_model() {
+        let decision =
+            route(&builtin_registry(), &request(ExecutionProfile::Lightweight, HashMap::new()))
+                .unwrap();
+        assert_eq!(decision.model_id, "mock-fast");
+        assert!(!decision.parallel_premium);
+    }
+
+    #[test]
+    fn lightweight_escalates_after_repeated_failure() {
+        let mut stats = HashMap::new();
+        stats.insert(
+            "mock-fast".into(),
+            ModelStat { attempts: 3, successes: 0, avg_latency_ms: 10 },
+        );
+        let decision =
+            route(&builtin_registry(), &request(ExecutionProfile::Lightweight, stats)).unwrap();
+        assert_eq!(decision.model_id, "ollama-local");
+    }
+
+    #[test]
+    fn standard_does_not_pick_premium_when_a_standard_model_fits() {
+        let decision =
+            route(&builtin_registry(), &request(ExecutionProfile::Standard, HashMap::new()))
+                .unwrap();
+        assert_eq!(decision.model_id, "mock-standard");
+        assert!(!decision.parallel_premium);
+    }
+
+    #[test]
+    fn critical_uses_one_model_with_the_better_record() {
+        let mut stats = HashMap::new();
+        stats.insert(
+            "mock-premium".into(),
+            ModelStat { attempts: 10, successes: 10, avg_latency_ms: 20 },
+        );
+        stats.insert(
+            "mock-fast".into(),
+            ModelStat { attempts: 10, successes: 1, avg_latency_ms: 5 },
+        );
+        let decision =
+            route(&builtin_registry(), &request(ExecutionProfile::Critical, stats)).unwrap();
+        assert_eq!(decision.model_id, "mock-premium");
+        assert!(!decision.parallel_premium);
+        assert!(!decision.fallbacks.is_empty());
+    }
+
+    #[test]
+    fn overlay_replaces_a_registry_card() {
+        let cards = load_registry(Some(
+            r#"
+[[models]]
+id = "mock-fast"
+provider = "mock"
+context_window = 100
+input_cost_per_mtok_micros = 0
+output_cost_per_mtok_micros = 0
+supports_tools = true
+supports_streaming = true
+local = true
+tier = "fast"
+verified_limits = true
+"#,
+        ))
+        .unwrap();
+        let fast = cards.iter().find(|card| card.id == "mock-fast").unwrap();
+        assert_eq!(fast.context_window, 100);
+    }
+
+    #[test]
+    fn cost_uses_the_card_not_a_hardcoded_model_name() {
+        let card = builtin_registry().into_iter().find(|card| card.id == "mock-standard").unwrap();
+        assert_eq!(estimate_cost_micros(&card, 1_000_000, 0), 100);
+        assert_eq!(estimate_cost_micros(&card, 2_000_000, 1_000_000), 400);
+    }
+}

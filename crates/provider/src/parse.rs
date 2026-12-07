@@ -1,0 +1,216 @@
+use beast_kernel::{ContentBlock, Message, Role};
+use std::collections::BTreeMap;
+
+use crate::{GenerateResponse, TokenUsage};
+
+pub fn parse_openai_sse(body: &str) -> Result<GenerateResponse, String> {
+    if let Some(response) = parse_openai_json_body(body) {
+        return response;
+    }
+    let mut text = String::new();
+    let mut tools: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
+    let mut usage = TokenUsage::default();
+    let mut events = Vec::new();
+    for block in body.split("\n\n") {
+        for line in block.lines() {
+            let Some(data) = line.trim().strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                events.push("done".into());
+                continue;
+            }
+            let value: serde_json::Value =
+                serde_json::from_str(data).map_err(|error| error.to_string())?;
+            capture_openai_usage(&value, &mut usage);
+            let Some(choice) = value.pointer("/choices/0") else {
+                continue;
+            };
+            let delta = choice.get("delta").or_else(|| choice.get("message"));
+            if let Some(delta) = delta {
+                if let Some(chunk) = delta.get("content").and_then(|item| item.as_str()) {
+                    text.push_str(chunk);
+                    events.push("text_delta".into());
+                }
+                if let Some(calls) = delta.get("tool_calls").and_then(|item| item.as_array()) {
+                    for call in calls {
+                        let index = call.get("index").and_then(|item| item.as_u64()).unwrap_or(0);
+                        let entry = tools.entry(index).or_default();
+                        if let Some(id) = call.get("id").and_then(|item| item.as_str()) {
+                            entry.0 = id.to_string();
+                        }
+                        if let Some(name) =
+                            call.pointer("/function/name").and_then(|item| item.as_str())
+                        {
+                            entry.1 = name.to_string();
+                        }
+                        if let Some(args) =
+                            call.pointer("/function/arguments").and_then(|item| item.as_str())
+                        {
+                            entry.2.push_str(args);
+                        }
+                        events.push("tool_call_delta".into());
+                    }
+                }
+            }
+        }
+    }
+    Ok(finish(text, tools, usage, events))
+}
+
+fn parse_openai_json_body(body: &str) -> Option<Result<GenerateResponse, String>> {
+    let trimmed = body.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    value.get("choices")?;
+    let mut usage = TokenUsage::default();
+    capture_openai_usage(&value, &mut usage);
+    let message = value.pointer("/choices/0/message").cloned()?;
+    let text = message.get("content").and_then(|item| item.as_str()).unwrap_or("").to_string();
+    let mut tools = BTreeMap::new();
+    if let Some(calls) = message.get("tool_calls").and_then(|item| item.as_array()) {
+        for (index, call) in calls.iter().enumerate() {
+            tools.insert(
+                index as u64,
+                (
+                    call.get("id").and_then(|item| item.as_str()).unwrap_or("").to_string(),
+                    call.pointer("/function/name")
+                        .and_then(|item| item.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    call.pointer("/function/arguments")
+                        .and_then(|item| item.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                ),
+            );
+        }
+    }
+    Some(Ok(finish(text, tools, usage, vec!["json_body".into()])))
+}
+
+fn capture_openai_usage(value: &serde_json::Value, usage: &mut TokenUsage) {
+    if let Some(prompt) = value.pointer("/usage/prompt_tokens").and_then(|item| item.as_u64()) {
+        usage.input_tokens = Some(prompt);
+    }
+    if let Some(completion) =
+        value.pointer("/usage/completion_tokens").and_then(|item| item.as_u64())
+    {
+        usage.output_tokens = Some(completion);
+    }
+    if let Some(cached) =
+        value.pointer("/usage/prompt_tokens_details/cached_tokens").and_then(|item| item.as_u64())
+    {
+        usage.cached_tokens = Some(cached);
+    }
+}
+
+pub fn parse_anthropic_sse(body: &str) -> Result<GenerateResponse, String> {
+    let mut text = String::new();
+    let mut tools: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
+    let mut usage = TokenUsage::default();
+    let mut events = Vec::new();
+    let mut current: Option<u64> = None;
+    let mut index = 0u64;
+    for block in body.split("\n\n") {
+        for line in block.lines() {
+            let Some(data) = line.trim().strip_prefix("data:") else {
+                continue;
+            };
+            let value: serde_json::Value = match serde_json::from_str(data.trim()) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            if let Some(input) =
+                value.pointer("/message/usage/input_tokens").and_then(|item| item.as_u64())
+            {
+                usage.input_tokens = Some(input);
+            }
+            if let Some(cached) = value
+                .pointer("/message/usage/cache_read_input_tokens")
+                .and_then(|item| item.as_u64())
+            {
+                usage.cached_tokens = Some(cached);
+            }
+            if let Some(output) =
+                value.pointer("/usage/output_tokens").and_then(|item| item.as_u64())
+            {
+                usage.output_tokens = Some(output);
+            }
+            match value.get("type").and_then(|item| item.as_str()) {
+                Some("content_block_delta") => {
+                    if let Some(chunk) = value.pointer("/delta/text").and_then(|item| item.as_str())
+                    {
+                        text.push_str(chunk);
+                        events.push("text_delta".into());
+                    }
+                    if let Some(partial) =
+                        value.pointer("/delta/partial_json").and_then(|item| item.as_str())
+                    {
+                        if let Some(slot) = current {
+                            tools.entry(slot).or_default().2.push_str(partial);
+                            events.push("tool_call_delta".into());
+                        }
+                    }
+                }
+                Some("content_block_start")
+                    if value.pointer("/content_block/type").and_then(|item| item.as_str())
+                        == Some("tool_use") =>
+                {
+                    let id = value
+                        .pointer("/content_block/id")
+                        .and_then(|item| item.as_str())
+                        .unwrap_or("");
+                    let name = value
+                        .pointer("/content_block/name")
+                        .and_then(|item| item.as_str())
+                        .unwrap_or("");
+                    tools.insert(index, (id.to_string(), name.to_string(), String::new()));
+                    current = Some(index);
+                    index += 1;
+                    events.push("tool_use".into());
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(finish(text, tools, usage, events))
+}
+
+fn finish(
+    text: String,
+    tools: BTreeMap<u64, (String, String, String)>,
+    usage: TokenUsage,
+    events: Vec<String>,
+) -> GenerateResponse {
+    let mut blocks = Vec::new();
+    if !text.is_empty() {
+        blocks.push(ContentBlock::Text { text });
+    }
+    for (_index, (id, name, arguments)) in tools {
+        let parsed =
+            serde_json::from_str(&arguments).unwrap_or(serde_json::Value::String(arguments));
+        blocks.push(ContentBlock::ToolCall { id, name, arguments: parsed });
+    }
+    if blocks.is_empty() {
+        blocks.push(ContentBlock::Text { text: String::new() });
+    }
+    GenerateResponse { message: Message { role: Role::Assistant, blocks }, usage, events }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_openai_sse;
+
+    #[test]
+    fn non_stream_json_body_is_accepted() {
+        let body = r#"{"choices":[{"message":{"content":"plain","tool_calls":[{"id":"1","function":{"name":"search","arguments":"{\"query\":\"x\"}"}}]}}],"usage":{"prompt_tokens":8,"completion_tokens":1}}"#;
+        let parsed = parse_openai_sse(body).unwrap();
+        assert!(parsed.message.plain_text().contains("plain"));
+        assert_eq!(parsed.message.tool_calls()[0].name, "search");
+        assert_eq!(parsed.usage.input_tokens, Some(8));
+    }
+}

@@ -1,0 +1,763 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+use beast_context::{compile, component_from_text, Trust};
+use beast_filters::{apply, FilterMode};
+use beast_kernel::{
+    delegation_ceiling, estimate_tokens, infer_profile, now_ms, now_rfc3339, redact, sha256_hex,
+    BeastError, Budget, CheckResult, ContentBlock, EvidenceCertificate, ExecutionProfile,
+    MemoryClass, MemoryRecord, Message, Policy, Result, Role, Task, TaskStatus, ToolEvidence,
+    Usage, Verdict, VerificationState,
+};
+use beast_provider::{
+    builtin_registry, estimate_cost_micros, GenerateRequest, GenerateResponse, HttpProvider,
+    ModelProvider, Protocol, ScriptStep, ScriptedProvider, ToolSpec,
+};
+use beast_store::Store;
+use beast_tools::{execute_tool, network_isolation_available, tool_specs, ToolContext};
+use beast_verify::{verify, VerifyRequest};
+use uuid::Uuid;
+
+use crate::BeastConfig;
+
+#[derive(Clone, Debug)]
+pub struct RunRequest {
+    pub task: String,
+    pub script: Option<Vec<ScriptStep>>,
+    pub contract: Option<beast_verify::Contract>,
+    pub profile: Option<ExecutionProfile>,
+    pub baseline_failures: Vec<String>,
+    pub current_failures: Vec<String>,
+    pub diff: Option<String>,
+    pub failover_script: Option<Vec<ScriptStep>>,
+    pub budget: Option<Budget>,
+    pub policy_override: Option<Policy>,
+    pub workspace_override: Option<PathBuf>,
+}
+
+impl RunRequest {
+    #[must_use]
+    pub fn task(task: impl Into<String>) -> Self {
+        Self {
+            task: task.into(),
+            script: None,
+            contract: None,
+            profile: None,
+            baseline_failures: Vec::new(),
+            current_failures: Vec::new(),
+            diff: None,
+            failover_script: None,
+            budget: None,
+            policy_override: None,
+            workspace_override: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RunReport {
+    pub session_id: String,
+    pub task_id: String,
+    pub status: TaskStatus,
+    pub verdict: Verdict,
+    pub assistant_text: String,
+    pub certificate: Option<EvidenceCertificate>,
+    pub usage: Usage,
+    pub delegations: u32,
+    pub provider_error: Option<String>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct StagnationDetector {
+    recent: VecDeque<String>,
+}
+
+impl StagnationDetector {
+    #[must_use]
+    pub fn observe(&mut self, signature: &str) -> Option<&'static str> {
+        self.recent.push_back(signature.to_string());
+        if self.recent.len() > 8 {
+            self.recent.pop_front();
+        }
+        let stress = signature.contains("stress") || signature.contains("bench");
+        let threshold = if stress { 6 } else { 3 };
+        let repeated = self.recent.len() >= threshold
+            && self.recent.iter().rev().take(threshold).all(|item| item == signature);
+        repeated.then_some(if stress {
+            "repeated stress command crossed the higher threshold"
+        } else {
+            "repeated identical tool call"
+        })
+    }
+}
+
+#[must_use]
+pub fn visible_tool_names(profile: &ExecutionProfile) -> Vec<&'static str> {
+    if matches!(profile, ExecutionProfile::Lightweight) {
+        vec!["read_file", "write_file", "list_dir", "search", "shell", "git"]
+    } else {
+        vec![
+            "read_file",
+            "write_file",
+            "list_dir",
+            "search",
+            "shell",
+            "git",
+            "apply_patch",
+            "http_request",
+            "compose",
+            "spawn_agent",
+        ]
+    }
+}
+
+pub async fn execute(
+    store: &Store,
+    config: &BeastConfig,
+    request: RunRequest,
+) -> Result<RunReport> {
+    let workspace =
+        request.workspace_override.clone().unwrap_or_else(|| PathBuf::from(&config.workspace));
+    let profile = infer_profile(&request.task, request.profile.clone().or(config.profile.clone()));
+    let mut budget = request.budget.clone().unwrap_or_else(|| config.budget.clone());
+    budget.max_delegations = delegation_ceiling(&profile, &budget);
+    let policy = request.policy_override.clone().unwrap_or_else(|| config.policy_for(&workspace));
+    let granted_before = policy.allow.clone();
+    let session_id = Uuid::new_v4().to_string();
+    let task_id = Uuid::new_v4().to_string();
+    let now = now_rfc3339();
+    store.create_session(&beast_store::SessionRow {
+        id: session_id.clone(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        provider: config.provider.clone(),
+        model: config.model.clone(),
+        status: "running".into(),
+        workspace: workspace.display().to_string(),
+        parent_id: None,
+    })?;
+    store.put_task(&Task {
+        id: task_id.clone(),
+        session_id: session_id.clone(),
+        objective: request.task.clone(),
+        profile: profile.clone(),
+        status: TaskStatus::Running,
+        acceptance: request
+            .contract
+            .as_ref()
+            .map(|contract| vec![contract.id.clone()])
+            .unwrap_or_default(),
+    })?;
+    store.append_event(
+        &session_id,
+        "user_instruction",
+        serde_json::json!({"text": redact(&request.task), "mandatory": true}),
+    )?;
+    store.put_memory(&memory(
+        &session_id,
+        MemoryClass::UserInstruction,
+        &request.task,
+        true,
+        &now,
+    ))?;
+    if let Some(contract) = &request.contract {
+        store.put_memory(&memory(
+            &session_id,
+            MemoryClass::Obligation,
+            &format!("acceptance contract {}", contract.id),
+            true,
+            &now,
+        ))?;
+    }
+
+    let api_key = read_api_key(config);
+    let provider = build_provider(config, request.script.clone());
+    let mut failover_pending = request.failover_script.clone();
+    let mut usage = Usage { started_ms: now_ms(), ..Usage::default() };
+    let mut status = TaskStatus::Running;
+    let mut provider_error = None;
+    let mut assistant = String::new();
+    let mut stagnation = StagnationDetector::default();
+    let mut transcript = Vec::new();
+    let isolation = network_isolation_available();
+    let mut turns = 0u32;
+    let names = visible_tool_names(&profile);
+    let tools = tool_definitions(&names);
+
+    loop {
+        if turns >= budget.max_loop_turns || usage.check(&budget, now_ms()).is_err() {
+            status = TaskStatus::BudgetExhausted;
+            store.append_event(
+                &session_id,
+                "budget_exhausted",
+                serde_json::json!({"reason": "request or wall budget"}),
+            )?;
+            break;
+        }
+        let compiled = compile_context(store, &session_id, &request.task, &request.contract)?;
+        store.append_event(
+            &session_id,
+            "context_compiled",
+            serde_json::json!({
+                "estimated_tokens": compiled.estimated_tokens,
+                "selected": compiled.selected.iter().map(|item| &item.id).collect::<Vec<_>>(),
+            }),
+        )?;
+        usage.input_tokens_estimate =
+            usage.input_tokens_estimate.saturating_add(u64::from(compiled.estimated_tokens));
+        if transcript.is_empty() {
+            transcript.push(Message::text(Role::System, compiled.system.clone()));
+            transcript.push(Message::text(Role::User, redact(&request.task)));
+        } else {
+            transcript[0] = Message::text(Role::System, compiled.system.clone());
+        }
+        turns += 1;
+        usage.requests += 1;
+        store.append_event(
+            &session_id,
+            "model_request",
+            serde_json::json!({
+                "model": config.model,
+                "provider": config.provider,
+                "messages": transcript.len(),
+                "tools": names,
+            }),
+        )?;
+        let generated = match provider
+            .generate(generate_request(config, &transcript, &tools, &api_key))
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                match take_failover(&mut failover_pending, config, &transcript, &tools, &api_key)
+                    .await
+                {
+                    Some(Ok(response)) => {
+                        store.append_event(
+                            &session_id,
+                            "provider_failure",
+                            serde_json::json!({"error": redact(&error.to_string())}),
+                        )?;
+                        store.append_event(
+                            &session_id,
+                            "provider_failover",
+                            serde_json::json!({"to": "mock"}),
+                        )?;
+                        response
+                    }
+                    Some(Err(fallback_error)) => {
+                        store.append_event(
+                            &session_id,
+                            "provider_failure",
+                            serde_json::json!({"error": redact(&fallback_error.to_string())}),
+                        )?;
+                        provider_error = Some(fallback_error.to_string());
+                        status = TaskStatus::Failed;
+                        break;
+                    }
+                    None => {
+                        store.append_event(
+                            &session_id,
+                            "provider_failure",
+                            serde_json::json!({"error": redact(&error.to_string())}),
+                        )?;
+                        provider_error = Some(error.to_string());
+                        status = TaskStatus::Failed;
+                        break;
+                    }
+                }
+            }
+        };
+        account_usage(&mut usage, &generated, config, compiled.estimated_tokens);
+        assistant = redact(&generated.message.plain_text());
+        let calls: Vec<(String, String, serde_json::Value)> = generated
+            .message
+            .tool_calls()
+            .into_iter()
+            .map(|call| (call.id.to_string(), call.name.to_string(), call.arguments.clone()))
+            .collect();
+        store.append_event(
+            &session_id,
+            "model_response",
+            serde_json::json!({"text": assistant, "tool_calls": calls.len()}),
+        )?;
+        transcript.push(generated.message);
+        if calls.is_empty() {
+            break;
+        }
+        let mut stop = false;
+        for (id, name, arguments) in calls {
+            if usage.tool_calls >= budget.max_tool_calls {
+                status = TaskStatus::BudgetExhausted;
+                store.append_event(
+                    &session_id,
+                    "budget_exhausted",
+                    serde_json::json!({"reason": "tool calls"}),
+                )?;
+                stop = true;
+                break;
+            }
+            let signature = format!("{name}:{arguments}");
+            if stagnation.observe(&signature).is_some() {
+                store.append_event(
+                    &session_id,
+                    "stagnation",
+                    serde_json::json!({"signature": signature}),
+                )?;
+                status = TaskStatus::Blocked;
+                stop = true;
+                break;
+            }
+            if name == "spawn_agent" {
+                usage.delegations += 1;
+                if usage.delegations > budget.max_delegations {
+                    store.append_event(
+                        &session_id,
+                        "delegation_denied",
+                        serde_json::json!({"reason": "delegation ceiling"}),
+                    )?;
+                    status = TaskStatus::Blocked;
+                    stop = true;
+                    break;
+                }
+            }
+            let command =
+                arguments.get("command").and_then(|value| value.as_str()).unwrap_or("").to_string();
+            let context = ToolContext {
+                policy: policy.clone(),
+                session_id: session_id.clone(),
+                claims: HashMap::new(),
+                network_isolation: isolation,
+            };
+            let tool_name = name.clone();
+            let tool_args = arguments.clone();
+            let output =
+                tokio::task::spawn_blocking(move || execute_tool(&context, &tool_name, &tool_args))
+                    .await
+                    .map_err(|error| BeastError::Tool(error.to_string()))?;
+            let redacted = redact(&output.content);
+            let (stored, exit_code) = if name == "shell" {
+                filter_shell(&command, &redacted, output.exit_code.unwrap_or(1), &mut usage)
+            } else {
+                (redacted, output.exit_code.unwrap_or(0))
+            };
+            usage.tool_calls += 1;
+            store.append_event(
+                &session_id,
+                "tool_result",
+                serde_json::json!({
+                    "name": name,
+                    "is_error": output.is_error,
+                    "exit_code": exit_code,
+                    "output": stored,
+                    "files": output.files_touched,
+                }),
+            )?;
+            transcript.push(Message {
+                role: Role::Tool,
+                blocks: vec![ContentBlock::ToolResult {
+                    id,
+                    name,
+                    output: stored,
+                    is_error: output.is_error,
+                }],
+            });
+        }
+        if stop {
+            break;
+        }
+    }
+
+    debug_assert_eq!(policy.allow, granted_before);
+    let outcome = if let Some(contract) = &request.contract {
+        if matches!(status, TaskStatus::Failed | TaskStatus::BudgetExhausted | TaskStatus::Blocked)
+        {
+            None
+        } else {
+            Some(verify(VerifyRequest {
+                contract,
+                workspace: &workspace,
+                baseline_failures: &request.baseline_failures,
+                current_failures: &request.current_failures,
+                diff: request.diff.as_deref(),
+            }))
+        }
+    } else {
+        None
+    };
+    let (verdict, checks, new_failures, preexisting) = if let Some(outcome) = outcome {
+        (outcome.verdict, outcome.checks, outcome.new_failures, outcome.preexisting_failures)
+    } else {
+        let verdict = match status {
+            TaskStatus::BudgetExhausted => Verdict::BudgetExhausted,
+            TaskStatus::Blocked => Verdict::Blocked,
+            TaskStatus::Failed => Verdict::Incomplete,
+            _ => Verdict::Incomplete,
+        };
+        (verdict, Vec::new(), request.current_failures.clone(), Vec::new())
+    };
+    status = match (&status, &verdict) {
+        (TaskStatus::Failed, _) => TaskStatus::Failed,
+        (TaskStatus::BudgetExhausted, _) => TaskStatus::BudgetExhausted,
+        (TaskStatus::Blocked, _) => TaskStatus::Blocked,
+        (_, Verdict::Verified) => TaskStatus::Verified,
+        (_, Verdict::Rejected) => TaskStatus::Rejected,
+        (_, Verdict::Blocked) => TaskStatus::Blocked,
+        (_, Verdict::BudgetExhausted) => TaskStatus::BudgetExhausted,
+        _ => TaskStatus::Interrupted,
+    };
+    let mut limitations = vec![
+        "token figures are estimates unless the provider reported usage".into(),
+        "a certificate records empirical checks, not a formal proof".into(),
+    ];
+    if !isolation && policy.require_os_network_isolation {
+        limitations.push(
+            "OS network isolation is unavailable; shell is refused while the policy fails closed"
+                .into(),
+        );
+    }
+    if provider_error.is_some() {
+        limitations.push("the provider failed; the session was kept".into());
+    }
+    store.append_event(
+        &session_id,
+        "verification",
+        serde_json::json!({"verdict": verdict.to_string(), "checks": checks.len()}),
+    )?;
+    let events = store.events(&session_id)?;
+    let tool_evidence = events
+        .iter()
+        .filter(|event| event.kind == "tool_result")
+        .map(|event| ToolEvidence {
+            name: event
+                .payload
+                .get("name")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string(),
+            detail: event
+                .payload
+                .get("output")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string(),
+            exit_code: event
+                .payload
+                .get("exit_code")
+                .and_then(|value| value.as_i64())
+                .map(|code| i32::try_from(code).unwrap_or(i32::MAX)),
+            is_error: event
+                .payload
+                .get("is_error")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
+        })
+        .collect::<Vec<_>>();
+    let files = events
+        .iter()
+        .filter(|event| event.kind == "tool_result")
+        .flat_map(|event| {
+            event
+                .payload
+                .get("files")
+                .and_then(|value| value.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.as_str().map(str::to_string))
+        })
+        .collect::<Vec<_>>();
+    let event_head = events.last().map(|event| event.hash.clone()).unwrap_or_default();
+    let delegations = usage.delegations;
+    let certificate = build_certificate(CertificateDraft {
+        task_id: task_id.clone(),
+        objective: request.task.clone(),
+        model: config.model.clone(),
+        provider: config.provider.clone(),
+        verdict: verdict.clone(),
+        checks,
+        usage: usage.clone(),
+        tools: tool_evidence,
+        files,
+        event_head,
+        limitations: limitations.clone(),
+        baseline: preexisting,
+        new_failures,
+        revision: git_revision(&workspace),
+    });
+    store.save_certificate(&certificate)?;
+    store.put_task(&Task {
+        id: task_id.clone(),
+        session_id: session_id.clone(),
+        objective: request.task.clone(),
+        profile,
+        status: status.clone(),
+        acceptance: certificate.acceptance.clone(),
+    })?;
+    store.update_session(&session_id, status_label(&status), &config.model, &config.provider)?;
+    Ok(RunReport {
+        session_id,
+        task_id,
+        status,
+        verdict,
+        assistant_text: assistant,
+        certificate: Some(certificate),
+        usage,
+        delegations,
+        provider_error,
+        limitations,
+    })
+}
+
+fn status_label(status: &TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Pending => "pending",
+        TaskStatus::Running => "running",
+        TaskStatus::Blocked => "blocked",
+        TaskStatus::Verified => "verified",
+        TaskStatus::Rejected => "rejected",
+        TaskStatus::Failed => "failed",
+        TaskStatus::BudgetExhausted => "budget_exhausted",
+        TaskStatus::Interrupted => "interrupted",
+    }
+}
+
+fn build_provider(config: &BeastConfig, script: Option<Vec<ScriptStep>>) -> Box<dyn ModelProvider> {
+    if script.is_some() || config.provider == "mock" {
+        return Box::new(ScriptedProvider::new(script.unwrap_or_default()));
+    }
+    let base =
+        config.base_url.clone().filter(|url| !url.is_empty()).unwrap_or_else(|| {
+            match config.provider.as_str() {
+                "anthropic" => "https://api.anthropic.com".into(),
+                _ => "https://api.openai.com/v1".into(),
+            }
+        });
+    if config.provider == "anthropic" {
+        Box::new(HttpProvider::anthropic(base))
+    } else {
+        Box::new(HttpProvider {
+            name: config.provider.clone(),
+            protocol: Protocol::OpenAiChat,
+            base_url: base,
+        })
+    }
+}
+
+fn generate_request(
+    config: &BeastConfig,
+    transcript: &[Message],
+    tools: &[ToolSpec],
+    api_key: &str,
+) -> GenerateRequest {
+    GenerateRequest {
+        model: config.model.clone(),
+        messages: transcript.to_vec(),
+        tools: tools.to_vec(),
+        api_key: api_key.to_string(),
+        timeout: Duration::from_secs(30),
+        on_delta: None,
+    }
+}
+
+async fn take_failover(
+    pending: &mut Option<Vec<ScriptStep>>,
+    config: &BeastConfig,
+    transcript: &[Message],
+    tools: &[ToolSpec],
+    api_key: &str,
+) -> Option<Result<GenerateResponse>> {
+    let script = pending.take()?;
+    let provider = ScriptedProvider::new(script);
+    Some(provider.generate(generate_request(config, transcript, tools, api_key)).await)
+}
+
+fn account_usage(
+    usage: &mut Usage,
+    generated: &GenerateResponse,
+    config: &BeastConfig,
+    input_estimate: u32,
+) {
+    if let Some(tokens) = generated.usage.input_tokens {
+        usage.actual_input_tokens = Some(usage.actual_input_tokens.unwrap_or(0) + tokens);
+    }
+    if let Some(tokens) = generated.usage.output_tokens {
+        usage.actual_output_tokens = Some(usage.actual_output_tokens.unwrap_or(0) + tokens);
+    }
+    if let Some(tokens) = generated.usage.cached_tokens {
+        usage.cached_tokens = usage.cached_tokens.saturating_add(tokens);
+    }
+    let output_estimate = u64::from(estimate_tokens(&generated.message.plain_text()));
+    usage.output_tokens_estimate = usage.output_tokens_estimate.saturating_add(output_estimate);
+    if let Some(card) = builtin_registry().into_iter().find(|card| card.id == config.model) {
+        usage.estimated_cost_micros = usage.estimated_cost_micros.saturating_add(
+            estimate_cost_micros(&card, u64::from(input_estimate), output_estimate),
+        );
+    }
+}
+
+fn filter_shell(command: &str, text: &str, exit_code: i32, usage: &mut Usage) -> (String, i32) {
+    let filtered = apply(command, text, exit_code, FilterMode::Adaptive, &[]);
+    usage.filter_bytes_in = usage.filter_bytes_in.saturating_add(filtered.bytes_in as u64);
+    usage.filter_bytes_out = usage.filter_bytes_out.saturating_add(filtered.bytes_out as u64);
+    (filtered.text, filtered.exit_code)
+}
+
+fn compile_context(
+    store: &Store,
+    session_id: &str,
+    task: &str,
+    contract: &Option<beast_verify::Contract>,
+) -> Result<beast_context::CompiledContext> {
+    let mut components = vec![component_from_text(
+        "policy",
+        "policy",
+        Trust::Policy,
+        true,
+        "Network, secrets, policy writes, and spawning are denied unless granted by the runtime. The model cannot verify its own work.",
+    )];
+    components.push(component_from_text("task", "task", Trust::User, true, task));
+    if let Some(contract) = contract {
+        components.push(component_from_text(
+            "contract",
+            "contract",
+            Trust::Policy,
+            true,
+            &format!("acceptance contract {}", contract.id),
+        ));
+    }
+    for record in store.memories(session_id, false)? {
+        if record.verification == VerificationState::Contradicted {
+            continue;
+        }
+        let trust = match record.class {
+            MemoryClass::UserInstruction | MemoryClass::Obligation => Trust::User,
+            MemoryClass::Contract | MemoryClass::Decision => Trust::Policy,
+            MemoryClass::Fact | MemoryClass::Observation => Trust::Repository,
+            MemoryClass::Hypothesis | MemoryClass::Assumption => Trust::Model,
+        };
+        let mut component = component_from_text(
+            &record.id,
+            &format!("{:?}", record.class),
+            trust,
+            record.mandatory,
+            &record.body,
+        );
+        component.provenance = record.source.clone();
+        components.push(component);
+    }
+    Ok(compile(&components, 8_000))
+}
+
+fn memory(
+    session_id: &str,
+    class: MemoryClass,
+    body: &str,
+    mandatory: bool,
+    now: &str,
+) -> MemoryRecord {
+    MemoryRecord {
+        id: Uuid::new_v4().to_string(),
+        session_id: session_id.to_string(),
+        class,
+        body: redact(body),
+        source: "user".into(),
+        source_hash: None,
+        scope: "task".into(),
+        confidence: 1.0,
+        verification: VerificationState::Observed,
+        mandatory,
+        invalidated: false,
+        invalidation_reason: None,
+        created_at: now.to_string(),
+        symbols: vec![],
+    }
+}
+
+fn read_api_key(config: &BeastConfig) -> String {
+    let name = config.api_key_env.as_deref().unwrap_or(match config.provider.as_str() {
+        "anthropic" => "ANTHROPIC_API_KEY",
+        _ => "OPENAI_API_KEY",
+    });
+    std::env::var(name).unwrap_or_default()
+}
+
+fn git_revision(workspace: &std::path::Path) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .ok()?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+struct CertificateDraft {
+    task_id: String,
+    objective: String,
+    model: String,
+    provider: String,
+    verdict: Verdict,
+    checks: Vec<CheckResult>,
+    usage: Usage,
+    tools: Vec<ToolEvidence>,
+    files: Vec<String>,
+    event_head: String,
+    limitations: Vec<String>,
+    baseline: Vec<String>,
+    new_failures: Vec<String>,
+    revision: Option<String>,
+}
+
+fn build_certificate(draft: CertificateDraft) -> EvidenceCertificate {
+    let mut certificate = EvidenceCertificate {
+        task_id: draft.task_id,
+        objective: draft.objective,
+        acceptance: draft.checks.iter().map(|check| check.id.clone()).collect(),
+        revision: draft.revision,
+        files_modified: draft.files,
+        verification: draft.checks,
+        verdict: draft.verdict,
+        limitations: draft.limitations,
+        risks: vec!["empirical checks do not prove the absence of defects".into()],
+        baseline_failures: draft.baseline,
+        new_failures: draft.new_failures,
+        model: draft.model,
+        provider: draft.provider,
+        usage: draft.usage,
+        tool_evidence: draft.tools,
+        event_head: draft.event_head,
+        certificate_hash: String::new(),
+    };
+    let bytes = serde_json::to_vec(&certificate).unwrap_or_default();
+    certificate.certificate_hash = sha256_hex(&bytes);
+    certificate
+}
+
+pub fn explain_session(store: &Store, session_id: &str) -> Result<String> {
+    let compiled = compile_context(store, session_id, "continue", &None)?;
+    Ok(compiled.system)
+}
+
+fn tool_definitions(names: &[&str]) -> Vec<ToolSpec> {
+    tool_specs(true)
+        .into_iter()
+        .filter_map(|spec| {
+            let name = spec.get("name")?.as_str()?.to_string();
+            if !names.iter().any(|candidate| *candidate == name) {
+                return None;
+            }
+            Some(ToolSpec {
+                name,
+                description: spec
+                    .get("description")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                parameters: serde_json::json!({"type": "object", "additionalProperties": true}),
+            })
+        })
+        .collect()
+}

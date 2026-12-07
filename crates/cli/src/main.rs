@@ -1,0 +1,487 @@
+//! BEAST command line.
+//!
+//! Commands here call the runtime. A command that is not implemented is not advertised.
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use beast_kernel::ExecutionProfile;
+use beast_provider::{builtin_registry, provider_presets, route, RouteRequest};
+use beast_runtime::{
+    doctor, load_contract_file, run_benchmark, visible_tool_names, App, BeastConfig, RunRequest,
+};
+use beast_tui::cockpit_text;
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::{generate, Shell};
+
+#[derive(Parser)]
+#[command(name = "beast", version, about = "Local engineering runtime for coding agents")]
+struct Cli {
+    /// Print machine-readable JSON on stdout.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Project directory. Defaults to the current directory.
+    #[arg(long, global = true, default_value = ".")]
+    workspace: PathBuf,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Create .beast/ config, contract stub, and database.
+    Init,
+    /// Run one non-interactive task.
+    Run {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        script: Option<PathBuf>,
+        #[arg(long)]
+        contract: Option<PathBuf>,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Show a stored session. This does not re-execute the model.
+    Resume { session: String },
+    /// List or show sessions.
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
+    /// List models or ask the router for a decision.
+    Model {
+        #[command(subcommand)]
+        action: ModelAction,
+    },
+    /// Show the single-agent fast path.
+    Agents,
+    /// Show visible tools for a profile.
+    Tools {
+        #[arg(long, default_value = "lightweight")]
+        profile: String,
+    },
+    /// Print compiled context for a session.
+    Context { session: String },
+    /// Replay the event chain.
+    Replay { session: String },
+    /// Fork memories into a new session.
+    Fork { session: String },
+    /// Export a session as JSON.
+    Export { session: String },
+    /// Create or restore a file checkpoint.
+    Checkpoint {
+        #[command(subcommand)]
+        action: CheckpointAction,
+    },
+    /// Restore the named checkpoint.
+    Rewind { session: String, checkpoint: String },
+    /// Run a local worker command and record the outcome.
+    Workers {
+        session: String,
+        #[arg(long)]
+        command: String,
+    },
+    /// Check a contract file.
+    Verify {
+        #[arg(long)]
+        contract: PathBuf,
+    },
+    /// Run the local filter benchmark.
+    Benchmark,
+    /// Report available and unavailable capabilities.
+    Doctor,
+    /// Print the active config.
+    Config,
+    /// Render mission control once from a stored session.
+    Mission { session: String },
+    /// Index the workspace and print symbol counts.
+    Graph,
+    /// Check declared crate boundaries.
+    Contracts,
+    /// Propose a file outside protected policy paths.
+    Evolve {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        content: String,
+    },
+    /// Serve a local status page.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:47321")]
+        bind: String,
+    },
+    /// Print shell completions.
+    Completions { shell: String },
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    List,
+    Show { id: String },
+}
+
+#[derive(Subcommand)]
+enum ModelAction {
+    List,
+    Route {
+        #[arg(long, default_value = "standard")]
+        profile: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CheckpointAction {
+    Create { session: String, path: String },
+    Restore { session: String, checkpoint: String },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            tracing::error!("{error}");
+            eprintln!("beast: {error}");
+            ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(1))
+        }
+    }
+}
+
+async fn run(cli: Cli) -> beast_kernel::Result<u8> {
+    let workspace = cli.workspace.canonicalize().unwrap_or(cli.workspace.clone());
+    match cli.command {
+        Commands::Init => {
+            let application = App::init(&workspace)?;
+            print_value(
+                cli.json,
+                &serde_json::json!({"workspace": workspace, "model": application.config.model}),
+            );
+            Ok(0)
+        }
+        Commands::Run { task, script, contract, provider, model, base_url, profile } => {
+            let mut application = App::open(&workspace)?;
+            if let Some(provider) = provider {
+                application.config.provider = provider;
+            }
+            if let Some(model) = model {
+                application.config.model = model;
+            }
+            if let Some(base_url) = base_url {
+                application.config.base_url = Some(base_url);
+            }
+            let mut request = RunRequest::task(task);
+            if let Some(path) = script {
+                let text = fs::read_to_string(path)?;
+                request.script = Some(
+                    serde_json::from_str(&text)
+                        .map_err(|error| beast_kernel::BeastError::Invalid(error.to_string()))?,
+                );
+            }
+            if let Some(path) = contract {
+                request.contract = Some(load_contract_file(&path)?);
+            }
+            request.profile = profile.as_deref().map(parse_profile).transpose()?;
+            let report = application.run(request).await?;
+            print_value(
+                cli.json,
+                &serde_json::json!({
+                    "session_id": report.session_id,
+                    "task_id": report.task_id,
+                    "status": format!("{:?}", report.status),
+                    "verdict": report.verdict.to_string(),
+                    "assistant": report.assistant_text,
+                    "delegations": report.delegations,
+                    "provider_error": report.provider_error,
+                    "limitations": report.limitations,
+                }),
+            );
+            Ok(exit_for_verdict(&report.verdict))
+        }
+        Commands::Resume { session }
+        | Commands::Session { action: SessionAction::Show { id: session } } => {
+            let application = App::open(&workspace)?;
+            let row = application.store.session(&session)?;
+            print_value(cli.json, &row);
+            Ok(0)
+        }
+        Commands::Session { action: SessionAction::List } => {
+            let application = App::open(&workspace)?;
+            print_value(cli.json, &application.store.list_sessions()?);
+            Ok(0)
+        }
+        Commands::Model { action: ModelAction::List } => {
+            print_value(
+                cli.json,
+                &serde_json::json!({
+                    "models": builtin_registry(),
+                    "presets": provider_presets().iter().map(|preset| serde_json::json!({
+                        "name": preset.name,
+                        "protocol": preset.protocol,
+                        "base_url": preset.default_base_url,
+                        "implemented": preset.implemented,
+                    })).collect::<Vec<_>>(),
+                }),
+            );
+            Ok(0)
+        }
+        Commands::Model { action: ModelAction::Route { profile } } => {
+            let decision = route(
+                &builtin_registry(),
+                &RouteRequest {
+                    profile: parse_profile(&profile)?,
+                    needs_tools: true,
+                    estimated_tokens: 512,
+                    stats: std::collections::HashMap::new(),
+                    allow_parallel_premium: false,
+                },
+            )
+            .map_err(beast_kernel::BeastError::Invalid)?;
+            print_value(cli.json, &decision);
+            Ok(0)
+        }
+        Commands::Agents => {
+            print_value(
+                cli.json,
+                &serde_json::json!({
+                    "fast_path": "single agent",
+                    "delegations_on_lightweight": 0,
+                    "note": "Critical profiles still use one primary model unless a budget explicitly allows delegation.",
+                }),
+            );
+            Ok(0)
+        }
+        Commands::Tools { profile } => {
+            let profile = parse_profile(&profile)?;
+            print_value(cli.json, &visible_tool_names(&profile));
+            Ok(0)
+        }
+        Commands::Context { session } => {
+            let application = App::open(&workspace)?;
+            let text = beast_runtime::explain_session(&application.store, &session)?;
+            print_value(cli.json, &serde_json::json!({"context": text}));
+            Ok(0)
+        }
+        Commands::Replay { session } => {
+            let application = App::open(&workspace)?;
+            let text = application.replay(&session)?;
+            if cli.json {
+                println!("{}", serde_json::json!({"replay": text}));
+            } else {
+                println!("{text}");
+            }
+            Ok(0)
+        }
+        Commands::Fork { session } => {
+            let application = App::open(&workspace)?;
+            let id = application.fork(&session)?;
+            print_value(cli.json, &serde_json::json!({"session_id": id}));
+            Ok(0)
+        }
+        Commands::Export { session } => {
+            let application = App::open(&workspace)?;
+            println!("{}", application.export_session(&session)?);
+            Ok(0)
+        }
+        Commands::Checkpoint { action } => match action {
+            CheckpointAction::Create { session, path } => {
+                let application = App::open(&workspace)?;
+                let id = application.checkpoint(&session, &workspace, &[path])?;
+                print_value(cli.json, &serde_json::json!({"checkpoint": id}));
+                Ok(0)
+            }
+            CheckpointAction::Restore { session, checkpoint } => {
+                let application = App::open(&workspace)?;
+                let files = application.restore(&session, &checkpoint, &workspace)?;
+                print_value(cli.json, &files);
+                Ok(0)
+            }
+        },
+        Commands::Rewind { session, checkpoint } => {
+            let application = App::open(&workspace)?;
+            let files = application.restore(&session, &checkpoint, &workspace)?;
+            print_value(cli.json, &files);
+            Ok(0)
+        }
+        Commands::Workers { session, command } => {
+            let application = App::open(&workspace)?;
+            let report = application.supervise_worker(&session, &command)?;
+            print_value(
+                cli.json,
+                &serde_json::json!({
+                    "job_id": report.job_id,
+                    "state": report.state,
+                    "session_status": report.session_status,
+                }),
+            );
+            Ok(u8::from(report.state != "succeeded"))
+        }
+        Commands::Verify { contract } => {
+            let loaded = load_contract_file(&contract)?;
+            let outcome = beast_verify::verify(beast_verify::VerifyRequest {
+                contract: &loaded,
+                workspace: &workspace,
+                baseline_failures: &[],
+                current_failures: &[],
+                diff: None,
+            });
+            print_value(
+                cli.json,
+                &serde_json::json!({
+                    "verdict": outcome.verdict.to_string(),
+                    "checks": outcome.checks,
+                }),
+            );
+            Ok(exit_for_verdict(&outcome.verdict))
+        }
+        Commands::Benchmark => {
+            let report = run_benchmark();
+            print_value(cli.json, &report);
+            Ok(0)
+        }
+        Commands::Doctor => {
+            let reports = doctor(&workspace);
+            print_value(cli.json, &reports);
+            Ok(0)
+        }
+        Commands::Config => {
+            let config = BeastConfig::load(&workspace)?;
+            print_value(cli.json, &config);
+            Ok(0)
+        }
+        Commands::Mission { session } => {
+            let application = App::open(&workspace)?;
+            let cockpit = application.cockpit(&session)?;
+            println!("{}", cockpit_text(&cockpit));
+            Ok(0)
+        }
+        Commands::Graph => {
+            let index =
+                beast_index::index_path(&workspace).map_err(beast_kernel::BeastError::Invalid)?;
+            print_value(
+                cli.json,
+                &serde_json::json!({
+                    "symbols": index.symbols.len(),
+                    "imports": index.imports.len(),
+                    "relationships": "symbols are parsed; imports are inferred",
+                }),
+            );
+            Ok(0)
+        }
+        Commands::Contracts => {
+            let violations = beast_runtime::check_architecture(&workspace)?;
+            print_value(cli.json, &violations);
+            Ok(u8::from(!violations.is_empty()))
+        }
+        Commands::Evolve { path, content } => {
+            beast_runtime::apply_improvement(&workspace, &path, content.as_bytes())?;
+            print_value(cli.json, &serde_json::json!({"wrote": path}));
+            Ok(0)
+        }
+        Commands::Serve { bind } => {
+            serve(&bind, &workspace)?;
+            Ok(0)
+        }
+        Commands::Completions { shell } => {
+            let shell = match shell.as_str() {
+                "bash" => Shell::Bash,
+                "zsh" => Shell::Zsh,
+                "fish" => Shell::Fish,
+                other => {
+                    return Err(beast_kernel::BeastError::Invalid(format!(
+                        "unsupported shell {other}"
+                    )))
+                }
+            };
+            let mut command = Cli::command();
+            generate(shell, &mut command, "beast", &mut io::stdout());
+            Ok(0)
+        }
+    }
+}
+
+fn serve(bind: &str, workspace: &std::path::Path) -> beast_kernel::Result<()> {
+    let listener = TcpListener::bind(bind)?;
+    eprintln!("beast serve {bind}");
+    for stream in listener.incoming() {
+        let mut stream = stream?;
+        let mut buffer = [0u8; 1024];
+        let _ = stream.read(&mut buffer);
+        let request = String::from_utf8_lossy(&buffer);
+        let path = request.split_whitespace().nth(1).unwrap_or("/");
+        let body = if path.starts_with("/api/doctor") {
+            serde_json::to_string_pretty(&doctor(workspace)).unwrap_or_else(|_| "[]".into())
+        } else if path.starts_with("/api/benchmark") {
+            serde_json::to_string_pretty(&run_benchmark()).unwrap_or_else(|_| "{}".into())
+        } else {
+            let doctor_json =
+                serde_json::to_string(&doctor(workspace)).unwrap_or_else(|_| "[]".into());
+            format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>BEAST</title>\
+<style>body{{margin:0;background:#12140f;color:#e6e2d3;font:14px/1.45 ui-monospace,monospace}}\
+main{{max-width:880px;margin:32px auto;padding:0 16px}}h1{{font-size:20px;letter-spacing:.08em}}\
+table{{border-collapse:collapse;width:100%}}td{{border-top:1px solid #2c3124;padding:6px 8px}}\
+.ok{{color:#b6d18a}}.no{{color:#e0a18a}}</style></head><body><main>\
+<h1>BEAST MISSION CONTROL</h1>\
+<p>Local status for this workspace. Unavailable capabilities stay unavailable.</p>\
+<div id=\"rows\"></div><script>const rows={doctor_json};\
+document.getElementById('rows').innerHTML='<table>'+rows.map(r=>'<tr><td class=\"'+(r.available?'ok':'no')+'\">'+r.name+'</td><td>'+r.detail+'</td></tr>').join('')+'</table>';</script>\
+</main></body></html>"
+            )
+        };
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            if path.starts_with("/api/") { "application/json" } else { "text/html; charset=utf-8" },
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+    }
+    Ok(())
+}
+
+fn parse_profile(value: &str) -> beast_kernel::Result<ExecutionProfile> {
+    match value {
+        "lightweight" => Ok(ExecutionProfile::Lightweight),
+        "standard" => Ok(ExecutionProfile::Standard),
+        "deep" => Ok(ExecutionProfile::Deep),
+        "critical" => Ok(ExecutionProfile::Critical),
+        other => Err(beast_kernel::BeastError::Invalid(format!("unknown profile {other}"))),
+    }
+}
+
+fn exit_for_verdict(verdict: &beast_kernel::Verdict) -> u8 {
+    match verdict {
+        beast_kernel::Verdict::Verified => 0,
+        beast_kernel::Verdict::Rejected => 5,
+        beast_kernel::Verdict::BudgetExhausted => 4,
+        beast_kernel::Verdict::Blocked => 1,
+        beast_kernel::Verdict::Incomplete => 1,
+    }
+}
+
+fn print_value(json: bool, value: &impl serde::Serialize) {
+    let rendered = if json {
+        serde_json::to_string(value).unwrap_or_else(|_| "{}".into())
+    } else {
+        serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into())
+    };
+    println!("{rendered}");
+}

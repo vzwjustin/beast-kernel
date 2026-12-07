@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kernel",
+    "crates/store",
+    "crates/provider",
+    "crates/tools",
+    "crates/context",
+    "crates/filters",
+    "crates/verify",
+    "crates/index",
+    "crates/runtime",
+    "crates/tui",
+    "crates/cli",
+]
+default-members = ["crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+publish = false
+
+[workspace.dependencies]
+beast-kernel = { path = "crates/kernel" }
+beast-store = { path = "crates/store" }
+beast-provider = { path = "crates/provider" }
+beast-tools = { path = "crates/tools" }
+beast-context = { path = "crates/context" }
+beast-filters = { path = "crates/filters" }
+beast-verify = { path = "crates/verify" }
+beast-index = { path = "crates/index" }
+beast-runtime = { path = "crates/runtime" }
+beast-tui = { path = "crates/tui" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+async-trait = "0.1"
+regex = "1"
+sha2 = "0.11"
+hex = "0.4"
+uuid = { version = "1", features = ["serde", "v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+toml = "1"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls", "stream"] }
+clap = { version = "4.6", features = ["derive"] }
+clap_complete = "4.6"
+ratatui = "0.30"
+crossterm = "0.29"
+walkdir = "2"
+tempfile = "3"
+nix = { version = "0.32", default-features = false, features = ["signal"] }
+petgraph = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+futures = "0.3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
