@@ -8,7 +8,7 @@
 //! `..` or resolves outside is refused before any file outside the workspace is
 //! read. Hover text, diagnostics, and completions are not produced.
 
-// The crate root only declares `mod lsp` and does not re-export these items.
+// `handle_lsp_request` is re-exported from the crate root for the CLI.
 #![allow(dead_code)]
 
 use std::collections::VecDeque;

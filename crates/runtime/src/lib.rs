@@ -6,6 +6,7 @@
 mod ssh_worker;
 pub use ssh_worker::{classify_ssh_result, plan_ssh_worker, run_ssh_worker, SshPlan};
 mod dap;
+pub use dap::handle_dap_request;
 mod engine;
 mod mcp;
 mod acp;
@@ -13,6 +14,7 @@ mod mcp_server;
 mod experiment;
 pub use experiment::commit_experiment_result;
 mod lsp;
+pub use lsp::handle_lsp_request;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
