@@ -17,6 +17,8 @@ static REDACTORS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         // GitLab personal access tokens: glpat- plus at least 20 letters, digits, or hyphens.
         // No trailing word boundary: a hyphen is a token character, so the run is consumed whole.
         r"\bglpat-[A-Za-z0-9-]{20,}",
+        // Hugging Face access tokens: hf_ plus at least 20 letters, digits, or underscores.
+        r"\bhf_[A-Za-z0-9_]{20,}\b",
     ]
     .into_iter()
     .map(|pattern| Regex::new(pattern).expect("redaction pattern"))
@@ -235,6 +237,37 @@ mod tests {
         let sentence = "A sentence that merely says glpat is unchanged.";
         assert_eq!(redact(sentence), sentence);
         let short = format!("glpat-{}", "a".repeat(19));
+        assert_eq!(redact(&short), short);
+    }
+
+    #[test]
+    fn huggingface_tokens_are_removed() {
+        let secret = "hf_aaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(secret, format!("hf_{}", "a".repeat(20)));
+        let cleaned = redact(&format!("see {secret} now"));
+        assert!(!cleaned.contains(secret));
+        assert!(cleaned.contains("[REDACTED]"));
+        assert_eq!(cleaned, "see [REDACTED] now");
+
+        let mixed = format!("hf_{}", "Ab_12".repeat(4));
+        let cleaned = redact(&format!("see {mixed} now"));
+        assert!(!cleaned.contains(&mixed));
+        assert!(cleaned.contains("[REDACTED]"));
+        assert_eq!(cleaned, "see [REDACTED] now");
+
+        let underscores = format!("hf_{}", "_".repeat(20));
+        let cleaned = redact(&format!("see {underscores} now"));
+        assert!(!cleaned.contains(&underscores));
+        assert_eq!(cleaned, "see [REDACTED] now");
+    }
+
+    #[test]
+    fn huggingface_word_without_token_survives() {
+        assert_eq!(redact("hf"), "hf");
+        let sentence = "A sentence that merely says hf is unchanged.";
+        assert_eq!(redact(sentence), sentence);
+        assert_eq!(redact("hf_short"), "hf_short");
+        let short = format!("hf_{}", "a".repeat(19));
         assert_eq!(redact(&short), short);
     }
 }
