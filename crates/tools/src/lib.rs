@@ -4,7 +4,9 @@
 //! Composition calls the same function, so a nested call cannot skip the check.
 
 mod worktree;
-pub use worktree::{base_still_matches, create_experiment_worktree, worktree_base, Worktree};
+pub use worktree::{
+    accept_experiment, base_still_matches, create_experiment_worktree, worktree_base, Worktree,
+};
 
 use std::collections::HashMap;
 use std::fs;

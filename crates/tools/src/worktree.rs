@@ -3,6 +3,8 @@
 //! `create_experiment_worktree` detaches `<repo>/.beast/worktrees/<name>` at the
 //! current primary `HEAD`. `base_still_matches` re-reads that primary checkout
 //! and compares it to the revision recorded for the experiment.
+//! `accept_experiment` returns the caller's summary only when that checkout
+//! still matches.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -108,6 +110,31 @@ pub fn base_still_matches(worktree: &Worktree, expected_revision: &str) -> bool 
     match worktree_base(&worktree.repo) {
         Ok(current) => current == expected_revision,
         Err(_) => false,
+    }
+}
+
+/// Return `summary` only when the primary checkout is still `expected_revision`.
+///
+/// The recheck uses [`base_still_matches`], which reads the primary checkout
+/// (`Worktree::repo`) rather than the detached worktree. A moved base produces
+/// an error that does not include `summary`. An empty summary is unchanged
+/// when the revision still matches.
+pub fn accept_experiment(
+    repo: &Path,
+    worktree: &Path,
+    expected_revision: &str,
+    summary: &str,
+) -> Result<String, String> {
+    let recorded = Worktree {
+        path: worktree.to_path_buf(),
+        repo: repo.to_path_buf(),
+        name: String::new(),
+        revision: expected_revision.to_string(),
+    };
+    if base_still_matches(&recorded, expected_revision) {
+        Ok(summary.to_string())
+    } else {
+        Err("base revision moved".to_string())
     }
 }
 
@@ -229,7 +256,7 @@ fn git_failure(action: &str, output: &Output) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{base_still_matches, create_experiment_worktree, worktree_base};
+    use super::{accept_experiment, base_still_matches, create_experiment_worktree, worktree_base};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -338,6 +365,44 @@ mod tests {
         assert_eq!(worktree_base(&worktree.path).unwrap(), old);
         assert_ne!(worktree_base(&repo).unwrap(), old);
         assert!(!base_still_matches(&worktree, &old));
+    }
+
+    #[test]
+    fn accept_returns_the_summary_when_the_recorded_revision_still_matches() {
+        if skip_without_git() {
+            return;
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        init_repo(&repo);
+        let worktree = create_experiment_worktree(&repo, "exp").unwrap();
+        let current = worktree_base(&repo).unwrap();
+        assert_eq!(worktree.revision, current);
+
+        let summary =
+            accept_experiment(&repo, &worktree.path, &current, "land the experiment").unwrap();
+        assert_eq!(summary, "land the experiment");
+        assert_eq!(accept_experiment(&repo, &worktree.path, &current, "").unwrap(), "");
+    }
+
+    #[test]
+    fn accept_rejects_a_moved_base_without_echoing_the_summary() {
+        if skip_without_git() {
+            return;
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        init_repo(&repo);
+        let worktree = create_experiment_worktree(&repo, "exp").unwrap();
+        let old = worktree.revision.clone();
+
+        fs::write(repo.join("README"), "two\n").unwrap();
+        commit_all(&repo, "second");
+
+        let error = accept_experiment(&repo, &worktree.path, &old, "fake success").unwrap_err();
+        assert!(error.contains("base revision moved"), "{error}");
+        assert!(!error.contains("fake success"), "{error}");
+        assert!(!error.contains("land the experiment"), "{error}");
     }
 
     #[test]
