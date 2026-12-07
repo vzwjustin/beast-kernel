@@ -15,3 +15,9 @@
 - HTTPS tool requests are refused with an unavailable result. There is no TLS client in the tool.
 - Checkpoint restore writes snapshotted file bytes. External side effects stay done.
 - Replay prints the recorded events. It does not re-call the model.
+- Subscription commands execute the official CLIs. Those programs enforce their own permissions, outside BEAST's path jail. BEAST does not read `~/.claude`, `~/.codex/auth.json`, Gemini credential caches, or Cursor tokens, and it does not impersonate those clients.
+- API-key variables are removed only on the subscription child: `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` for Claude, `OPENAI_API_KEY` and `CODEX_API_KEY` for Codex, and `GEMINI_API_KEY` and `GOOGLE_API_KEY` for Gemini. The parent process keeps its own environment. Those variables are removed because they switch the official CLI onto API billing and off the subscription.
+- Cursor runs only when the chosen `agent` or `cursor-agent` binary's `--help` documents `-p` or `--print`. Login is `<binary> login` only when help lists `login`.
+- Gemini has no spawned login. Sign-in is an interactive `gemini` session with the Google account that holds Google AI Pro or Ultra.
+- Codex is invoked as `codex exec --json --sandbox workspace-write`. BEAST does not pass `danger-full-access`.
+- The macOS app at `apps/macos` is SwiftUI source. It has not been compiled or launched here. Linux cannot compile it. No `.app` bundle is produced by these checks.
