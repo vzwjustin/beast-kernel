@@ -9,6 +9,7 @@
 //! and does not include prompt text.
 //! `authenticate` rejects credentials and does not copy them into the response.
 //! `fs/readTextFile` is denied and does not open the path.
+//! `session/load` is refused and does not open a path or copy a file body.
 //! `session/requestPermission` does not grant network.
 
 // The crate root only declares `mod acp` and does not re-export these items.
@@ -58,6 +59,7 @@ struct Session {
 /// `beast_kernel::redact` before it is copied into `result.content`. It is not
 /// a grant and is not copied by `session/list`. Credential fields are not
 /// copied into the response. `fs/readTextFile` does not open its path.
+/// `session/load` returns an error containing `refused` and does not open a path.
 #[must_use]
 pub fn handle_acp_request(line: &str, state: &mut AcpState, policy: &Policy) -> String {
     // Shared borrow: allow and deny cannot be replaced from this handler.
@@ -81,6 +83,8 @@ pub fn handle_acp_request(line: &str, state: &mut AcpState, policy: &Policy) -> 
         "session/prompt" => prompt_session(&request, id, state),
         "session/cancel" => cancel_session(&request, id, state),
         "session/list" => list_sessions(id, state),
+        // No path is opened and the borrowed allow and deny lists stay as they are.
+        "session/load" => refuse_session_load(id),
         // Spec spellings are refused the same way. Neither opens a file nor
         // edits the borrowed allow and deny lists.
         "session/requestPermission"
@@ -104,6 +108,13 @@ fn reject_credentials(request: &Value, id: Value) -> String {
 /// function does not touch the filesystem and does not grant network.
 fn denied(id: Value) -> String {
     rpc_error(id, SERVER_ERROR, "denied")
+}
+
+/// `session/load` is refused. This function does not receive a path, so it
+/// cannot read a file or copy a file body into the error. Allow and deny
+/// lists are not arguments here and cannot be changed.
+fn refuse_session_load(id: Value) -> String {
+    rpc_error(id, SERVER_ERROR, "refused")
 }
 
 fn strip_secrets(response: String, secrets: &[String]) -> String {
@@ -803,5 +814,52 @@ mod tests {
             assert_policy_unchanged(&policy, &allow, &deny);
         }
         assert!(state.sessions.is_empty());
+    }
+
+    #[test]
+    fn session_load_is_refused_and_does_not_read_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::workspace_default(dir.path().to_path_buf());
+        let allow = policy.allow.clone();
+        let deny = policy.deny.clone();
+        let mut state = AcpState::default();
+        let path = dir.path().join("session-load.txt");
+        let body = "session-load-secret-92b0";
+        std::fs::write(&path, body).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(before, body.as_bytes());
+        for params in [
+            json!({"path": path}),
+            json!({"uri": path, "sessionId": "sess"}),
+            json!({"file": path, "text": body}),
+            json!({"cwd": path}),
+        ] {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": "load-1",
+                "method": "session/load",
+                "params": params,
+            })
+            .to_string();
+            let raw = handle_acp_request(&line, &mut state, &policy);
+            assert!(!raw.contains('\n'), "{raw}");
+            assert!(raw.contains("refused"), "{raw}");
+            assert!(!raw.contains(body), "{raw}");
+            let parsed = parse_line(&raw);
+            assert!(parsed.get("result").is_none(), "{parsed}");
+            assert!(parsed.pointer("/error/data").is_none(), "{parsed}");
+            assert!(parsed.pointer("/result/content").is_none(), "{parsed}");
+            assert!(parsed.pointer("/result/text").is_none(), "{parsed}");
+            let message = parsed["error"]["message"].as_str().unwrap();
+            assert!(message.contains("refused"), "{message}");
+            assert!(!message.contains(body), "{message}");
+            assert_ne!(message, body);
+            assert_eq!(parsed["id"], "load-1");
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+            assert!(state.sessions.is_empty());
+            assert_policy_unchanged(&policy, &allow, &deny);
+        }
     }
 }
