@@ -596,6 +596,30 @@ pub fn importers_of(index: &CodeIndex, target_file: &str) -> Vec<String> {
     hits
 }
 
+/// Recorded call sites for `name`, in index order.
+///
+/// Each string is `file:line name` for a symbol whose kind is `call` and whose
+/// name equals `name`. A function definition of the same name is not included.
+/// The same file and line are returned once. An unknown name returns an empty
+/// vector. Only symbols the parser stored are read: a missing call is not
+/// invented, and a method call is not resolved.
+#[must_use]
+pub fn callers_of(index: &CodeIndex, name: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    let mut seen = Vec::<(&str, u32)>::new();
+    for symbol in &index.symbols {
+        if symbol.kind != "call" || symbol.name != name {
+            continue;
+        }
+        if seen.iter().any(|(path, line)| *path == symbol.path && *line == symbol.line) {
+            continue;
+        }
+        seen.push((symbol.path.as_str(), symbol.line));
+        hits.push(format!("{}:{} {}", symbol.path, symbol.line, symbol.name));
+    }
+    hits
+}
+
 #[must_use]
 pub fn import_cycles(index: &CodeIndex) -> Vec<Vec<String>> {
     let mut graph = DiGraph::<String, ()>::new();
@@ -684,9 +708,9 @@ pub fn relative_manifest(root: &Path, crate_name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_workspace_boundaries, impact, importers_of, index_path, parse_go_lines,
+        callers_of, check_workspace_boundaries, impact, importers_of, index_path, parse_go_lines,
         parse_python_lines, parse_rust_lines, parse_typescript_lines, search_content, Boundary,
-        CodeIndex, ContentHit, ImportEdge, ParserKind, Relationship,
+        CodeIndex, ContentHit, ImportEdge, ParserKind, Relationship, Symbol,
     };
     use std::fs;
     #[cfg(unix)]
@@ -922,6 +946,74 @@ fn documented() {
         assert!(index.symbols.iter().all(|symbol| {
             symbol.relationship == Relationship::Parsed && symbol.parser == ParserKind::TreeSitter
         }));
+    }
+
+    #[test]
+    fn callers_of_returns_the_plain_call_and_skips_a_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("lib.rs"), "fn documented() {\n    helper();\n}\n").unwrap();
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(callers_of(&index, "helper"), vec!["lib.rs:2 helper".to_string()]);
+        assert_eq!(callers_of(&index, "documented"), Vec::<String>::new());
+        assert_eq!(callers_of(&index, "missing"), Vec::<String>::new());
+        assert!(index.symbols.iter().any(|symbol| {
+            symbol.name == "documented"
+                && symbol.kind == "fn"
+                && symbol.relationship == Relationship::Parsed
+                && symbol.parser == ParserKind::TreeSitter
+        }));
+    }
+
+    #[test]
+    fn callers_of_keeps_index_order_without_duplicate_file_line() {
+        let call = |path: &str, line: u32, name: &str| Symbol {
+            name: name.into(),
+            kind: "call".into(),
+            path: path.into(),
+            line,
+            relationship: Relationship::Inferred,
+            parser: ParserKind::TreeSitter,
+        };
+        let index = CodeIndex {
+            symbols: vec![
+                Symbol {
+                    name: "helper".into(),
+                    kind: "fn".into(),
+                    path: "lib.rs".into(),
+                    line: 1,
+                    relationship: Relationship::Parsed,
+                    parser: ParserKind::TreeSitter,
+                },
+                call("b.rs", 4, "helper"),
+                call("b.rs", 5, "other"),
+                call("a.rs", 2, "helper"),
+                call("b.rs", 4, "helper"),
+                call("a.rs", 9, "helper"),
+            ],
+            ..CodeIndex::default()
+        };
+        assert_eq!(
+            callers_of(&index, "helper"),
+            vec![
+                "b.rs:4 helper".to_string(),
+                "a.rs:2 helper".to_string(),
+                "a.rs:9 helper".to_string(),
+            ]
+        );
+        assert_eq!(callers_of(&index, "documented"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn callers_of_does_not_resolve_an_unrecorded_method_call() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("lib.rs"),
+            "fn documented() {\n    helper();\n    obj.helper();\n}\n",
+        )
+        .unwrap();
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(callers_of(&index, "helper"), vec!["lib.rs:2 helper".to_string()]);
+        assert!(index.symbols.iter().all(|symbol| symbol.kind != "call" || symbol.line != 3));
     }
 
     #[test]
