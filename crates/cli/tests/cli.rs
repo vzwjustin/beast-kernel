@@ -14,7 +14,7 @@ fn doctor_reports_unavailable_capabilities_and_a_scripted_run_stays_single_agent
     let doctor_body = String::from_utf8(doctor.stdout).unwrap();
     assert!(doctor_body.contains("\"name\":\"sqlite\""));
     assert!(doctor_body.contains("\"name\":\"formal_verification\",\"available\":false"));
-    assert!(doctor_body.contains("\"name\":\"tree_sitter\",\"available\":false"));
+    assert!(doctor_body.contains("\"name\":\"tree_sitter\",\"available\":true"));
 
     let init = beast(dir.path(), &["init"]);
     assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));

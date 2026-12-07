@@ -41,4 +41,16 @@ Also in this tree, from the twelve-agent pass:
 - Self-improvement cannot write holdout, security, protected contracts, or scorer paths. Verification rejects a diff that touches them.
 - Hypothesis ledger, exact lesson lookup, an event timeline, and terraform, kubectl, and gradle filter packs.
 
-Not in this version: a live `bwrap` confinement run, full-text search, LSP, ACP, remote workers, SWE-bench, and a formal verifier.
+Also in this tree, from the thirteen-agent pass:
+
+- `beast mcp` answers JSON-RPC on stdin and stops at EOF. A denied tool call does not run.
+- The mission loop can be driven by the next event. `q` quits. A non-terminal `--interactive` still refuses.
+- Bubblewrap ran a command that wrote inside the work directory. The host parent did not gain the sibling file.
+- Tree-sitter parses Python, TypeScript, TSX, and Go as well as Rust. A missing tree stays on the line parser.
+- `commit_experiment_result` stores the summary only when the base revision still matches.
+- An SSH worker plan is not spawned when the revision moved. A success that races a moved revision is `rejected`. There is no fleet.
+- ACP-style `initialize`, `session/new`, `session/prompt`, and `session/cancel` keep the policy unchanged.
+- Gemini, Bedrock, and Hugging Face fixtures parse `Hello`. Their live adapters stay off.
+- Skills intersect the policy. Watchpoints drop a stale hypothesis from the prompt. Lessons can be copied between stores without changing a session. Hooks do not run without Exec. Pip, Maven, and CMake filters keep failures. Mined assertions are not a verdict.
+
+Not in this version: a live model-limit probe, a signed-in subscription CLI run, a compiled Mac app, LSP, a remote worker fleet, SWE-bench, and a formal verifier.

@@ -11,20 +11,16 @@ States match `IMPLEMENTATION_STATUS.md`. A phase is not done because its directo
 
 ## Next
 
-- Interactive TUI event loop on the same cockpit state.
-- MCP `tools/call` with the same permission check as native tools.
-- Bubblewrap or Landlock when the host provides it, still fail-closed when a requested guarantee is missing.
-- Tree-sitter where a grammar crate is justified, with parsed edges labeled separately from inferred ones.
-- A recorded-fixture conformance test per provider protocol we claim.
-- Git worktrees for isolated experiments, replacing the directory copy only where git is the source of truth.
-- Holdout evaluation that cannot be edited by `apply_improvement`.
-
-## Later, and not started
-
-- Distributed workers over SSH with leases that reject stale revisions.
-- ACP interoperability.
+- A person has not sat at `--interactive`. The event loop is tested with injected events.
+- Landlock, only if it can be used without `unsafe`.
+- Live window and price probes before any remote card gets `verified_limits`.
 - SWE-bench or Terminal-Bench, only after the dataset license and version are recorded.
-- Desktop or editor UI. The local status page is not that UI.
-- Self-improvement experiments with a protected scoring function.
+
+## Started, and not finished
+
+- ACP is a session handler for initialize, new, prompt, and cancel. It is not a full client.
+- SSH is one planned command that refuses a moved revision. It is not a worker fleet.
+- Gemini, Bedrock, and Hugging Face have fixture parsers. `doctor` still reports the live APIs unavailable.
+- The Mac app and the subscription CLIs are implemented in source and are not verified on this machine.
 
 Research items in the original brief (semantic watchpoints, counterfactual engineering, specification mining, cross-project learning) stay experimental until a test shows they change an outcome.

@@ -33,12 +33,12 @@ Loams also describes the shared loop: the model proposes tool calls, the harness
 | --- | --- | --- | --- |
 | Tool loop with structured calls | Claude Code, Codex, Cline after 3.35 (Loams) | `execute` plus tool schemas | Verified with the scripted provider and local SSE fixtures |
 | Permission gate outside the model | All of the surveyed harnesses, with different defaults | `authorize`, default deny network and spawn | Verified |
-| OS sandbox | Codex on by default; Claude Code and Gemini opt-in; Cursor Landlock/Seatbelt (Loams, Agentica) | `unshare --net` or refuse. An official subscription CLI applies its own permissions outside this jail | Partial. Not a filesystem sandbox |
+| OS sandbox | Codex on by default; Claude Code and Gemini opt-in; Cursor Landlock/Seatbelt (Loams, Agentica) | `unshare --net` or refuse, plus `run_sandboxed` with bubblewrap when `bwrap` exists. An official subscription CLI applies its own permissions outside this jail | Verified for a missing binary and for one bubblewrap 0.9.0 run. Landlock is absent |
 | MCP client | Every harness in the Agentica table | `initialize` and `tools/list` only | Partial. Calls are not implemented |
-| Skills and hooks | Claude Code, Codex, Gemini, Copilot, OpenCode, Cline, goose | Not loaded | Unimplemented |
+| Skills and hooks | Claude Code, Codex, Gemini, Copilot, OpenCode, Cline, goose | TOML skills intersect the policy. Hooks do not spawn without Exec and cannot be `sh` | Verified for the loader and the refusal. Not a vendor skill importer |
 | Subagents | Claude Code, OpenCode, goose, Roo (Loams) | `spawn_agent` denied; lightweight ceiling 0 | Implemented as a refusal, verified |
 | Checkpoints / rewind | Claude Code, Cursor, Cline, OpenCode (Loams) | File-byte checkpoints | Verified for bytes, not for shell side effects |
-| Repo map / retrieval | Aider tree-sitter map; Continue FTS plus embeddings (secondary excerpt) | Regex symbols, inferred imports | Integrated, not semantic search |
+| Repo map / retrieval | Aider tree-sitter map; Continue FTS plus embeddings (secondary excerpt) | Tree-sitter for Rust, Python, TypeScript, TSX, and Go. Imports stay inferred | Verified for those grammars. Not full-text or embedding search |
 | Headless CLI | `claude -p`, `codex exec`, `gemini -p`, `copilot -p`, `opencode run` | `beast run --json` | Implemented |
 | Subscription CLIs | Claude `claude -p`, Codex `codex exec`, Gemini `gemini -p`, Cursor headless (ADR 0005) | Spawn the installed binary. Remove API-key variables from that child only. Credential files stay unread | Implemented. Not run against a logged-in CLI in this tree |
 | Instruction files | `AGENTS.md`, `CLAUDE.md`, and others | `AGENTS.md` is documentation for humans and agents. It is not injected into every prompt | By design for this slice |

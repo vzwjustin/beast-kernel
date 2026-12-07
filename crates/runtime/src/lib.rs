@@ -358,25 +358,36 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     ];
     for preset in provider_presets() {
         if !preset.implemented {
-            reports.push(report(
-                preset.name,
-                false,
-                "no native adapter; not silently treated as available",
-            ));
+            let detail = match preset.name {
+                "gemini" | "bedrock" | "huggingface" => {
+                    "fixture parser only; the live API is not enabled"
+                }
+                _ => "no native adapter; not silently treated as available",
+            };
+            reports.push(report(preset.name, false, detail));
         }
     }
+    let sandbox = beast_tools::probe_filesystem_sandbox("bwrap");
+    reports.push(report("filesystem_sandbox", sandbox.available, &sandbox.detail));
     for (name, detail) in [
         ("postgresql", "optional and not bundled"),
         ("ebpf", "no probe is wired"),
         ("wasmtime", "plugin sandbox is not bundled"),
-        ("ssh_workers", "remote workers are local subprocesses in this build"),
+        (
+            "ssh_workers",
+            "one SSH command is refused when the base revision moved. No remote fleet is bundled",
+        ),
         ("language_server", "LSP client is not bundled"),
         ("tantivy", "full-text index is not bundled"),
-        ("tree_sitter", "structural parser is grammar-light, not tree-sitter"),
+        (
+            "tree_sitter",
+            "Rust, Python, TypeScript, TSX, and Go grammars in beast-index. Imports stay inferred",
+        ),
         ("formal_verification", "certificates are empirical, not proofs"),
         ("browser_automation", "no browser driver is bundled"),
     ] {
-        reports.push(report(name, false, detail));
+        let available = name == "tree_sitter";
+        reports.push(report(name, available, detail));
     }
     let _ = workspace;
     reports
