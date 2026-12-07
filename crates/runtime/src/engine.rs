@@ -304,7 +304,7 @@ pub async fn execute(
                 store.append_event(
                     &session_id,
                     "budget_exhausted",
-                    serde_json::json!({"reason": "tool calls"}),
+                    serde_json::json!({"reason": tool_call_limit_reason(budget.max_tool_calls)}),
                 )?;
                 stop = true;
                 break;
@@ -523,6 +523,10 @@ pub async fn execute(
         provider_error,
         limitations,
     })
+}
+
+fn tool_call_limit_reason(max: u32) -> String {
+    format!("tool call limit {max} reached")
 }
 
 fn status_label(status: &TaskStatus) -> &'static str {
@@ -896,5 +900,32 @@ mod tests {
             exhausted[0].payload.get("reason").and_then(|value| value.as_str()).unwrap_or("");
         assert_eq!(reason, "loop turn limit");
         assert!(!events.iter().any(|event| event.kind == "model_request"));
+    }
+
+    #[tokio::test]
+    async fn budget_exhausted_reason_is_tool_call_limit_when_max_is_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let config = crate::BeastConfig::for_workspace(dir.path());
+        let mut request = super::RunRequest::task("fix the overflow");
+        request.budget =
+            Some(beast_kernel::Budget { max_tool_calls: 0, ..beast_kernel::Budget::default() });
+        request.script = Some(vec![beast_provider::ScriptStep::Tool {
+            name: "list_dir".into(),
+            arguments: serde_json::json!({"path": "."}),
+        }]);
+
+        let report = super::execute(&store, &config, request).await.unwrap();
+        assert_eq!(report.status, beast_kernel::TaskStatus::BudgetExhausted);
+        let events = store.events(&report.session_id).unwrap();
+        let exhausted: Vec<_> =
+            events.iter().filter(|event| event.kind == "budget_exhausted").collect();
+        assert_eq!(exhausted.len(), 1);
+        let reason =
+            exhausted[0].payload.get("reason").and_then(|value| value.as_str()).unwrap_or("");
+        assert_eq!(reason, "tool call limit 0 reached");
+        assert!(!reason.contains('%'));
+        assert!(events.iter().any(|event| event.kind == "model_response"));
+        assert!(!events.iter().any(|event| event.kind == "tool_result"));
     }
 }
