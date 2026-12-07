@@ -12,6 +12,7 @@ pub use acp::{handle_acp_request, AcpState};
 mod engine;
 mod experiment;
 mod extensions;
+mod hypotheses;
 mod mcp;
 mod mcp_server;
 mod report;
@@ -341,7 +342,7 @@ pub struct WorkerReport {
     pub session_status: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
 pub struct PluginManifest {
     pub name: String,
     pub tools: Vec<String>,
@@ -423,9 +424,10 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     ));
     reports.push(report(
         "hypothesis_ledger_in_run_loop",
-        false,
-        "the ledger and its watchpoints are a library. The run loop records file observations and invalidates them, and creates no hypotheses",
+        true,
+        "the hypothesis tool records proposals, support, and rejection as events. A change to the one file a hypothesis cites rejects it. Nothing checks whether a hypothesis is true",
     ));
+
     reports.push(report(
         "landlock",
         false,

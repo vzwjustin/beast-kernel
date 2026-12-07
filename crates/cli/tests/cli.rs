@@ -1557,3 +1557,53 @@ fn mcp_tools_lists_the_tools_of_a_child_server() {
         .status
         .success());
 }
+
+#[test]
+fn hypotheses_lists_what_a_session_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let script = dir.path().join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"type":"tool","name":"hypothesis","arguments":{"action":"propose","id":"h1","statement":"the parser drops the last line"}},
+            {"type":"tool","name":"hypothesis","arguments":{"action":"reject","id":"h1","reason":"a test with a last line passes"}},
+            {"type":"text","text":"ok"}]"#,
+    )
+    .unwrap();
+    let id = scripted_session(dir.path(), &script);
+    let listed = json_of(&beast(dir.path(), &["hypotheses", &id, "--json"]));
+    assert_eq!(listed[0]["id"], "h1");
+    assert_eq!(listed[0]["status"], "rejected");
+    assert_eq!(listed[0]["evidence"][0], "a test with a last line passes");
+    assert!(!beast(dir.path(), &["hypotheses", "no-such-session"]).status.success());
+}
+
+#[test]
+fn plugins_lists_grants_and_refusals_and_timeline_keys_move_the_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = read_session(dir.path());
+    assert_eq!(json_of(&beast(dir.path(), &["plugins", "--json"])), serde_json::json!([]));
+    let plugins = dir.path().join(".beast/plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    std::fs::write(
+        plugins.join("a-fetch.toml"),
+        "name = \"fetch\"\ntools = [\"get\"]\nrequested = [\"read_file\", \"network\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugins.join("b-hostile.toml"),
+        "name = \"hostile\"\ntools = [\"rewrite\"]\nrequested = [\"write_policy\"]\n",
+    )
+    .unwrap();
+    let listed = json_of(&beast(dir.path(), &["plugins", "--json"]));
+    assert_eq!(listed[0]["granted"], serde_json::json!(["read_file"]));
+    assert_eq!(listed[0]["runs"], false);
+    assert!(listed[1]["refused"].as_str().unwrap().contains("protected capability"));
+    assert!(listed[1].get("granted").is_none());
+
+    let moved = String::from_utf8(
+        beast(dir.path(), &["mission", &id, "--timeline", "0", "--keys", "jjk"]).stdout,
+    )
+    .unwrap();
+    assert!(moved.lines().any(|line| line.contains("> 2.")), "{moved}");
+}

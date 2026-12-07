@@ -115,6 +115,7 @@ pub fn visible_tool_names(profile: &ExecutionProfile) -> Vec<&'static str> {
             "http_request",
             "compose",
             "spawn_agent",
+            crate::hypotheses::HYPOTHESIS,
         ]
     }
 }
@@ -822,18 +823,24 @@ async fn drive_leased(
             let tool_name = name.clone();
             let tool_args = arguments.clone();
             let hooks = extensions.clone();
-            let (output, hook_outcomes) = keep_lease(
-                store,
-                &session_id,
-                &lease_owner,
-                tokio::task::spawn_blocking(move || {
-                    run_with_hooks(&context.policy, &hooks, isolation, &tool_name, || {
-                        execute_tool(&context, &tool_name, &tool_args)
-                    })
-                }),
-            )
-            .await?
-            .map_err(|error| BeastError::Tool(error.to_string()))?;
+            let (output, hook_outcomes) = if name == crate::hypotheses::HYPOTHESIS {
+                // The ledger is session state, so the run loop answers this
+                // call itself. It touches no file and runs no process.
+                (crate::hypotheses::handle(store, &session_id, &workspace, &arguments)?, vec![])
+            } else {
+                keep_lease(
+                    store,
+                    &session_id,
+                    &lease_owner,
+                    tokio::task::spawn_blocking(move || {
+                        run_with_hooks(&context.policy, &hooks, isolation, &tool_name, || {
+                            execute_tool(&context, &tool_name, &tool_args)
+                        })
+                    }),
+                )
+                .await?
+                .map_err(|error| BeastError::Tool(error.to_string()))?
+            };
             for (hook, outcome) in hook_outcomes {
                 store.append_event(
                     &session_id,
@@ -857,6 +864,7 @@ async fn drive_leased(
                     serde_json::json!({"memories": effects.invalidated, "after": name}),
                 )?;
             }
+            crate::hypotheses::apply_watches(store, &session_id, &workspace)?;
             let redacted = redact(&output.content);
             let (stored, exit_code) = if name == "shell" {
                 filter_shell(
@@ -1209,6 +1217,7 @@ pub(crate) fn context_components(
         .map(|lesson| (lesson.signature.as_str(), lesson.invariant_text.as_str()))
         .collect::<Vec<_>>();
     components.extend(beast_context::lesson_components(&lesson_pairs));
+    components.extend(crate::hypotheses::components(&store.events(session_id)?));
     Ok(components)
 }
 
@@ -1325,8 +1334,14 @@ pub fn explain_session(store: &Store, session_id: &str) -> Result<String> {
 }
 
 fn tool_definitions(names: &[&str]) -> Vec<ToolSpec> {
+    // The hypothesis tool is answered by the run loop, which owns the store.
+    let ledger_tool = serde_json::json!({
+        "name": crate::hypotheses::HYPOTHESIS,
+        "description": crate::hypotheses::DESCRIPTION,
+    });
     tool_specs(true)
         .into_iter()
+        .chain([ledger_tool])
         .filter_map(|spec| {
             let name = spec.get("name")?.as_str()?.to_string();
             if !names.iter().any(|candidate| *candidate == name) {

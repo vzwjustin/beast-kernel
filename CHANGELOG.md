@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The model has a `hypothesis` tool. Proposals, support, and rejections are events in the session's hash chain. A hypothesis can cite a file, and a later change to that file rejects it. Live hypotheses are in the compiled context. `beast hypotheses <session>` lists them.
+- `beast plugins` lists the capabilities each manifest in `.beast/plugins` would be granted. `beast mission --timeline N --keys jk` moves the selection.
 - Wired into the run loop: file claims, per-model request statistics, workspace filter packs from `.beast/filters/`, `pre_tool` and `post_tool` hooks from `.beast/hooks.toml`, file observations with invalidation when the file changes, and the counterfactual gate when a diff is supplied. Each was library code with no caller before.
 - `filesystem_sandbox = true` in the config runs shell calls in bubblewrap. `.beast/` is read-only inside it.
 - `write_file` and `apply_patch` refuse paths under `.beast/` without `WritePolicy`. Before this change a model could rewrite the config.

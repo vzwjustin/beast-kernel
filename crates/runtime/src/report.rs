@@ -276,6 +276,49 @@ impl App {
         .map_err(BeastError::Invalid)
     }
 
+    /// The capabilities each manifest in `.beast/plugins/*.toml` would get.
+    ///
+    /// Nothing is loaded or run: there is no plugin runtime. A manifest that
+    /// asks for a protected capability is listed as refused.
+    pub fn plugins(&self, workspace: &Path) -> Result<Value> {
+        let mut files: Vec<_> = std::fs::read_dir(workspace.join(".beast/plugins"))
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|extension| extension == "toml"))
+            .collect();
+        files.sort();
+        let mut listed = Vec::new();
+        for path in files {
+            let file = path.file_name().map(|name| name.to_string_lossy().to_string());
+            let manifest: crate::PluginManifest = toml::from_str(&std::fs::read_to_string(&path)?)
+                .map_err(|error| BeastError::Invalid(format!("{}: {error}", path.display())))?;
+            listed.push(match self.load_plugin(&manifest) {
+                Ok(grant) => json!({
+                    "file": file,
+                    "name": grant.name,
+                    "tools": manifest.tools,
+                    "requested": manifest.requested,
+                    "granted": grant.effective,
+                    "runs": false,
+                }),
+                Err(error) => json!({
+                    "file": file,
+                    "name": manifest.name,
+                    "refused": error.to_string(),
+                    "runs": false,
+                }),
+            });
+        }
+        Ok(Value::Array(listed))
+    }
+
+    /// Every hypothesis the session recorded, with its status and evidence.
+    pub fn hypotheses(&self, session_id: &str) -> Result<Value> {
+        self.store.session(session_id)?;
+        Ok(crate::hypotheses::report(&self.store.events(session_id)?))
+    }
+
     /// The compiled context of a session with the diagnostics a person needs
     /// to see why a component was kept, dropped, or is suspect.
     pub fn context_report(&self, session_id: &str) -> Result<Value> {

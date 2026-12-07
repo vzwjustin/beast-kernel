@@ -1339,3 +1339,70 @@ async fn a_file_observation_is_invalidated_when_a_later_tool_call_changes_the_fi
     assert_eq!(event["memories"], serde_json::json!([stale.id]));
     assert_eq!(event["after"], "shell");
 }
+
+fn hypothesis(arguments: serde_json::Value) -> ScriptStep {
+    tool("hypothesis", arguments)
+}
+
+#[tokio::test]
+async fn hypotheses_are_recorded_reach_the_context_and_are_rejected_when_their_file_changes() {
+    let dir = workspace();
+    fs::write(dir.path().join("a.txt"), "one").unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("find the bug");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        hypothesis(serde_json::json!({
+            "action": "propose", "id": "h1", "statement": "a.txt holds the bad value", "path": "a.txt"
+        })),
+        hypothesis(
+            serde_json::json!({"action": "propose", "id": "h2", "statement": "the cache is stale"}),
+        ),
+        // Refused: a duplicate id, a rejection without a reason, an unknown id, a path outside.
+        hypothesis(
+            serde_json::json!({"action": "propose", "id": "h1", "statement": "something else"}),
+        ),
+        hypothesis(serde_json::json!({"action": "reject", "id": "h2"})),
+        hypothesis(serde_json::json!({"action": "support", "id": "h9"})),
+        hypothesis(serde_json::json!({
+            "action": "propose", "id": "h3", "statement": "x", "path": "../outside.txt"
+        })),
+        hypothesis(serde_json::json!({"action": "support", "id": "h2"})),
+        tool("shell", serde_json::json!({"command": "echo two > a.txt"})),
+        hypothesis(serde_json::json!({"action": "support", "id": "h1"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let session = report.session_id.clone();
+    let results = events_of(&application, &session, "tool_result");
+    let errors: Vec<bool> =
+        results.iter().map(|result| result["is_error"].as_bool().unwrap()).collect();
+    assert_eq!(errors, [false, false, true, true, true, true, false, false, true], "{results:?}");
+    assert!(results[8]["output"].as_str().unwrap().contains("was rejected"));
+
+    // Four accepted changes and one watch. A refused change wrote nothing.
+    let recorded = events_of(&application, &session, "hypothesis");
+    let actions: Vec<&str> =
+        recorded.iter().map(|event| event["action"].as_str().unwrap()).collect();
+    assert_eq!(actions, ["propose", "propose", "support", "watch"]);
+    let cite = recorded[0]["cite"].as_str().unwrap();
+    assert_eq!(cite, format!("a.txt@{}", sha256_hex(b"one")));
+
+    let listed = application.hypotheses(&session).unwrap();
+    assert_eq!(listed[0]["status"], "rejected");
+    assert_eq!(listed[0]["evidence"][1], "watch: a.txt changed");
+    assert_eq!(listed[1]["status"], "supported");
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+
+    // The live hypothesis is in the next request's context. The rejected one is not.
+    let context = explain_session(&application.store, &session).unwrap();
+    assert!(context.contains("hypothesis h2 (supported): the cache is stale"), "{context}");
+    assert!(!context.contains("a.txt holds the bad value"), "{context}");
+    application.store.verify_chain(&session).unwrap();
+}
+
+#[tokio::test]
+async fn the_hypothesis_tool_is_offered_only_outside_the_lightweight_profile() {
+    assert!(!visible_tool_names(&ExecutionProfile::Lightweight).contains(&"hypothesis"));
+    assert!(visible_tool_names(&ExecutionProfile::Standard).contains(&"hypothesis"));
+}

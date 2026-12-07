@@ -15,7 +15,7 @@
 13. The Anthropic adapter drops thinking blocks and sends `max_tokens` 1024. Read the current Messages API documentation, then keep thinking blocks in the transcript and take `max_tokens` from the model card. Loopback fixtures cannot show whether the live API accepts a request.
 14. Tests need `bwrap` on PATH. On Ubuntu that is `apt-get install bubblewrap`.
 15. `IMPLEMENTATION_STATUS.md` has a coverage table for the original brief. Pick the next item from it. The cheapest real gains are: use the hypothesis ledger and router escalation in the run loop, derive the transcript budget from the model card, and add `beast test` and `beast review` on top of `verify`.
-16. Fifteen public functions still have no caller. `KNOWN_ISSUES.md` names them. Wire the hypothesis ledger into the run loop first: it needs a tool or an event that creates a hypothesis. Delete the predicate helpers if nothing needs them.
+16. Ten public functions still have no caller. `KNOWN_ISSUES.md` names them. Delete the one-line helpers if nothing needs them. The `hypothesis` tool was driven by the scripted provider only: run it against a real model and record whether the model uses it.
 17. Hooks see the tool name and not its arguments. Decide how a hook can see a path or a command without receiving file contents, then add it.
 18. Make the run loop read `.beast/models.toml` for cost and context window, and derive `transcript_token_budget` from the card.
 19. Race two live runs in one workspace on one file and record whether the claim refuses the second write.

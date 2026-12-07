@@ -36,7 +36,7 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Shell in the filesystem sandbox | Verified | `filesystem_sandbox = true` in the config runs each shell call in bubblewrap with `.beast/` read-only and a `timeout` inside the sandbox. Off by default. Acceptance test: a write to the parent directory and to `.beast/` did not land, and `sleep 5` with a 1 second limit exited 124 |
 | Counterfactual gate in the run loop | Verified | With a diff, the run loop and `beast verify --diff` reject a baseline failure that disappears through a test-only change. CLI test. A run gets a diff only when the caller passes one |
 | Model registry overlay | Verified | `.beast/models.toml` replaces or adds model cards for `plan`, `model route`, `model limits`, and `session set-model`. The run loop's cost estimate still reads the built-in cards |
-| Wiring commands | Verified | `context` prints selection, lint, duplicate, and topic-conflict diagnostics. `graph --impact`, `--cycles`, `--definitions`. `model route --max-input-price`, `model limits`. `session import`, `session set-model`, fork parent check in `session show`. `lessons add`, `find`, `import`. `contradict`. `rewind` without an id. `acp`. `mcp-call`, `mcp-tools`. `eval`. `mission --find`, `--timeline`. `init --contract`. `run --isolated`. One CLI test each |
+| Wiring commands | Verified | `context` prints selection, lint, duplicate, and topic-conflict diagnostics. `graph --impact`, `--cycles`, `--definitions`. `model route --max-input-price`, `model limits`. `session import`, `session set-model`, fork parent check in `session show`. `lessons add`, `find`, `import`. `contradict`. `rewind` without an id. `acp`. `mcp-call`, `mcp-tools`. `eval`. `mission --find`, `--timeline`. `init --contract`. `run --isolated`. `hypotheses`. `plugins`. `mission --timeline --keys`. One CLI test each |
 | Token filters | Verified | filter tests; benchmark preserves exit 101 |
 | Contracts and verdicts | Verified | verify tests |
 | Baseline versus new failures | Verified | verify tests |
@@ -73,9 +73,9 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Formal verification | Unimplemented | certificates say they are empirical |
 | Filesystem sandbox | Verified | Missing `bwrap` still refuses to run the command. With bubblewrap 0.9.0, `run_sandboxed` created `inside.txt` in the work directory and the host parent sibling was absent |
 | Landlock | Verified | `beast-landlock-probe` enforced a write ruleset in a child process. The forbidden file was unchanged. `doctor` does not restrict itself |
-| Hypothesis ledger | Verified | in-memory ledger. Rejected hypotheses are omitted from `for_prompt` |
+| Hypothesis ledger | Verified | The model's `hypothesis` tool proposes, supports, and rejects. Each change is an event, so the ledger is rebuilt from the hash chain and survives a resume. Open and supported hypotheses are in the compiled context. A refused change writes no event. Offered outside the lightweight profile. `beast hypotheses <session>` lists them. Scripted provider only: no model has chosen to call the tool |
 | Skill loader | Verified | TOML skills. `write_policy` is rejected. Default policy grants `read_file` and not `network`. Instructions are not executed |
-| Semantic watchpoints | Verified | A changed `path@hash` drops that hypothesis from `for_prompt`. A different path stays |
+| Semantic watchpoints | Verified | A hypothesis may cite one workspace file. The runtime hashes it. After every tool call a changed file rejects the hypothesis with a `watch` event. Acceptance test with a shell command that rewrites the file |
 | Lessons by signature | Verified | exact `signature` column match. Loose `relevant_lessons` is unchanged |
 | Imported lessons | Verified | `import_lessons` copies rows and does not change session status |
 | Lessons in the prompt | Verified | `compile_context` adds an invariant when a task token matches the lesson signature, and omits it for an unrelated task |
@@ -101,7 +101,7 @@ The brief has 46 sections. This table is the honest state of each build section.
 | 12 Architecture genome | Partial | Declared crate boundary check | Drift detection, inferred rules, archaeology |
 | 13 Agents | Unimplemented | One agent. `spawn_agent` is denied | Scheduler, roles, lifecycle, queues |
 | 14 Collaboration modes | Unimplemented | | All of it |
-| 15 Scientific debugging | Partial | Hypothesis ledger, delta reduction | Neither is used by the run loop. `doctor` says so. No bisection |
+| 15 Scientific debugging | Partial | Hypothesis ledger with file watchpoints in the run loop, delta reduction as a command | Nothing tests a hypothesis. No experiments tied to one. No bisection |
 | 16 Stagnation | Partial | Repeated identical tool call | Every other signal and every intervention except stopping |
 | 17 Native debugging | Unimplemented | DAP and perf are refused | All adapters |
 | 18 Contracts | Partial | `command` and `file_contains` requirements, bound to the session | Scopes, precedence, performance budgets |
@@ -114,7 +114,7 @@ The brief has 46 sections. This table is the honest state of each build section.
 | 25 Behavioral fingerprinting | Unimplemented | | All of it |
 | 26 Tools | Partial | Files, patch, search, shell, git read, compose | PTY sessions, browser, databases, HTTPS |
 | 27 Intent tracking | Partial | Follow-up messages become mandatory instructions | Drift detection, requirement versions |
-| 28 Extensibility | Partial | MCP on stdio, skills, `pre_tool` and `post_tool` hooks in the run loop, plugin manifest check with no caller | WASM runtime, signed manifests, importers |
+| 28 Extensibility | Partial | MCP on stdio, skills, `pre_tool` and `post_tool` hooks in the run loop, `beast plugins` lists what each manifest would be granted | WASM runtime, signed manifests, importers |
 | 29 Security | Partial | Path jail, policy, redaction, a write guard on `.beast/`, shell in bubblewrap when the config asks for it | Secret store, tenant isolation |
 | 30 Distributed | Partial | Local worker, SSH supervision of four commands | Worker registration, artifact transfer |
 | 31 Self-improvement | Unimplemented | A path lock on protected files | Any optimizer or experiment |
@@ -123,6 +123,6 @@ The brief has 46 sections. This table is the honest state of each build section.
 | 34 Benchmark lab | Unimplemented | A filter timing fixture, `beast eval` that records no official score | SWE-bench, Terminal-Bench, ablations |
 | 35 Resource governor | Partial | Per-session request, tool, token, cost, and wall limits | CPU, memory, disk, daily and per-project budgets |
 | 36 Mission control | Partial | One Ratatui view and a status page | Live streaming, the macOS app is unbuilt |
-| 37 CLI | Partial | 50 commands | `debug`, `test`, `review`, `plugins` |
+| 37 CLI | Partial | 52 commands | `debug`, `test`, `review`, `plugins` |
 | 38 Research features | Unimplemented | Specification mining, counterfactual class | The rest |
 | 43 Release | Unimplemented | | Packaging, SBOM, signatures, migrations |

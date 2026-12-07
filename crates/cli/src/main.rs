@@ -108,6 +108,8 @@ enum Commands {
         #[arg(long)]
         all: bool,
     },
+    /// List a session's hypotheses with their status and evidence.
+    Hypotheses { session: String },
     /// Show what the next request of a session would drop under the transcript budget.
     Compact { session: String },
     /// Show a session's token and cost figures, estimates apart from provider-reported numbers.
@@ -118,6 +120,8 @@ enum Commands {
     Compare { left: String, right: String },
     /// List skills in .beast/skills and the capabilities the policy grants each one.
     Skills,
+    /// List manifests in .beast/plugins and the capabilities each would be granted. No plugin is run.
+    Plugins,
     /// List or show sessions.
     Session {
         #[command(subcommand)]
@@ -222,8 +226,8 @@ enum Commands {
         /// Render the events that contain this text instead of the mission view.
         #[arg(long, conflicts_with_all = ["interactive", "keys", "timeline"])]
         find: Option<String>,
-        /// Render the event timeline with this row selected.
-        #[arg(long, conflicts_with_all = ["interactive", "keys"])]
+        /// Render the event timeline with this row selected. With `--keys`, `j` and `k` move the selection first.
+        #[arg(long, conflicts_with = "interactive")]
         timeline: Option<usize>,
     },
     /// Index the workspace and print symbol counts.
@@ -512,6 +516,11 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &application.store.memories(&session, all)?);
             Ok(0)
         }
+        Commands::Hypotheses { session } => {
+            let application = App::open(&workspace)?;
+            print_value(cli.json, &application.hypotheses(&session)?);
+            Ok(0)
+        }
         Commands::Compact { session } => {
             let application = App::open(&workspace)?;
             print_value(cli.json, &application.compaction_preview(&session)?);
@@ -533,6 +542,11 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Compare { left, right } => {
             let application = App::open(&workspace)?;
             print_value(cli.json, &application.compare(&left, &right)?);
+            Ok(0)
+        }
+        Commands::Plugins => {
+            let application = App::open(&workspace)?;
+            print_value(cli.json, &application.plugins(&workspace)?);
             Ok(0)
         }
         Commands::Skills => {
@@ -806,7 +820,16 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 println!("{}", mission::render_find(&cockpit, &query));
                 return Ok(0);
             }
-            if let Some(selected) = timeline {
+            if let Some(mut selected) = timeline {
+                for key in keys.as_deref().unwrap_or("").chars() {
+                    if key == 'j' || key == 'k' {
+                        selected = beast_tui::timeline_selection(
+                            cockpit.events.len(),
+                            selected,
+                            key == 'j',
+                        );
+                    }
+                }
                 println!("{}", mission::render_timeline(&cockpit, selected));
                 return Ok(0);
             }
@@ -1212,6 +1235,9 @@ fn parse_profile(value: &str) -> beast_kernel::Result<ExecutionProfile> {
 }
 
 fn exit_for_verdict(verdict: &beast_kernel::Verdict) -> u8 {
+    if beast_runtime::verdict_is_success(verdict) {
+        return 0;
+    }
     match verdict {
         beast_kernel::Verdict::Verified => 0,
         beast_kernel::Verdict::Rejected => 5,
