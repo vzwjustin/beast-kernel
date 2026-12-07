@@ -6,7 +6,8 @@
 //! `params` names a program. `threads`, `stackTrace`, `scopes`, `next`, and
 //! `continue` are refused the same way. `evaluate` and `variables` are refused
 //! without executing an expression or returning a value. `stepIn` and `stepOut`
-//! are refused without spawning a process or returning a result body.
+//! are refused without spawning a process or returning a result body. `pause`
+//! and `terminate` are refused the same way.
 //! `disconnect` succeeds without starting anything.
 
 // `handle_dap_request` is re-exported from the crate root for the CLI.
@@ -41,7 +42,9 @@ pub fn handle_dap_request(line: &str) -> String {
     match method {
         "initialize" => rpc_result(id, initialize_result()),
         "setBreakpoints" | "launch" | "attach" | "threads" | "stackTrace" | "scopes" | "next"
-        | "continue" | "evaluate" | "variables" | "stepIn" | "stepOut" => unsupported(id, method),
+        | "continue" | "evaluate" | "variables" | "stepIn" | "stepOut" | "pause" | "terminate" => {
+            unsupported(id, method)
+        }
         "disconnect" => rpc_result(id, json!({ "ok": true })),
         _ => rpc_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}")),
     }
@@ -301,15 +304,39 @@ mod tests {
     }
 
     #[test]
+    fn pause_and_terminate_are_unsupported_and_do_not_create_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        prove_touch_creates_a_file(dir.path());
+        for (method, id) in [("pause", json!(41)), ("terminate", json!(42))] {
+            let marker = dir.path().join(format!("{method}-marker"));
+            let expression = touch_script(&marker);
+            let mut params = spawn_params(&marker);
+            params["expression"] = json!(expression);
+            params["threadId"] = json!(1);
+            params["restart"] = json!(false);
+            let line = request(method, id.clone(), params);
+            let parsed = call(&line);
+            assert_eq!(parsed["id"], id, "{method}");
+            assert_unsupported(&parsed, method);
+            assert!(parsed.get("body").is_none(), "{method}: {parsed}");
+            assert!(parsed.pointer("/result/body").is_none(), "{method}: {parsed}");
+            assert!(parsed.get("result").is_none(), "{method}: {parsed}");
+            let text = parsed.to_string();
+            assert!(!text.contains(&expression), "{method}: {text}");
+            assert_marker_absent(&marker);
+        }
+    }
+
+    #[test]
     fn unknown_method_is_method_not_found() {
-        let line = request("pause", json!(3), json!({}));
+        let line = request("restart", json!(3), json!({}));
         let parsed = call(&line);
         assert_eq!(parsed["id"], 3);
         assert!(parsed.get("result").is_none());
         assert_eq!(parsed["error"]["code"], -32601);
         let message = parsed["error"]["message"].as_str().unwrap();
         assert!(message.contains("method not found"), "{message}");
-        assert!(message.contains("pause"), "{message}");
+        assert!(message.contains("restart"), "{message}");
     }
 
     #[test]
