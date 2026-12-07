@@ -235,6 +235,22 @@ pub fn timeline_selection(len: usize, selected: usize, down: bool) -> usize {
     shown_selection(len, next)
 }
 
+/// Indexes of `cockpit.events` whose text contains `query`.
+///
+/// Matching is case-sensitive and does not add events. An empty query matches nothing.
+#[must_use]
+pub fn find_events(cockpit: &Cockpit, query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    cockpit
+        .events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| event.contains(query).then_some(index))
+        .collect()
+}
+
 /// Index of an event the timeline can show. Empty stays 0. Past the end stays on the last event.
 fn shown_selection(len: usize, selected: usize) -> usize {
     if len == 0 {
@@ -266,8 +282,8 @@ fn timeline_lines(cockpit: &Cockpit, selected: usize) -> Vec<Line<'static>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        cockpit_text, draw, draw_mission, draw_timeline, handle_key, timeline_selection,
-        MissionView, Pane,
+        cockpit_text, draw, draw_mission, draw_timeline, find_events, handle_key,
+        timeline_selection, MissionView, Pane,
     };
     use beast_runtime::Cockpit;
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -488,5 +504,26 @@ mod tests {
         assert_eq!(timeline_selection(cockpit.events.len(), 40, false), 1);
         assert_eq!(timeline_selection(2, usize::MAX, true), 1);
         assert_eq!(timeline_selection(2, usize::MAX, false), 1);
+    }
+
+    #[test]
+    fn find_events_returns_the_matching_index_and_does_not_invent_an_event() {
+        let cockpit = two_events();
+        let original = cockpit.events.clone();
+        let hits = find_events(&cockpit, "second-event-fixture");
+        assert_eq!(hits, vec![1]);
+        assert_eq!(cockpit.events, original);
+        assert!(cockpit.events[hits[0]].contains("second-event-fixture"));
+        assert_eq!(find_events(&cockpit, "user_instruction"), vec![0]);
+        assert_eq!(find_events(&cockpit, "e"), vec![0, 1]);
+        assert!(find_events(&cockpit, "").is_empty());
+        assert!(find_events(&cockpit, "Second-event-fixture").is_empty());
+        assert!(find_events(&cockpit, "third-event").is_empty());
+        assert_eq!(cockpit.events, original);
+        let rendered = render_timeline(&cockpit, hits[0]);
+        assert!(rendered.contains("user_instruction abcd1234"), "{rendered}");
+        assert!(rendered.contains("second-event-fixture"), "{rendered}");
+        assert!(!rendered.contains("third-event"), "{rendered}");
+        assert!(!rendered.contains('%'), "{rendered}");
     }
 }
