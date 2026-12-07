@@ -5,8 +5,9 @@
 //! when the host is safe to pass as one argument, neither the host nor the
 //! remote command contains `ProxyCommand`, `LocalForward`, `IdentityFile`,
 //! `ProxyJump`, `-W`, `ForwardAgent`, `LocalCommand`, `PKCS11Provider`,
-//! `DynamicForward`, `RemoteForward`, `ClearAllForwardings`, or a newline, and
-//! `revision_matches` is still true. `run_ssh_worker` starts `program` with
+//! `DynamicForward`, `RemoteForward`, `ClearAllForwardings`,
+//! `StreamLocalBindUnlink`, `PermitLocalCommand`, `GatewayPorts`, or a newline,
+//! and `revision_matches` is still true. `run_ssh_worker` starts `program` with
 //! [`std::process::Command`] and never invokes `sh -c`.
 
 use std::path::Path;
@@ -28,7 +29,8 @@ pub struct SshPlan {
 /// starts with `-` are rejected. A host or remote command that contains
 /// `ProxyCommand`, `LocalForward`, `IdentityFile`, `ProxyJump`, `-W`,
 /// `ForwardAgent`, `LocalCommand`, `PKCS11Provider`, `DynamicForward`,
-/// `RemoteForward`, `ClearAllForwardings`, or a newline is refused and no plan
+/// `RemoteForward`, `ClearAllForwardings`, `StreamLocalBindUnlink`,
+/// `PermitLocalCommand`, `GatewayPorts`, or a newline is refused and no plan
 /// is returned. When `revision_matches` is false the error contains
 /// `base revision moved` and no plan is returned.
 pub fn plan_ssh_worker(
@@ -177,6 +179,9 @@ fn refuse_ssh_text(value: &str) -> Result<(), String> {
         "DynamicForward",
         "RemoteForward",
         "ClearAllForwardings",
+        "StreamLocalBindUnlink",
+        "PermitLocalCommand",
+        "GatewayPorts",
     ];
     if REFUSED.iter().any(|needle| value.contains(needle)) {
         return Err("ssh option refused".to_string());
@@ -590,6 +595,46 @@ exit {exit_code}
             ("build.example", "-oDynamicForward=1080"),
             ("build.example", "-oRemoteForward=8080:localhost:80"),
             ("build.example", "-oClearAllForwardings=yes"),
+        ];
+        for (index, (host, remote_command)) in cases.into_iter().enumerate() {
+            let case_dir = dir.path().join(format!("case-{index}"));
+            std::fs::create_dir(&case_dir).unwrap();
+            let marker = case_dir.join("ran.marker");
+            let program = install_marking_ssh(&case_dir, &marker);
+            let error = plan_ssh_worker(host, remote_command, true).unwrap_err();
+            assert!(error.contains("refused"), "{host:?} {remote_command:?}: {error}");
+            let outcomes = supervise_ssh_workers(
+                program.to_str().unwrap(),
+                &[SshJob {
+                    host: host.to_string(),
+                    remote_command: remote_command.to_string(),
+                    revision_matches: true,
+                }],
+            );
+            assert_eq!(outcomes.len(), 1, "{host}");
+            assert_eq!(outcomes[0].host, host, "{host}");
+            assert_eq!(outcomes[0].status, "rejected", "{host}");
+            assert!(outcomes[0].detail.contains("refused"), "{}", outcomes[0].detail);
+            assert!(!marker.exists(), "refused plan must not spawn ssh for {host:?}");
+        }
+    }
+
+    #[test]
+    fn stream_local_permit_and_gateway_ports_are_refused_without_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            ("StreamLocalBindUnlink", "true"),
+            ("PermitLocalCommand", "true"),
+            ("GatewayPorts", "true"),
+            ("build.StreamLocalBindUnlink.example", "uname -a"),
+            ("build.PermitLocalCommand.example", "uname -a"),
+            ("db.GatewayPorts.example", "uname -a"),
+            ("build.example", "echo StreamLocalBindUnlink"),
+            ("build.example", "echo PermitLocalCommand"),
+            ("build.example", "echo GatewayPorts"),
+            ("build.example", "-oStreamLocalBindUnlink=yes"),
+            ("build.example", "-oPermitLocalCommand=yes"),
+            ("build.example", "-oGatewayPorts=clientspecified"),
         ];
         for (index, (host, remote_command)) in cases.into_iter().enumerate() {
             let case_dir = dir.path().join(format!("case-{index}"));
