@@ -168,6 +168,7 @@ pub async fn execute(
     if let Some(contract) = &request.contract {
         bind_contract(store, &session_id, contract, &now)?;
     }
+    record_verification_inputs(store, &session_id, &request)?;
 
     let lease_owner = Uuid::new_v4().to_string();
     store.acquire_session_lease(&session_id, &lease_owner, now_ms(), LEASE_TTL_MS)?;
@@ -231,6 +232,16 @@ pub async fn resume(
     };
     request.task = prepared.objective;
     request.contract = prepared.contract;
+    let kept = if has_verification_inputs(&request) {
+        // New inputs replace the stored ones and are recorded in their turn.
+        record_verification_inputs(store, session_id, &request)
+    } else {
+        restore_verification_inputs(store, session_id, &mut request)
+    };
+    if let Err(error) = kept {
+        store.release_session_lease(session_id, &lease_owner)?;
+        return Err(error);
+    }
     drive(store, config, &request, prepared.state).await
 }
 
@@ -242,6 +253,54 @@ struct PreparedResume {
 
 fn contract_hash(contract: &beast_verify::Contract) -> String {
     sha256_hex(&serde_json::to_vec(contract).unwrap_or_default())
+}
+
+fn has_verification_inputs(request: &RunRequest) -> bool {
+    request.diff.is_some()
+        || !request.baseline_failures.is_empty()
+        || !request.current_failures.is_empty()
+}
+
+/// Record the failure sets and the diff a run is verified with, so a resume
+/// verifies with the same ones. Nothing is written when none was supplied.
+fn record_verification_inputs(store: &Store, session_id: &str, request: &RunRequest) -> Result<()> {
+    if !has_verification_inputs(request) {
+        return Ok(());
+    }
+    store.append_event(
+        session_id,
+        "verification_inputs",
+        serde_json::json!({
+            "baseline_failures": request.baseline_failures,
+            "current_failures": request.current_failures,
+            "diff": request.diff.as_deref().map(redact),
+        }),
+    )?;
+    Ok(())
+}
+
+/// Fill `request` from the last `verification_inputs` event of the session.
+fn restore_verification_inputs(
+    store: &Store,
+    session_id: &str,
+    request: &mut RunRequest,
+) -> Result<()> {
+    let events = store.events(session_id)?;
+    let Some(stored) = events.iter().rev().find(|event| event.kind == "verification_inputs") else {
+        return Ok(());
+    };
+    let names = |key: &str| -> Vec<String> {
+        stored
+            .payload
+            .get(key)
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    };
+    request.baseline_failures = names("baseline_failures");
+    request.current_failures = names("current_failures");
+    request.diff = stored.payload.get("diff").and_then(|value| value.as_str()).map(String::from);
+    Ok(())
 }
 
 /// Record the contract a session must satisfy, with a hash of its content.

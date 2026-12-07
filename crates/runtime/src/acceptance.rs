@@ -1856,3 +1856,34 @@ async fn a_text_reply_cut_at_the_output_limit_is_continued_instead_of_taken_as_t
         "second half"
     );
 }
+
+#[tokio::test]
+async fn a_resume_verifies_with_the_failure_sets_the_session_was_started_with() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut first = RunRequest::task("compare failures");
+    first.script = Some(vec![ScriptStep::Text { text: "compared".into() }]);
+    first.contract = Some(load_contract("id = \"baseline\"\nprotect_tests = true\n").unwrap());
+    first.baseline_failures = vec!["old::kept".into()];
+    first.current_failures = vec!["old::kept".into(), "new::panic".into()];
+    let started = application.run(first).await.unwrap();
+    assert_eq!(started.verdict, Verdict::Rejected);
+
+    // The resume passes no failure sets. The stored ones are used.
+    let mut second = RunRequest::task("");
+    second.script = Some(vec![ScriptStep::Text { text: "looked again".into() }]);
+    let resumed = application.resume(&started.session_id, second).await.unwrap();
+    assert_eq!(resumed.verdict, Verdict::Rejected);
+    let certificate = resumed.certificate.unwrap();
+    assert_eq!(certificate.new_failures, vec!["new::panic".to_string()]);
+    assert_eq!(certificate.baseline_failures, vec!["old::kept".to_string()]);
+
+    // Failure sets passed on a resume replace the stored ones and are recorded.
+    let mut third = RunRequest::task("");
+    third.script = Some(vec![ScriptStep::Text { text: "fixed".into() }]);
+    third.baseline_failures = vec!["old::kept".into()];
+    third.current_failures = vec!["old::kept".into()];
+    let fixed = application.resume(&started.session_id, third).await.unwrap();
+    assert!(fixed.certificate.unwrap().new_failures.is_empty());
+    assert_eq!(events_of(&application, &started.session_id, "verification_inputs").len(), 2);
+}

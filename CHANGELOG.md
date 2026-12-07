@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The failure sets and the diff a run is verified with are stored in a `verification_inputs` event. A resume that passes none uses the stored ones. Before this change a resume verified without them.
 - Fixed: the Anthropic request capped every reply at 1024 tokens, and a reply cut at the limit was treated as complete, so a half-written tool call could run. `max_output_tokens` in the config, 8192 by default, is now sent as `max_tokens`. A cut reply writes an `output_truncated` event, its tool calls are answered with an error instead of running, and a cut text reply is continued.
 - Fixed: a tool call whose arguments did not parse was sent back to the Messages API with a string as its input. It is sent as an empty object.
 - The request time limit grows with the output cap: 30 seconds plus one second per 40 tokens.
