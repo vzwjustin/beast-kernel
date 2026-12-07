@@ -662,6 +662,32 @@ impl Store {
             .collect())
     }
 
+    pub fn lessons_by_signature(&self, signature: &str) -> Result<Vec<Lesson>> {
+        if signature.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, root_cause, invariant_text, signature, test_name FROM lessons WHERE signature = ?1 ORDER BY id",
+            )
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map(params![signature], |row| {
+                Ok(Lesson {
+                    id: row.get(0)?,
+                    root_cause: row.get(1)?,
+                    invariant_text: row.get(2)?,
+                    signature: row.get(3)?,
+                    test_name: row.get(4)?,
+                })
+            })
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        Ok(rows)
+    }
+
     pub fn fork_session(&self, parent_id: &str) -> Result<String> {
         let parent = self.session(parent_id)?;
         let memories = self.memories(parent_id, true)?;
@@ -853,5 +879,39 @@ mod tests {
         let hits = store.relevant_lessons("change addition path").unwrap();
         assert_eq!(hits.len(), 1);
         assert!(store.relevant_lessons("rename a comment").unwrap().is_empty());
+    }
+
+    #[test]
+    fn lessons_by_signature_matches_the_whole_signature_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let shared = Lesson {
+            id: "word".into(),
+            root_cause: "wrap on add".into(),
+            invariant_text: "addition must wrap-check".into(),
+            signature: "overflow".into(),
+            test_name: Some("wrap_check".into()),
+        };
+        let longer = Lesson {
+            id: "phrase".into(),
+            root_cause: "unchecked copy".into(),
+            invariant_text: "copies must bound the buffer".into(),
+            signature: "overflow addition".into(),
+            test_name: None,
+        };
+        store.put_lesson(&shared).unwrap();
+        store.put_lesson(&longer).unwrap();
+
+        assert_eq!(store.lessons_by_signature("overflow").unwrap(), vec![shared.clone()]);
+        assert_eq!(store.lessons_by_signature("overflow addition").unwrap(), vec![longer.clone()]);
+        assert!(store.lessons_by_signature("Overflow").unwrap().is_empty());
+        assert!(store.lessons_by_signature("addition").unwrap().is_empty());
+        assert!(store.lessons_by_signature("").unwrap().is_empty());
+
+        // Shared words inform. They do not reject the task; the result is lessons.
+        let informed = store.relevant_lessons("review overflow addition").unwrap();
+        assert_eq!(informed.len(), 2);
+        assert!(informed.iter().any(|lesson| lesson == &shared));
+        assert!(informed.iter().any(|lesson| lesson == &longer));
     }
 }
