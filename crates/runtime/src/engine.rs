@@ -268,6 +268,12 @@ pub async fn execute(
 ) -> Result<RunReport> {
     let workspace =
         request.workspace_override.clone().unwrap_or_else(|| PathBuf::from(&config.workspace));
+    // The workspace's standing contracts bind this run with the task's own.
+    // One that does not parse stops the run before anything is recorded.
+    request.contract = beast_verify::with_standing(
+        request.contract.take(),
+        beast_verify::load_standing_contracts(&workspace).map_err(BeastError::Invalid)?,
+    );
     // The baseline is measured before anything is recorded, so the stored
     // verification inputs carry it.
     let baseline_run = match request.test_command.clone() {
@@ -563,7 +569,22 @@ fn resolve_contract(
         return Ok(supplied.cloned());
     };
     let hash = bound.payload.get("sha256").and_then(|value| value.as_str()).unwrap_or("");
-    if let Some(contract) = supplied {
+    let stored = bound
+        .payload
+        .get("contract")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<beast_verify::Contract>(value).ok());
+    // A contract file never holds the standing contracts. The ones the
+    // session was started with are put on the supplied contract before the
+    // two are compared.
+    let supplied = supplied.map(|contract| {
+        let mut contract = contract.clone();
+        if let Some(stored) = &stored {
+            contract.standing.clone_from(&stored.standing);
+        }
+        contract
+    });
+    if let Some(contract) = &supplied {
         if contract_hash(contract) != hash {
             return Err(BeastError::Invalid(format!(
                 "the supplied contract differs from the contract session {session_id} was started with"
@@ -571,12 +592,7 @@ fn resolve_contract(
         }
         return Ok(Some(contract.clone()));
     }
-    let stored = bound
-        .payload
-        .get("contract")
-        .cloned()
-        .and_then(|value| serde_json::from_value::<beast_verify::Contract>(value).ok())
-        .filter(|contract| contract_hash(contract) == hash);
+    let stored = stored.filter(|contract| contract_hash(contract) == hash);
     stored.map(Some).ok_or_else(|| {
         BeastError::Invalid(format!(
             "the contract stored for session {session_id} no longer matches its hash, which happens when redaction changed its text; pass the original contract again"
@@ -766,7 +782,7 @@ pub(crate) fn rebuild_transcript(events: &[beast_kernel::Event]) -> Result<Recor
                     }],
                 });
             }
-            "stagnation_warning" => {
+            "stagnation_warning" | "lesson_matched" => {
                 // The note the model saw is put back on the same tool result.
                 let target = messages.iter_mut().rev().find_map(|message| {
                     match message.blocks.first_mut() {
@@ -1189,6 +1205,11 @@ async fn drive_leased(
                     if signal == ErrorSignal::Warn {
                         output.push_str(ERROR_STREAK_NOTE);
                     }
+                    if *is_error {
+                        for note in lesson_notes(store, &session_id, id, output)? {
+                            output.push_str(&note);
+                        }
+                    }
                     signal
                 }
                 _ => ErrorSignal::Fine,
@@ -1395,7 +1416,7 @@ struct RunEnd {
 ///
 /// A run that failed, ran out of budget, or was blocked is not verified: its
 /// status stands. Otherwise the contract check decides, and a run with no
-/// contract is `interrupted`, never `verified`.
+/// contract, or with an incomplete one, is `unverified`.
 fn finish_run(
     store: &Store,
     config: &BeastConfig,
@@ -1439,7 +1460,7 @@ fn finish_run(
         (_, Verdict::Rejected) => TaskStatus::Rejected,
         (_, Verdict::Blocked) => TaskStatus::Blocked,
         (_, Verdict::BudgetExhausted) => TaskStatus::BudgetExhausted,
-        _ => TaskStatus::Interrupted,
+        _ => TaskStatus::Unverified,
     };
     let mut limitations = vec![
         "token figures are estimates unless the provider reported usage".into(),
@@ -1680,6 +1701,62 @@ fn recheck_payload(
             "not_reproduced": [],
         }),
     }
+}
+
+/// The most characters of a lesson put on a tool result.
+const LESSON_NOTE_LIMIT: usize = 400;
+
+/// Notes for the stored lessons whose signature appears in a failed tool
+/// result. Each lesson is shown once per session, and each note is written as
+/// a `lesson_matched` event so a resume puts it back.
+fn lesson_notes(
+    store: &Store,
+    session_id: &str,
+    call_id: &str,
+    output: &str,
+) -> Result<Vec<String>> {
+    let matched = store.lessons_named_in(output)?;
+    if matched.is_empty() {
+        return Ok(Vec::new());
+    }
+    let shown: Vec<String> = store
+        .events(session_id)?
+        .iter()
+        .filter(|event| event.kind == "lesson_matched")
+        .filter_map(|event| event.payload.get("lesson").and_then(|id| id.as_str()))
+        .map(String::from)
+        .collect();
+    let mut notes = Vec::new();
+    for lesson in matched.into_iter().filter(|lesson| !shown.contains(&lesson.id)) {
+        let invariant: String = lesson.invariant_text.chars().take(LESSON_NOTE_LIMIT).collect();
+        let note = redact(&format!(
+            "\n[harness] This failure matches a lesson recorded from an earlier one ({}): {invariant}",
+            lesson.signature.trim()
+        ));
+        store.append_event(
+            session_id,
+            "lesson_matched",
+            serde_json::json!({"id": call_id, "lesson": lesson.id, "note": note}),
+        )?;
+        notes.push(note);
+    }
+    Ok(notes)
+}
+
+/// What the model is told about the contract it is verified against: its
+/// id, and the ids of the workspace's standing contracts.
+fn contract_line(contract: &beast_verify::Contract) -> String {
+    let mut line = format!("acceptance contract {}", contract.id);
+    if !contract.standing.is_empty() {
+        let ids: Vec<&str> =
+            contract.standing.iter().map(|standing| standing.id.as_str()).collect();
+        line.push_str(&format!(
+            ". Standing contracts in {}/ also apply and cannot be edited: {}",
+            beast_verify::STANDING_CONTRACT_DIRECTORY,
+            ids.join(", ")
+        ));
+    }
+    line
 }
 
 /// Why a run stopped at the workspace's daily cost limit.
@@ -1928,7 +2005,7 @@ pub(crate) fn context_components(
             "contract",
             Trust::Policy,
             true,
-            &format!("acceptance contract {}", contract.id),
+            &contract_line(contract),
         ));
     }
     for record in store.memories(session_id, false)? {

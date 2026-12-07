@@ -21,6 +21,11 @@ pub enum TaskStatus {
     Rejected,
     Failed,
     BudgetExhausted,
+    /// The run ended normally and no contract check verified it: it had no
+    /// contract, or its contract was incomplete.
+    Unverified,
+    /// Written by older versions for what is now `Unverified`. Kept so their
+    /// stored tasks still load. No run ends with it.
     Interrupted,
 }
 

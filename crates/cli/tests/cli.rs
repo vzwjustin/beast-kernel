@@ -1669,7 +1669,15 @@ fn model_native_reads_a_loopback_reply_and_refuses_every_other_host() {
 fn contracts_names_a_rule_that_matches_no_crate() {
     let dir = tempfile::tempdir().unwrap();
     assert!(beast(dir.path(), &["init"]).status.success());
-    // `init` writes a rule for `beast-kernel`, which this workspace does not have.
+    // `init` writes no rule, so a fresh workspace has nothing to note.
+    assert!(!dir.path().join(".beast/architecture.toml").exists());
+    let none = beast(dir.path(), &["contracts"]);
+    assert!(none.status.success() && none.stderr.is_empty());
+    std::fs::write(
+        dir.path().join(".beast/architecture.toml"),
+        "[[boundary]]\ncrate_name = \"beast-kernel\"\nforbidden_dependencies = [\"beast-cli\"]\n",
+    )
+    .unwrap();
     let fresh = beast(dir.path(), &["contracts"]);
     assert!(fresh.status.success(), "an unmatched rule is a note, not a violation");
     assert!(String::from_utf8_lossy(&fresh.stderr).contains("'beast-kernel' checks nothing"));
@@ -1985,4 +1993,56 @@ fn output_prints_the_full_text_of_a_shortened_shell_result() {
     let missing = beast(dir.path(), &["output", &session, "call-2"]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("no stored output for call call-2"));
+}
+
+#[test]
+fn verify_checks_the_workspaces_standing_contracts_with_the_supplied_one() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
+    std::fs::write(
+        dir.path().join("contracts/protected/gate.toml"),
+        "id = \"gate\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"notice\"\npath = \"NOTICE\"\ntext = \"reviewed\"\n",
+    )
+    .unwrap();
+    let contract = dir.path().join("task.toml");
+    std::fs::write(
+        &contract,
+        "id = \"t\"\n[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"exit 0\"\nexpect_exit = 0\n",
+    )
+    .unwrap();
+    let arguments = ["verify", "--contract", contract.to_str().unwrap(), "--json"];
+
+    // The supplied contract passes alone. The standing one is unmet.
+    let rejected = beast(dir.path(), &arguments);
+    let body = String::from_utf8(rejected.stdout).unwrap();
+    assert_ne!(rejected.status.code(), Some(0), "{body}");
+    assert!(body.contains(r#""verdict":"rejected""#) && body.contains("gate/notice"), "{body}");
+
+    std::fs::write(dir.path().join("NOTICE"), "reviewed").unwrap();
+    let verified = beast(dir.path(), &arguments);
+    let body = String::from_utf8(verified.stdout).unwrap();
+    assert_eq!(verified.status.code(), Some(0), "{body}");
+    assert!(body.contains(r#""verdict":"verified""#), "{body}");
+
+    // A standing contract that does not parse is an error, not a pass.
+    std::fs::write(dir.path().join("contracts/protected/gate.toml"), "id = 3").unwrap();
+    let broken = beast(dir.path(), &arguments);
+    assert_ne!(broken.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&broken.stderr).contains("contracts/protected/gate.toml"));
+}
+
+#[test]
+fn a_second_init_keeps_the_settings_the_workspace_already_has() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    assert!(!dir.path().join(".beast/contracts/workspace.toml").exists());
+    let config = dir.path().join(".beast/config.toml");
+    let edited = std::fs::read_to_string(&config).unwrap().replace("mock-fast", "my-own-model");
+    assert!(edited.contains("my-own-model"));
+    std::fs::write(&config, &edited).unwrap();
+
+    let again = beast(dir.path(), &["--json", "init"]);
+    assert!(again.status.success());
+    assert!(String::from_utf8_lossy(&again.stdout).contains("my-own-model"));
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), edited);
 }

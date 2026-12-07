@@ -64,6 +64,10 @@ async fn session_against_openai_compatible_provider() {
     assert_ne!(report.verdict, Verdict::Verified);
     assert!(report.provider_error.is_none());
     application.store.verify_chain(&report.session_id).unwrap();
+    // A run that ends normally with no contract is unverified. It was not
+    // cut off, and the stored session says the same as the report.
+    assert_eq!(report.status, TaskStatus::Unverified);
+    assert_eq!(application.store.session(&report.session_id).unwrap().status, "unverified");
 }
 
 #[tokio::test]
@@ -2247,4 +2251,114 @@ async fn a_new_failure_that_does_not_fail_on_a_second_measurement_is_named_and_s
     request.script = Some(vec![done()]);
     let report = quiet.run(request).await.unwrap();
     assert_eq!(events_of(&quiet, &report.session_id, "tests_measured").len(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_tool_result_that_names_a_lessons_signature_carries_the_lesson_once() {
+    let dir = workspace();
+    let application = app(dir.path());
+    for (id, signature, invariant) in [
+        ("l1", "E0499-double-borrow", "Split the borrow before the loop."),
+        ("l2", "err", "A signature this short must never match."),
+        ("l3", "unrelated-signature", "Not about this failure."),
+    ] {
+        application
+            .store
+            .put_lesson(&beast_store::Lesson {
+                id: id.into(),
+                root_cause: "seen before".into(),
+                invariant_text: invariant.into(),
+                signature: signature.into(),
+                test_name: None,
+            })
+            .unwrap();
+    }
+    let failing = serde_json::json!({"command": "echo 'err: e0499-DOUBLE-borrow in main'; exit 1"});
+    let mut request = RunRequest::task("build it");
+    request.script = Some(vec![
+        tool("shell", failing.clone()),
+        tool(
+            "shell",
+            serde_json::json!({"command": "echo 'E0499-double-borrow mentioned, exit 0'"}),
+        ),
+        tool("shell", serde_json::json!({"command": "echo 'again E0499-double-borrow'; exit 1"})),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let matched = events_of(&application, &report.session_id, "lesson_matched");
+    assert_eq!(matched.len(), 1, "{matched:?}");
+    assert_eq!(matched[0]["lesson"], "l1");
+    assert_eq!(matched[0]["id"], "call-1");
+    let note = matched[0]["note"].as_str().unwrap();
+    assert!(note.contains("Split the borrow before the loop."), "{note}");
+
+    // A resume rebuilds the transcript with the note on the first result only.
+    let events = application.store.events(&report.session_id).unwrap();
+    let recorded = crate::engine::rebuild_transcript(&events).unwrap();
+    let noted: Vec<usize> = recorded
+        .messages
+        .iter()
+        .filter_map(|message| match &message.blocks[0] {
+            beast_kernel::ContentBlock::ToolResult { output, .. } => {
+                assert!(!output.contains("must never match"), "{output}");
+                assert!(!output.contains("Not about this failure"), "{output}");
+                Some(output.matches("Split the borrow before the loop.").count())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(noted, [1, 0, 0]);
+}
+
+#[tokio::test]
+async fn a_standing_contract_binds_a_run_that_was_given_none_and_the_model_cannot_rewrite_it() {
+    let dir = workspace();
+    fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
+    let gate = "id = \"gate\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"notice\"\npath = \"NOTICE\"\ntext = \"reviewed\"\n";
+    fs::write(dir.path().join("contracts/protected/gate.toml"), gate).unwrap();
+    let application = app(dir.path());
+
+    // The run has no contract of its own and tries to empty the standing one.
+    let mut request = RunRequest::task("finish the work");
+    request.script = Some(vec![
+        tool(
+            "write_file",
+            serde_json::json!({"path": "contracts/protected/gate.toml", "content": "id = \"gate\"\n"}),
+        ),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Rejected);
+    assert_eq!(fs::read_to_string(dir.path().join("contracts/protected/gate.toml")).unwrap(), gate);
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true);
+    assert!(results[0]["output"].as_str().unwrap().contains("WriteEvalCriteria"));
+    let bound = events_of(&application, &report.session_id, "contract_bound");
+    assert_eq!(bound[0]["id"], "standing");
+    assert_eq!(bound[0]["contract"]["standing"][0]["id"], "gate");
+    let certificate = report.certificate.unwrap();
+    assert!(certificate.verification.iter().any(|check| check.id == "gate/notice"));
+
+    // The standing contract changes on disk. The session keeps the one it
+    // was started with, and meeting that one verifies the resume.
+    fs::write(
+        dir.path().join("contracts/protected/gate.toml"),
+        gate.replace("reviewed", "something else"),
+    )
+    .unwrap();
+    let mut second = RunRequest::task("");
+    second.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "NOTICE", "content": "reviewed"})),
+        done(),
+    ]);
+    let resumed = application.resume(&report.session_id, second).await.unwrap();
+    assert_eq!(resumed.verdict, Verdict::Verified);
+
+    // A standing contract that does not parse stops a new run before a session exists.
+    fs::write(dir.path().join("contracts/protected/gate.toml"), "id = 3").unwrap();
+    let before = application.store.list_sessions().unwrap().len();
+    let mut broken = RunRequest::task("anything");
+    broken.script = Some(vec![done()]);
+    let error = application.run(broken).await.unwrap_err().to_string();
+    assert!(error.contains("contracts/protected/gate.toml"), "{error}");
+    assert_eq!(application.store.list_sessions().unwrap().len(), before);
 }

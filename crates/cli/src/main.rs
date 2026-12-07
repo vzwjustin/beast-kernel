@@ -806,7 +806,14 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             Ok(u8::from(report.state != "succeeded"))
         }
         Commands::Verify { contract, diff, baseline_failures, current_failures } => {
-            let loaded = load_contract_file(&contract)?;
+            // The workspace's standing contracts are checked with the file's.
+            let standing = beast_verify::load_standing_contracts(&workspace)
+                .map_err(beast_kernel::BeastError::Invalid)?;
+            let loaded =
+                beast_verify::with_standing(Some(load_contract_file(&contract)?), standing)
+                    .ok_or_else(|| {
+                        beast_kernel::BeastError::Invalid("no contract to verify".into())
+                    })?;
             let diff = diff.map(std::fs::read_to_string).transpose()?;
             let request = beast_verify::VerifyRequest {
                 contract: &loaded,
@@ -1207,18 +1214,45 @@ fn serve_stdio_lines(mut respond: impl FnMut(&str) -> String) -> beast_kernel::R
     Ok(0)
 }
 
+/// The addresses `bind` names, which may be a host name such as
+/// `localhost:8080`. The page has no sign-in, so every one of them must be
+/// a loopback address: a name that also resolves elsewhere is refused.
+fn loopback_addresses(bind: &str) -> beast_kernel::Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    let addresses: Vec<_> = bind
+        .to_socket_addrs()
+        .map_err(|error| {
+            beast_kernel::BeastError::Invalid(format!("{bind} is not a host:port: {error}"))
+        })?
+        .collect();
+    if addresses.is_empty() || addresses.iter().any(|address| !address.ip().is_loopback()) {
+        return Err(beast_kernel::BeastError::Invalid(format!(
+            "{bind} is not a loopback address; the status page has no sign-in and is not served to other machines"
+        )));
+    }
+    Ok(addresses)
+}
+
 fn serve(bind: &str, workspace: &std::path::Path) -> beast_kernel::Result<()> {
-    let listener = TcpListener::bind(bind)?;
+    let addresses = loopback_addresses(bind)?;
+    let listener = TcpListener::bind(addresses.as_slice())?;
     eprintln!("beast serve {bind}");
     for stream in listener.incoming() {
-        let mut stream = stream?;
+        // One bad connection does not end the server, and a client that
+        // sends nothing is dropped after two seconds.
+        let Ok(mut stream) = stream else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
         let mut buffer = [0u8; 1024];
-        let _ = stream.read(&mut buffer);
-        let request = String::from_utf8_lossy(&buffer);
-        let path = request.split_whitespace().nth(1).unwrap_or("/");
-        let body = status_body(path, workspace);
+        let read = stream.read(&mut buffer).unwrap_or(0);
+        let request = String::from_utf8_lossy(&buffer[..read]);
+        let Some(path) = request.split_whitespace().nth(1) else {
+            continue;
+        };
+        let (status, body) = status_response(path, workspace);
         let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             if path.starts_with("/api/") { "application/json" } else { "text/html; charset=utf-8" },
             body.len()
         );
@@ -1226,6 +1260,17 @@ fn serve(bind: &str, workspace: &std::path::Path) -> beast_kernel::Result<()> {
         let _ = stream.write_all(body.as_bytes());
     }
     Ok(())
+}
+
+/// The status line and body for one request. Only `/`, `/api/doctor`, and
+/// `/api/benchmark` exist; a query string is ignored.
+fn status_response(path: &str, workspace: &std::path::Path) -> (&'static str, String) {
+    let route = path.split('?').next().unwrap_or(path);
+    if matches!(route, "/" | "/api/doctor" | "/api/benchmark") {
+        ("200 OK", status_body(route, workspace))
+    } else {
+        ("404 Not Found", "not found\n".to_string())
+    }
 }
 
 /// Body bytes for one status-page request. This does not bind a port.
@@ -1236,7 +1281,11 @@ fn status_body(path: &str, workspace: &std::path::Path) -> String {
     } else if path.starts_with("/api/benchmark") {
         serde_json::to_string_pretty(&run_benchmark()).unwrap_or_else(|_| "{}".into())
     } else {
-        let doctor_json = serde_json::to_string(&doctor(workspace)).unwrap_or_else(|_| "[]".into());
+        // `<` is escaped so no detail text can close the script element, and
+        // the rows are written as text, never as markup.
+        let doctor_json = serde_json::to_string(&doctor(workspace))
+            .unwrap_or_else(|_| "[]".into())
+            .replace('<', "\\u003c");
         format!(
             "<!doctype html><html><head><meta charset=\"utf-8\"><title>BEAST</title>\
 <style>body{{margin:0;background:#12140f;color:#e6e2d3;font:14px/1.45 ui-monospace,monospace}}\
@@ -1246,7 +1295,9 @@ table{{border-collapse:collapse;width:100%}}td{{border-top:1px solid #2c3124;pad
 <h1>BEAST MISSION CONTROL</h1>\
 <p>Local status for this workspace. Unavailable capabilities stay unavailable.</p>\
 <div id=\"rows\"></div><script>const rows={doctor_json};\
-document.getElementById('rows').innerHTML='<table>'+rows.map(r=>'<tr><td class=\"'+(r.available?'ok':'no')+'\">'+r.name+'</td><td>'+r.detail+'</td></tr>').join('')+'</table>';</script>\
+const table=document.createElement('table');for(const r of rows){{const tr=table.insertRow();\
+const name=tr.insertCell();name.className=r.available?'ok':'no';name.textContent=r.name;\
+tr.insertCell().textContent=r.detail;}}document.getElementById('rows').appendChild(table);</script>\
 </main></body></html>"
         )
     }
@@ -1572,7 +1623,40 @@ fn print_report(json: bool, report: &beast_runtime::RunReport) {
 
 #[cfg(test)]
 mod tests {
-    use super::status_body;
+    use super::{loopback_addresses, serve, status_body, status_response};
+
+    #[test]
+    fn the_status_page_has_three_routes_and_writes_details_as_text() {
+        let dir = tempfile::tempdir().unwrap();
+        for route in ["/", "/?x=1", "/api/doctor", "/api/benchmark"] {
+            assert_eq!(status_response(route, dir.path()).0, "200 OK", "{route}");
+        }
+        for route in ["/nope", "/api/", "/api/doctor/extra", "//"] {
+            assert_eq!(status_response(route, dir.path()).0, "404 Not Found", "{route}");
+        }
+        let page = status_body("/", dir.path());
+        assert!(page.contains("textContent=r.detail") && !page.contains("innerHTML"));
+        // No detail can end the script element: the only `</script>` is the page's own.
+        assert_eq!(page.matches("</script>").count(), 1);
+    }
+
+    #[test]
+    fn a_host_name_for_this_machine_is_an_address_to_serve_on() {
+        for bind in ["localhost:8080", "127.0.0.1:0", "[::1]:9"] {
+            let addresses = loopback_addresses(bind).unwrap();
+            assert!(!addresses.is_empty(), "{bind}");
+            assert!(addresses.iter().all(|address| address.ip().is_loopback()));
+        }
+    }
+
+    #[test]
+    fn serve_refuses_an_address_other_machines_could_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        for bind in ["0.0.0.0:0", "192.0.2.1:8080", "not-an-address"] {
+            let error = serve(bind, dir.path()).unwrap_err().to_string();
+            assert!(error.contains(bind), "{error}");
+        }
+    }
 
     #[test]
     fn doctor_api_body_contains_sqlite() {

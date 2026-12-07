@@ -145,18 +145,21 @@ pub struct App {
 }
 
 impl App {
+    /// Create `.beast/` with a default configuration and open the database.
+    ///
+    /// A workspace that already has a configuration keeps it: a second
+    /// `init` changes no setting. No contract and no architecture rule is
+    /// written, because a default one would say nothing true about the
+    /// project.
     pub fn init(workspace: &Path) -> Result<Self> {
-        fs::create_dir_all(workspace.join(".beast/contracts"))?;
-        let config = BeastConfig::for_workspace(workspace);
-        config.save(workspace)?;
-        fs::write(
-            workspace.join(".beast/contracts/workspace.toml"),
-            "id = \"workspace\"\nprotect_tests = true\n",
-        )?;
-        fs::write(
-            workspace.join(".beast/architecture.toml"),
-            "[[boundary]]\ncrate_name = \"beast-kernel\"\nforbidden_dependencies = [\"beast-cli\", \"beast-tui\", \"beast-runtime\"]\n",
-        )?;
+        fs::create_dir_all(workspace.join(".beast"))?;
+        let config = if workspace.join(".beast/config.toml").is_file() {
+            BeastConfig::load(workspace)?
+        } else {
+            let config = BeastConfig::for_workspace(workspace);
+            config.save(workspace)?;
+            config
+        };
         let store = Store::open(&db_path(workspace))?;
         Ok(Self { store, config })
     }
@@ -452,6 +455,16 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "beast run --test-command runs the tests before and after a run and verifies the contract with the two failure sets. A failure the baseline did not have is measured a second time, and one that does not repeat is named in a recheck event and still counts. Failing test names are read from cargo, pytest, and go output; any other failed command counts as one unnamed failure. The baseline is measured once",
     ));
     reports.push(report(
+        "standing_contracts",
+        true,
+        "every *.toml file in contracts/protected/ is a contract each run and each beast verify in the workspace must satisfy, with or without a task contract. One with paths applies only when the diff touches a listed prefix and is reported not_applicable otherwise; without a diff it applies. A session keeps the standing contracts it started with. write_file and apply_patch refuse contracts/protected/ and eval/holdout/ without WriteEvalCriteria. A shell call outside the filesystem sandbox can still edit those files, and only a diff shows that it did",
+    ));
+    reports.push(report(
+        "lessons_on_failures",
+        true,
+        "when a tool result is an error and contains a stored lesson's whole signature, ignoring case, the lesson's invariant is added to that result, once per lesson per session, and a lesson_matched event is written. A signature under five characters never matches. Matching is substring only, nothing writes a lesson by itself, and a lesson is not checked for being right",
+    ));
+    reports.push(report(
         "daily_cost_limit",
         true,
         "a run stops with budget_exhausted when the estimated cost of every session in this workspace's database over the last 24 hours passes budget.max_cost_micros_per_day, 25 dollars by default; zero sets no limit. The cost is the harness's estimate from the model card, not a bill. A run that is live in another process is counted only after it has written a reply, and other workspaces are not counted",
@@ -633,8 +646,14 @@ impl App {
 }
 
 fn architecture_rules(workspace: &Path) -> Result<Vec<Boundary>> {
-    let text = fs::read_to_string(workspace.join(".beast/architecture.toml"))
-        .or_else(|_| fs::read_to_string(workspace.join("architecture.toml")))?;
+    // A workspace with no rules file has no rules. Any other read error is
+    // an error, so an unreadable file is not taken for an empty one.
+    let files = [".beast/architecture.toml", "architecture.toml"];
+    let Some(path) = files.iter().map(|name| workspace.join(name)).find(|path| path.exists())
+    else {
+        return Ok(Vec::new());
+    };
+    let text = fs::read_to_string(path)?;
     #[derive(Deserialize)]
     struct File {
         #[serde(default)]
@@ -696,6 +715,7 @@ pub fn status_name(status: &TaskStatus) -> &'static str {
         TaskStatus::Rejected => "rejected",
         TaskStatus::Failed => "failed",
         TaskStatus::BudgetExhausted => "budget_exhausted",
+        TaskStatus::Unverified => "unverified",
         TaskStatus::Interrupted => "interrupted",
     }
 }
