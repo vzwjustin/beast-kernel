@@ -150,32 +150,68 @@ pub(crate) fn run_with_hooks(
     detail: &[(&'static str, String)],
     tool: impl FnOnce() -> ToolOutput,
 ) -> (ToolOutput, Vec<(String, String)>) {
+    let (refusal, mut outcomes) =
+        run_pre_hooks(policy, extensions, isolation_available, tool_name, detail);
+    if let Some(refusal) = refusal {
+        return (refusal, outcomes);
+    }
+    let output = tool();
+    outcomes.extend(run_post_hooks(
+        policy,
+        extensions,
+        isolation_available,
+        tool_name,
+        detail,
+        &output,
+    ));
+    (output, outcomes)
+}
+
+/// Run the `pre_tool` hooks. The first value is the error to return in place
+/// of the tool's output when a hook refused the call.
+pub(crate) fn run_pre_hooks(
+    policy: &Policy,
+    extensions: &Extensions,
+    isolation_available: bool,
+    tool_name: &str,
+    detail: &[(&'static str, String)],
+) -> (Option<ToolOutput>, Vec<(String, String)>) {
     let mut outcomes = Vec::new();
     let mut before = vec![("BEAST_HOOK", PRE_TOOL), ("BEAST_TOOL", tool_name)];
     before.extend(detail.iter().map(|(name, value)| (*name, value.as_str())));
     for hook in &extensions.pre_tool {
         let label = format!("{PRE_TOOL}:{}", hook.program);
-        match run_tool_hook(policy, hook, isolation_available, &before) {
-            Ok(0) => outcomes.push((label, "exit 0".to_string())),
+        let reason = match run_tool_hook(policy, hook, isolation_available, &before) {
+            Ok(0) => {
+                outcomes.push((label, "exit 0".to_string()));
+                continue;
+            }
             Ok(code) => {
                 outcomes.push((label, format!("exit {code}; call refused")));
-                let message = format!(
-                    "{PRE_TOOL} hook '{}' exited {code}; the tool call was not run",
-                    hook.program
-                );
-                return (ToolOutput::error(message), outcomes);
+                format!("exited {code}")
             }
             Err(error) => {
                 outcomes.push((label, format!("{error}; call refused")));
-                let message = format!(
-                    "{PRE_TOOL} hook '{}' did not run ({error}); the tool call was not run",
-                    hook.program
-                );
-                return (ToolOutput::error(message), outcomes);
+                format!("did not run ({error})")
             }
-        }
+        };
+        let message =
+            format!("{PRE_TOOL} hook '{}' {reason}; the tool call was not run", hook.program);
+        return (Some(ToolOutput::error(message)), outcomes);
     }
-    let output = tool();
+    (None, outcomes)
+}
+
+/// Run the `post_tool` hooks for a call that produced `output`.
+pub(crate) fn run_post_hooks(
+    policy: &Policy,
+    extensions: &Extensions,
+    isolation_available: bool,
+    tool_name: &str,
+    detail: &[(&'static str, String)],
+    output: &ToolOutput,
+) -> Vec<(String, String)> {
+    let mut outcomes = Vec::new();
     let exit = output.exit_code.unwrap_or(i32::from(output.is_error)).to_string();
     let mut after =
         vec![("BEAST_HOOK", POST_TOOL), ("BEAST_TOOL", tool_name), ("BEAST_TOOL_EXIT", &exit)];
@@ -187,7 +223,7 @@ pub(crate) fn run_with_hooks(
             Err(error) => outcomes.push((label, error)),
         }
     }
-    (output, outcomes)
+    outcomes
 }
 
 fn file_hash(workspace: &Path, relative: &str) -> Option<String> {

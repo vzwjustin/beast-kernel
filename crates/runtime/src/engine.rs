@@ -24,7 +24,8 @@ use beast_verify::{
 use uuid::Uuid;
 
 use crate::extensions::{
-    claim_before_write, hook_detail, load_extensions, record_file_effects, run_with_hooks, PreClaim,
+    claim_before_write, hook_detail, load_extensions, record_file_effects, run_post_hooks,
+    run_pre_hooks, run_with_hooks, PreClaim,
 };
 use crate::BeastConfig;
 
@@ -859,8 +860,36 @@ async fn drive_leased(
                 (beast_tools::ToolOutput::error(message.clone()), vec![])
             } else if name == crate::hypotheses::HYPOTHESIS {
                 // The ledger is session state, so the run loop answers this
-                // call itself. It touches no file and runs no process.
-                (crate::hypotheses::handle(store, &session_id, &workspace, &arguments)?, vec![])
+                // call itself. It touches no file and runs no process. Hooks
+                // still run around it, off the async thread, as for any tool.
+                let (before, policy) = (extensions.clone(), context.policy.clone());
+                let (hook_tool, hook_env) = (tool_name.clone(), detail.clone());
+                let pre = tokio::task::spawn_blocking(move || {
+                    run_pre_hooks(&policy, &before, isolation, &hook_tool, &hook_env)
+                });
+                let (refusal, mut outcomes) = keep_lease(store, &session_id, &lease_owner, pre)
+                    .await?
+                    .map_err(|error| BeastError::Tool(error.to_string()))?;
+                match refusal {
+                    Some(refusal) => (refusal, outcomes),
+                    None => {
+                        let answer =
+                            crate::hypotheses::handle(store, &session_id, &workspace, &arguments)?;
+                        let (after, policy) = (extensions.clone(), context.policy.clone());
+                        let (hook_tool, answered) = (tool_name.clone(), answer.clone());
+                        let post = tokio::task::spawn_blocking(move || {
+                            run_post_hooks(
+                                &policy, &after, isolation, &hook_tool, &detail, &answered,
+                            )
+                        });
+                        outcomes.extend(
+                            keep_lease(store, &session_id, &lease_owner, post)
+                                .await?
+                                .map_err(|error| BeastError::Tool(error.to_string()))?,
+                        );
+                        (answer, outcomes)
+                    }
+                }
             } else {
                 keep_lease(
                     store,

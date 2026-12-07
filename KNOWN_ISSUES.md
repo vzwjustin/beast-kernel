@@ -45,3 +45,4 @@
 - The macOS app at `apps/macos` is SwiftUI source. It has not been compiled or launched here. Linux cannot compile it. No `.app` bundle is produced by these checks.
 - A `capability_denied` event is written when a tool error contains `denied` or `Network`. That is a text match on the tool's own error, so a tool that words a refusal differently is not counted.
 - `beast contracts` prints a note for a boundary rule that names no crate. It is a note on stderr and not a violation, because `beast init` writes a rule for `beast-kernel` into every workspace.
+- Every tool is offered to the model with the same open schema, `{"type":"object","additionalProperties":true}`. The argument names are only in the description text. No request with these tools was sent to a live provider.

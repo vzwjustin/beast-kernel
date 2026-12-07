@@ -1638,3 +1638,43 @@ fn a_boundary_rule_that_names_no_crate_is_reported_instead_of_passing_silently()
     fs::write(other.join("Cargo.toml"), "[package]\nname = \"renamed\"\n").unwrap();
     assert_eq!(crate::unmatched_architecture_rules(dir.path()).unwrap(), ["typo"]);
 }
+
+#[tokio::test]
+async fn hooks_run_around_a_hypothesis_call_and_a_failing_pre_hook_refuses_it() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let propose = || {
+        let mut request = RunRequest::task("explain the failure");
+        request.profile = Some(ExecutionProfile::Standard);
+        request.script = Some(vec![
+            tool(
+                "hypothesis",
+                serde_json::json!({"action": "propose", "id": "h1", "statement": "s"}),
+            ),
+            done(),
+        ]);
+        request
+    };
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"pre_tool\"\nprogram = \"true\"\nargs = []\n\
+         [[hook]]\nname = \"post_tool\"\nprogram = \"touch\"\nargs = [\"post-ran.txt\"]\n",
+    )
+    .unwrap();
+    let report = application.run(propose()).await.unwrap();
+    let hooks = events_of(&application, &report.session_id, "hook");
+    assert_eq!(hooks.len(), 2, "{hooks:?}");
+    assert!(hooks.iter().all(|hook| hook["tool"] == "hypothesis"));
+    assert!(dir.path().join("post-ran.txt").exists());
+    assert_eq!(events_of(&application, &report.session_id, "hypothesis").len(), 1);
+
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"pre_tool\"\nprogram = \"false\"\nargs = []\n",
+    )
+    .unwrap();
+    let report = application.run(propose()).await.unwrap();
+    assert!(events_of(&application, &report.session_id, "hypothesis").is_empty());
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true);
+}
