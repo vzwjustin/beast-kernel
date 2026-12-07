@@ -12,6 +12,8 @@ static REDACTORS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"\bghp_[A-Za-z0-9_]{16,}\b",
         r"\bgithub_pat_[A-Za-z0-9_]{16,}\b",
         r"\bAKIA[0-9A-Z]{16}\b",
+        // Slack: xoxb-, xoxp-, xoxa-, xoxr-, or xoxs- plus at least 10 token characters.
+        r"\bxox[bpars]-[A-Za-z0-9-]{10,}\b",
     ]
     .into_iter()
     .map(|pattern| Regex::new(pattern).expect("redaction pattern"))
@@ -172,5 +174,34 @@ mod tests {
             format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----");
         assert_eq!(redact(&mismatched), mismatched);
         assert_eq!(redact("BEGIN"), "BEGIN");
+    }
+
+    #[test]
+    fn slack_tokens_are_removed() {
+        let secret = "xoxb-1234567890-abcdefghij";
+        let cleaned = redact(&format!("posted {secret}"));
+        assert!(!cleaned.contains(secret));
+        assert!(cleaned.contains("[REDACTED]"));
+        assert_eq!(cleaned, "posted [REDACTED]");
+
+        for prefix in ["xoxb", "xoxp", "xoxa", "xoxr", "xoxs"] {
+            let token = format!("{prefix}-1234567890-abcdefghij");
+            let cleaned = redact(&format!("see {token} now"));
+            assert_eq!(cleaned, "see [REDACTED] now", "{token}");
+            assert!(!cleaned.contains(token.as_str()), "{token}");
+        }
+
+        let minimum = "xoxb-1234567890";
+        assert_eq!(redact(&format!("see {minimum} now")), "see [REDACTED] now");
+    }
+
+    #[test]
+    fn slack_words_without_tokens_survive() {
+        let sentence = "A sentence that merely says xoxb is unchanged.";
+        assert_eq!(redact(sentence), sentence);
+        let samples = ["xoxb", "xoxp", "xoxa", "xoxr", "xoxs", "xoxb-123456789"];
+        for sample in samples {
+            assert_eq!(redact(sample), sample, "{sample}");
+        }
     }
 }
