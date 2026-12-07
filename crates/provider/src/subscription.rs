@@ -581,6 +581,7 @@ mod tests {
             api_key: api_key.into(),
             timeout: Duration::from_secs(2),
             on_delta: None,
+            max_output_tokens: 4096,
         }
     }
 

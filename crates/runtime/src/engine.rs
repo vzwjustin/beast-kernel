@@ -413,6 +413,13 @@ const INTERRUPTED_RESULT: &str = "interrupted before a result was recorded. Whet
 /// The same events always give the same messages, so a session can be resumed
 /// more than once. A `model_response` without a recorded message is an error:
 /// the tool calls of that turn cannot be recovered from its text.
+/// The result given for a tool call that arrived in a reply cut at the output limit.
+const TRUNCATED_CALL: &str = "not run: the reply was cut off at the output limit, so this call may be incomplete. Send it again, and write a large file in smaller pieces";
+
+/// The user turn that follows a text reply cut at the output limit.
+const TRUNCATED_TEXT: &str =
+    "Your last reply was cut off at the output limit. Continue from where it stopped.";
+
 pub(crate) fn rebuild_transcript(events: &[beast_kernel::Event]) -> Result<RecordedRun> {
     fn flush(pending: &mut Vec<(String, String)>, messages: &mut Vec<Message>) -> Vec<String> {
         let mut ids = Vec::new();
@@ -482,6 +489,11 @@ pub(crate) fn rebuild_transcript(events: &[beast_kernel::Event]) -> Result<Recor
                             .unwrap_or(false),
                     }],
                 });
+            }
+            "output_truncated" => {
+                if let Some(continuation) = text("continuation") {
+                    messages.push(Message::text(Role::User, continuation));
+                }
             }
             "session_resumed" => {
                 flush(&mut pending, &mut messages);
@@ -760,7 +772,50 @@ async fn drive_leased(
                 "usage": usage,
             }),
         )?;
+        let truncated = generated.truncated();
         transcript.push(generated.message);
+        if truncated {
+            // A call in a cut reply may be missing part of its arguments, so
+            // none of them runs. Each is answered with an error instead.
+            let continuation = calls.is_empty().then_some(TRUNCATED_TEXT);
+            store.append_event(
+                &session_id,
+                "output_truncated",
+                serde_json::json!({
+                    "max_output_tokens": config.max_output_tokens,
+                    "tool_calls_not_run": calls.len(),
+                    "continuation": continuation,
+                }),
+            )?;
+            for (id, name, _) in calls {
+                usage.tool_calls += 1;
+                store.append_event(
+                    &session_id,
+                    "tool_result",
+                    serde_json::json!({
+                        "id": id,
+                        "name": name,
+                        "is_error": true,
+                        "exit_code": 1,
+                        "output": TRUNCATED_CALL,
+                        "files": [],
+                    }),
+                )?;
+                transcript.push(Message {
+                    role: Role::Tool,
+                    blocks: vec![ContentBlock::ToolResult {
+                        id,
+                        name,
+                        output: TRUNCATED_CALL.into(),
+                        is_error: true,
+                    }],
+                });
+            }
+            if let Some(text) = continuation {
+                transcript.push(Message::text(Role::User, text));
+            }
+            continue;
+        }
         if calls.is_empty() {
             break;
         }
@@ -1138,8 +1193,11 @@ fn generate_request(
         messages: transcript.to_vec(),
         tools: tools.to_vec(),
         api_key: api_key.to_string(),
-        timeout: Duration::from_secs(30),
+        // The limit covers the whole reply, so it grows with the output cap:
+        // 30 seconds plus one second per 40 tokens the model may write.
+        timeout: Duration::from_secs(30 + u64::from(config.max_output_tokens) / 40),
         on_delta: None,
+        max_output_tokens: config.max_output_tokens,
     }
 }
 

@@ -70,6 +70,13 @@ pub struct BeastConfig {
     /// call is refused when the sandbox cannot start.
     #[serde(default)]
     pub filesystem_sandbox: bool,
+    /// The most tokens the model may write in one reply.
+    #[serde(default = "default_max_output_tokens")]
+    pub max_output_tokens: u32,
+}
+
+fn default_max_output_tokens() -> u32 {
+    8_192
 }
 
 fn yes() -> bool {
@@ -95,6 +102,7 @@ impl BeastConfig {
             fail_closed: true,
             transcript_token_budget: default_transcript_budget(),
             filesystem_sandbox: false,
+            max_output_tokens: default_max_output_tokens(),
         }
     }
 

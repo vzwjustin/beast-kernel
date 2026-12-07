@@ -1799,3 +1799,60 @@ async fn in_the_filesystem_sandbox_a_shell_call_cannot_change_a_file_another_liv
     assert_eq!(fs::read_to_string(dir.path().join("shared.txt")).unwrap(), "first");
     assert_eq!(fs::read_to_string(dir.path().join("other.txt")).unwrap(), "mine\n");
 }
+
+#[tokio::test]
+async fn a_tool_call_in_a_reply_cut_at_the_output_limit_is_not_run_and_the_model_is_told() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("write a big file");
+    request.script = Some(vec![
+        ScriptStep::Cut {
+            text: "writing".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path": "big.txt", "content": "half"}),
+        },
+        tool("write_file", serde_json::json!({"path": "big.txt", "content": "whole"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join("big.txt")).unwrap(), "whole");
+    let cut = &events_of(&application, &report.session_id, "output_truncated")[0];
+    assert_eq!(cut["tool_calls_not_run"], 1, "{cut}");
+    assert_eq!(cut["max_output_tokens"], 8_192);
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["is_error"], true);
+    assert!(results[0]["output"].as_str().unwrap().starts_with("not run: the reply was cut"));
+    assert_eq!(results[1]["is_error"], false, "{}", results[1]);
+    // A resume sees the same transcript: the cut call has its error result.
+    let events = application.store.events(&report.session_id).unwrap();
+    let recorded = crate::engine::rebuild_transcript(&events).unwrap();
+    assert_eq!(recorded.usage.tool_calls, 2);
+    let cut_result = recorded.messages.iter().find_map(|message| match &message.blocks[0] {
+        beast_kernel::ContentBlock::ToolResult { output, is_error: true, .. } => Some(output),
+        _ => None,
+    });
+    assert!(cut_result.unwrap().starts_with("not run"));
+}
+
+#[tokio::test]
+async fn a_text_reply_cut_at_the_output_limit_is_continued_instead_of_taken_as_the_answer() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("explain at length");
+    request.script = Some(vec![
+        ScriptStep::Cut {
+            text: "first half".into(),
+            name: String::new(),
+            arguments: serde_json::Value::Null,
+        },
+        ScriptStep::Text { text: "second half".into() },
+    ]);
+    let report = application.run(request).await.unwrap();
+    let events = application.store.events(&report.session_id).unwrap();
+    assert_eq!(events.iter().filter(|event| event.kind == "model_request").count(), 2);
+    assert_eq!(
+        events_of(&application, &report.session_id, "model_response")[1]["text"],
+        "second half"
+    );
+}

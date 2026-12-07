@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed: the Anthropic request capped every reply at 1024 tokens, and a reply cut at the limit was treated as complete, so a half-written tool call could run. `max_output_tokens` in the config, 8192 by default, is now sent as `max_tokens`. A cut reply writes an `output_truncated` event, its tool calls are answered with an error instead of running, and a cut text reply is continued.
+- Fixed: a tool call whose arguments did not parse was sent back to the Messages API with a string as its input. It is sent as an empty object.
+- The request time limit grows with the output cap: 30 seconds plus one second per 40 tokens.
 - With `filesystem_sandbox = true`, files another session holds are mounted read-only for a shell call. `run_sandboxed` takes the list of such files.
 - The model request and its failover moved out of `drive_leased` into `ask_model`. `drive_leased` is 238 lines. No behaviour change.
 - Each tool is sent to the model with a JSON schema of its arguments. Before this change every tool had the same open schema. A call with a missing required argument or an argument of the wrong type is refused before the tool runs, with the argument named.

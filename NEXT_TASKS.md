@@ -12,7 +12,7 @@
 10. Leave the macOS app at Implemented until `apps/macos/build-app.sh` has been run on a Mac and the app has been launched. Linux cannot compile the SwiftUI sources. Do not record a `.app` from a Linux tree.
 11. The session lease was tested with two connections in one process. Race two `beast` processes on one session and record the result.
 12. `baseline_failures`, `current_failures`, and `diff` are not stored with the session. A resume verifies the contract without them unless the caller passes them again.
-13. The Anthropic adapter drops thinking blocks and sends `max_tokens` 1024. Read the current Messages API documentation, then keep thinking blocks in the transcript and take `max_tokens` from the model card. Loopback fixtures cannot show whether the live API accepts a request.
+13. The Anthropic adapter drops thinking blocks. `max_tokens` now comes from `max_output_tokens` in the config. Read the current Messages API documentation, then keep thinking blocks in the transcript and add an output limit to the model card. Loopback fixtures cannot show whether the live API accepts a request.
 14. Tests need `bwrap` on PATH. On Ubuntu that is `apt-get install bubblewrap`.
 15. `IMPLEMENTATION_STATUS.md` has a coverage table for the original brief. Pick the next item from it. The cheapest real gains are: use the hypothesis ledger and router escalation in the run loop, derive the transcript budget from the model card, and add `beast test` and `beast review` on top of `verify`.
 16. The `hypothesis` tool was driven by the scripted provider only. Run it against a real model and record whether the model uses it. This needs an API key and permission to spend on it.
