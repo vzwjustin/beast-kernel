@@ -91,4 +91,12 @@ Also in this tree:
 - Shell lines that contain `sudo`, a pipe into `sh`, `chmod 777`, `rm -rf /`, or `mkfs` are refused before a process starts. Slack tokens are redacted. A card with a zero context window is not routed.
 - LSP `workspace/symbol` returns indexed names only. DAP `stepIn` and `stepOut` stay unsupported. MCP `roots/list` is denied and does not echo the workspace path. ACP `session/load` does not read a file. SSH plans that contain `IdentityFile` or `ProxyJump` are refused. Experiment programs named `python`, `node`, `perl`, or `ruby` are refused before a worktree is created. Vitest `PASS` lines can be filtered without hiding `FAIL`.
 
+Also in this tree:
+
+- `beast callers` lists indexed call sites. `beast reduce --needle` keeps a `ddmin` subsequence of stdin and does not run a test suite.
+- TypeScript, TSX, and Python identifier calls are inferred symbols. Method calls are not recorded.
+- Event payloads are redacted before they are hashed. A GitLab `glpat-` token is redacted. `git push --force`, `git push -f`, a fork bomb, and `dd if=` are refused before a shell starts.
+- An unknown model id is rejected and does not change `verified_limits`. Hover returns the indexed name and kind on that line, with no invented documentation. DAP `pause` and `terminate` stay unsupported. MCP `sampling/createMessage` is denied. ACP `fs/writeTextFile` does not create a file. SSH plans that contain `ForwardAgent` are refused. Experiment programs named `env` or `busybox`, or a program that starts with `-`, are refused.
+- `g` and `G` move the mission scroll when search is closed. Jest `PASS` lines can be filtered without hiding `FAIL`. A text scan lists Rust tests whose bodies contain no assertion. Duplicate context bodies are reported and do not change what the compiler keeps.
+
 Not in this version: a live model-limit probe, a signed-in subscription CLI run, a compiled Mac app, a worker fleet, an official benchmark score, and a formal proof.
