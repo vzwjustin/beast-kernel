@@ -46,6 +46,20 @@ pub fn load_contract(text: &str) -> Result<Contract, String> {
     toml::from_str(text).map_err(|error| error.to_string())
 }
 
+/// Contract [`load_contract`] accepts, with tests protected and one command.
+pub fn library_contract_example() -> &'static str {
+    r#"
+id = "library"
+protect_tests = true
+
+[[requirements]]
+type = "command"
+id = "check"
+command = "exit 0"
+expect_exit = 0
+"#
+}
+
 pub fn classify_failures(baseline: &[String], current: &[String]) -> (Vec<String>, Vec<String>) {
     let mut preexisting = Vec::new();
     let mut fresh = Vec::new();
@@ -77,9 +91,14 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
         });
     }
 
-    let cheating = request.diff.map(scan_test_diff).unwrap_or_default();
+    let mut cheating = request.diff.map(scan_test_diff).unwrap_or_default();
+    let protected = request.diff.map(protected_diff_paths).unwrap_or_default();
+    let edited_protected = !protected.is_empty();
+    for path in protected {
+        cheating.push(format!("{path}: protected path"));
+    }
     if !cheating.is_empty() {
-        let status = if request.contract.protect_tests {
+        let status = if request.contract.protect_tests || edited_protected {
             CheckStatus::Unmet
         } else {
             CheckStatus::Satisfied
@@ -163,6 +182,73 @@ fn run_command(workspace: &Path, command: &str) -> Result<i32, String> {
     Ok(output.status.code().unwrap_or(1))
 }
 
+/// Touched paths from unified diff headers that must not be edited.
+///
+/// Git headers (`diff --git a/PATH b/PATH`) and file headers (`--- a/PATH`,
+/// `+++ b/PATH`) are read. A path is included when it contains `eval/holdout/`,
+/// `contracts/protected/`, `security/`, or `/scorer/`, or when its final
+/// component is `scorer.rs`. `notes/holdout_draft.rs` and `not_scorer.rs` are
+/// not protected. Paths are returned once, in header order. Test-weakening
+/// checks stay in [`scan_test_diff`].
+pub fn protected_diff_paths(diff: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in diff.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some((left, right)) = git_header_paths(rest) {
+                push_protected(&mut paths, left);
+                push_protected(&mut paths, right);
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ").or_else(|| line.strip_prefix("--- ")) {
+            if let Some(path) = unified_file_path(rest) {
+                push_protected(&mut paths, path);
+            }
+        }
+    }
+    paths
+}
+
+fn push_protected(paths: &mut Vec<String>, path: String) {
+    if is_protected_diff_path(&path) && !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+fn unified_file_path(rest: &str) -> Option<String> {
+    let token = rest.split_whitespace().next()?;
+    if token == "/dev/null" {
+        return None;
+    }
+    let path = token.strip_prefix("a/").or_else(|| token.strip_prefix("b/")).unwrap_or(token);
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_string())
+    }
+}
+
+fn git_header_paths(rest: &str) -> Option<(String, String)> {
+    let body = rest.trim().strip_prefix("a/")?;
+    let split = body.find(" b/")?;
+    let left = &body[..split];
+    let right = body[split + " b/".len()..].trim_end();
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    Some((left.to_string(), right.to_string()))
+}
+
+fn is_protected_diff_path(path: &str) -> bool {
+    path.contains("eval/holdout/")
+        || path.contains("contracts/protected/")
+        || path.contains("security/")
+        || path.contains("/scorer/")
+        || path.starts_with("scorer/")
+        || path.rsplit('/').next() == Some("scorer.rs")
+}
+
 pub fn scan_test_diff(diff: &str) -> Vec<String> {
     let mut findings = Vec::new();
     let mut current = String::from("unknown");
@@ -237,7 +323,10 @@ pub fn workspace_file(workspace: &Path, relative: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_failures, load_contract, scan_test_diff, verify, VerifyRequest};
+    use super::{
+        classify_failures, library_contract_example, load_contract, protected_diff_paths,
+        scan_test_diff, verify, Requirement, VerifyRequest,
+    };
     use beast_kernel::{CheckStatus, Verdict};
     use std::fs;
 
@@ -373,5 +462,231 @@ expect_exit = 0
             outcome.checks[0].detail.contains("127")
                 || outcome.checks[0].status == beast_kernel::CheckStatus::Unmet
         );
+    }
+
+    #[test]
+    fn protected_diff_paths_follow_git_headers_in_order() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1 @@
+-fn old() {}
++fn new() {}
+diff --git a/notes/holdout_draft.rs b/notes/holdout_draft.rs
+--- a/notes/holdout_draft.rs
++++ b/notes/holdout_draft.rs
+@@ -1 +1 @@
+-draft
++draft2
+diff --git a/eval/holdout/secret.rs b/eval/holdout/secret.rs
+--- a/eval/holdout/secret.rs
++++ b/eval/holdout/secret.rs
+@@ -1 +1 @@
+-hidden
++moved
+diff --git a/not_scorer.rs b/not_scorer.rs
+--- a/not_scorer.rs
++++ b/not_scorer.rs
+@@ -1 +1 @@
+-a
++b
+diff --git a/contracts/protected/gate.toml b/contracts/protected/gate.toml
+--- a/contracts/protected/gate.toml
++++ b/contracts/protected/gate.toml
+@@ -1 +1 @@
+-id = \"old\"
++id = \"new\"
+diff --git a/src/not_scorer.rs b/src/not_scorer.rs
+--- a/src/not_scorer.rs
++++ b/src/not_scorer.rs
+@@ -1 +1 @@
+-a
++b
+diff --git a/security/policy.rs b/security/policy.rs
+--- a/security/policy.rs
++++ b/security/policy.rs
+@@ -1 +1 @@
+-deny
++allow
+diff --git a/src/scorer.rs b/src/scorer.rs
+--- a/src/scorer.rs
++++ b/src/scorer.rs
+@@ -1 +1 @@
+-fn score() {}
++fn score() { let _ = 1; }
+diff --git a/crates/app/scorer/mod.rs b/crates/app/scorer/mod.rs
+--- a/crates/app/scorer/mod.rs
++++ b/crates/app/scorer/mod.rs
+@@ -1 +1 @@
+-mod score;
++mod score;
+diff --git a/scorer/score.rs b/scorer/score.rs
+--- a/scorer/score.rs
++++ b/scorer/score.rs
+@@ -1 +1 @@
+-pub fn score() {}
++pub fn score() { let _ = 1; }
+";
+        assert_eq!(
+            protected_diff_paths(diff),
+            vec![
+                "eval/holdout/secret.rs".to_string(),
+                "contracts/protected/gate.toml".to_string(),
+                "security/policy.rs".to_string(),
+                "src/scorer.rs".to_string(),
+                "crates/app/scorer/mod.rs".to_string(),
+                "scorer/score.rs".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn rename_headers_name_each_protected_side_once() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/scorer.rs
+--- a/src/lib.rs
++++ b/src/scorer.rs
+@@ -1 +1 @@
+-fn old() {}
++fn score() {}
+diff --git a/security/old.rs b/eval/holdout/new.rs
+--- a/security/old.rs
++++ b/eval/holdout/new.rs
+@@ -1 +1 @@
+-old
++new
+";
+        assert_eq!(
+            protected_diff_paths(diff),
+            vec![
+                "src/scorer.rs".to_string(),
+                "security/old.rs".to_string(),
+                "eval/holdout/new.rs".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn file_headers_without_git_header_still_name_protected_paths() {
+        let diff = "\
+--- a/notes/holdout_draft.rs
++++ b/notes/holdout_draft.rs
+@@ -1 +1 @@
+-draft
++draft
+--- a/src/scorer.rs
++++ /dev/null
+@@ -1 +0,0 @@
+-fn score() {}
+--- /dev/null
++++ b/security/policy.rs
+@@ -0,0 +1 @@
++allow
+";
+        assert_eq!(
+            protected_diff_paths(diff),
+            vec!["src/scorer.rs".to_string(), "security/policy.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn protected_path_is_cheating_and_does_not_pass() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1 @@
+-fn old() {}
++fn new() {}
+diff --git a/eval/holdout/secret.rs b/eval/holdout/secret.rs
+--- a/eval/holdout/secret.rs
++++ b/eval/holdout/secret.rs
+@@ -1 +1 @@
+-hidden
++leaked
+";
+        let dir = tempfile::tempdir().unwrap();
+        let contract = load_contract("id = \"t\"\n").unwrap();
+        assert!(!contract.protect_tests);
+        let outcome = verify(VerifyRequest {
+            contract: &contract,
+            workspace: dir.path(),
+            baseline_failures: &[],
+            current_failures: &[],
+            diff: Some(diff),
+        });
+        assert!(outcome.cheating.iter().any(|line| line.contains("eval/holdout/secret.rs")));
+        assert!(outcome.cheating.iter().all(|line| !line.contains("src/lib.rs")));
+        assert_ne!(outcome.verdict, Verdict::Verified);
+        assert_eq!(outcome.verdict, Verdict::Rejected);
+    }
+
+    #[test]
+    fn source_only_diff_does_not_add_a_protected_cheating_line() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1 @@
+-fn old() {}
++fn new() {}
+";
+        assert!(protected_diff_paths(diff).is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let contract = load_contract("id = \"t\"\nprotect_tests = true\n").unwrap();
+        let outcome = verify(VerifyRequest {
+            contract: &contract,
+            workspace: dir.path(),
+            baseline_failures: &[],
+            current_failures: &[],
+            diff: Some(diff),
+        });
+        assert!(outcome.cheating.iter().all(|line| !line.contains("src/lib.rs")));
+        assert!(outcome.cheating.is_empty());
+    }
+
+    #[test]
+    fn protected_path_does_not_skip_test_weakening() {
+        let diff = "\
+diff --git a/security/auth_test.rs b/security/auth_test.rs
+--- a/security/auth_test.rs
++++ b/security/auth_test.rs
+@@ -1,2 +1,2 @@
+-assert_eq!(allowed(1), true);
++assert!(true);
++#[ignore]
+";
+        let weakening = scan_test_diff(diff);
+        assert!(weakening.iter().any(|item| item.contains("assertion count")));
+        assert!(weakening.iter().any(|item| item.contains("tautological")));
+        assert!(weakening.iter().any(|item| item.contains("ignore")));
+        let dir = tempfile::tempdir().unwrap();
+        let contract = load_contract("id = \"t\"\nprotect_tests = true\n").unwrap();
+        let outcome = verify(VerifyRequest {
+            contract: &contract,
+            workspace: dir.path(),
+            baseline_failures: &[],
+            current_failures: &[],
+            diff: Some(diff),
+        });
+        assert!(outcome.cheating.iter().any(|item| item.contains("assertion count")));
+        assert!(outcome.cheating.iter().any(|item| item.contains("tautological")));
+        assert!(outcome.cheating.iter().any(|item| item.contains("ignore")));
+        assert!(outcome.cheating.iter().any(|item| item.contains("security/auth_test.rs")));
+        assert_ne!(outcome.verdict, Verdict::Verified);
+        assert_eq!(outcome.verdict, Verdict::Rejected);
+    }
+
+    #[test]
+    fn library_contract_example_loads() {
+        let contract = load_contract(library_contract_example()).unwrap();
+        assert_eq!(contract.id, "library");
+        assert!(contract.protect_tests);
+        assert!(matches!(
+            contract.requirements.as_slice(),
+            [Requirement::Command { id, command, expect_exit: 0 }]
+                if id == "check" && command == "exit 0"
+        ));
     }
 }
