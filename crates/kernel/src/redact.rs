@@ -18,14 +18,63 @@ static REDACTORS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .collect()
 });
 
+const PEM_BEGIN: &str = "-----BEGIN ";
+const PEM_END: &str = "-----END ";
+const PEM_ARMOR: &str = "-----";
+
 /// Replace likely secrets before they reach logs, events, or model context.
 #[must_use]
 pub fn redact(input: &str) -> String {
-    let mut output = input.to_string();
+    // PEM labels must match. The `regex` crate cannot express that backreference.
+    let mut output = redact_pem_blocks(input);
     for pattern in REDACTORS.iter() {
         output = pattern.replace_all(&output, "[REDACTED]").into_owned();
     }
     output
+}
+
+fn redact_pem_blocks(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(PEM_BEGIN) {
+        output.push_str(&rest[..start]);
+        let after_begin = &rest[start + PEM_BEGIN.len()..];
+        if let Some(consumed) = matching_pem_block(after_begin) {
+            output.push_str("[REDACTED]");
+            rest = &after_begin[consumed..];
+        } else {
+            output.push_str(PEM_BEGIN);
+            rest = after_begin;
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+/// Bytes after `-----BEGIN ` through the matching `-----END` line for that label.
+fn matching_pem_block(after_begin: &str) -> Option<usize> {
+    let label_end = after_begin.find(PEM_ARMOR)?;
+    let label = &after_begin[..label_end];
+    if label.is_empty() || label.contains(['\n', '\r']) {
+        return None;
+    }
+    let header_len = label_end + PEM_ARMOR.len();
+    let body = &after_begin[header_len..];
+    let end_at = find_pem_end(body, label)?;
+    Some(header_len + end_at + PEM_END.len() + label.len() + PEM_ARMOR.len())
+}
+
+fn find_pem_end(haystack: &str, label: &str) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(relative) = haystack[offset..].find(PEM_END) {
+        let at = offset + relative;
+        let after = at + PEM_END.len();
+        if haystack[after..].strip_prefix(label).is_some_and(|tail| tail.starts_with(PEM_ARMOR)) {
+            return Some(at);
+        }
+        offset = after;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -107,5 +156,21 @@ mod tests {
         for sample in samples {
             assert_eq!(redact(sample), sample, "{sample}");
         }
+    }
+
+    #[test]
+    fn pem_blocks_are_removed() {
+        let body = "c2VjcmV0LWtleS1ib2R5";
+        let text = format!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n{body}\n-----END OPENSSH PRIVATE KEY-----"
+        );
+        let cleaned = redact(&text);
+        assert_eq!(cleaned, "[REDACTED]");
+        assert!(!cleaned.contains(body));
+
+        let mismatched =
+            format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----");
+        assert_eq!(redact(&mismatched), mismatched);
+        assert_eq!(redact("BEGIN"), "BEGIN");
     }
 }
