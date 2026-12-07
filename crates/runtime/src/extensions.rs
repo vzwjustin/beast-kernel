@@ -288,7 +288,14 @@ pub(crate) fn claim_before_write(
                 let holder = store.claim_holder(&key)?.unwrap_or_else(|| "another session".into());
                 return Ok(PreClaim::Refused(format!("{key} is claimed by {holder}")));
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                // The run is about to fail and will drop all its claims. Give
+                // these back now anyway, so this function leaves none behind.
+                for mine in &taken {
+                    let _ = store.release_claim(session_id, mine);
+                }
+                return Err(error);
+            }
         }
     }
     Ok(if taken.is_empty() { PreClaim::NotNeeded } else { PreClaim::Taken(taken) })
