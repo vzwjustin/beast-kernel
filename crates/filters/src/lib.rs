@@ -130,6 +130,35 @@ pub fn builtin_packs() -> Vec<FilterPack> {
                 drop_line(r"^\?\s+"),
             ],
         ),
+        pack(
+            "terraform",
+            Some(r"(^|\s)terraform(\s|$)"),
+            vec![
+                keep_line(r"Error:"),
+                keep_line(r"Failed"),
+                drop_line(r"(?:^|: )Refreshing state\.\.\."),
+            ],
+        ),
+        pack(
+            "kubectl",
+            Some(r"(^|\s)kubectl(\s|$)"),
+            vec![
+                keep_line(r"Error"),
+                keep_line(r"Failed"),
+                drop_line(r"^(?:NAMESPACE\s+)?NAME\s+(?:READY\s+)?STATUS\b"),
+                drop_line(r"^No resources found\b"),
+            ],
+        ),
+        pack(
+            "gradle",
+            Some(r"(^|\s)gradle(\s|$)"),
+            vec![
+                keep_line(r"FAILED"),
+                keep_line(r"error:"),
+                drop_line(r"^Downloading "),
+                drop_line(r"^> Task "),
+            ],
+        ),
     ]
 }
 
@@ -474,6 +503,37 @@ error: could not compile `beast` (lib) due to 1 previous error
         "FAIL\texample.com/math\t0.002s\n",
     );
 
+    const TERRAFORM_FAIL: &str = concat!(
+        "Refreshing state... [id=module.quiet]\n",
+        "aws_s3_bucket.logs: Refreshing state... [id=logs-bucket]\n",
+        "Plan: 1 to add, 0 to change, 0 to destroy.\n",
+        "Error: creating EC2 Instance: InsufficientInstanceCapacity\n",
+        "Failed to save state: checksum mismatch\n",
+        "Error: Refreshing state... timed out for aws_instance.web\n",
+    );
+
+    const KUBECTL_FAIL: &str = concat!(
+        "NAME   READY   STATUS   RESTARTS   AGE\n",
+        "NAMESPACE   NAME   READY   STATUS   RESTARTS   AGE\n",
+        "NAME   STATUS   ROLES   AGE   VERSION\n",
+        "web 1/1 Running 0 9d\n",
+        "api 0/1 Error 6 2m\n",
+        "job 0/1 Failed 1 8m\n",
+        "No resources found in default namespace.\n",
+        "Error from server (Forbidden): pods is forbidden\n",
+        "No resources found: Failed to list endpoints\n",
+        "NAME STATUS Failed\n",
+    );
+
+    const GRADLE_FAIL: &str = concat!(
+        "Downloading https://services.gradle.org/distributions/gradle-8.7-bin.zip\n",
+        "> Task :processResources UP-TO-DATE\n",
+        "> Task :classes\n",
+        "> Task :compileJava FAILED\n",
+        "src/main/java/App.java:10: error: cannot find symbol\n",
+        "BUILD FAILED in 2s\n",
+    );
+
     const HOSTILE_RAW: &str = concat!(
         "routine heartbeat ok\n",
         "thread 'main' panicked at src/lib.rs:3:1:\n",
@@ -635,7 +695,7 @@ regex = "^make: Entering"
     #[test]
     fn new_packs_are_not_empty() {
         let packs = builtin_packs();
-        for id in ["docker", "journalctl", "go-test"] {
+        for id in ["docker", "journalctl", "go-test", "terraform", "kubectl", "gradle"] {
             let pack =
                 packs.iter().find(|pack| pack.id == id).unwrap_or_else(|| panic!("missing {id}"));
             assert!(pack.match_command.is_some(), "{id} missing command");
@@ -716,6 +776,54 @@ regex = "^make: Entering"
                 "\nPASS\n",
                 "example.com/util",
                 "example.com/empty",
+            ],
+        );
+    }
+
+    #[test]
+    fn terraform_pack_golden() {
+        assert_pack_golden(
+            "terraform apply",
+            TERRAFORM_FAIL,
+            &[
+                "Error: creating EC2 Instance: InsufficientInstanceCapacity",
+                "Failed to save state: checksum mismatch",
+                "Error: Refreshing state... timed out for aws_instance.web",
+            ],
+            &["[id=module.quiet]", "[id=logs-bucket]"],
+        );
+    }
+
+    #[test]
+    fn kubectl_pack_golden() {
+        assert_pack_golden(
+            "kubectl get pods -A",
+            KUBECTL_FAIL,
+            &[
+                "api 0/1 Error",
+                "job 0/1 Failed",
+                "Error from server (Forbidden)",
+                "No resources found: Failed to list endpoints",
+                "NAME STATUS Failed",
+            ],
+            &[
+                "READY   STATUS   RESTARTS",
+                "ROLES   AGE   VERSION",
+                "No resources found in default namespace.",
+            ],
+        );
+    }
+
+    #[test]
+    fn gradle_pack_golden() {
+        assert_pack_golden(
+            "gradle test",
+            GRADLE_FAIL,
+            &["> Task :compileJava FAILED", "error: cannot find symbol", "BUILD FAILED in 2s"],
+            &[
+                "Downloading https://services.gradle.org/distributions/gradle-8.7-bin.zip",
+                "> Task :processResources UP-TO-DATE",
+                "> Task :classes",
             ],
         );
     }
