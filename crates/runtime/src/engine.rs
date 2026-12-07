@@ -13,15 +13,19 @@ use beast_kernel::{
 };
 use beast_provider::{
     builtin_registry, estimate_cost_micros, subscription_spec, GenerateRequest, GenerateResponse,
-    HttpProvider, ModelProvider, Protocol, ScriptStep, ScriptedProvider, SubscriptionProvider,
-    ToolSpec,
+    HttpProvider, ModelCard, ModelProvider, Protocol, ScriptStep, ScriptedProvider,
+    SubscriptionProvider, ToolSpec,
 };
 use beast_store::Store;
 use beast_tools::{execute_tool, network_isolation_available, tool_specs, ToolContext};
-use beast_verify::{verify, verify_with_counterfactual, VerifyRequest};
+use beast_verify::{
+    network_denied_is_not_success, verify, verify_with_counterfactual, VerifyRequest,
+};
 use uuid::Uuid;
 
-use crate::extensions::{load_extensions, record_file_effects, run_with_hooks};
+use crate::extensions::{
+    claim_before_write, hook_detail, load_extensions, record_file_effects, run_with_hooks, PreClaim,
+};
 use crate::BeastConfig;
 
 #[derive(Clone, Debug)]
@@ -635,9 +639,30 @@ async fn drive_leased(
             }),
         )?;
     }
+    let card = match model_card(config) {
+        Ok(card) => card,
+        Err(error) => {
+            // A broken overlay must not stop a run. The built-in cards are used.
+            store.append_event(
+                &session_id,
+                "model_registry_skipped",
+                serde_json::json!({"error": error.to_string()}),
+            )?;
+            builtin_registry().into_iter().find(|card| card.id == config.model)
+        }
+    };
+    let transcript_budget = transcript_budget(config.transcript_token_budget, card.as_ref());
     let compiled = compile_context(store, &session_id, &request.task, &request.contract)?;
     let report = redact(&beast_context::budget_report(&compiled, 8_000));
-    store.append_event(&session_id, "context_budget", serde_json::json!({ "text": report }))?;
+    store.append_event(
+        &session_id,
+        "context_budget",
+        serde_json::json!({
+            "text": report,
+            "transcript_token_budget": transcript_budget,
+            "model_window": card.as_ref().map(|card| card.context_window),
+        }),
+    )?;
 
     loop {
         let exhaustion = if turns >= budget.max_loop_turns {
@@ -672,11 +697,9 @@ async fn drive_leased(
             transcript[0] = Message::text(Role::System, compiled.system.clone());
         }
         let mandatory = mandatory_lines(store, &session_id)?;
-        if let Some(compaction) = beast_context::compact_transcript(
-            &transcript,
-            &mandatory,
-            config.transcript_token_budget,
-        ) {
+        if let Some(compaction) =
+            beast_context::compact_transcript(&transcript, &mandatory, transcript_budget)
+        {
             store.append_event(
                 &session_id,
                 "context_compacted",
@@ -753,7 +776,7 @@ async fn drive_leased(
                 }
             }
         };
-        account_usage(&mut usage, &generated, config, compiled.estimated_tokens);
+        account_usage(&mut usage, &generated, card.as_ref(), compiled.estimated_tokens);
         assistant = redact(&generated.message.plain_text());
         let calls: Vec<(String, String, serde_json::Value)> = generated
             .message
@@ -823,7 +846,18 @@ async fn drive_leased(
             let tool_name = name.clone();
             let tool_args = arguments.clone();
             let hooks = extensions.clone();
-            let (output, hook_outcomes) = if name == crate::hypotheses::HYPOTHESIS {
+            let detail = hook_detail(&arguments);
+            let pre_claim = claim_before_write(
+                store,
+                &session_id,
+                &workspace,
+                &name,
+                &arguments,
+                &context.claims,
+            )?;
+            let (output, hook_outcomes) = if let PreClaim::Refused(message) = &pre_claim {
+                (beast_tools::ToolOutput::error(message.clone()), vec![])
+            } else if name == crate::hypotheses::HYPOTHESIS {
                 // The ledger is session state, so the run loop answers this
                 // call itself. It touches no file and runs no process.
                 (crate::hypotheses::handle(store, &session_id, &workspace, &arguments)?, vec![])
@@ -833,9 +867,14 @@ async fn drive_leased(
                     &session_id,
                     &lease_owner,
                     tokio::task::spawn_blocking(move || {
-                        run_with_hooks(&context.policy, &hooks, isolation, &tool_name, || {
-                            execute_tool(&context, &tool_name, &tool_args)
-                        })
+                        run_with_hooks(
+                            &context.policy,
+                            &hooks,
+                            isolation,
+                            &tool_name,
+                            &detail,
+                            || execute_tool(&context, &tool_name, &tool_args),
+                        )
                     }),
                 )
                 .await?
@@ -846,6 +885,18 @@ async fn drive_leased(
                     &session_id,
                     "hook",
                     serde_json::json!({"hook": hook, "tool": name, "outcome": outcome}),
+                )?;
+            }
+            if let (PreClaim::Taken(key), true) = (&pre_claim, output.is_error) {
+                store.release_claim(&session_id, key)?;
+            }
+            if output.is_error && network_denied_is_not_success(&output.content) {
+                // The model is told as well. The event lets a reader count
+                // refusals without parsing tool output.
+                store.append_event(
+                    &session_id,
+                    "capability_denied",
+                    serde_json::json!({"tool": name, "reason": redact(&output.content)}),
                 )?;
             }
             let effects =
@@ -1126,7 +1177,7 @@ async fn take_failover(
 fn account_usage(
     usage: &mut Usage,
     generated: &GenerateResponse,
-    config: &BeastConfig,
+    card: Option<&ModelCard>,
     input_estimate: u32,
 ) {
     if let Some(tokens) = generated.usage.input_tokens {
@@ -1140,10 +1191,30 @@ fn account_usage(
     }
     let output_estimate = u64::from(estimate_tokens(&generated.message.plain_text()));
     usage.output_tokens_estimate = usage.output_tokens_estimate.saturating_add(output_estimate);
-    if let Some(card) = builtin_registry().into_iter().find(|card| card.id == config.model) {
-        usage.estimated_cost_micros = usage.estimated_cost_micros.saturating_add(
-            estimate_cost_micros(&card, u64::from(input_estimate), output_estimate),
-        );
+    if let Some(card) = card {
+        usage.estimated_cost_micros = usage
+            .estimated_cost_micros
+            .saturating_add(estimate_cost_micros(card, u64::from(input_estimate), output_estimate));
+    }
+}
+
+/// The configured model's card: the built-in list with `.beast/models.toml`
+/// laid over it. `None` when no card has that id.
+pub(crate) fn model_card(config: &BeastConfig) -> Result<Option<ModelCard>> {
+    let cards = crate::report::workspace_registry(std::path::Path::new(&config.workspace))?;
+    Ok(cards.into_iter().find(|card| card.id == config.model))
+}
+
+/// The transcript budget a run compacts to.
+///
+/// The configured budget, lowered to three quarters of the model's window when
+/// the card states one. The last quarter is left for the reply and the tool
+/// definitions. A card with a window of 0 states nothing and changes nothing.
+#[must_use]
+pub(crate) fn transcript_budget(configured: u32, card: Option<&ModelCard>) -> u32 {
+    match card.map(|card| card.context_window) {
+        Some(window) if window > 0 => configured.min(window - window / 4),
+        _ => configured,
     }
 }
 

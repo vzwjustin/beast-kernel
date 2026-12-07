@@ -26,7 +26,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use beast_filters::{apply, FilterMode};
-use beast_index::{check_workspace_boundaries, index_path, Boundary};
+use beast_index::{check_workspace_boundaries, index_path, unmatched_boundaries, Boundary};
 use beast_kernel::{
     authorize, now_rfc3339, redact, resolve_in_workspace, self_improvement_block_reason,
     sha256_hex, AuthRequest, BeastError, Capability, Decision, ExecutionProfile, Policy, Result,
@@ -420,7 +420,17 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "workspace_hooks",
         true,
-        "pre_tool and post_tool programs from .beast/hooks.toml, under the shell's network isolation and a 20 second limit. A hook sees the tool name and not its arguments. A shell call outside the filesystem sandbox can edit the hook file",
+        "pre_tool and post_tool programs from .beast/hooks.toml, under the shell's network isolation and a 20 second limit. A hook sees the tool name, the path argument, and a redacted command, and never file contents. A shell call outside the filesystem sandbox can edit the hook file",
+    ));
+    reports.push(report(
+        "model_overlay_in_run_loop",
+        true,
+        ".beast/models.toml sets the run loop's cost estimate and lowers the transcript budget to three quarters of the card's window. It does not select the provider, and nothing probes the numbers in it",
+    ));
+    reports.push(report(
+        "claim_before_write",
+        true,
+        "write_file claims its target in one SQL statement before writing, so two live runs cannot both write it. apply_patch and shell are not claimed ahead of the write",
     ));
     reports.push(report(
         "hypothesis_ledger_in_run_loop",
@@ -583,7 +593,7 @@ impl App {
     }
 }
 
-pub fn check_architecture(workspace: &Path) -> Result<Vec<String>> {
+fn architecture_rules(workspace: &Path) -> Result<Vec<Boundary>> {
     let text = fs::read_to_string(workspace.join(".beast/architecture.toml"))
         .or_else(|_| fs::read_to_string(workspace.join("architecture.toml")))?;
     #[derive(Deserialize)]
@@ -598,7 +608,7 @@ pub fn check_architecture(workspace: &Path) -> Result<Vec<String>> {
     }
     let file: File =
         toml::from_str(&text).map_err(|error| BeastError::Invalid(error.to_string()))?;
-    let rules = file
+    let rules: Vec<Boundary> = file
         .boundary
         .into_iter()
         .map(|rule| Boundary {
@@ -606,7 +616,17 @@ pub fn check_architecture(workspace: &Path) -> Result<Vec<String>> {
             forbidden_dependencies: rule.forbidden_dependencies,
         })
         .collect::<Vec<_>>();
-    Ok(check_workspace_boundaries(workspace, &rules))
+    Ok(rules)
+}
+
+pub fn check_architecture(workspace: &Path) -> Result<Vec<String>> {
+    Ok(check_workspace_boundaries(workspace, &architecture_rules(workspace)?))
+}
+
+/// Crate names in the architecture file that no manifest declares. Such a rule
+/// checks nothing, so `beast contracts` names it instead of passing silently.
+pub fn unmatched_architecture_rules(workspace: &Path) -> Result<Vec<String>> {
+    Ok(unmatched_boundaries(workspace, &architecture_rules(workspace)?))
 }
 
 pub fn index_workspace(workspace: &Path) -> Result<beast_index::CodeIndex> {

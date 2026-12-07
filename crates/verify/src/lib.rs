@@ -158,7 +158,7 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
 fn run_requirement(workspace: &Path, requirement: &Requirement) -> CheckResult {
     match requirement {
         Requirement::FileContains { id, path, text } => {
-            let full = workspace.join(path);
+            let full = workspace_file(workspace, path);
             match std::fs::read_to_string(&full) {
                 Ok(body) if body.contains(text) => CheckResult {
                     id: id.clone(),

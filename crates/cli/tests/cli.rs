@@ -707,8 +707,14 @@ fn gaps_prints_test_empty_and_none_when_the_test_asserts() {
     assert!(empty.status.success(), "{}", String::from_utf8_lossy(&empty.stderr));
     assert_eq!(String::from_utf8(empty.stdout).unwrap(), "test_empty\n");
 
+    assert!(empty.stderr.is_empty(), "a file with no assertion gets no note");
+
     let ok = beast(dir.path(), &["gaps", "ok.rs"]);
     assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&ok.stderr),
+        "note: 1 assertion(s) found in the file; counting them is not a verdict\n"
+    );
     assert_eq!(String::from_utf8(ok.stdout).unwrap(), "(none)\n");
 
     let inside = beast(dir.path(), &["gaps", empty_path.to_str().unwrap()]);
@@ -1289,6 +1295,18 @@ fn model_route_uses_the_workspace_registry_and_the_price_ceiling() {
     let rows = limits.as_array().unwrap();
     let unprobed = rows.iter().find(|row| row["model_id"] == "mock-fast").unwrap();
     assert_eq!(unprobed["context_window"], 0);
+    // The router keeps the card's own window whatever the catalog says.
+    assert_eq!(unprobed["router_window"], 8192);
+    assert!(limits[0]["router_window"].is_null(), "the registry has no model 'm'");
+    std::fs::write(
+        &catalog,
+        r#"{"models":[{"id":"mock-fast","context_window":999999,"live":true}]}"#,
+    )
+    .unwrap();
+    let claimed =
+        json_of(&beast(dir.path(), &["model", "limits", catalog.to_str().unwrap(), "--json"]));
+    assert_eq!(claimed[0]["context_window"], 999_999);
+    assert_eq!(claimed[0]["router_window"], 8192);
     std::fs::write(&catalog, "not json").unwrap();
     assert!(!beast(dir.path(), &["model", "limits", catalog.to_str().unwrap()]).status.success());
 }
@@ -1448,6 +1466,8 @@ fn verify_with_a_diff_rejects_a_test_only_change_that_hides_a_baseline_failure()
     let body = json_of(&gated);
     assert_eq!(body["verdict"], "rejected", "{body}");
     assert!(body["cheating"].to_string().contains("not_a_fix"), "{body}");
+    assert_eq!(body["counterfactual"]["class"], "not_a_fix");
+    assert_eq!(body["counterfactual"]["advisory_only"], true);
     assert_eq!(body["added_tests_without_assertions"], serde_json::json!(["test_sum"]));
     assert!(!gated.status.success());
 }
@@ -1606,4 +1626,58 @@ fn plugins_lists_grants_and_refusals_and_timeline_keys_move_the_selection() {
     )
     .unwrap();
     assert!(moved.lines().any(|line| line.contains("> 2.")), "{moved}");
+}
+
+/// Serve `body` once on a loopback port and return the URL.
+fn serve_once(body: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = [0u8; 4096];
+        let _ = socket.read(&mut request);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(reply.as_bytes());
+    });
+    url
+}
+
+#[test]
+fn model_native_reads_a_loopback_reply_and_refuses_every_other_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = serve_once(r#"{"candidates":[{"content":{"parts":[{"text":"Hello"}]}}]}"#);
+    let reply = beast(dir.path(), &["model", "native", "gemini", &url, "--json"]);
+    let body = json_of(&reply);
+    assert_eq!(body["text"], "Hello");
+    assert_eq!(body["live"], false);
+
+    let remote = beast(dir.path(), &["model", "native", "gemini", "https://example.com/"]);
+    assert!(!remote.status.success());
+    assert!(String::from_utf8_lossy(&remote.stderr).contains("live API is not enabled"));
+
+    let url = serve_once("{}");
+    assert!(!beast(dir.path(), &["model", "native", "gemini", &url]).status.success());
+    let url = serve_once("{}");
+    assert!(!beast(dir.path(), &["model", "native", "no-such-kind", &url]).status.success());
+}
+
+#[test]
+fn contracts_names_a_rule_that_matches_no_crate() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    // `init` writes a rule for `beast-kernel`, which this workspace does not have.
+    let fresh = beast(dir.path(), &["contracts"]);
+    assert!(fresh.status.success(), "an unmatched rule is a note, not a violation");
+    assert!(String::from_utf8_lossy(&fresh.stderr).contains("'beast-kernel' checks nothing"));
+
+    let kernel = dir.path().join("crates/kernel");
+    std::fs::create_dir_all(&kernel).unwrap();
+    std::fs::write(kernel.join("Cargo.toml"), "[package]\nname = \"beast-kernel\"\n").unwrap();
+    let matched = beast(dir.path(), &["contracts"]);
+    assert!(matched.status.success());
+    assert!(matched.stderr.is_empty(), "{}", String::from_utf8_lossy(&matched.stderr));
 }

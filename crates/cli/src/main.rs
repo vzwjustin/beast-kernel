@@ -374,6 +374,14 @@ enum ModelAction {
     Limits {
         file: PathBuf,
     },
+    /// GET a Gemini, Bedrock, or Hugging Face shaped reply from a loopback URL and print its text.
+    /// Any other host is refused before a socket opens. This is not a live provider.
+    Native {
+        /// gemini, bedrock, or huggingface.
+        kind: String,
+        /// http://127.0.0.1:PORT/... or http://localhost:PORT/...
+        url: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -658,6 +666,16 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &rows);
             Ok(0)
         }
+        Commands::Model { action: ModelAction::Native { kind, url } } => {
+            let text = beast_provider::fetch_native_text(&url, &kind)
+                .await
+                .map_err(beast_kernel::BeastError::Invalid)?;
+            print_value(
+                cli.json,
+                &serde_json::json!({"kind": kind, "text": beast_kernel::redact(&text), "live": false}),
+            );
+            Ok(0)
+        }
         Commands::Agents => {
             print_value(
                 cli.json,
@@ -761,12 +779,22 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 ),
                 None => beast_verify::verify(request),
             };
+            let counterfactual = diff.as_deref().map(|diff| {
+                let class =
+                    beast_verify::counterfactual_class(&baseline_failures, &current_failures, diff);
+                serde_json::json!({
+                    "class": class,
+                    "advisory_only": beast_verify::counterfactual_is_not_a_verdict(class),
+                })
+            });
             print_value(
                 cli.json,
                 &serde_json::json!({
                     "verdict": outcome.verdict.to_string(),
                     "checks": outcome.checks,
                     "cheating": outcome.cheating,
+                    // How the failure sets moved against the diff. Never an accepting value.
+                    "counterfactual": counterfactual,
                     // A text scan of the diff. It informs the reader and is not part of the verdict.
                     "added_tests_without_assertions": diff
                         .as_deref()
@@ -872,6 +900,9 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Gaps { file } => gaps_command(&workspace, &file),
         Commands::Contracts => {
             let violations = beast_runtime::check_architecture(&workspace)?;
+            for name in beast_runtime::unmatched_architecture_rules(&workspace)? {
+                eprintln!("note: the rule for '{name}' checks nothing: no crate declares that package name");
+            }
             print_value(cli.json, &violations);
             Ok(u8::from(!violations.is_empty()))
         }
@@ -984,6 +1015,10 @@ fn gaps_command(workspace: &Path, file: &Path) -> beast_kernel::Result<u8> {
     let path = file_in_workspace(workspace, file)?;
     let source = fs::read_to_string(path)?;
     let names = beast_verify::tests_without_assertions(&source);
+    if beast_verify::mined_assertions_are_not_a_verdict(&source) {
+        let mined = beast_verify::mine_assertions(&source).len();
+        eprintln!("note: {mined} assertion(s) found in the file; counting them is not a verdict");
+    }
     if names.is_empty() {
         println!("(none)");
         return Ok(0);

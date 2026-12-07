@@ -1406,3 +1406,235 @@ async fn the_hypothesis_tool_is_offered_only_outside_the_lightweight_profile() {
     assert!(!visible_tool_names(&ExecutionProfile::Lightweight).contains(&"hypothesis"));
     assert!(visible_tool_names(&ExecutionProfile::Standard).contains(&"hypothesis"));
 }
+
+#[tokio::test]
+async fn a_hook_is_told_the_path_and_the_command_but_never_the_file_contents() {
+    let dir = workspace();
+    let application = app(dir.path());
+    // `printenv NAME` exits 0 only when NAME is set.
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"pre_tool\"\nprogram = \"printenv\"\nargs = [\"BEAST_TOOL_PATH\"]\n",
+    )
+    .unwrap();
+    let mut write = RunRequest::task("write a file");
+    write.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "made.txt", "content": "x"})),
+        done(),
+    ]);
+    application.run(write).await.unwrap();
+    assert!(dir.path().join("made.txt").exists(), "the path hook should have passed");
+
+    // A write has no command, so a hook that demands one refuses the call.
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"pre_tool\"\nprogram = \"printenv\"\nargs = [\"BEAST_TOOL_COMMAND\"]\n",
+    )
+    .unwrap();
+    let mut mixed = RunRequest::task("write then run");
+    mixed.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "second.txt", "content": "x"})),
+        tool("shell", serde_json::json!({"command": "echo hi"})),
+        done(),
+    ]);
+    let report = application.run(mixed).await.unwrap();
+    assert!(!dir.path().join("second.txt").exists());
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true);
+    assert_eq!(results[1]["is_error"], false, "{results:?}");
+
+    let detail = crate::extensions::hook_detail(&serde_json::json!({
+        "path": "a.txt",
+        "content": "the file body",
+        "patch": "+a patch body",
+        "command": format!("curl -H 'x: sk-abcdefgh12345678' {}", "é".repeat(5_000)),
+    }));
+    let names: Vec<_> = detail.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, ["BEAST_TOOL_PATH", "BEAST_TOOL_COMMAND"]);
+    let command = &detail[1].1;
+    assert!(command.contains("[REDACTED]") && !command.contains("sk-abcdefgh"), "{command}");
+    assert!(command.len() <= 4_096);
+    assert!(!detail.iter().any(|(_, value)| value.contains("body")));
+    assert!(crate::extensions::hook_detail(&serde_json::json!({"path": "a\u{0}b"})).is_empty());
+}
+
+#[tokio::test]
+async fn a_denied_network_call_is_an_error_result_and_a_recorded_denial() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("fetch a page");
+    request.script = Some(vec![
+        tool("http_request", serde_json::json!({"url": "http://127.0.0.1:9/"})),
+        tool("write_file", serde_json::json!({"path": "ok.txt", "content": "x"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true);
+    let denials = events_of(&application, &report.session_id, "capability_denied");
+    // The write succeeded, so only the network call is listed.
+    assert_eq!(denials.len(), 1, "{denials:?}");
+    assert_eq!(denials[0]["tool"], "http_request");
+}
+
+fn context_budget(application: &App, session: &str) -> serde_json::Value {
+    events_of(application, session, "context_budget").remove(0)
+}
+
+#[tokio::test]
+async fn the_run_loop_prices_and_sizes_a_run_from_the_workspace_model_overlay() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let script = || Some(vec![ScriptStep::Text { text: "a reply with some words in it".into() }]);
+
+    let mut plain = RunRequest::task("say something");
+    plain.script = script();
+    let report = application.run(plain).await.unwrap();
+    assert_eq!(report.usage.estimated_cost_micros, 0, "the built-in mock card is free");
+    let budget = context_budget(&application, &report.session_id);
+    assert_eq!(budget["model_window"], 8_192);
+    // Three quarters of the card's window, because that is under the configured 60000.
+    assert_eq!(budget["transcript_token_budget"], 6_144);
+    assert_eq!(application.transcript_budget(), 6_144);
+
+    fs::write(
+        dir.path().join(".beast/models.toml"),
+        "[[models]]\nid = \"mock-fast\"\nprovider = \"mock\"\ncontext_window = 2000\n\
+         input_cost_per_mtok_micros = 9000000\noutput_cost_per_mtok_micros = 9000000\n\
+         supports_tools = true\nsupports_streaming = true\nlocal = true\ntier = \"fast\"\n\
+         verified_limits = false\n",
+    )
+    .unwrap();
+    let mut priced = RunRequest::task("say something");
+    priced.script = script();
+    let report = application.run(priced).await.unwrap();
+    assert!(report.usage.estimated_cost_micros > 0, "{:?}", report.usage);
+    let budget = context_budget(&application, &report.session_id);
+    assert_eq!(budget["model_window"], 2_000);
+    assert_eq!(budget["transcript_token_budget"], 1_500);
+    assert_eq!(application.transcript_budget(), 1_500);
+
+    // An overlay that does not parse is named in the log and the run goes on
+    // with the built-in card.
+    fs::write(dir.path().join(".beast/models.toml"), "models = 3").unwrap();
+    let mut broken = RunRequest::task("say something");
+    broken.script = script();
+    let report = application.run(broken).await.unwrap();
+    let skipped = events_of(&application, &report.session_id, "model_registry_skipped");
+    assert!(skipped[0]["error"].as_str().unwrap().contains("models.toml"), "{skipped:?}");
+    assert_eq!(context_budget(&application, &report.session_id)["model_window"], 8_192);
+    assert_eq!(report.usage.estimated_cost_micros, 0);
+}
+
+#[test]
+fn a_card_with_no_stated_window_leaves_the_configured_budget_alone() {
+    use crate::engine::transcript_budget;
+    let mut card = beast_provider::builtin_registry().remove(0);
+    card.context_window = 0;
+    assert_eq!(transcript_budget(60_000, Some(&card)), 60_000);
+    assert_eq!(transcript_budget(60_000, None), 60_000);
+    card.context_window = 200_000;
+    assert_eq!(transcript_budget(60_000, Some(&card)), 60_000);
+    card.context_window = 4_000;
+    assert_eq!(transcript_budget(60_000, Some(&card)), 3_000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_live_runs_writing_one_file_the_second_is_refused_and_the_first_write_stands() {
+    let dir = workspace();
+    let first = app(dir.path());
+    let second = App::open(dir.path()).unwrap();
+    let mut holder = RunRequest::task("write then keep working");
+    holder.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "shared.txt", "content": "first"})),
+        tool("shell", serde_json::json!({"command": "sleep 2"})),
+        done(),
+    ]);
+    let mut late = RunRequest::task("write the same file");
+    late.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "shared.txt", "content": "second"})),
+        done(),
+    ]);
+    let (held, refused) = tokio::join!(first.run(holder), async {
+        // Start once the first run holds the file. It is then inside its shell call.
+        for _ in 0..200 {
+            if second.store.claims().unwrap().contains_key("shared.txt") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        second.run(late).await
+    });
+    let (held, refused) = (held.unwrap(), refused.unwrap());
+    let result = &events_of(&second, &refused.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true, "{result}");
+    let expected = format!("shared.txt is claimed by {}", held.session_id);
+    assert_eq!(result["output"], expected);
+    assert_eq!(fs::read_to_string(dir.path().join("shared.txt")).unwrap(), "first");
+    // Both runs are over, so the file is free again.
+    assert!(first.store.claims().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_write_gives_back_the_claim_it_took_ahead_of_the_tool() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("write into harness state");
+    request.script = Some(vec![
+        // Refused by the tool: `.beast/` is harness state.
+        tool("write_file", serde_json::json!({"path": ".beast/x.toml", "content": "x"})),
+        tool("shell", serde_json::json!({"command": "sleep 1"})),
+        done(),
+    ]);
+    let store = beast_store::Store::open(&crate::db_path(dir.path())).unwrap();
+    let (report, during) = tokio::join!(application.run(request), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        store.claims().unwrap()
+    });
+    report.unwrap();
+    assert!(during.is_empty(), "a write that did not happen must hold no claim: {during:?}");
+}
+
+#[tokio::test]
+async fn inspect_counts_live_and_invalidated_memory_and_compares_the_two_status_rows() {
+    let dir = workspace();
+    fs::write(dir.path().join("a.txt"), "one").unwrap();
+    fs::write(dir.path().join("b.txt"), "two").unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("read then change a file");
+    request.script = Some(vec![
+        tool("read_file", serde_json::json!({"path": "a.txt"})),
+        tool("read_file", serde_json::json!({"path": "b.txt"})),
+        tool("write_file", serde_json::json!({"path": "a.txt", "content": "changed"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let inspected = application.inspect(&report.session_id).unwrap();
+    let memory = &inspected["memory"];
+    assert_eq!(memory["invalidated"], 1, "{memory}");
+    assert_eq!(
+        memory["recorded"].as_u64().unwrap(),
+        memory["active"].as_u64().unwrap() + 1,
+        "{memory}"
+    );
+    assert_eq!(inspected["status"]["agree"], true, "{}", inspected["status"]);
+    assert_eq!(inspected["status"]["task"], crate::status_name(&report.status));
+}
+
+#[test]
+fn a_boundary_rule_that_names_no_crate_is_reported_instead_of_passing_silently() {
+    let dir = architecture_workspace("[package]\nname = \"app\"\n[dependencies]\n");
+    assert!(crate::unmatched_architecture_rules(dir.path()).unwrap().is_empty());
+    fs::write(
+        dir.path().join(".beast/architecture.toml"),
+        "[[boundary]]\ncrate_name = \"app\"\nforbidden_dependencies = []\n\
+         [[boundary]]\ncrate_name = \"renamed\"\nforbidden_dependencies = []\n\
+         [[boundary]]\ncrate_name = \"typo\"\nforbidden_dependencies = [\"kernel\"]\n",
+    )
+    .unwrap();
+    // A crate whose directory name differs from its package name still matches.
+    let other = dir.path().join("crates/other-dir");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("Cargo.toml"), "[package]\nname = \"renamed\"\n").unwrap();
+    assert_eq!(crate::unmatched_architecture_rules(dir.path()).unwrap(), ["typo"]);
+}

@@ -12,7 +12,7 @@ use std::path::Path;
 use beast_context::{
     apply_watch, component_from_text, Component, HypothesisLedger, HypothesisStatus, Trust,
 };
-use beast_kernel::{resolve_in_workspace, sha256_hex, Event, Result};
+use beast_kernel::{resolve_in_workspace, Event, Result};
 use beast_store::Store;
 use beast_tools::ToolOutput;
 use serde_json::{json, Value};
@@ -109,7 +109,7 @@ pub(crate) fn report(events: &[Event]) -> Value {
 
 fn file_hash(workspace: &Path, relative: &str) -> String {
     std::fs::read(workspace.join(relative))
-        .map(|bytes| sha256_hex(&bytes))
+        .map(|bytes| crate::fingerprint(&bytes))
         .unwrap_or_else(|_| "missing".to_string())
 }
 

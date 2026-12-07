@@ -820,6 +820,43 @@ pub fn relative_manifest(root: &Path, crate_name: &str) -> PathBuf {
     root.join("crates").join(crate_name).join("Cargo.toml")
 }
 
+fn package_name(manifest: &Path) -> Option<String> {
+    let value = toml::from_str::<toml::Value>(&fs::read_to_string(manifest).ok()?).ok()?;
+    Some(value.get("package")?.get("name")?.as_str()?.to_string())
+}
+
+/// Crate names in `rules` that no manifest in the workspace declares.
+///
+/// [`check_workspace_boundaries`] skips such a rule without a word, so a
+/// misspelt name checks nothing. The manifest at [`relative_manifest`] is read
+/// first; the other crate directories are read only when it is absent or
+/// declares a different package.
+#[must_use]
+pub fn unmatched_boundaries(workspace: &Path, rules: &[Boundary]) -> Vec<String> {
+    let crates = workspace.join("crates");
+    let root = if crates.is_dir() { crates } else { workspace.to_path_buf() };
+    let mut scanned: Option<Vec<String>> = None;
+    let mut unmatched = Vec::new();
+    for rule in rules {
+        let direct = relative_manifest(workspace, &rule.crate_name);
+        if package_name(&direct).as_deref() == Some(rule.crate_name.as_str()) {
+            continue;
+        }
+        let names = scanned.get_or_insert_with(|| {
+            fs::read_dir(&root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| package_name(&entry.path().join("Cargo.toml")))
+                .collect()
+        });
+        if !names.contains(&rule.crate_name) {
+            unmatched.push(rule.crate_name.clone());
+        }
+    }
+    unmatched
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

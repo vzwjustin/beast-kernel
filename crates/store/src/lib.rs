@@ -715,32 +715,51 @@ impl Store {
         })
     }
 
+    /// A task's status as the bare word a session row uses, such as `verified`.
+    ///
+    /// The column holds the status as JSON, so the stored text is quoted. A
+    /// value that is not a JSON string is returned as stored.
     pub fn task_status(&self, id: &str) -> Result<String> {
         let conn = self.lock()?;
-        conn.query_row("SELECT status FROM tasks WHERE id = ?1", params![id], |row| row.get(0))
-            .map_err(|_| BeastError::NotFound(format!("task {id}")))
+        let stored: String = conn
+            .query_row("SELECT status FROM tasks WHERE id = ?1", params![id], |row| row.get(0))
+            .map_err(|_| BeastError::NotFound(format!("task {id}")))?;
+        Ok(serde_json::from_str::<String>(&stored).unwrap_or(stored))
     }
 
+    /// Claim `path` for `session_id`, or refresh the hash of a claim it holds.
+    ///
+    /// One statement decides, so two connections racing for a free path cannot
+    /// both be told they hold it.
     pub fn claim_file(&self, session_id: &str, path: &str, hash: &str) -> Result<()> {
         let conn = self.lock()?;
-        let existing: Option<(String, String)> = conn
-            .query_row(
-                "SELECT session_id, hash FROM claims WHERE path = ?1",
-                params![path],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+        let changed = conn
+            .execute(
+                "INSERT INTO claims (path, session_id, hash) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(path) DO UPDATE SET hash = excluded.hash \
+                 WHERE claims.session_id = excluded.session_id",
+                params![path, session_id, hash],
             )
-            .ok();
-        if let Some((holder, _)) = existing {
-            if holder != session_id {
-                return Err(BeastError::Conflict(format!("{path} is claimed by session {holder}")));
-            }
+            .map_err(storage)?;
+        if changed == 1 {
+            return Ok(());
         }
+        let holder: String = conn
+            .query_row("SELECT session_id FROM claims WHERE path = ?1", params![path], |row| {
+                row.get(0)
+            })
+            .unwrap_or_else(|_| "another session".to_string());
+        Err(BeastError::Conflict(format!("{path} is claimed by session {holder}")))
+    }
+
+    /// Give up one claim. A claim another session holds is left alone.
+    pub fn release_claim(&self, session_id: &str, path: &str) -> Result<usize> {
+        let conn = self.lock()?;
         conn.execute(
-            "INSERT OR REPLACE INTO claims (path, session_id, hash) VALUES (?1, ?2, ?3)",
-            params![path, session_id, hash],
+            "DELETE FROM claims WHERE session_id = ?1 AND path = ?2",
+            params![session_id, path],
         )
-        .map_err(storage)?;
-        Ok(())
+        .map_err(storage)
     }
 
     pub fn claim_holder(&self, path: &str) -> Result<Option<String>> {
@@ -1767,5 +1786,38 @@ mod tests {
         assert_eq!(store.events("s").unwrap(), events_before);
         store.verify_chain("s").unwrap();
         store.verify_chain("other").unwrap();
+    }
+
+    #[test]
+    fn two_connections_racing_for_free_paths_each_path_gets_exactly_one_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let racers: Vec<_> = ["left", "right"]
+            .into_iter()
+            .map(|session| {
+                let store = Store::open(&path).unwrap();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    (0..200)
+                        .filter(|index| {
+                            store.claim_file(session, &format!("f{index}"), "h").is_ok()
+                        })
+                        .count()
+                })
+            })
+            .collect();
+        let won: usize = racers.into_iter().map(|racer| racer.join().unwrap()).sum();
+        assert_eq!(won, 200, "every path has one holder and no path has two");
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.claims().unwrap().len(), 200);
+        // A holder may refresh its own claim. Releasing someone else's does nothing.
+        let holder = store.claim_holder("f0").unwrap().unwrap();
+        let other = if holder == "left" { "right" } else { "left" };
+        store.claim_file(&holder, "f0", "h2").unwrap();
+        assert!(store.claim_file(other, "f0", "h3").is_err());
+        assert_eq!(store.release_claim(other, "f0").unwrap(), 0);
+        assert_eq!(store.release_claim(&holder, "f0").unwrap(), 1);
     }
 }

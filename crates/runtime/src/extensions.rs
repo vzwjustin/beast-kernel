@@ -11,8 +11,8 @@ use std::path::Path;
 
 use beast_filters::{parse_pack_toml, FilterPack};
 use beast_kernel::{
-    now_rfc3339, resolve_in_workspace, sha256_hex, Capability, MemoryClass, MemoryRecord, Policy,
-    Result, VerificationState,
+    now_rfc3339, resolve_in_workspace, Capability, MemoryClass, MemoryRecord, Policy, Result,
+    VerificationState,
 };
 use beast_store::Store;
 use beast_tools::{load_hooks, run_hook, Hook, ToolOutput};
@@ -104,11 +104,40 @@ pub(crate) fn run_tool_hook(
     run_hook(policy, hook, &policy.workspace, isolate && isolation_available, env)
 }
 
+/// Longest `BEAST_TOOL_COMMAND` a hook is given, in bytes.
+const HOOK_COMMAND_LIMIT: usize = 4_096;
+
+/// What a hook may know about a call beyond the tool's name.
+///
+/// `BEAST_TOOL_PATH` is the `path` argument and `BEAST_TOOL_COMMAND` is the
+/// `command` argument, redacted and cut to [`HOOK_COMMAND_LIMIT`] bytes. No
+/// other argument is passed, so file contents and patch bodies never reach a
+/// hook. A value holding a NUL byte cannot be an environment value and is left
+/// out.
+pub(crate) fn hook_detail(arguments: &serde_json::Value) -> Vec<(&'static str, String)> {
+    let text = |key: &str| arguments.get(key).and_then(|value| value.as_str());
+    let mut detail = Vec::new();
+    if let Some(path) = text("path") {
+        detail.push(("BEAST_TOOL_PATH", path.to_string()));
+    }
+    if let Some(command) = text("command") {
+        let mut command = beast_kernel::redact(command);
+        let mut end = command.len().min(HOOK_COMMAND_LIMIT);
+        while !command.is_char_boundary(end) {
+            end -= 1;
+        }
+        command.truncate(end);
+        detail.push(("BEAST_TOOL_COMMAND", command));
+    }
+    detail.retain(|(_, value)| !value.contains('\0'));
+    detail
+}
+
 /// Run `tool` between the pre and post hooks.
 ///
 /// Each hook sees `BEAST_HOOK` (`pre_tool` or `post_tool`) and `BEAST_TOOL`
-/// (the tool's name). A post hook also sees `BEAST_TOOL_EXIT`. Tool arguments
-/// are not passed: they can hold file contents.
+/// (the tool's name), then the pairs in `detail` (see [`hook_detail`]). A post
+/// hook also sees `BEAST_TOOL_EXIT`.
 ///
 /// A pre hook that fails to start or exits non-zero refuses the call: the tool
 /// is not run and the model receives an error result. Returns the output and
@@ -118,10 +147,12 @@ pub(crate) fn run_with_hooks(
     extensions: &Extensions,
     isolation_available: bool,
     tool_name: &str,
+    detail: &[(&'static str, String)],
     tool: impl FnOnce() -> ToolOutput,
 ) -> (ToolOutput, Vec<(String, String)>) {
     let mut outcomes = Vec::new();
-    let before = [("BEAST_HOOK", PRE_TOOL), ("BEAST_TOOL", tool_name)];
+    let mut before = vec![("BEAST_HOOK", PRE_TOOL), ("BEAST_TOOL", tool_name)];
+    before.extend(detail.iter().map(|(name, value)| (*name, value.as_str())));
     for hook in &extensions.pre_tool {
         let label = format!("{PRE_TOOL}:{}", hook.program);
         match run_tool_hook(policy, hook, isolation_available, &before) {
@@ -146,7 +177,9 @@ pub(crate) fn run_with_hooks(
     }
     let output = tool();
     let exit = output.exit_code.unwrap_or(i32::from(output.is_error)).to_string();
-    let after = [("BEAST_HOOK", POST_TOOL), ("BEAST_TOOL", tool_name), ("BEAST_TOOL_EXIT", &exit)];
+    let mut after =
+        vec![("BEAST_HOOK", POST_TOOL), ("BEAST_TOOL", tool_name), ("BEAST_TOOL_EXIT", &exit)];
+    after.extend(detail.iter().map(|(name, value)| (*name, value.as_str())));
     for hook in &extensions.post_tool {
         let label = format!("{POST_TOOL}:{}", hook.program);
         match run_tool_hook(policy, hook, isolation_available, &after) {
@@ -158,13 +191,58 @@ pub(crate) fn run_with_hooks(
 }
 
 fn file_hash(workspace: &Path, relative: &str) -> Option<String> {
-    std::fs::read(workspace.join(relative)).ok().map(|bytes| sha256_hex(&bytes))
+    std::fs::read(workspace.join(relative)).ok().map(|bytes| crate::fingerprint(&bytes))
 }
 
 fn relative_key(workspace: &Path, path: &str) -> Option<String> {
     let full = resolve_in_workspace(workspace, Path::new(path)).ok()?;
     let root = workspace.canonicalize().ok()?;
     Some(full.strip_prefix(&root).ok()?.to_string_lossy().replace('\\', "/"))
+}
+
+/// What happened when a write was claimed ahead of the tool.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PreClaim {
+    /// Nothing was claimed: not a `write_file`, no usable path, or already held.
+    NotNeeded,
+    /// This call took the claim. It is given back if the write fails.
+    Taken(String),
+    /// Another session holds the path. The text is the tool error to return.
+    Refused(String),
+}
+
+/// Claim a `write_file` target before the tool runs.
+///
+/// The tool checks a snapshot of the claims, and the claim used to be recorded
+/// only after the write. Two live runs could both pass the check and both
+/// write. Claiming first lets the store pick one winner. `apply_patch` and
+/// `shell` name their files only after they run, so they keep that window.
+pub(crate) fn claim_before_write(
+    store: &Store,
+    session_id: &str,
+    workspace: &Path,
+    tool: &str,
+    arguments: &serde_json::Value,
+    held: &std::collections::HashMap<String, String>,
+) -> Result<PreClaim> {
+    if tool != "write_file" {
+        return Ok(PreClaim::NotNeeded);
+    }
+    let path = arguments.get("path").and_then(|value| value.as_str());
+    let Some(key) = path.and_then(|path| relative_key(workspace, path)) else {
+        return Ok(PreClaim::NotNeeded);
+    };
+    if held.get(&key).is_some_and(|holder| holder == session_id) {
+        return Ok(PreClaim::NotNeeded);
+    }
+    match store.claim_file(session_id, &key, "") {
+        Ok(()) => Ok(PreClaim::Taken(key)),
+        Err(beast_kernel::BeastError::Conflict(_)) => {
+            let holder = store.claim_holder(&key)?.unwrap_or_else(|| "another session".into());
+            Ok(PreClaim::Refused(format!("{key} is claimed by {holder}")))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// What one tool call changed in the session's records.

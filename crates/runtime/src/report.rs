@@ -7,13 +7,33 @@ use beast_kernel::{
     Role,
 };
 use beast_provider::{
-    load_registry, require_provider, require_window, route_named, route_nonzero_window,
-    route_under_ceiling, ModelStat, RouteRequest,
+    card_ignoring_unverified_snapshot, load_registry, require_provider, require_window,
+    route_named, route_nonzero_window, route_under_ceiling, ModelStat, RouteRequest,
 };
 use serde_json::{json, Value};
 
-use crate::engine::{context_components, mandatory_lines, rebuild_transcript, visible_tool_names};
+use crate::engine::{
+    context_components, mandatory_lines, model_card, rebuild_transcript, transcript_budget,
+    visible_tool_names,
+};
 use crate::App;
+
+/// The built-in model cards with the workspace's `.beast/models.toml` laid over
+/// them. The run loop and the reports read the same list.
+pub(crate) fn workspace_registry(workspace: &Path) -> Result<Vec<beast_provider::ModelCard>> {
+    let path = workspace.join(".beast/models.toml");
+    let overlay = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let invalid = |error: String| BeastError::Invalid(format!(".beast/models.toml: {error}"));
+    let cards = load_registry(overlay.as_deref()).map_err(invalid)?;
+    for card in &cards {
+        require_provider(card).map_err(|error| invalid(format!("model {}: {error}", card.id)))?;
+    }
+    Ok(cards)
+}
 
 impl App {
     /// Token and cost figures of a session, with each number labeled as an
@@ -56,6 +76,10 @@ impl App {
         let chain = self.store.verify_chain(session_id);
         let events = self.store.events(session_id)?;
         let head = events.last().map(|event| event.hash.clone()).unwrap_or_default();
+        let memories = self.store.memories(session_id, true)?;
+        let active = beast_context::active_memories(&memories).len();
+        // The session row and the task row are written separately.
+        let task_status = self.store.task_status(&task.id)?;
         let certificate = self.store.certificate(&task.id)?;
         let certificate_report = certificate.map(|certificate| {
             let mut unsigned = certificate.clone();
@@ -69,6 +93,16 @@ impl App {
             })
         });
         Ok(json!({
+            "status": {
+                "session": session.status,
+                "task": task_status,
+                "agree": session.status == task_status,
+            },
+            "memory": {
+                "recorded": memories.len(),
+                "active": active,
+                "invalidated": memories.len() - active,
+            },
             "session": session,
             "task": task,
             "event_chain": match chain {
@@ -136,7 +170,7 @@ impl App {
         ];
         transcript.extend(rebuild_transcript(&self.store.events(session_id)?)?.messages);
         let mandatory = mandatory_lines(&self.store, session_id)?;
-        let budget = self.config.transcript_token_budget;
+        let budget = self.transcript_budget();
         let tokens: u32 =
             transcript.iter().map(beast_context::message_tokens).fold(0, u32::saturating_add);
         let compaction = beast_context::compact_transcript(&transcript, &mandatory, budget);
@@ -183,20 +217,19 @@ impl App {
     ///
     /// A card in the file replaces the built-in card with the same id, and a
     /// new id is added. No file means the built-in registry.
+    /// The transcript budget a run would compact to: the configured budget,
+    /// lowered to fit the configured model's card. An unreadable overlay
+    /// leaves the built-in card in charge, as it does in a run.
+    #[must_use]
+    pub fn transcript_budget(&self) -> u32 {
+        let card = model_card(&self.config).unwrap_or_else(|_| {
+            beast_provider::builtin_registry().into_iter().find(|card| card.id == self.config.model)
+        });
+        transcript_budget(self.config.transcript_token_budget, card.as_ref())
+    }
+
     pub fn registry(&self) -> Result<Vec<beast_provider::ModelCard>> {
-        let path = Path::new(&self.config.workspace).join(".beast/models.toml");
-        let overlay = match std::fs::read_to_string(&path) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-        let invalid = |error: String| BeastError::Invalid(format!(".beast/models.toml: {error}"));
-        let cards = load_registry(overlay.as_deref()).map_err(invalid)?;
-        for card in &cards {
-            require_provider(card)
-                .map_err(|error| invalid(format!("model {}: {error}", card.id)))?;
-        }
-        Ok(cards)
+        workspace_registry(Path::new(&self.config.workspace))
     }
 
     /// Record `model` on a stored session.
@@ -215,7 +248,12 @@ impl App {
     /// `catalog` is a `{"models":[{"id":..,"context_window":..}]}` body. A
     /// registry model the catalog does not name is listed with a window of
     /// zero. No row is a live limit.
-    pub fn limit_rows(&self, catalog: &str) -> Result<Vec<beast_kernel::LimitSnapshot>> {
+    /// Catalog rows beside the window the router goes on using.
+    ///
+    /// `router_window` is the registry card's own window: a catalog row is
+    /// offline, so it never replaces a card's value. It is null for a model
+    /// the registry does not hold.
+    pub fn limit_rows(&self, catalog: &str) -> Result<Vec<Value>> {
         let mut rows = beast_kernel::parse_limit_snapshot(catalog);
         if rows.is_empty() {
             return Err(BeastError::Invalid(
@@ -223,12 +261,27 @@ impl App {
                     .into(),
             ));
         }
-        for card in self.registry()? {
+        let cards = self.registry()?;
+        for card in &cards {
             if !rows.iter().any(|row| row.model_id == card.id) {
                 rows.push(beast_kernel::unprobed_limit(&card.id));
             }
         }
-        Ok(rows)
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let window = u32::try_from(row.context_window).unwrap_or(u32::MAX);
+                let routed = cards.iter().find(|card| card.id == row.model_id).map(|card| {
+                    card_ignoring_unverified_snapshot(card, window, row.live()).context_window
+                });
+                json!({
+                    "model_id": row.model_id,
+                    "context_window": row.context_window,
+                    "live": row.live(),
+                    "router_window": routed,
+                })
+            })
+            .collect())
     }
 
     /// Recorded attempts, successes, and mean latency for each registry model
@@ -354,7 +407,7 @@ impl App {
             "profile": profile,
             "tools": visible_tool_names(&profile),
             "budget": budget,
-            "transcript_token_budget": self.config.transcript_token_budget,
+            "transcript_token_budget": self.transcript_budget(),
             "configured_model": {"provider": self.config.provider, "model": self.config.model},
             "router_suggestion": match decision {
                 Ok(decision) => json!(decision),

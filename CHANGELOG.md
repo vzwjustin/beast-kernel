@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Hooks see `BEAST_TOOL_PATH` and a redacted `BEAST_TOOL_COMMAND`. File contents and patch bodies are still withheld.
+- The run loop reads `.beast/models.toml` for its cost estimate and compacts to three quarters of the model card's window when that is under `transcript_token_budget`. `context_budget` events record both numbers. `beast plan` and `beast compact` report the same budget.
+- `write_file` claims its target before writing. `claim_file` is one SQL statement, so two connections cannot both take a free path. Before this change two live runs could both pass the claim check and both write.
+- A tool call refused for lack of a capability writes a `capability_denied` event.
+- `beast inspect` reports recorded, active, and invalidated memory, and whether the session row and the task row agree on the status.
+- `beast model limits` shows `router_window`, the window the router keeps using whatever the catalog says. `beast verify --diff` prints the counterfactual class. `beast gaps` notes on stderr how many assertions it found. `beast contracts` notes a boundary rule that names no crate.
+- New command: `beast model native <kind> <url>` parses a Gemini, Bedrock, or Hugging Face shaped reply served on loopback. Other hosts are refused.
+- Fixed: `Store::task_status` returned the status with its JSON quotes.
+- No public function is left without a caller.
 - The model has a `hypothesis` tool. Proposals, support, and rejections are events in the session's hash chain. A hypothesis can cite a file, and a later change to that file rejects it. Live hypotheses are in the compiled context. `beast hypotheses <session>` lists them.
 - `beast plugins` lists the capabilities each manifest in `.beast/plugins` would be granted. `beast mission --timeline N --keys jk` moves the selection.
 - Wired into the run loop: file claims, per-model request statistics, workspace filter packs from `.beast/filters/`, `pre_tool` and `post_tool` hooks from `.beast/hooks.toml`, file observations with invalidation when the file changes, and the counterfactual gate when a diff is supplied. Each was library code with no caller before.
