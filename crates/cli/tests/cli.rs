@@ -148,6 +148,12 @@ exit 1
         "{run_body}"
     );
     assert!(!run_body.contains("sk-should-not-leak"), "{run_body}");
+    // The CLI chose the model, so the record does not name the scripted default.
+    let report: serde_json::Value = serde_json::from_str(run_body.trim()).unwrap();
+    let inspected =
+        json_of(&beast(dir.path(), &["inspect", report["session_id"].as_str().unwrap(), "--json"]));
+    assert_eq!(inspected["session"]["model"], "claude-cli", "{inspected}");
+    assert_eq!(inspected["certificate"]["body"]["model"], "claude-cli", "{inspected}");
 }
 
 fn wait_for_child(

@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings` passed on this tree. "Verified" means a test in this repository exercises the behavior. It does not mean the behavior is proven for every input. The subscription CLI row and the macOS app are Implemented from the contract and the source. Neither is Verified: this environment has not run a logged-in official CLI, and it has not compiled or launched the app.
+Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings` passed on this tree. "Verified" means a test in this repository exercises the behavior. It does not mean the behavior is proven for every input. The subscription CLI row and the macOS app are Implemented from the contract and the source. Neither is Verified: one logged-in CLI answered one prompt, which is not a test in this repository, and this environment has not compiled or launched the app.
 
 | Capability | State | Evidence |
 | --- | --- | --- |
@@ -16,7 +16,7 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Anthropic Messages SSE | Verified | local TCP fixture, not api.anthropic.com. Request history carries `tool_use` and `tool_result` blocks, and the results of one assistant turn share one user turn |
 | OpenAI-compatible presets | Implemented | presets share the OpenAI parser; limits unverified |
 | Gemini, Bedrock, Hugging Face native adapters | Unimplemented | native HTTP; `doctor` reports them unavailable. Subscription `gemini -p` is a separate row |
-| Claude, Codex, Gemini, and Cursor subscription CLIs | Implemented | contract in `docs/adr/0005-official-subscription-clis.md`. Not run against a logged-in CLI in this tree |
+| Claude, Codex, Gemini, and Cursor subscription CLIs | Implemented | contract in `docs/adr/0005-official-subscription-clis.md`. One live run on 2026-12-07: `beast run --provider claude` with a one-word prompt, through a signed-in Claude Code in a cloud container, returned the reply and recorded an intact session. `connect`, a run that uses the CLI's tools, and the Codex, Gemini, and Cursor CLIs were not run |
 | macOS SwiftUI app | Implemented | source at `apps/macos`, built on a Mac with `apps/macos/build-app.sh`. Not compiled or launched. Linux cannot compile it. No `.app` is claimed |
 | Router, no parallel premium | Verified | route tests; `parallel_premium` stays false |
 | Files, patch, search, git read | Verified | tools tests |
