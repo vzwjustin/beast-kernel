@@ -266,6 +266,8 @@ pub async fn execute(
     config: &BeastConfig,
     mut request: RunRequest,
 ) -> Result<RunReport> {
+    let renamed = subscription_config(config, &request);
+    let config = renamed.as_ref().unwrap_or(config);
     let workspace =
         request.workspace_override.clone().unwrap_or_else(|| PathBuf::from(&config.workspace));
     // The workspace's standing contracts bind this run with the task's own.
@@ -406,6 +408,8 @@ pub async fn resume(
     session_id: &str,
     mut request: RunRequest,
 ) -> Result<RunReport> {
+    let renamed = subscription_config(config, &request);
+    let config = renamed.as_ref().unwrap_or(config);
     let session = store.session(session_id)?;
     let workspace =
         request.workspace_override.clone().unwrap_or_else(|| PathBuf::from(&config.workspace));
@@ -937,7 +941,7 @@ async fn drive_leased(
     } = prepared;
     let granted_before = policy.allow.clone();
     let api_key = read_api_key(config);
-    let provider = build_provider(config, request.script.clone());
+    let provider = build_provider(config, &workspace, request.script.clone());
     let mut failover_pending = request.failover_script.clone();
     let mut status = TaskStatus::Running;
     let mut provider_error = None;
@@ -1578,12 +1582,31 @@ fn tool_call_limit_reason(max: u32) -> String {
     format!("tool call limit {max} reached")
 }
 
-fn build_provider(config: &BeastConfig, script: Option<Vec<ScriptStep>>) -> Box<dyn ModelProvider> {
+/// The config a subscription run is recorded with.
+///
+/// An official CLI chooses its own model and BEAST passes it none, so the
+/// configured model name, which is the scripted default unless the user set
+/// one, would be a false record. The session, its events, and the
+/// certificate name `<id>-cli` instead. `None` when the run is scripted or
+/// the provider is not a subscription.
+fn subscription_config(config: &BeastConfig, request: &RunRequest) -> Option<BeastConfig> {
+    if request.script.is_some() {
+        return None;
+    }
+    let spec = subscription_spec(&config.provider)?;
+    Some(BeastConfig { model: format!("{}-cli", spec.id), ..config.clone() })
+}
+
+fn build_provider(
+    config: &BeastConfig,
+    workspace: &std::path::Path,
+    script: Option<Vec<ScriptStep>>,
+) -> Box<dyn ModelProvider> {
     if script.is_some() || config.provider == "mock" {
         return Box::new(ScriptedProvider::new(script.unwrap_or_default()));
     }
     if subscription_spec(&config.provider).is_some() {
-        return Box::new(SubscriptionProvider::new(config.provider.clone()));
+        return Box::new(SubscriptionProvider::new(config.provider.clone(), workspace));
     }
     let base =
         config.base_url.clone().filter(|url| !url.is_empty()).unwrap_or_else(|| {

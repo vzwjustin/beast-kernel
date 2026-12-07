@@ -40,7 +40,7 @@ Loams also describes the shared loop: the model proposes tool calls, the harness
 | Checkpoints / rewind | Claude Code, Cursor, Cline, OpenCode (Loams) | File-byte checkpoints | Verified for bytes, not for shell side effects |
 | Repo map / retrieval | Aider tree-sitter map; Continue FTS plus embeddings (secondary excerpt) | Tree-sitter for Rust, Python, TypeScript, TSX, and Go. Imports stay inferred | Verified for those grammars. Not full-text or embedding search |
 | Headless CLI | `claude -p`, `codex exec`, `gemini -p`, `copilot -p`, `opencode run` | `beast run --json` | Implemented |
-| Subscription CLIs | Claude `claude -p`, Codex `codex exec`, Gemini `gemini -p`, Cursor headless (ADR 0005) | Spawn the installed binary. Remove API-key variables from that child only. Credential files stay unread | Implemented. Not run against a logged-in CLI in this tree |
+| Subscription CLIs | Claude `claude -p`, Codex `codex exec`, Gemini `gemini -p`, Cursor headless (ADR 0005) | Spawn the installed binary. Remove API-key variables from that child only. Credential files stay unread | Implemented. Claude answered one live one-word prompt on 2026-12-07; the other three CLIs were not run |
 | Instruction files | `AGENTS.md`, `CLAUDE.md`, and others | `AGENTS.md` is documentation for humans and agents. It is not injected into every prompt | By design for this slice |
 
 ## Named and not re-verified here

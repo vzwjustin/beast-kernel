@@ -460,6 +460,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "every *.toml file in contracts/protected/ is a contract each run and each beast verify in the workspace must satisfy, with or without a task contract. One with paths applies only when the diff touches a listed prefix and is reported not_applicable otherwise; without a diff it applies. A session keeps the standing contracts it started with. write_file and apply_patch refuse contracts/protected/ and eval/holdout/ without WriteEvalCriteria. A shell call outside the filesystem sandbox can still edit those files, and only a diff shows that it did",
     ));
     reports.push(report(
+        "subscription_runs",
+        true,
+        "beast run --provider claude, codex, gemini, or cursor hands the task to that official CLI, started in the workspace, and records its answer under the name <id>-cli. Such a run is read-only through Claude Code by the owner's decision: claude -p refuses a write nobody approved and BEAST passes it no permission setting, so a task that needs an edit ends rejected. The CLI applies its own permissions outside BEAST's path jail, and no token count or cost is recorded. Claude answered live prompts on 2026-12-07; the Codex, Gemini, and Cursor CLIs were run only as fakes",
+    ));
+    reports.push(report(
         "lessons_on_failures",
         true,
         "when a tool result is an error and contains a stored lesson's whole signature, ignoring case, the lesson's invariant is added to that result, once per lesson per session, and a lesson_matched event is written. A signature under five characters never matches. Matching is substring only, nothing writes a lesson by itself, and a lesson is not checked for being right",
