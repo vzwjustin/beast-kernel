@@ -247,6 +247,7 @@ impl Store {
         kind: &str,
         payload: serde_json::Value,
     ) -> Result<Event> {
+        let payload = redacted_event_payload(&payload)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(storage)?;
         let prev: String = tx
@@ -900,6 +901,18 @@ fn storage(error: rusqlite::Error) -> BeastError {
     BeastError::Storage(error.to_string())
 }
 
+/// Serialize, redact, and parse before an event is hashed or inserted.
+///
+/// A redacted string that is not JSON is an error, and the caller inserts nothing.
+fn redacted_event_payload(payload: &serde_json::Value) -> Result<serde_json::Value> {
+    let serialized =
+        serde_json::to_string(payload).map_err(|error| BeastError::Storage(error.to_string()))?;
+    let redacted = beast_kernel::redact(&serialized);
+    serde_json::from_str(&redacted).map_err(|error| {
+        BeastError::Invalid(format!("redacted event payload is not JSON: {error}"))
+    })
+}
+
 fn paths_absent_from(paths: &[String], other: &[String]) -> Vec<String> {
     paths.iter().filter(|path| !other.contains(*path)).cloned().collect()
 }
@@ -959,6 +972,92 @@ mod tests {
             .unwrap();
         }
         assert!(store.verify_chain("s").is_err());
+    }
+
+    #[test]
+    fn append_event_redacts_payload_before_hash_and_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let now = now_rfc3339();
+        store
+            .create_session(&SessionRow {
+                id: "s".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                provider: "mock".into(),
+                model: "mock-fast".into(),
+                status: "running".into(),
+                workspace: dir.path().display().to_string(),
+                parent_id: None,
+            })
+            .unwrap();
+
+        let secret = "xoxb-1234567890-abcdefghij";
+        let event = store.append_event("s", "note", serde_json::json!({ "text": secret })).unwrap();
+        let returned = event.payload.to_string();
+        assert!(!returned.contains(secret));
+        assert!(returned.contains("[REDACTED]"));
+
+        let stored_raw = payload_text(&store, event.id);
+        assert!(!stored_raw.contains(secret));
+        assert!(stored_raw.contains("[REDACTED]"));
+        let stored = store.events("s").unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].payload, event.payload);
+        assert!(!stored[0].payload.to_string().contains(secret));
+        assert!(stored[0].payload.to_string().contains("[REDACTED]"));
+        store.verify_chain("s").unwrap();
+
+        let plain =
+            store.append_event("s", "note", serde_json::json!({ "text": "hello" })).unwrap();
+        assert_eq!(plain.payload, serde_json::json!({ "text": "hello" }));
+        assert_eq!(payload_text(&store, plain.id), r#"{"text":"hello"}"#);
+        assert_eq!(store.events("s").unwrap()[1].payload, serde_json::json!({ "text": "hello" }));
+        store.verify_chain("s").unwrap();
+    }
+
+    #[test]
+    fn append_event_inserts_nothing_when_redacted_text_is_not_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let now = now_rfc3339();
+        store
+            .create_session(&SessionRow {
+                id: "s".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                provider: "mock".into(),
+                model: "mock-fast".into(),
+                status: "running".into(),
+                workspace: dir.path().display().to_string(),
+                parent_id: None,
+            })
+            .unwrap();
+
+        let error = store
+            .append_event("s", "note", serde_json::json!({ "text": "token: hello" }))
+            .unwrap_err();
+        assert!(!error.to_string().contains("hello"));
+        let count: i64 = store
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        assert!(store.events("s").unwrap().is_empty());
+        store.verify_chain("s").unwrap();
+    }
+
+    fn payload_text(store: &Store, id: u64) -> String {
+        store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload FROM events WHERE id = ?1",
+                [i64::try_from(id).unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap()
     }
 
     #[test]
