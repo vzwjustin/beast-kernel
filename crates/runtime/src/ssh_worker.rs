@@ -2,9 +2,10 @@
 //!
 //! This plans and runs remote commands one at a time, at most four in a call.
 //! It is not a worker fleet and it is not Kubernetes. A plan is produced only
-//! when the host is safe to pass as one argument and `revision_matches` is
-//! still true. `run_ssh_worker` starts `program` with [`std::process::Command`]
-//! and never invokes `sh -c`.
+//! when the host is safe to pass as one argument, neither the host nor the
+//! remote command contains `ProxyCommand`, `LocalForward`, or a newline, and
+//! `revision_matches` is still true. `run_ssh_worker` starts `program` with
+//! [`std::process::Command`] and never invokes `sh -c`.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -22,8 +23,10 @@ pub struct SshPlan {
 /// Build a one-command SSH plan, or refuse before a plan exists.
 ///
 /// An empty host, a host that contains whitespace or quotes, and a host that
-/// starts with `-` are rejected. When `revision_matches` is false the error
-/// contains `base revision moved` and no plan is returned.
+/// starts with `-` are rejected. A host or remote command that contains
+/// `ProxyCommand`, `LocalForward`, or a newline is refused and no plan is
+/// returned. When `revision_matches` is false the error contains `base revision
+/// moved` and no plan is returned.
 pub fn plan_ssh_worker(
     host: &str,
     remote_command: &str,
@@ -32,6 +35,8 @@ pub fn plan_ssh_worker(
     if !revision_matches {
         return Err("base revision moved".to_string());
     }
+    refuse_ssh_text(host)?;
+    refuse_ssh_text(remote_command)?;
     validate_host(host)?;
     Ok(SshPlan { host: host.to_string(), remote_command: remote_command.to_string() })
 }
@@ -111,9 +116,9 @@ pub struct SshOutcome {
 /// run with [`run_ssh_worker`]. Its exit code is classified with
 /// [`classify_ssh_result`]. A job whose revision does not match is `rejected`
 /// with a detail containing `base revision moved`, and `program` is not
-/// started. A host [`plan_ssh_worker`] rejects is not started. More than four
-/// jobs returns one `error` outcome and starts nothing. This is not a worker
-/// fleet and it is not Kubernetes.
+/// started. A host or remote command [`plan_ssh_worker`] rejects is not started.
+/// More than four jobs returns one `error` outcome and starts nothing. This is
+/// not a worker fleet and it is not Kubernetes.
 #[allow(dead_code, reason = "library root does not re-export this; tests cover it")]
 #[must_use]
 pub fn supervise_ssh_workers(program: &str, jobs: &[SshJob]) -> Vec<SshOutcome> {
@@ -152,6 +157,13 @@ fn supervise_one(program: &str, job: &SshJob) -> SshOutcome {
             SshOutcome { host: job.host.clone(), status: "error".to_string(), detail: error }
         }
     }
+}
+
+fn refuse_ssh_text(value: &str) -> Result<(), String> {
+    if value.contains('\n') || value.contains("ProxyCommand") || value.contains("LocalForward") {
+        return Err("ssh option refused".to_string());
+    }
+    Ok(())
 }
 
 fn validate_host(host: &str) -> Result<(), String> {
@@ -232,6 +244,16 @@ exit {exit_code}
         program
     }
 
+    /// Fake `ssh` that creates `marker` whenever it is executed.
+    fn install_marking_ssh(dir: &Path, marker: &Path) -> PathBuf {
+        let program = dir.join("ssh");
+        let script = format!("#!/bin/sh\n: > {}\nexit 0\n", shell_quote(marker));
+        let mut file =
+            OpenOptions::new().write(true).create_new(true).mode(0o755).open(&program).unwrap();
+        file.write_all(script.as_bytes()).unwrap();
+        program
+    }
+
     fn marker_job(host: &str, marker: &Path, revision_matches: bool) -> SshJob {
         SshJob {
             host: host.to_string(),
@@ -243,7 +265,7 @@ exit {exit_code}
     #[test]
     fn empty_whitespace_quoted_and_dashed_hosts_do_not_build_a_plan() {
         assert_eq!(plan_ssh_worker("", "true", true).unwrap_err(), "host is empty");
-        for host in ["worker host", "worker\thost", "a\nb", "wo\"rker", "wo'rker", "a`b"] {
+        for host in ["worker host", "worker\thost", "wo\"rker", "wo'rker", "a`b"] {
             assert_eq!(
                 plan_ssh_worker(host, "true", true).unwrap_err(),
                 "host contains whitespace or quotes",
@@ -416,6 +438,42 @@ exit {exit_code}
         assert_eq!(outcomes[1].status, classify_ssh_result(0, true));
         assert!(!dropped.exists());
         assert!(kept.exists());
+    }
+
+    #[test]
+    fn proxy_command_local_forward_and_newline_are_refused_without_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            ("ProxyCommand", "true"),
+            ("LocalForward", "true"),
+            ("worker\nhost", "true"),
+            ("build.ProxyCommand.example", "uname -a"),
+            ("build.example", "echo ProxyCommand"),
+            ("build.example", "echo LocalForward"),
+            ("build.example", "echo\ntrue"),
+            ("build.example", "LocalForward 127.0.0.1:22"),
+        ];
+        for (index, (host, remote_command)) in cases.into_iter().enumerate() {
+            let case_dir = dir.path().join(format!("case-{index}"));
+            std::fs::create_dir(&case_dir).unwrap();
+            let marker = case_dir.join("ran.marker");
+            let program = install_marking_ssh(&case_dir, &marker);
+            let error = plan_ssh_worker(host, remote_command, true).unwrap_err();
+            assert!(error.contains("refused"), "{host:?} {remote_command:?}: {error}");
+            let outcomes = supervise_ssh_workers(
+                program.to_str().unwrap(),
+                &[SshJob {
+                    host: host.to_string(),
+                    remote_command: remote_command.to_string(),
+                    revision_matches: true,
+                }],
+            );
+            assert_eq!(outcomes.len(), 1, "{host}");
+            assert_eq!(outcomes[0].host, host, "{host}");
+            assert_eq!(outcomes[0].status, "rejected", "{host}");
+            assert!(outcomes[0].detail.contains("refused"), "{}", outcomes[0].detail);
+            assert!(!marker.exists(), "refused plan must not spawn ssh for {host:?}");
+        }
     }
 
     #[test]
