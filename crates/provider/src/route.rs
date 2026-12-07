@@ -269,6 +269,18 @@ pub fn route_named(registry: &[ModelCard], id: &str) -> Result<ModelCard, String
         .ok_or_else(|| format!("unknown model id {id}"))
 }
 
+/// Return a clone of `card` when `provider` is non-blank.
+///
+/// An empty provider, or a provider that is only whitespace, is an error. The
+/// error names `provider` and does not substitute a provider name. The clone
+/// keeps the card's `context_window` and `verified_limits`.
+pub fn require_provider(card: &ModelCard) -> Result<ModelCard, String> {
+    if card.provider.trim().is_empty() {
+        return Err("provider is empty".into());
+    }
+    Ok(card.clone())
+}
+
 pub fn route(registry: &[ModelCard], request: &RouteRequest) -> Result<RouteDecision, String> {
     let mut eligible: Vec<&ModelCard> = registry
         .iter()
@@ -354,8 +366,8 @@ fn score(card: &ModelCard, stats: &HashMap<String, ModelStat>) -> f64 {
 mod tests {
     use super::{
         builtin_registry, card_ignoring_unverified_snapshot, estimate_cost_micros, load_registry,
-        route, route_named, route_nonzero_window, route_under_ceiling, ModelCard, ModelStat,
-        RouteRequest,
+        require_provider, route, route_named, route_nonzero_window, route_under_ceiling, ModelCard,
+        ModelStat, RouteRequest,
     };
     use beast_kernel::ExecutionProfile;
     use std::collections::HashMap;
@@ -616,6 +628,53 @@ verified_limits = true
         assert_eq!(card.context_window, 1_000);
         assert!(!card.verified_limits);
         assert!(!registry[0].verified_limits);
+    }
+
+    #[test]
+    fn require_provider_rejects_empty_and_whitespace() {
+        for provider in ["", "   "] {
+            let mut card = card_with_window("blank", 1_000);
+            card.provider = provider.into();
+            card.verified_limits = false;
+            let error = require_provider(&card).unwrap_err();
+            assert!(error.contains("provider"), "{error}");
+            assert_eq!(card.provider, provider);
+            assert_eq!(card.context_window, 1_000);
+            assert!(!card.verified_limits);
+        }
+    }
+
+    #[test]
+    fn require_provider_returns_local_card_unchanged() {
+        let mut card = card_with_window("named", 1_000);
+        card.provider = "local".into();
+        card.verified_limits = false;
+        let returned = require_provider(&card).unwrap();
+        assert_eq!(format!("{returned:?}"), format!("{card:?}"));
+        assert_eq!(returned.provider, "local");
+        assert_eq!(returned.context_window, 1_000);
+        assert!(!returned.verified_limits);
+        assert_eq!(card.provider, "local");
+        assert_eq!(card.context_window, 1_000);
+        assert!(!card.verified_limits);
+    }
+
+    #[test]
+    fn require_provider_keeps_builtin_remote_cards_unverified() {
+        let mut saw_remote = false;
+        for seed in builtin_registry() {
+            if seed.local {
+                continue;
+            }
+            saw_remote = true;
+            let card = require_provider(&seed).unwrap();
+            assert_eq!(card.id, seed.id);
+            assert_eq!(card.provider, seed.provider);
+            assert_eq!(card.context_window, seed.context_window);
+            assert!(!card.verified_limits, "{}", seed.id);
+            assert!(!seed.verified_limits, "{}", seed.id);
+        }
+        assert!(saw_remote);
     }
 
     #[test]
