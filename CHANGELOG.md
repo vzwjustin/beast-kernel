@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `beast doctor` has a `subscription_runs` entry: what a run through an official CLI does, and that it is read-only through Claude Code.
 - Fixed: a subscription CLI was started in the directory `beast` was called from, so with `--workspace` it worked on the wrong directory. It is started in the run's workspace. Found by a live run whose CLI tried to write into the caller's directory and was stopped by its own permission check.
 - Fixed: a run through a subscription CLI was recorded with the configured model name, `mock-fast` unless one was set, though the CLI chooses its own model. The session, its events, and the certificate now name `claude-cli`, `codex-cli`, `gemini-cli`, or `cursor-cli`. Found by the first live run through Claude Code.
 - New: `beast lessons list` prints every lesson stored in the workspace.
