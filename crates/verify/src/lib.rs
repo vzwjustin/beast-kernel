@@ -9,6 +9,10 @@ use std::process::{Command, Stdio};
 use beast_kernel::{CheckResult, CheckStatus, Verdict};
 use serde::Deserialize;
 
+mod mining;
+
+pub use mining::{mine_assertions, mined_assertions_are_not_a_verdict};
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Contract {
     pub id: String,
