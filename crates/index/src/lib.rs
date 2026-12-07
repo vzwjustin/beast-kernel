@@ -2,10 +2,14 @@
 //!
 //! Function, class, struct, and type names for Rust, Python, TypeScript, TSX,
 //! and Go come from Tree-sitter and are marked [`ParserKind::TreeSitter`].
-//! If Tree-sitter returns no syntax tree, that file uses the grammar-light line
-//! parser and those symbols stay [`ParserKind::Line`]. Import, `from`, and `use`
-//! edges are [`Relationship::Inferred`]. This crate does not claim
-//! compiler-verified call graphs.
+//! A Rust call whose callee is a plain identifier, such as `helper()`, is
+//! stored from that same tree as a symbol of kind `call` with
+//! [`Relationship::Inferred`]. It is not a definition. A method call such as
+//! `obj.helper()` is not recorded. If Tree-sitter returns no syntax tree,
+//! that file uses the grammar-light line parser and those symbols stay
+//! [`ParserKind::Line`]. The line parser does not record calls. Import,
+//! `from`, and `use` edges are [`Relationship::Inferred`]. This crate does not
+//! claim compiler-verified call graphs.
 //!
 //! [`search_content`] is a separate literal line scan of the same source files.
 //! A comment or a string can match there without becoming a symbol.
@@ -188,7 +192,7 @@ fn parse_file(path: &str, language: &str, text: &str, index: &mut CodeIndex) {
 
 fn parse_rust(path: &str, text: &str, index: &mut CodeIndex) {
     if let Some(tree) = syntax_tree(text, tree_sitter_rust::LANGUAGE.into()) {
-        collect_named_symbols(path, text.as_bytes(), tree.root_node(), index, &rust_symbol);
+        collect_rust_symbols(path, text.as_bytes(), tree.root_node(), index);
         capture_rust_uses(path, text, index);
     } else {
         parse_rust_lines(path, text, index);
@@ -250,6 +254,22 @@ fn syntax_tree(text: &str, language: tree_sitter::Language) -> Option<tree_sitte
     parser.parse(text, None)
 }
 
+/// Definitions stay [`Relationship::Parsed`]. A call whose function field is a
+/// plain identifier is an extra symbol of kind `call` and
+/// [`Relationship::Inferred`]. Both use [`ParserKind::TreeSitter`].
+fn collect_rust_symbols(path: &str, source: &[u8], node: Node<'_>, index: &mut CodeIndex) {
+    if let Some((name, kind)) = rust_symbol(node, source) {
+        push_parsed_symbol(index, name, kind, path, node_line(node), ParserKind::TreeSitter);
+    } else if let Some(name) = rust_plain_call_name(node, source) {
+        push_inferred_symbol(index, name, "call", path, node_line(node), ParserKind::TreeSitter);
+    }
+    for child_index in 0..node.named_child_count() {
+        if let Some(child) = node.named_child(child_index) {
+            collect_rust_symbols(path, source, child, index);
+        }
+    }
+}
+
 fn collect_named_symbols(
     path: &str,
     source: &[u8],
@@ -270,6 +290,22 @@ fn collect_named_symbols(
 fn rust_symbol(node: Node<'_>, source: &[u8]) -> Option<(String, &'static str)> {
     let kind = rust_symbol_kind(node.kind())?;
     rust_symbol_name(node, source).map(|name| (name, kind))
+}
+
+/// Name of a call expression whose function field is an identifier, as in `helper()`.
+///
+/// `obj.helper()` has a field expression in that field. `foo::helper()` is a
+/// scoped identifier, and `helper::<u8>()` is a generic function. Those are
+/// not plain identifiers, so this returns [`None`].
+fn rust_plain_call_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let function = node.child_by_field_name("function")?;
+    if function.kind() != "identifier" {
+        return None;
+    }
+    node_text(function, source)
 }
 
 fn python_symbol(node: Node<'_>, source: &[u8]) -> Option<(String, &'static str)> {
@@ -488,6 +524,29 @@ fn push_parsed_symbol(
     line: u32,
     parser: ParserKind,
 ) {
+    push_symbol(index, name, kind, path, line, Relationship::Parsed, parser);
+}
+
+fn push_inferred_symbol(
+    index: &mut CodeIndex,
+    name: String,
+    kind: &str,
+    path: &str,
+    line: u32,
+    parser: ParserKind,
+) {
+    push_symbol(index, name, kind, path, line, Relationship::Inferred, parser);
+}
+
+fn push_symbol(
+    index: &mut CodeIndex,
+    name: String,
+    kind: &str,
+    path: &str,
+    line: u32,
+    relationship: Relationship,
+    parser: ParserKind,
+) {
     if name.is_empty() {
         return;
     }
@@ -496,7 +555,7 @@ fn push_parsed_symbol(
         kind: kind.to_string(),
         path: path.to_string(),
         line,
-        relationship: Relationship::Parsed,
+        relationship,
         parser,
     });
 }
@@ -731,6 +790,155 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn rust_tree_sitter_records_plain_identifier_calls_as_inferred() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("lib.rs"),
+            "\
+fn helper() {}
+fn documented() {
+    helper();
+    other();
+    obj.helper();
+    foo::helper();
+    helper::<u8>();
+    (helper)();
+    helper!();
+    let _ = \"helper()\";
+}
+// helper()
+",
+        )
+        .unwrap();
+        let index = index_path(dir.path()).unwrap();
+
+        let documented = index
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "documented" && symbol.kind == "fn")
+            .expect("fn documented");
+        assert_eq!(documented.line, 2);
+        assert_eq!(documented.relationship, Relationship::Parsed);
+        assert_eq!(documented.parser, ParserKind::TreeSitter);
+
+        let helper_fn = index
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "helper" && symbol.kind == "fn")
+            .expect("fn helper");
+        assert_eq!(helper_fn.line, 1);
+        assert_eq!(helper_fn.relationship, Relationship::Parsed);
+        assert_eq!(helper_fn.parser, ParserKind::TreeSitter);
+        assert_eq!(
+            index
+                .symbols
+                .iter()
+                .filter(|symbol| {
+                    symbol.name == "helper" && symbol.relationship == Relationship::Parsed
+                })
+                .count(),
+            1
+        );
+
+        let mut calls: Vec<_> = index
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind == "call")
+            .map(|symbol| {
+                (
+                    symbol.name.clone(),
+                    symbol.line,
+                    symbol.path.clone(),
+                    symbol.relationship.clone(),
+                    symbol.parser,
+                )
+            })
+            .collect();
+        calls.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    "helper".to_string(),
+                    3,
+                    "lib.rs".to_string(),
+                    Relationship::Inferred,
+                    ParserKind::TreeSitter,
+                ),
+                (
+                    "other".to_string(),
+                    4,
+                    "lib.rs".to_string(),
+                    Relationship::Inferred,
+                    ParserKind::TreeSitter,
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn python_typescript_and_go_calls_are_not_symbols() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("sample.py"),
+            "def documented():\n    helper()\n    obj.helper()\n\nclass Crate:\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("sample.ts"),
+            "function documented() { helper(); obj.helper(); }\nclass Crate { method() { return 1; } }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("sample.go"),
+            "package sample\n\nfunc Documented() {\n    helper()\n}\n\ntype Crate struct{}\n\nfunc (c Crate) Method() {\n    c.Helper()\n}\n",
+        )
+        .unwrap();
+        let index = index_path(dir.path()).unwrap();
+        assert!(index.symbols.iter().all(|symbol| symbol.kind != "call"));
+        assert_eq!(
+            symbol_keys_in(&index, "sample.py"),
+            vec![("Crate".into(), "class".into()), ("documented".into(), "def".into())]
+        );
+        assert_eq!(
+            symbol_keys_in(&index, "sample.ts"),
+            vec![
+                ("Crate".into(), "class".into()),
+                ("documented".into(), "function".into()),
+                ("method".into(), "function".into()),
+            ]
+        );
+        assert_eq!(
+            symbol_keys_in(&index, "sample.go"),
+            vec![
+                ("Crate".into(), "struct".into()),
+                ("Documented".into(), "func".into()),
+                ("Method".into(), "func".into()),
+            ]
+        );
+        assert!(index.symbols.iter().all(|symbol| {
+            symbol.relationship == Relationship::Parsed && symbol.parser == ParserKind::TreeSitter
+        }));
+    }
+
+    #[test]
+    fn rust_line_parser_does_not_record_identifier_calls() {
+        let mut index = CodeIndex::default();
+        parse_rust_lines(
+            "lib.rs",
+            "fn documented() {\n    helper();\n    obj.helper();\n}\n",
+            &mut index,
+        );
+        assert!(index.symbols.iter().all(|symbol| symbol.kind != "call"));
+        assert!(index.symbols.iter().any(|symbol| {
+            symbol.name == "documented"
+                && symbol.kind == "fn"
+                && symbol.parser == ParserKind::Line
+                && symbol.relationship == Relationship::Parsed
+        }));
     }
 
     #[test]
