@@ -447,6 +447,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         ".beast/models.toml sets the run loop's cost estimate and lowers the transcript budget to three quarters of the card's window. It does not select the provider, and nothing probes the numbers in it",
     ));
     reports.push(report(
+        "measured_failure_sets",
+        true,
+        "beast run --test-command runs the tests before and after a run and verifies the contract with the two failure sets. A failure the baseline did not have is measured a second time, and one that does not repeat is named in a recheck event and still counts. Failing test names are read from cargo, pytest, and go output; any other failed command counts as one unnamed failure. The baseline is measured once",
+    ));
+    reports.push(report(
         "daily_cost_limit",
         true,
         "a run stops with budget_exhausted when the estimated cost of every session in this workspace's database over the last 24 hours passes budget.max_cost_micros_per_day, 25 dollars by default; zero sets no limit. The cost is the harness's estimate from the model card, not a bill. A run that is live in another process is counted only after it has written a reply, and other workspaces are not counted",

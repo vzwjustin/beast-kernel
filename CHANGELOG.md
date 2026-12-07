@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- When `--test-command` shows a failure the baseline did not have, the command runs a second time. A `tests_measured` event with phase `recheck` lists the new failures that did not fail again as `not_reproduced`. They still count as new failures and the verdict does not change.
 - A daily cost limit for the workspace. `budget.max_cost_micros_per_day`, 25 dollars by default, is compared with the estimated cost of every session in the workspace's database over the last 24 hours. A run over it stops with `budget_exhausted` before it asks the model again. Zero sets no limit.
 - `verify` and `beast review` list source that branches on a test's own values: an added source line that holds two values one test assertion also holds, within three added lines and next to a comparison. A tested lookup table looks the same, so the finding is recorded as the `hardcoded_scan` check and `hardcoded_test_values`, and never changes a verdict or an exit code.
 - One session keeps at most `raw_output_bytes` of shortened shell output in full, 2 MiB by default. Past that a shortened result says its full text was not kept instead of naming an id. Zero keeps none.

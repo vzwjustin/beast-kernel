@@ -1218,6 +1218,40 @@ async fn drive_leased(
         .await?
         .map_err(|error| BeastError::Invalid(format!("test command: {error}")))??;
         record_test_run(store, &session_id, "current", command, &run)?;
+        // A failure the run seems to have added is measured a second time. One
+        // that does not fail again is named, and still counts: a test that
+        // fails some of the time after a change can be that change's doing.
+        let added: Vec<String> = run
+            .failure_set()
+            .into_iter()
+            .filter(|name| !request.baseline_failures.contains(name))
+            .collect();
+        if !added.is_empty() {
+            let (dir, shell_command) = (workspace.clone(), command.clone());
+            let again = keep_lease(
+                store,
+                &session_id,
+                &lease_owner,
+                tokio::task::spawn_blocking(move || run_test_command(&dir, &shell_command)),
+            )
+            .await?
+            .map_err(|error| BeastError::Invalid(format!("test command: {error}")))??;
+            let repeated = again.failure_set();
+            let not_reproduced: Vec<&String> =
+                added.iter().filter(|name| !repeated.contains(name)).collect();
+            store.append_event(
+                &session_id,
+                "tests_measured",
+                serde_json::json!({
+                    "phase": "recheck",
+                    "command": redact(command),
+                    "exit_code": again.exit_code,
+                    "passed": again.passed,
+                    "failures": repeated,
+                    "not_reproduced": not_reproduced,
+                }),
+            )?;
+        }
         let diff = if request.diff_from_git { workspace_diff(&workspace) } else { None };
         measured = Some((run.failure_set(), diff));
     }

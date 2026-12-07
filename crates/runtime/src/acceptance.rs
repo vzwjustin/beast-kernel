@@ -1909,9 +1909,12 @@ async fn a_run_with_a_test_command_measures_its_own_baseline_and_current_failure
     assert_eq!(certificate.baseline_failures, ["old::kept"]);
     assert_eq!(certificate.new_failures, ["new::panic"]);
     let measured = events_of(&application, &report.session_id, "tests_measured");
-    assert_eq!(measured.len(), 2);
+    assert_eq!(measured.len(), 3);
     assert_eq!(measured[0]["phase"], "baseline");
     assert_eq!(measured[1]["failures"], serde_json::json!(["new::panic", "old::kept"]));
+    // The new failure was measured again, and it failed again.
+    assert_eq!(measured[2]["phase"], "recheck");
+    assert_eq!(measured[2]["not_reproduced"], serde_json::json!([]));
 
     // A resume measures again with the stored command and keeps the baseline.
     let mut second = RunRequest::task("");
@@ -2207,4 +2210,41 @@ async fn a_run_stops_before_its_first_request_when_the_workspace_spent_its_daily
         let run = application.run(request(per_day)).await.unwrap();
         assert_eq!(events_of(&application, &run.session_id, "model_request").len(), 1);
     }
+}
+
+#[tokio::test]
+async fn a_new_failure_that_does_not_fail_on_a_second_measurement_is_named_and_still_counts() {
+    let dir = workspace();
+    let application = app(dir.path());
+    // The command fails only the first time it runs after `armed` exists.
+    let command = "if [ -e armed ] && [ ! -e seen ]; then touch seen; echo 'test net::flaky ... FAILED'; exit 1; fi";
+    let mut request = RunRequest::task("change something");
+    request.test_command = Some(command.into());
+    request.contract = Some(
+        load_contract(
+            "id = \"t\"\n[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"exit 0\"\nexpect_exit = 0\n",
+        )
+        .unwrap(),
+    );
+    request.script =
+        Some(vec![tool("shell", serde_json::json!({"command": "touch armed"})), done()]);
+    let report = application.run(request).await.unwrap();
+    let measured = events_of(&application, &report.session_id, "tests_measured");
+    assert_eq!(measured.len(), 3, "{measured:?}");
+    assert_eq!(measured[1]["failures"], serde_json::json!(["net::flaky"]));
+    assert_eq!(measured[2]["phase"], "recheck");
+    assert_eq!(measured[2]["passed"], true);
+    assert_eq!(measured[2]["not_reproduced"], serde_json::json!(["net::flaky"]));
+    // Naming it does not excuse it.
+    assert_eq!(report.verdict, Verdict::Rejected);
+    assert_eq!(report.certificate.unwrap().new_failures, ["net::flaky"]);
+
+    // A run that adds no failure is measured twice, not three times.
+    let other = workspace();
+    let quiet = app(other.path());
+    let mut request = RunRequest::task("change nothing");
+    request.test_command = Some("true".into());
+    request.script = Some(vec![done()]);
+    let report = quiet.run(request).await.unwrap();
+    assert_eq!(events_of(&quiet, &report.session_id, "tests_measured").len(), 2);
 }
