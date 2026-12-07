@@ -10,6 +10,7 @@
 //! `authenticate` rejects credentials and does not copy them into the response.
 //! `fs/readTextFile` is denied and does not open the path.
 //! `session/load` is refused and does not open a path or copy a file body.
+//! `fs/writeTextFile` is refused and does not create or modify a file.
 //! `session/requestPermission` does not grant network.
 
 // The crate root only declares `mod acp` and does not re-export these items.
@@ -60,6 +61,8 @@ struct Session {
 /// a grant and is not copied by `session/list`. Credential fields are not
 /// copied into the response. `fs/readTextFile` does not open its path.
 /// `session/load` returns an error containing `refused` and does not open a path.
+/// `fs/writeTextFile` returns an error containing `refused` and does not create
+/// or modify a file or copy the body into the response.
 #[must_use]
 pub fn handle_acp_request(line: &str, state: &mut AcpState, policy: &Policy) -> String {
     // Shared borrow: allow and deny cannot be replaced from this handler.
@@ -83,8 +86,9 @@ pub fn handle_acp_request(line: &str, state: &mut AcpState, policy: &Policy) -> 
         "session/prompt" => prompt_session(&request, id, state),
         "session/cancel" => cancel_session(&request, id, state),
         "session/list" => list_sessions(id, state),
-        // No path is opened and the borrowed allow and deny lists stay as they are.
-        "session/load" => refuse_session_load(id),
+        // No path is opened or written, and the file body is not copied into the
+        // error. The borrowed allow and deny lists stay as they are.
+        "session/load" | "fs/writeTextFile" | "fs/write_text_file" => refused(id),
         // Spec spellings are refused the same way. Neither opens a file nor
         // edits the borrowed allow and deny lists.
         "session/requestPermission"
@@ -110,10 +114,11 @@ fn denied(id: Value) -> String {
     rpc_error(id, SERVER_ERROR, "denied")
 }
 
-/// `session/load` is refused. This function does not receive a path, so it
-/// cannot read a file or copy a file body into the error. Allow and deny
-/// lists are not arguments here and cannot be changed.
-fn refuse_session_load(id: Value) -> String {
+/// `session/load` and `fs/writeTextFile` are refused. This function does not
+/// receive a path or file body, so it cannot read, create, or modify a file
+/// or copy that body into the error. Allow and deny lists are not arguments
+/// here and cannot be changed.
+fn refused(id: Value) -> String {
     rpc_error(id, SERVER_ERROR, "refused")
 }
 
@@ -860,6 +865,57 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
             assert!(state.sessions.is_empty());
             assert_policy_unchanged(&policy, &allow, &deny);
+        }
+    }
+
+    #[test]
+    fn write_text_file_is_refused_and_does_not_create_or_modify_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::workspace_default(dir.path().to_path_buf());
+        let allow = policy.allow.clone();
+        let deny = policy.deny.clone();
+        let mut state = AcpState::default();
+        let path = dir.path().join("missing-write.txt");
+        let existing = dir.path().join("already.txt");
+        let existing_body = "untouched-bytes";
+        std::fs::write(&existing, existing_body).unwrap();
+        let body = "session-write-secret-92b0";
+        assert!(!path.exists());
+        let param_sets = [
+            json!({"path": path, "content": body}),
+            json!({"uri": path, "text": body, "sessionId": "sess"}),
+            json!({"file": path, "content": body, "data": body}),
+        ];
+        for method in ["fs/writeTextFile", "fs/write_text_file"] {
+            for params in &param_sets {
+                let line = json!({
+                    "jsonrpc": "2.0",
+                    "id": "write-1",
+                    "method": method,
+                    "params": params,
+                })
+                .to_string();
+                assert!(line.contains(body), "{method}");
+                let raw = handle_acp_request(&line, &mut state, &policy);
+                assert!(!raw.contains('\n'), "{method}: {raw}");
+                assert!(raw.contains("refused"), "{method}: {raw}");
+                assert!(!raw.contains(body), "{method}: {raw}");
+                let parsed = parse_line(&raw);
+                assert!(parsed.get("result").is_none(), "{method}: {parsed}");
+                assert!(parsed.pointer("/error/data").is_none(), "{method}: {parsed}");
+                assert!(parsed.pointer("/result/content").is_none(), "{method}: {parsed}");
+                assert!(parsed.pointer("/result/text").is_none(), "{method}: {parsed}");
+                let message = parsed["error"]["message"].as_str().unwrap();
+                assert!(message.contains("refused"), "{method}: {message}");
+                assert!(!message.contains(body), "{method}: {message}");
+                assert_ne!(message, body);
+                assert_eq!(parsed["id"], "write-1");
+                assert_eq!(parsed["jsonrpc"], "2.0");
+                assert!(!path.exists(), "{method} created {}", path.display());
+                assert_eq!(std::fs::read(&existing).unwrap(), existing_body.as_bytes());
+                assert!(state.sessions.is_empty(), "{method}");
+                assert_policy_unchanged(&policy, &allow, &deny);
+            }
         }
     }
 }
