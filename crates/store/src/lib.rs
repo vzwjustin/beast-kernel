@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use beast_kernel::{
-    chain_hash, now_rfc3339, sha256_hex, BeastError, Event, EvidenceCertificate, MemoryClass,
-    MemoryRecord, Result, Task, VerificationState,
+    chain_hash, now_rfc3339, sha256_hex, AgentState, BeastError, Event, EvidenceCertificate,
+    MemoryClass, MemoryRecord, Result, Task, VerificationState,
 };
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -103,6 +103,18 @@ CREATE TABLE IF NOT EXISTS session_leases (
     owner TEXT NOT NULL,
     expires_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agents (
+    id TEXT PRIMARY KEY,
+    parent_session TEXT NOT NULL,
+    session_id TEXT,
+    role TEXT NOT NULL,
+    task TEXT NOT NULL,
+    state TEXT NOT NULL,
+    worktree TEXT,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS lessons (
     id TEXT PRIMARY KEY,
     root_cause TEXT NOT NULL,
@@ -123,6 +135,39 @@ pub struct SessionRow {
     pub status: String,
     pub workspace: String,
     pub parent_id: Option<String>,
+}
+
+/// One child run started by a parent session.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentRow {
+    pub id: String,
+    pub parent_session: String,
+    pub session_id: Option<String>,
+    pub role: String,
+    pub task: String,
+    pub state: String,
+    pub worktree: Option<String>,
+    pub detail: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+const AGENT_COLUMNS: &str =
+    "id, parent_session, session_id, role, task, state, worktree, detail, created_at, updated_at";
+
+fn agent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRow> {
+    Ok(AgentRow {
+        id: row.get(0)?,
+        parent_session: row.get(1)?,
+        session_id: row.get(2)?,
+        role: row.get(3)?,
+        task: row.get(4)?,
+        state: row.get(5)?,
+        worktree: row.get(6)?,
+        detail: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -875,6 +920,172 @@ impl Store {
         .map_err(storage)
     }
 
+    /// Record a child run in state `queued` and return its id.
+    pub fn create_agent(&self, parent_session: &str, role: &str, task: &str) -> Result<String> {
+        let conn = self.lock()?;
+        let id = Uuid::new_v4().to_string();
+        let now = now_rfc3339();
+        conn.execute(
+            "INSERT INTO agents (id, parent_session, role, task, state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?5)",
+            params![id, parent_session, role, task, now],
+        )
+        .map_err(storage)?;
+        Ok(id)
+    }
+
+    /// Move a queued agent to `running`, recording its worktree. An agent in a
+    /// terminal state is left alone and the call fails.
+    pub fn start_agent(&self, id: &str, worktree: Option<&str>) -> Result<()> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE agents SET state = 'running', worktree = ?1, updated_at = ?2
+                 WHERE id = ?3 AND state IN ('queued', 'running')",
+                params![worktree, now_rfc3339(), id],
+            )
+            .map_err(storage)?;
+        if changed == 0 {
+            return Err(agent_unchanged(&conn, id));
+        }
+        Ok(())
+    }
+
+    /// Record the child's own session once it exists.
+    pub fn set_agent_session(&self, id: &str, session_id: &str) -> Result<()> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE agents SET session_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![session_id, now_rfc3339(), id],
+            )
+            .map_err(storage)?;
+        if changed == 0 {
+            return Err(BeastError::NotFound(format!("agent {id}")));
+        }
+        Ok(())
+    }
+
+    /// Move an agent to a terminal `state`. A non-terminal `state` is refused,
+    /// and so is a change to an agent that already finished.
+    pub fn finish_agent(&self, id: &str, state: &str, detail: &str) -> Result<()> {
+        let parsed = state.parse::<AgentState>()?;
+        if !parsed.is_terminal() {
+            return Err(BeastError::Invalid(format!("`{state}` is not a terminal agent state")));
+        }
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE agents SET state = ?1, detail = ?2, updated_at = ?3
+                 WHERE id = ?4 AND state IN ('queued', 'running')",
+                params![parsed.as_str(), detail, now_rfc3339(), id],
+            )
+            .map_err(storage)?;
+        if changed == 0 {
+            return Err(agent_unchanged(&conn, id));
+        }
+        Ok(())
+    }
+
+    pub fn agent(&self, id: &str) -> Result<AgentRow> {
+        let conn = self.lock()?;
+        conn.query_row(
+            &format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id = ?1"),
+            params![id],
+            agent_from_row,
+        )
+        .map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => BeastError::NotFound(format!("agent {id}")),
+            other => storage(other),
+        })
+    }
+
+    /// Agents started by `parent_session`, oldest first.
+    pub fn agents_of(&self, parent_session: &str) -> Result<Vec<AgentRow>> {
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT {AGENT_COLUMNS} FROM agents WHERE parent_session = ?1
+                 ORDER BY created_at ASC, rowid ASC"
+            ))
+            .map_err(storage)?;
+        let rows = statement
+            .query_map(params![parent_session], agent_from_row)
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        Ok(rows)
+    }
+
+    /// Agents whose parent session was recorded in `workspace`, newest first.
+    pub fn agents_in_workspace(&self, workspace: &str) -> Result<Vec<AgentRow>> {
+        if workspace.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT a.id, a.parent_session, a.session_id, a.role, a.task, a.state,
+                        a.worktree, a.detail, a.created_at, a.updated_at
+                 FROM agents a JOIN sessions s ON s.id = a.parent_session
+                 WHERE s.workspace = ?1
+                 ORDER BY a.created_at DESC, a.rowid DESC",
+            )
+            .map_err(storage)?;
+        let rows = statement
+            .query_map(params![workspace], agent_from_row)
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        Ok(rows)
+    }
+
+    /// Mark every `queued` or `running` agent whose parent session holds no
+    /// live lease at `now_ms` as `crashed`: its parent run ended without
+    /// finishing it. Returns the rows it changed, as they now stand, so the
+    /// caller can remove leftover worktrees.
+    pub fn mark_crashed_agents(&self, now_ms: u128) -> Result<Vec<AgentRow>> {
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let stale = "state IN ('queued', 'running') AND NOT EXISTS (
+                 SELECT 1 FROM session_leases
+                 WHERE session_leases.session_id = agents.parent_session
+                   AND session_leases.expires_ms > ?1)";
+        let ids = {
+            let mut statement = tx
+                .prepare(&format!("SELECT id FROM agents WHERE {stale} ORDER BY created_at, rowid"))
+                .map_err(storage)?;
+            let ids = statement
+                .query_map(params![now], |row| row.get::<_, String>(0))
+                .map_err(storage)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(storage)?;
+            ids
+        };
+        let updated = now_rfc3339();
+        let mut changed = Vec::new();
+        for id in ids {
+            tx.execute(
+                "UPDATE agents SET state = 'crashed', detail = ?1, updated_at = ?2 WHERE id = ?3",
+                params!["parent run ended without finishing this agent", updated, id],
+            )
+            .map_err(storage)?;
+            let row = tx
+                .query_row(
+                    &format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id = ?1"),
+                    params![id],
+                    agent_from_row,
+                )
+                .map_err(storage)?;
+            changed.push(row);
+        }
+        tx.commit().map_err(storage)?;
+        Ok(changed)
+    }
+
     pub fn lease_job(&self, session_id: &str, command: &str) -> Result<String> {
         let conn = self.lock()?;
         let id = Uuid::new_v4().to_string();
@@ -1213,6 +1424,16 @@ fn ensure_chain(events: &[Event]) -> Result<()> {
 #[must_use]
 pub fn db_path(workspace: &Path) -> PathBuf {
     workspace.join(".beast").join("beast.db")
+}
+
+/// Why an update to agent `id` changed nothing.
+fn agent_unchanged(conn: &Connection, id: &str) -> BeastError {
+    match conn.query_row("SELECT state FROM agents WHERE id = ?1", params![id], |row| {
+        row.get::<_, String>(0)
+    }) {
+        Ok(state) => BeastError::Conflict(format!("agent {id} already finished as {state}")),
+        Err(_) => BeastError::NotFound(format!("agent {id}")),
+    }
 }
 
 #[cfg(test)]
@@ -2045,5 +2266,107 @@ mod tests {
         assert!(store.claim_file(other, "f0", "h3").is_err());
         assert_eq!(store.release_claim(other, "f0").unwrap(), 0);
         assert_eq!(store.release_claim(&holder, "f0").unwrap(), 1);
+    }
+
+    fn agent_session(store: &Store, id: &str, created_at: &str, workspace: &str) {
+        store
+            .create_session(&SessionRow {
+                id: id.into(),
+                created_at: created_at.into(),
+                updated_at: created_at.into(),
+                provider: "mock".into(),
+                model: "mock".into(),
+                status: "running".into(),
+                workspace: workspace.into(),
+                parent_id: None,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn an_agent_goes_from_queued_to_running_to_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let id = store.create_agent("p", "reviewer", "look").unwrap();
+        let row = store.agent(&id).unwrap();
+        assert_eq!(row.state, "queued");
+        assert_eq!((row.worktree, row.session_id, row.detail.as_str()), (None, None, ""));
+        store.start_agent(&id, Some("/tmp/wt")).unwrap();
+        store.set_agent_session(&id, "child").unwrap();
+        let row = store.agent(&id).unwrap();
+        assert_eq!(row.state, "running");
+        assert_eq!(row.worktree.as_deref(), Some("/tmp/wt"));
+        assert_eq!(row.session_id.as_deref(), Some("child"));
+        store.finish_agent(&id, "done", "ok").unwrap();
+        let row = store.agent(&id).unwrap();
+        assert_eq!((row.state.as_str(), row.detail.as_str()), ("done", "ok"));
+        assert!(store.agent("missing").is_err());
+        assert!(store.set_agent_session("missing", "x").is_err());
+    }
+
+    #[test]
+    fn a_finished_agent_cannot_change_and_finish_needs_a_terminal_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let id = store.create_agent("p", "implementer", "t").unwrap();
+        assert!(store.finish_agent(&id, "running", "").is_err());
+        assert!(store.finish_agent(&id, "queued", "").is_err());
+        assert!(store.finish_agent(&id, "bogus", "").is_err());
+        assert_eq!(store.agent(&id).unwrap().state, "queued");
+        store.finish_agent(&id, "failed", "boom").unwrap();
+        assert!(store.finish_agent(&id, "done", "later").is_err());
+        assert!(store.start_agent(&id, None).is_err());
+        let row = store.agent(&id).unwrap();
+        assert_eq!((row.state.as_str(), row.detail.as_str()), ("failed", "boom"));
+    }
+
+    #[test]
+    fn agents_list_oldest_first_by_parent_and_newest_first_by_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        agent_session(&store, "pa", "2020-01-01T00:00:01Z", "/tmp/a");
+        agent_session(&store, "pb", "2020-01-01T00:00:02Z", "/tmp/b");
+        let first = store.create_agent("pa", "reviewer", "one").unwrap();
+        let other = store.create_agent("pb", "reviewer", "other").unwrap();
+        let second = store.create_agent("pa", "security", "two").unwrap();
+        let of_a: Vec<_> = store.agents_of("pa").unwrap().into_iter().map(|a| a.id).collect();
+        assert_eq!(of_a, vec![first.clone(), second.clone()]);
+        let in_a: Vec<_> =
+            store.agents_in_workspace("/tmp/a").unwrap().into_iter().map(|a| a.id).collect();
+        assert_eq!(in_a, vec![second, first]);
+        let in_b: Vec<_> =
+            store.agents_in_workspace("/tmp/b").unwrap().into_iter().map(|a| a.id).collect();
+        assert_eq!(in_b, vec![other]);
+        assert!(store.agents_in_workspace("").unwrap().is_empty());
+        assert!(store.agents_in_workspace("/tmp/none").unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_agents_whose_parent_holds_no_live_lease_are_marked_crashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        store.acquire_session_lease("live", "o", 0, 1_000).unwrap();
+        store.acquire_session_lease("expired", "o", 0, 100).unwrap();
+        let alive = store.create_agent("live", "reviewer", "t").unwrap();
+        store.start_agent(&alive, None).unwrap();
+        let orphan = store.create_agent("gone", "implementer", "t").unwrap();
+        store.start_agent(&orphan, Some("/tmp/wt-orphan")).unwrap();
+        let lapsed = store.create_agent("expired", "security", "t").unwrap();
+        let done = store.create_agent("gone", "reviewer", "t").unwrap();
+        store.finish_agent(&done, "done", "fine").unwrap();
+
+        let changed = store.mark_crashed_agents(500).unwrap();
+        let mut ids: Vec<_> = changed.iter().map(|row| row.id.clone()).collect();
+        ids.sort();
+        let mut expected = vec![orphan.clone(), lapsed.clone()];
+        expected.sort();
+        assert_eq!(ids, expected);
+        let orphan_row = changed.iter().find(|row| row.id == orphan).unwrap();
+        assert_eq!(orphan_row.state, "crashed");
+        assert_eq!(orphan_row.worktree.as_deref(), Some("/tmp/wt-orphan"));
+        assert_eq!(orphan_row.detail, "parent run ended without finishing this agent");
+        assert_eq!(store.agent(&alive).unwrap().state, "running");
+        assert_eq!(store.agent(&done).unwrap().state, "done");
+        assert!(store.mark_crashed_agents(500).unwrap().is_empty());
     }
 }

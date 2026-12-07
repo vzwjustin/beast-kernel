@@ -3,6 +3,7 @@
 //! This crate is the kernel contract: permissions, budgets, events, memories,
 //! and evidence. It does not talk to models, terminals, or networks.
 
+mod agent;
 mod budget;
 mod error;
 mod event;
@@ -14,6 +15,7 @@ mod permission;
 mod redact;
 mod task;
 
+pub use agent::{AgentRole, AgentState};
 pub use budget::{now_ms, Budget, Usage};
 pub use error::{BeastError, Result};
 pub use event::{chain_hash, now_rfc3339, rfc3339_hours_ago, sha256_hex, Event};

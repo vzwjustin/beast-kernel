@@ -22,6 +22,7 @@ pub use experiment::{commit_experiment_result, run_checked_experiment};
 mod lsp;
 pub use lsp::handle_lsp_request;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -31,8 +32,8 @@ use beast_filters::{apply, FilterMode};
 use beast_index::{check_workspace_boundaries, index_path, unmatched_boundaries, Boundary};
 use beast_kernel::{
     authorize, now_rfc3339, redact, resolve_in_workspace, self_improvement_block_reason,
-    sha256_hex, AuthRequest, BeastError, Capability, Decision, ExecutionProfile, Policy, Result,
-    TaskStatus, Verdict,
+    sha256_hex, AgentRole, AuthRequest, BeastError, Capability, Decision, ExecutionProfile, Policy,
+    Result, TaskStatus, Verdict,
 };
 use beast_provider::provider_presets;
 use beast_store::{db_path, Lesson, SessionRow, Store};
@@ -83,6 +84,9 @@ pub struct BeastConfig {
     /// The user's changes to the default policy.
     #[serde(default)]
     pub policy: PolicyConfig,
+    /// Limits and per-role overrides for sub-agents.
+    #[serde(default)]
+    pub agents: AgentsConfig,
 }
 
 /// Capabilities the user grants or takes away in `.beast/config.toml`:
@@ -104,6 +108,50 @@ pub struct PolicyConfig {
     pub allow: Vec<Capability>,
     #[serde(default)]
     pub deny: Vec<Capability>,
+}
+
+/// Sub-agent settings in `.beast/config.toml`:
+///
+/// ```toml
+/// [agents]
+/// max_parallel = 2
+/// [agents.roles.reviewer]
+/// model = "mock-premium"
+/// max_requests = 6
+/// ```
+///
+/// Role names are `implementer`, `test_engineer`, `investigator`, `reviewer`,
+/// and `security`. A role with no entry runs on the parent's model and budget.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsConfig {
+    /// The most child runs that may run at once.
+    #[serde(default = "default_max_parallel")]
+    pub max_parallel: u32,
+    #[serde(default)]
+    pub roles: BTreeMap<AgentRole, RoleConfig>,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self { max_parallel: default_max_parallel(), roles: BTreeMap::new() }
+    }
+}
+
+/// What one role overrides. Unset fields keep the parent's values.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleConfig {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub max_requests: Option<u32>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+}
+
+fn default_max_parallel() -> u32 {
+    2
 }
 
 fn default_max_output_tokens() -> u32 {
@@ -140,6 +188,7 @@ impl BeastConfig {
             max_output_tokens: default_max_output_tokens(),
             raw_output_bytes: default_raw_output_bytes(),
             policy: PolicyConfig::default(),
+            agents: AgentsConfig::default(),
         }
     }
 
@@ -813,3 +862,40 @@ pub fn fingerprint(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod acceptance;
+
+#[cfg(test)]
+mod agents_config_tests {
+    use super::*;
+
+    fn parse(extra: &str) -> std::result::Result<BeastConfig, toml::de::Error> {
+        let base = BeastConfig::for_workspace(Path::new("/w"));
+        let mut text = toml::to_string_pretty(&base).unwrap();
+        // The serialized default carries its own [agents]; drop it so `extra` is the only one.
+        if let Some(at) = text.find("[agents]") {
+            text.truncate(at);
+        }
+        text.push_str(extra);
+        toml::from_str(&text)
+    }
+
+    #[test]
+    fn agents_table_parses_and_a_config_without_it_gets_defaults() {
+        let config = parse(
+            "[agents]\nmax_parallel = 3\n[agents.roles.reviewer]\nmodel = \"mock-premium\"\nmax_requests = 6\n",
+        )
+        .unwrap();
+        assert_eq!(config.agents.max_parallel, 3);
+        let reviewer = &config.agents.roles[&AgentRole::Reviewer];
+        assert_eq!(reviewer.model.as_deref(), Some("mock-premium"));
+        assert_eq!((reviewer.max_requests, reviewer.max_tokens), (Some(6), None));
+
+        let plain = parse("").unwrap();
+        assert_eq!(plain.agents, AgentsConfig::default());
+        assert_eq!(plain.agents.max_parallel, 2);
+        assert!(plain.agents.roles.is_empty());
+
+        assert!(parse("[agents.roles.boss]\nmodel = \"x\"\n").is_err());
+        assert!(parse("[agents]\nbogus = 1\n").is_err());
+        assert!(parse("[agents.roles.reviewer]\nbogus = 1\n").is_err());
+    }
+}
