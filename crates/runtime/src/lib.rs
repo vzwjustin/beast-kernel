@@ -5,6 +5,7 @@
 
 mod engine;
 mod mcp;
+mod acp;
 mod mcp_server;
 
 use std::fs;
