@@ -673,6 +673,18 @@ impl Store {
         Ok(())
     }
 
+    /// Every task whose session was recorded in `workspace`, oldest session first.
+    pub fn tasks_in_workspace(&self, workspace: &str) -> Result<Vec<Task>> {
+        let sessions = self.sessions_in_workspace(workspace)?;
+        let mut tasks = Vec::new();
+        for session in sessions {
+            if let Ok(task) = self.task_for_session(&session.id) {
+                tasks.push(task);
+            }
+        }
+        Ok(tasks)
+    }
+
     /// The most recently written task of a session.
     pub fn task_for_session(&self, session_id: &str) -> Result<Task> {
         let conn = self.lock()?;

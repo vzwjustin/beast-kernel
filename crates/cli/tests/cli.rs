@@ -1021,3 +1021,158 @@ fn resume_continues_the_same_session_and_session_show_does_not_run_it() {
     let missing = beast(dir.path(), &["resume", "no-such-session"]);
     assert!(!missing.status.success());
 }
+
+fn json_of(output: &std::process::Output) -> serde_json::Value {
+    let text = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(text.trim()).unwrap_or_else(|error| {
+        panic!("{error}: {text}\n{}", String::from_utf8_lossy(&output.stderr))
+    })
+}
+
+#[test]
+fn report_commands_read_a_recorded_session_without_running_it() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    std::fs::write(dir.path().join("note.txt"), "x".repeat(4_000)).unwrap();
+    let script = dir.path().join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"type":"tool","name":"read_file","arguments":{"path":"note.txt"}},{"type":"text","text":"read it"}]"#,
+    )
+    .unwrap();
+    let first = scripted_session(dir.path(), &script);
+    std::fs::write(&script, r#"[{"type":"text","text":"nothing to read"}]"#).unwrap();
+    let second = scripted_session(dir.path(), &script);
+    let events_before = String::from_utf8(beast(dir.path(), &["replay", &first]).stdout).unwrap();
+
+    let tokens = json_of(&beast(dir.path(), &["tokens", &first, "--json"]));
+    assert_eq!(tokens["requests"], 2);
+    assert_eq!(tokens["tool_calls"], 1);
+    assert!(tokens["estimated"]["method"].as_str().unwrap().contains("not a tokenizer"));
+    assert!(tokens["estimated"]["input_tokens"].as_u64().unwrap() > 0);
+
+    let inspected = beast(dir.path(), &["inspect", &first, "--json"]);
+    assert_eq!(inspected.status.code(), Some(0));
+    let inspected = json_of(&inspected);
+    assert_eq!(inspected["event_chain"]["intact"], true);
+    assert_eq!(inspected["certificate"]["hash_matches_body"], true);
+    assert_eq!(inspected["certificate"]["covers_last_event"], true);
+    assert_eq!(inspected["certificate"]["body"]["verdict"], "incomplete");
+
+    let compared = json_of(&beast(dir.path(), &["compare", &first, &second, "--json"]));
+    let differing = compared["differing_fields"].as_array().unwrap();
+    assert!(differing.iter().any(|field| field == "tool_calls"), "{compared}");
+    assert!(!differing.iter().any(|field| field == "objective"), "{compared}");
+    assert_eq!(compared["left"]["tool_calls"], 1);
+    assert_eq!(compared["right"]["tool_calls"], 0);
+
+    let memory = json_of(&beast(dir.path(), &["memory", &first, "--json"]));
+    assert_eq!(memory[0]["class"], "user_instruction");
+    assert_eq!(memory[0]["mandatory"], true);
+
+    let tasks = json_of(&beast(dir.path(), &["tasks", "--json"]));
+    assert_eq!(tasks.as_array().unwrap().len(), 2);
+    assert_eq!(tasks[0]["objective"], "record a session");
+
+    // The default budget is far above this session, so nothing would be dropped.
+    let compact = json_of(&beast(dir.path(), &["compact", &first, "--json"]));
+    assert_eq!(compact["would_compact"], false);
+    assert_eq!(compact["messages"], 5);
+    assert_eq!(compact["mandatory_kept_verbatim"][0], "record a session");
+
+    // None of these wrote an event.
+    let events_after = String::from_utf8(beast(dir.path(), &["replay", &first]).stdout).unwrap();
+    assert_eq!(events_before, events_after);
+    assert!(!beast(dir.path(), &["tokens", "no-such-session"]).status.success());
+    assert!(!beast(dir.path(), &["inspect", "no-such-session"]).status.success());
+}
+
+#[test]
+fn plan_names_the_profile_and_contract_without_creating_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let plan =
+        json_of(&beast(dir.path(), &["plan", "--task", "fix the typo in the comment", "--json"]));
+    assert_eq!(plan["profile"], "lightweight");
+    assert_eq!(plan["budget"]["max_delegations"], 0);
+    assert!(plan["tools"].as_array().unwrap().iter().all(|tool| tool != "spawn_agent"));
+    assert!(plan["verification"]["note"].as_str().unwrap().contains("never Verified"));
+
+    let contract = dir.path().join("contract.toml");
+    std::fs::write(
+        &contract,
+        "id = \"c\"\n[[requirements]]\ntype = \"command\"\nid = \"t\"\ncommand = \"true\"\nexpect_exit = 0\n",
+    )
+    .unwrap();
+    let plan = json_of(&beast(
+        dir.path(),
+        &[
+            "plan",
+            "--task",
+            "x",
+            "--profile",
+            "critical",
+            "--contract",
+            contract.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(plan["profile"], "critical");
+    assert_eq!(plan["verification"]["contract"], "c");
+    assert_eq!(plan["verification"]["requirements"][0]["command"], "true");
+
+    let sessions = String::from_utf8(beast(dir.path(), &["session", "list"]).stdout).unwrap();
+    assert!(sessions.contains("(none)"), "{sessions}");
+}
+
+#[test]
+fn skills_lists_granted_and_denied_capabilities_and_an_empty_list_without_a_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    assert_eq!(json_of(&beast(dir.path(), &["skills", "--json"])), serde_json::json!([]));
+
+    let skills = dir.path().join(".beast/skills");
+    std::fs::create_dir_all(&skills).unwrap();
+    std::fs::write(
+        skills.join("fetch.toml"),
+        "name = \"fetch\"\ninstructions = \"fetch a page\"\nrequested = [\"read_file\", \"network\"]\n",
+    )
+    .unwrap();
+    let listed = json_of(&beast(dir.path(), &["skills", "--json"]));
+    assert_eq!(listed[0]["name"], "fetch");
+    assert_eq!(listed[0]["granted"], serde_json::json!(["read_file"]));
+    assert_eq!(listed[0]["denied"], serde_json::json!(["network"]));
+}
+
+#[test]
+fn chat_keeps_one_session_and_resume_message_reopens_it() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_beast"))
+        .args(["--workspace", dir.path().to_str().unwrap(), "--json", "chat"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"first message\n\nsecond message\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let replies: Vec<serde_json::Value> =
+        text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(replies.len(), 2, "{text}\n{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(replies[0]["session_id"], replies[1]["session_id"]);
+    let id = replies[0]["session_id"].as_str().unwrap();
+
+    let resumed = beast(dir.path(), &["resume", id, "--message", "third message", "--json"]);
+    assert_eq!(json_of(&resumed)["session_id"], id);
+    let memory = json_of(&beast(dir.path(), &["memory", id, "--json"]));
+    let bodies: Vec<&str> =
+        memory.as_array().unwrap().iter().map(|item| item["body"].as_str().unwrap()).collect();
+    assert_eq!(bodies, ["first message", "second message", "third message"]);
+    let context = json_of(&beast(dir.path(), &["context", id, "--json"]));
+    for body in bodies {
+        assert!(context["context"].as_str().unwrap().contains(body), "{context}");
+    }
+}

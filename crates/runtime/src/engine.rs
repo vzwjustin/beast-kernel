@@ -399,10 +399,10 @@ fn prepare_resume(
 
 /// What a session's events say happened, in the shape the run loop needs.
 #[derive(Debug)]
-struct RecordedRun {
+pub(crate) struct RecordedRun {
     /// Assistant, tool, and continuation messages after the first user message.
-    messages: Vec<Message>,
-    usage: Usage,
+    pub(crate) messages: Vec<Message>,
+    pub(crate) usage: Usage,
     /// Ids of tool calls at the end of the record that have no result.
     interrupted: Vec<String>,
 }
@@ -414,7 +414,7 @@ const INTERRUPTED_RESULT: &str = "interrupted before a result was recorded. Whet
 /// The same events always give the same messages, so a session can be resumed
 /// more than once. A `model_response` without a recorded message is an error:
 /// the tool calls of that turn cannot be recovered from its text.
-fn rebuild_transcript(events: &[beast_kernel::Event]) -> Result<RecordedRun> {
+pub(crate) fn rebuild_transcript(events: &[beast_kernel::Event]) -> Result<RecordedRun> {
     fn flush(pending: &mut Vec<(String, String)>, messages: &mut Vec<Message>) -> Vec<String> {
         let mut ids = Vec::new();
         for (id, name) in pending.drain(..) {
@@ -1146,7 +1146,7 @@ fn compile_context(
 }
 
 /// Bodies of the session's mandatory memories that are still in force.
-fn mandatory_lines(store: &Store, session_id: &str) -> Result<Vec<String>> {
+pub(crate) fn mandatory_lines(store: &Store, session_id: &str) -> Result<Vec<String>> {
     Ok(store
         .memories(session_id, false)?
         .into_iter()

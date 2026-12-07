@@ -22,6 +22,10 @@ cargo build --release
 
 `beast resume <session-id>` continues a stored session in place. It rebuilds the conversation from the event log and calls the model again. The contract the session started with is used again, and a different `--contract` is refused. A session that another run still holds is refused. A tool call that was cut off is reported to the model as unknown and is not run a second time. A verified session is refused. `beast session show <id>` prints a session without running it.
 
+`beast chat` reads one message per line and keeps one session going. `beast resume <id> --message "..."` sends one follow-up. `beast plan --task "..."` shows the profile, tools, budget, and contract a task would run under, without calling a model.
+
+`beast tokens`, `inspect`, `compare`, `memory`, `tasks`, `compact`, and `skills` read stored state and change nothing.
+
 `beast doctor` lists what this build can and cannot do. Unavailable items stay unavailable.
 
 ## Subscriptions

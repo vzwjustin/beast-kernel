@@ -10,6 +10,9 @@
 - MCP is newline-delimited JSON-RPC on stdio, as a client for `tools/list` and `tools/call` and as a server in `beast mcp`. There is no TCP or HTTP transport and no authorization flow. The client was tested against a fake server only.
 - ACP answers `initialize`, `session/new`, `session/prompt`, and `session/cancel`. It is not a full client.
 - Workers are local processes with a SQLite lease. SSH supervision spawns at most four commands. It is not a fleet.
+- Compaction drops old turns. It does not summarize them. The model can read a dropped result again only by repeating the tool call.
+- `transcript_token_budget` is a fixed number in the config. It is not derived from the model's context window.
+- `beast chat` is line-oriented stdin. It does not stream tokens and has no prompt.
 - A crashed run holds its session lease for up to 60 seconds. `beast resume` is refused until then.
 - If a run stalls past its lease and another run takes the session, the first run stops with an error at its next heartbeat. A tool that was already running in a blocking thread is not cancelled.
 - The lease test uses two SQLite connections in one process. Two `beast` processes were not raced against each other.

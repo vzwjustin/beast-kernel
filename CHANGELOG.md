@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The run loop compacts the transcript when it is over `transcript_token_budget` (default 60000 estimated tokens). Before this change `compact` was called only by its own test.
+- `beast resume --message` and `beast chat` send a follow-up message into a session. It is stored as a mandatory instruction.
+- New read-only commands: `plan`, `tasks`, `memory`, `compact`, `tokens`, `inspect`, `compare`, `skills`.
+- Fixed: memories shared one topic per class, so a second user instruction displaced the first in compiled context.
 - `beast resume <session>` continues a stored session. Before this change it printed the session row and did not call the model. `beast session show <id>` still prints the row.
 - `model_response` events now store the redacted assistant message and the cumulative usage. `tool_result` events store the call id. Sessions recorded before this change cannot be resumed and are refused with a message that says so.
 - Fixed: Anthropic requests sent a tool call as an empty text turn and a tool result as plain user text. They now send `tool_use` and `tool_result` blocks, with the results of one assistant turn in one user turn.

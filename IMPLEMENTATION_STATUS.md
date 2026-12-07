@@ -23,7 +23,10 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Shell with unshare or fail-closed | Verified | tools and acceptance tests accept either outcome |
 | HTTP deny without Network | Verified | tools and acceptance tests |
 | Compose cannot escape the jail | Verified | tools and acceptance tests |
-| Context compiler and compaction | Verified | context tests and model-switch acceptance test |
+| Context compiler | Verified | context tests and model-switch acceptance test. Two memories of one class no longer displace each other |
+| Transcript compaction in the run loop | Verified | The loop drops the oldest turns when the transcript is over `transcript_token_budget`. A kept tool result keeps its call. Mandatory memories are repeated verbatim. Acceptance test with five large reads. The dropped turns are not summarized |
+| Follow-up messages | Verified | `beast resume --message` and `beast chat` add a mandatory user instruction and reopen a verified session, which is verified again. Scripted provider only |
+| Report commands | Verified | `tokens`, `inspect`, `compare`, `memory`, `tasks`, `compact`, `plan`, `skills`. CLI tests. They write no event and call no model |
 | Stale memory invalidation | Verified | context tests |
 | Token filters | Verified | filter tests; benchmark preserves exit 101 |
 | Contracts and verdicts | Verified | verify tests |
@@ -73,3 +76,44 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Specification mining | Verified | `mine_assertions` finds `assert_eq!` and `assert!`. A mined line does not make a failing contract verified |
 | Counterfactual class | Verified | A disappeared failure whose diff only edits tests is `not_a_fix`. A source-only diff is `possible_fix`. Neither class verifies the contract |
 | Policy-checked hooks | Verified | A hook without Exec is not spawned. `sh`, `bash`, and `bwrap` are refused |
+
+## Coverage of the original brief
+
+The brief has 46 sections. This table is the honest state of each build section. "Partial" means some of it runs and is tested, and the rest does not exist.
+
+| Section | State | What exists | What does not |
+| --- | --- | --- | --- |
+| 6 Providers | Partial | OpenAI-compatible and Anthropic adapters, tested on loopback | Any live call, multimodal input, structured output, capability negotiation, native Gemini, Bedrock, Hugging Face |
+| 7 Router | Partial | Profile and record based choice of one model | Escalation in the run loop, cross-provider review, Pareto optimizer |
+| 8 Virtual memory | Partial | Typed memories, invalidation, compaction | Paging levels, prefetch, symbol-level retrieval |
+| 9 Context compiler | Integrated | Trust order, budget, provenance, lint | Cacheable prefix tracking |
+| 10 Token filters | Partial | Filter packs for about fifteen tools, exit code kept | Tokenizer-measured savings, stored raw output with retention |
+| 11 Code intelligence | Partial | Tree-sitter symbols for five languages, content search, callers | Call graph, data flow, LSP client, incremental index, impact analysis |
+| 12 Architecture genome | Partial | Declared crate boundary check | Drift detection, inferred rules, archaeology |
+| 13 Agents | Unimplemented | One agent. `spawn_agent` is denied | Scheduler, roles, lifecycle, queues |
+| 14 Collaboration modes | Unimplemented | | All of it |
+| 15 Scientific debugging | Partial | Hypothesis ledger, delta reduction | Neither is used by the run loop. No bisection |
+| 16 Stagnation | Partial | Repeated identical tool call | Every other signal and every intervention except stopping |
+| 17 Native debugging | Unimplemented | DAP and perf are refused | All adapters |
+| 18 Contracts | Partial | `command` and `file_contains` requirements, bound to the session | Scopes, precedence, performance budgets |
+| 19 Verification | Partial | Contract checks, baseline split, test-weakening scan | Mutation, fuzzing, flaky detection, browser checks |
+| 20 Evidence | Integrated | Hash-chained events and a hashed certificate | Signatures, an evidence graph |
+| 21 Anti-cheating | Partial | Protected paths, weakened-test scan | Stub and hardcoded-output detection |
+| 22 Digital twin | Partial | Git worktree experiments with a base check | Containers, VMs, competing patches |
+| 23 Time travel | Partial | Replay, fork, checkpoint, resume, compare | Bisect, re-execution |
+| 24 Failure immunity | Partial | Lessons by signature in the prompt | Similarity warnings, regression test selection |
+| 25 Behavioral fingerprinting | Unimplemented | | All of it |
+| 26 Tools | Partial | Files, patch, search, shell, git read, compose | PTY sessions, browser, databases, HTTPS |
+| 27 Intent tracking | Partial | Follow-up messages become mandatory instructions | Drift detection, requirement versions |
+| 28 Extensibility | Partial | MCP on stdio, skills, hooks, plugin manifest check | WASM runtime, signed manifests, importers |
+| 29 Security | Partial | Path jail, policy, bubblewrap, redaction | Secret store, tenant isolation |
+| 30 Distributed | Partial | Local worker, SSH supervision of four commands | Worker registration, artifact transfer |
+| 31 Self-improvement | Unimplemented | A path lock on protected files | Any optimizer or experiment |
+| 32 Optimization compiler | Partial | Profile inference, `beast plan` | Profile transitions, measured feature value |
+| 33 Semantic merge | Partial | File claims | Symbol-level conflicts |
+| 34 Benchmark lab | Unimplemented | A filter timing fixture | SWE-bench, Terminal-Bench, ablations |
+| 35 Resource governor | Partial | Per-session request, tool, token, cost, and wall limits | CPU, memory, disk, daily and per-project budgets |
+| 36 Mission control | Partial | One Ratatui view and a status page | Live streaming, the macOS app is unbuilt |
+| 37 CLI | Partial | 43 commands | `debug`, `test`, `review`, `plugins` |
+| 38 Research features | Unimplemented | Specification mining, counterfactual class | The rest |
+| 43 Release | Unimplemented | | Packaging, SBOM, signatures, migrations |

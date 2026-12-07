@@ -71,7 +71,48 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         base_url: Option<String>,
+        /// A new user message. It becomes a mandatory instruction and reopens a verified session.
+        #[arg(long)]
+        message: Option<String>,
     },
+    /// Read one message per line from stdin and keep one session going.
+    ///
+    /// The first line starts a session, or continues `--session`. Each later
+    /// line is a follow-up message. Stops at EOF.
+    Chat {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        contract: Option<PathBuf>,
+    },
+    /// Show how a task would be run. No model is called and no session is created.
+    Plan {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        contract: Option<PathBuf>,
+    },
+    /// List the tasks recorded in this workspace with their status.
+    Tasks,
+    /// List a session's memories with their class and verification state.
+    Memory {
+        session: String,
+        /// Include invalidated memories.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show what the next request of a session would drop under the transcript budget.
+    Compact { session: String },
+    /// Show a session's token and cost figures, estimates apart from provider-reported numbers.
+    Tokens { session: String },
+    /// Show a session's certificate and re-check the event chain and the certificate hash.
+    Inspect { session: String },
+    /// Show two sessions side by side and name the fields that differ.
+    Compare { left: String, right: String },
+    /// List skills in .beast/skills and the capabilities the policy grants each one.
+    Skills,
     /// List or show sessions.
     Session {
         #[command(subcommand)]
@@ -310,14 +351,66 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_report(cli.json, &report);
             Ok(exit_for_verdict(&report.verdict))
         }
-        Commands::Resume { session, script, contract, provider, model, base_url } => {
+        Commands::Resume { session, script, contract, provider, model, base_url, message } => {
             let mut application = App::open(&workspace)?;
             apply_model_flags(&mut application, provider, model, base_url);
             // The stored objective replaces this placeholder task.
-            let request = scripted_request(String::new(), script, contract)?;
+            let mut request = scripted_request(String::new(), script, contract)?;
+            request.follow_up = message;
             let report = application.resume(&session, request).await?;
             print_report(cli.json, &report);
             Ok(exit_for_verdict(&report.verdict))
+        }
+        Commands::Chat { session, contract } => {
+            let application = App::open(&workspace)?;
+            chat(&application, session, contract, cli.json).await
+        }
+        Commands::Plan { task, profile, contract } => {
+            let application = App::open(&workspace)?;
+            let profile = profile.as_deref().map(parse_profile).transpose()?;
+            let contract = contract.as_deref().map(load_contract_file).transpose()?;
+            print_value(cli.json, &application.plan(&task, profile, contract.as_ref())?);
+            Ok(0)
+        }
+        Commands::Tasks => {
+            let application = App::open(&workspace)?;
+            let tasks = application.store.tasks_in_workspace(&workspace.display().to_string())?;
+            print_value(cli.json, &tasks);
+            Ok(0)
+        }
+        Commands::Memory { session, all } => {
+            let application = App::open(&workspace)?;
+            application.store.session(&session)?;
+            print_value(cli.json, &application.store.memories(&session, all)?);
+            Ok(0)
+        }
+        Commands::Compact { session } => {
+            let application = App::open(&workspace)?;
+            print_value(cli.json, &application.compaction_preview(&session)?);
+            Ok(0)
+        }
+        Commands::Tokens { session } => {
+            let application = App::open(&workspace)?;
+            print_value(cli.json, &application.token_report(&session)?);
+            Ok(0)
+        }
+        Commands::Inspect { session } => {
+            let application = App::open(&workspace)?;
+            let report = application.inspect(&session)?;
+            let intact = report["event_chain"]["intact"] == true
+                && report["certificate"]["hash_matches_body"] != false;
+            print_value(cli.json, &report);
+            Ok(if intact { 0 } else { 5 })
+        }
+        Commands::Compare { left, right } => {
+            let application = App::open(&workspace)?;
+            print_value(cli.json, &application.compare(&left, &right)?);
+            Ok(0)
+        }
+        Commands::Skills => {
+            let application = App::open(&workspace)?;
+            print_value(cli.json, &application.skills(&workspace)?);
+            Ok(0)
         }
         Commands::Session { action: SessionAction::Show { id: session } } => {
             let application = App::open(&workspace)?;
@@ -881,6 +974,40 @@ fn print_value(json: bool, value: &impl serde::Serialize) {
         serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into())
     };
     println!("{rendered}");
+}
+
+/// One message per stdin line. The exit code is the verdict of the last turn.
+async fn chat(
+    application: &App,
+    session: Option<String>,
+    contract: Option<PathBuf>,
+    json: bool,
+) -> beast_kernel::Result<u8> {
+    use std::io::BufRead;
+    let mut session = session;
+    let mut code = 0;
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let report = match &session {
+            None => {
+                let request = scripted_request(line, None, contract.clone())?;
+                application.run(request).await?
+            }
+            Some(id) => {
+                // The session keeps the contract it was bound to.
+                let mut request = RunRequest::task(String::new());
+                request.follow_up = Some(line);
+                application.resume(id, request).await?
+            }
+        };
+        session = Some(report.session_id.clone());
+        code = exit_for_verdict(&report.verdict);
+        print_report(json, &report);
+    }
+    Ok(code)
 }
 
 fn apply_model_flags(
