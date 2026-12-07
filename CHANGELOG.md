@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Fixed: a contract with no requirements could be verified when a failure-set or integrity check was satisfied. It is now incomplete, as an empty contract always should be.
-- `verify` scans the diff for stub markers added to source (`todo!(`, `unimplemented!(`, `NotImplementedError`, "not implemented"). Under `protect_tests` the run is rejected; otherwise the finding is recorded. `beast review` lists them as `added_stubs`.
+- `verify` scans the diff for stub markers added to source (`todo!(` and `unimplemented!(` calls). Under `protect_tests` the run is rejected; otherwise the finding is recorded. `beast review` lists them as `added_stubs`.
 - A second stagnation signal: when one tool returns the same error three times in a row, whatever the arguments, the third result carries a note telling the model to change approach, and a `stagnation_warning` event is written. At six the run stops as blocked.
 - The diff a run takes from git includes files the run created. The tree must have no untracked file at the start for the diff to be taken.
 - `beast run --test-command C` runs the tests before and after the run. The failing tests become the baseline and current failure sets the contract is verified with, and a `tests_measured` event records each run. In a git tree that was clean at the start, `git diff HEAD` at the end is the diff for the test-weakening check. A resume measures again with the stored command.

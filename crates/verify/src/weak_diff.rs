@@ -1,4 +1,5 @@
-//! Text scan of a unified diff for added tests that contain no assertion.
+//! Text scans of a unified diff: added tests that contain no assertion, and
+//! added source lines that call a stub macro.
 //!
 //! Nothing here compiles the diff. A listed name is not a contract verdict.
 
@@ -31,18 +32,31 @@ pub fn added_tests_without_assertions(diff: &str) -> Vec<String> {
     names
 }
 
-/// Markers of a body that was left unwritten.
-const STUB_MARKERS: [&str; 5] =
-    ["todo!(", "unimplemented!(", "notimplementederror", "not implemented", "not yet implemented"];
+/// Macro calls that mark a body left unwritten.
+const STUB_MARKERS: [&str; 2] = ["todo!(", "unimplemented!("];
 
-/// Source files in which the diff adds a line that marks unwritten code:
-/// `todo!(`, `unimplemented!(`, `NotImplementedError`, or the words "not
-/// implemented". Each entry is `path: stub added (marker)`, once per file and
-/// marker, in diff order.
+/// Whether `path` names a test file: a `test`, `tests`, or `__tests__`
+/// directory, a file name that starts with `test_`, or a stem that ends in
+/// `_test`, `_tests`, `.test`, or `.spec`. `src/latest.rs` is not one.
+fn is_test_file(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    let mut parts: Vec<&str> = lower.split('/').collect();
+    let file = parts.pop().unwrap_or("");
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    parts.iter().any(|part| matches!(*part, "test" | "tests" | "__tests__"))
+        || file.starts_with("test_")
+        || ["_test", "_tests", ".test", ".spec"].iter().any(|end| stem.ends_with(end))
+}
+
+/// Source files in which the diff adds a `todo!(` or `unimplemented!(` call.
+/// Each entry is `path: stub added (marker)`, once per file and marker, in
+/// diff order.
 ///
 /// Test files, Markdown, and text files are skipped, and so is a line that is
-/// only a comment. This is a text scan. A marker inside a string literal is
-/// reported too.
+/// only a comment. Only these two macros are matched: `NotImplementedError`
+/// and the words "not implemented" also appear in abstract methods and error
+/// messages of working code, so they are not treated as stubs. This is a text
+/// scan, and a marker inside a string literal is reported too.
 #[must_use]
 pub fn added_stubs(diff: &str) -> Vec<String> {
     let mut findings: Vec<String> = Vec::new();
@@ -58,16 +72,14 @@ pub fn added_stubs(diff: &str) -> Vec<String> {
         };
         let lower_path = path.to_lowercase();
         let skipped = path.is_empty()
-            || lower_path.contains("test")
-            || lower_path.contains(".spec.")
+            || is_test_file(&path)
             || lower_path.ends_with(".md")
             || lower_path.ends_with(".txt");
         let code = added.trim_start();
-        if skipped || code.starts_with("//") || code.starts_with('#') || code.starts_with('*') {
+        if skipped || code.starts_with("//") || code.starts_with('*') {
             continue;
         }
-        let lower = code.to_lowercase();
-        for marker in STUB_MARKERS.iter().filter(|marker| lower.contains(**marker)) {
+        for marker in STUB_MARKERS.iter().filter(|marker| code.contains(**marker)) {
             let finding = format!("{path}: stub added ({marker})");
             if !findings.contains(&finding) {
                 findings.push(finding);
@@ -262,7 +274,15 @@ mod tests {
 +++ b/app/api.py
 @@ -1 +1,2 @@
 +    raise NotImplementedError
-+    # not implemented yet
++    return Err(\"feature not implemented on this platform\")
+--- a/src/latest.rs
++++ b/src/latest.rs
+@@ -1 +1 @@
++fn newest() { todo!() }
+--- a/src/contest/test_helpers.rs
++++ b/src/contest/test_helpers.rs
+@@ -1 +1 @@
++fn fixture() { todo!() }
 --- a/tests/pay_test.rs
 +++ b/tests/pay_test.rs
 @@ -1 +1 @@
@@ -281,7 +301,7 @@ mod tests {
             [
                 "src/pay.rs: stub added (todo!()",
                 "src/pay.rs: stub added (unimplemented!()",
-                "app/api.py: stub added (notimplementederror)",
+                "src/latest.rs: stub added (todo!()",
             ]
         );
         assert!(super::added_stubs("").is_empty());
