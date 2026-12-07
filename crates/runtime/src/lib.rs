@@ -393,6 +393,18 @@ pub fn apply_improvement(workspace: &Path, relative: &str, bytes: &[u8]) -> Resu
         return Err(BeastError::Protected(reason.to_string()));
     }
     let path = resolve_in_workspace(workspace, Path::new(relative))?;
+    // The same rules on the file the path leads to. A link named `alias`
+    // that points at `security/` is caught here and not by the name.
+    let root = workspace.canonicalize()?;
+    let real = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+    if let Some(reason) = self_improvement_block_reason(&real) {
+        return Err(BeastError::Protected(reason.to_string()));
+    }
+    if beast_tools::harness_state_path(&real) || beast_tools::repository_state_path(&real) {
+        return Err(BeastError::Protected(
+            ".beast/ and .git/ are protected from self-improvement".into(),
+        ));
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

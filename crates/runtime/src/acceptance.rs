@@ -554,6 +554,25 @@ for line in sys.stdin:
     let error = apply_improvement(dir.path(), "eval/holdout/cases.json", b"{}").unwrap_err();
     assert!(error.to_string().contains("holdout"));
     assert!(!dir.path().join("eval/holdout/cases.json").exists());
+    // A path that only reaches a protected place: through `..`, through a
+    // link, or by another letter case. And the harness's own state.
+    fs::create_dir_all(dir.path().join("eval/public")).unwrap();
+    fs::create_dir_all(dir.path().join("eval/holdout")).unwrap();
+    fs::create_dir_all(dir.path().join("security")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.path().join("security"), dir.path().join("alias")).unwrap();
+    for path in [
+        "eval/public/../holdout/case.json",
+        "alias/policy.toml",
+        "Security/policy.toml",
+        ".beast/config.toml",
+        ".git/config",
+    ] {
+        let error = apply_improvement(dir.path(), path, b"tampered").unwrap_err();
+        assert!(matches!(error, beast_kernel::BeastError::Protected(_)), "{path}: {error}");
+    }
+    assert!(!dir.path().join("eval/holdout/case.json").exists());
+    assert!(!dir.path().join("security/policy.toml").exists());
     apply_improvement(dir.path(), "prompts/router.toml", b"tier = \"fast\"\n").unwrap();
     assert_eq!(
         fs::read_to_string(dir.path().join("prompts/router.toml")).unwrap(),

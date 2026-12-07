@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+Bug hunt, permission layer:
+
+- Fixed: `write_file` and `apply_patch` followed a symbolic link whose target did not exist yet and created the target, anywhere on the machine. Such a link is now refused.
+- Fixed: with the filesystem sandbox on, a shell command could write `.git/config` or a hook, and the `git status` BEAST runs on the host afterwards executed it outside the sandbox. `.git/config` and `.git/hooks` are read-only in the sandbox, and the file tools refuse any path under `.git/` without `WritePolicy`.
+- Fixed: `beast evolve` wrote into `eval/holdout`, `security/`, and `contracts/protected` when the path reached them through `..`, a symbolic link, or another letter case, and it wrote `.beast/` and `.git/`. The guard now also checks the resolved path.
+- Fixed: `search` printed lines from `.env` and other files `read_file` refuses, and `apply_patch` rewrote them. Both now apply the secret-path rule. A matching line is cut at 400 characters.
+- Fixed: redaction missed `DB_PASSWORD=...`, `client_secret=...`, `secret_access_key`, a quoted JSON key, a quoted value with spaces, an opaque token after `Authorization: Bearer` or `Basic`, and the password in a URL.
+- Fixed: `read_file` panicked on a file over 200,000 bytes when the limit fell inside a multi-byte character.
+- Fixed: `apply_patch` failed on any diff that changed two files, read an added line starting with `++ ` as a file header and reported success while dropping lines, and skipped a file deletion without saying so. A patch that deletes a file is now refused whole.
+- Fixed: a shell call waited for a job left running with `&` past its time limit, and waited the full run of a job started with `setsid`. In the sandbox, `timeout_secs: 0` meant no limit and the output was not capped.
 - `beast doctor` has a `subscription_runs` entry: what a run through an official CLI does, and that it is read-only through Claude Code.
 - Fixed: a subscription CLI was started in the directory `beast` was called from, so with `--workspace` it worked on the wrong directory. It is started in the run's workspace. Found by a live run whose CLI tried to write into the caller's directory and was stopped by its own permission check.
 - Fixed: a run through a subscription CLI was recorded with the configured model name, `mock-fast` unless one was set, though the CLI chooses its own model. The session, its events, and the certificate now name `claude-cli`, `codex-cli`, `gemini-cli`, or `cursor-cli`. Found by the first live run through Claude Code.

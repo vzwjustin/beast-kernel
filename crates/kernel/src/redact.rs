@@ -7,7 +7,14 @@ static REDACTORS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         // Run before the assignment rule so `Authorization: Bearer <jwt>` does
         // not leave the token behind after the label is consumed.
         r"(?i)\bBearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
-        r"(?i)\b(api[_-]?key|secret|token|password|authorization)\b\s*[:=]\s*\S+",
+        // An opaque token after an Authorization label, of either scheme. A
+        // bare `Bearer word` in prose has no label and is left alone.
+        r"(?i)\bauthorization\b\s*[:=]\s*(?:Bearer|Basic|Token)\s+\S+",
+        // A name that is one of these words, or ends with one after `_`, such
+        // as `DB_PASSWORD` or `client_secret`, or `secret` followed by more
+        // `_` parts, such as `secret_access_key`. The name may be quoted, as
+        // a JSON key is. A quoted value is taken whole.
+        r#"(?i)(?:\b|_)(?:api[_-]?key|secret(?:_[a-z0-9]+)*|token|password|passwd|authorization)\b["']?\s*[:=]\s*(?:"[^"\n]*"|'[^'\n]*'|\S+)"#,
         r"\bsk-[A-Za-z0-9_\-]{8,}\b",
         r"\bghp_[A-Za-z0-9_]{16,}\b",
         r"\bgithub_pat_[A-Za-z0-9_]{16,}\b",
@@ -27,6 +34,10 @@ static REDACTORS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .collect()
 });
 
+static URL_CREDENTIALS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@").expect("redaction pattern")
+});
+
 const PEM_BEGIN: &str = "-----BEGIN ";
 const PEM_END: &str = "-----END ";
 const PEM_ARMOR: &str = "-----";
@@ -39,7 +50,8 @@ pub fn redact(input: &str) -> String {
     for pattern in REDACTORS.iter() {
         output = pattern.replace_all(&output, "[REDACTED]").into_owned();
     }
-    output
+    // The user and password in a URL. The scheme and the host stay.
+    URL_CREDENTIALS.replace_all(&output, "${1}[REDACTED]@").into_owned()
 }
 
 fn redact_pem_blocks(input: &str) -> String {
@@ -97,6 +109,37 @@ mod tests {
         assert!(!cleaned.contains("supersecretvalue123"));
         assert!(!cleaned.contains("sk-abcdefghij"));
         assert!(cleaned.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn prefixed_names_json_keys_quoted_values_and_url_passwords_are_removed() {
+        for (input, secret) in [
+            ("DB_PASSWORD=hunter2hunter2", "hunter2"),
+            ("GITHUB_TOKEN=abcdef123", "abcdef123"),
+            ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI", "wJalrXUtnFEMI"),
+            ("client_secret=zzzyyy", "zzzyyy"),
+            ("secret_key: zzzyyy", "zzzyyy"),
+            (r#"{"password": "hunter2"}"#, "hunter2"),
+            (r#"password = "correct horse battery""#, "horse battery"),
+            ("Authorization: Bearer ya29.opaque-token-value", "ya29"),
+            ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("git clone https://user:s3cr3t@example.com/repo.git", "s3cr3t"),
+        ] {
+            let output = redact(input);
+            assert!(!output.contains(secret), "{input} -> {output}");
+            assert!(output.contains("[REDACTED]"), "{input} -> {output}");
+        }
+        assert_eq!(redact("https://user:s3cr3t@example.com/x"), "https://[REDACTED]@example.com/x");
+        // Counts and limits that only contain one of the words are not secrets.
+        for input in [
+            "max_tokens: 8192",
+            "\"transcript_token_budget\": 8000",
+            "token_count = 5",
+            "see https://example.com:8080/path and mail a@b.c",
+            "tokenizer = fast",
+        ] {
+            assert_eq!(redact(input), input);
+        }
     }
 
     #[test]

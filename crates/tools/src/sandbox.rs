@@ -143,6 +143,20 @@ fn bwrap_arguments(cwd: &Path, read_only: &[String], command: &str) -> Result<Ve
         args.push(state_text.clone());
         args.push(state_text);
     }
+    // Git runs commands named in a repository's configuration and hooks, and
+    // the harness runs `git status` on the host after the command. Both stay
+    // readable and are not writable from the sandbox.
+    for name in [".git/config", ".git/hooks"] {
+        let guarded = cwd.join(name);
+        let plain = fs::symlink_metadata(&guarded)
+            .is_ok_and(|meta| meta.file_type().is_file() || meta.file_type().is_dir());
+        if plain {
+            let text = path_text(&guarded)?;
+            args.push("--ro-bind".to_string());
+            args.push(text.clone());
+            args.push(text);
+        }
+    }
     for relative in read_only {
         let file = cwd.join(relative);
         let regular = fs::symlink_metadata(&file).is_ok_and(|meta| meta.file_type().is_file());
@@ -433,9 +447,16 @@ fn phrase(detail: impl AsRef<str>) -> String {
     }
 }
 
+/// The most bytes of each stream a sandboxed command's result keeps, the
+/// same limit an unsandboxed shell call has.
+const STREAM_LIMIT: usize = 64 * 1024;
+
 fn combine_output(output: Output) -> (i32, String) {
-    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let kept = |bytes: &[u8]| {
+        String::from_utf8_lossy(&bytes[..bytes.len().min(STREAM_LIMIT)]).into_owned()
+    };
+    let mut combined = kept(&output.stdout);
+    let stderr = kept(&output.stderr);
     if !stderr.is_empty() {
         if !combined.is_empty() {
             combined.push('\n');

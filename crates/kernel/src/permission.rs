@@ -97,15 +97,22 @@ pub fn authorize(policy: &Policy, request: &AuthRequest) -> Decision {
 
 /// Lexical reason self-improvement must not write `relative`.
 ///
-/// `\\` is normalized to `/`. Empty and `.` components are ignored. This does
-/// not read the filesystem.
+/// `\\` is normalized to `/`. Empty and `.` components are ignored, and
+/// letter case is too, because a case-insensitive filesystem opens
+/// `Security/` as `security/`. A `..` component is refused: this function
+/// does not read the filesystem, so it cannot say where such a path ends.
+/// A caller that writes must also pass the path it resolved; see
+/// `apply_improvement`.
 #[must_use]
 pub fn self_improvement_block_reason(relative: &str) -> Option<&'static str> {
-    let slashed = relative.replace('\\', "/");
+    let slashed = relative.replace('\\', "/").to_lowercase();
     let ends_with_separator = slashed.ends_with('/');
     let components: Vec<&str> =
         slashed.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
 
+    if components.contains(&"..") {
+        return Some("a path with .. is refused for self-improvement");
+    }
     if security_directory(&components, ends_with_separator) {
         return Some("security/ is protected from self-improvement");
     }
@@ -155,6 +162,10 @@ pub fn path_within_workspace(workspace: &Path, candidate: &Path) -> Result<PathB
     let workspace = workspace.canonicalize().map_err(|error| format!("workspace: {error}"))?;
     let resolved = if candidate.exists() {
         candidate.canonicalize().map_err(|error| format!("path: {error}"))?
+    } else if candidate.symlink_metadata().is_ok() {
+        // `exists` follows links, so this is a link whose target is missing.
+        // A write through it would create the target, wherever that is.
+        return Err(format!("path {} is a symbolic link to a missing file", candidate.display()));
     } else {
         let parent = candidate.parent().ok_or("path has no parent")?;
         let name = candidate.file_name().ok_or("path has no file name")?;
@@ -186,6 +197,44 @@ mod tests {
         AuthRequest, Capability, Decision, Policy,
     };
     use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_that_does_not_exist_yet_is_not_a_new_file_in_the_workspace() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let target = outside.path().join("made-outside.txt");
+        std::os::unix::fs::symlink(&target, dir.path().join("link.txt")).unwrap();
+        let error = resolve_in_workspace(dir.path(), std::path::Path::new("link.txt")).unwrap_err();
+        assert!(error.contains("symbolic link"), "{error}");
+        // The same link under a directory that is itself new.
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("sub/link.txt")).unwrap();
+        assert!(resolve_in_workspace(dir.path(), std::path::Path::new("sub/link.txt")).is_err());
+        // A link to a missing file inside the workspace is refused too: the
+        // check does not follow the link to find out.
+        std::os::unix::fs::symlink(dir.path().join("later.txt"), dir.path().join("in.txt"))
+            .unwrap();
+        assert!(resolve_in_workspace(dir.path(), std::path::Path::new("in.txt")).is_err());
+        // A plain new file is still allowed.
+        assert!(resolve_in_workspace(dir.path(), std::path::Path::new("new.txt")).is_ok());
+    }
+
+    #[test]
+    fn the_improvement_guard_ignores_case_and_refuses_dot_dot() {
+        for path in [
+            "eval/public/../holdout/case.json",
+            "a/../security/policy.toml",
+            "Security/policy.toml",
+            "EVAL/Holdout/case.json",
+            "Contracts/PROTECTED/x.toml",
+            "src\\..\\scorer.rs",
+        ] {
+            assert!(self_improvement_block_reason(path).is_some(), "{path}");
+        }
+        assert!(self_improvement_block_reason("src/lib.rs").is_none());
+        assert!(self_improvement_block_reason("docs/security.md").is_none());
+    }
 
     #[test]
     fn default_policy_denies_network_and_policy_writes() {
