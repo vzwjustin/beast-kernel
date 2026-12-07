@@ -617,6 +617,27 @@ impl Store {
         Ok(())
     }
 
+    /// The most recently written task of a session.
+    pub fn task_for_session(&self, session_id: &str) -> Result<Task> {
+        let conn = self.lock()?;
+        let (id, objective, profile, status, acceptance): (String, String, String, String, String) =
+            conn.query_row(
+                "SELECT id, objective, profile, status, acceptance FROM tasks WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .map_err(|_| BeastError::NotFound(format!("task for session {session_id}")))?;
+        let invalid = |error: serde_json::Error| BeastError::Storage(error.to_string());
+        Ok(Task {
+            id,
+            session_id: session_id.to_string(),
+            objective,
+            profile: serde_json::from_str(&profile).map_err(invalid)?,
+            status: serde_json::from_str(&status).map_err(invalid)?,
+            acceptance: serde_json::from_str(&acceptance).map_err(invalid)?,
+        })
+    }
+
     pub fn task_status(&self, id: &str) -> Result<String> {
         let conn = self.lock()?;
         conn.query_row("SELECT status FROM tasks WHERE id = ?1", params![id], |row| row.get(0))

@@ -8,6 +8,7 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Path jail and default deny list | Verified | kernel and tools tests |
 | SQLite event hash chain | Verified | `chain_roundtrip_and_tamper_detection` |
 | Checkpoints of file bytes | Verified | store and acceptance tests |
+| Session resume | Verified | `beast resume <id>` and `App::resume` rebuild the transcript from recorded events and call the model again in the same session. A tool call with no recorded result is answered as unknown and is not run again. Request and tool-call counts carry over. A verified session, another workspace, a broken hash chain, and a session recorded without its transcript are refused. Scripted provider only. A running session has no lock, so a session that is still live in another process is not detected |
 | Scripted provider | Verified | provider and acceptance tests |
 | OpenAI chat SSE tool calls | Verified | local TCP fixture, not api.openai.com |
 | Anthropic Messages SSE | Verified | local TCP fixture |

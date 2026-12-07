@@ -7,8 +7,8 @@ use beast_kernel::{
     estimate_tokens, ContentBlock, MemoryClass, MemoryRecord, Message, Role, VerificationState,
 };
 
-mod watch;
 mod hypothesis;
+mod watch;
 
 pub use hypothesis::{Hypothesis, HypothesisError, HypothesisLedger, HypothesisStatus};
 pub use watch::apply_watch;
@@ -17,12 +17,12 @@ mod skills;
 
 pub use skills::{grant_skill, load_skills, Skill};
 
-mod lesson_prompt;
 mod budget_report;
+mod lesson_prompt;
 mod topic_conflict;
 
-pub use lesson_prompt::lesson_components;
 pub use budget_report::budget_report;
+pub use lesson_prompt::lesson_components;
 pub use topic_conflict::topic_conflicts;
 mod duplicates;
 pub use duplicates::duplicate_bodies;

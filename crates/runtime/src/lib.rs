@@ -7,11 +7,11 @@ mod ssh_worker;
 pub use ssh_worker::{classify_ssh_result, plan_ssh_worker, run_ssh_worker, SshPlan};
 mod dap;
 pub use dap::handle_dap_request;
-mod engine;
-mod mcp;
 mod acp;
-mod mcp_server;
+mod engine;
 mod experiment;
+mod mcp;
+mod mcp_server;
 pub use experiment::{commit_experiment_result, run_checked_experiment};
 mod lsp;
 pub use lsp::handle_lsp_request;
@@ -25,9 +25,9 @@ use std::time::Instant;
 use beast_filters::{apply, FilterMode};
 use beast_index::{check_workspace_boundaries, index_path, Boundary};
 use beast_kernel::{
-    authorize, now_rfc3339, redact, resolve_in_workspace, self_improvement_block_reason, sha256_hex,
-    AuthRequest, BeastError, Capability, Decision, ExecutionProfile, Policy, Result, TaskStatus,
-    Verdict,
+    authorize, now_rfc3339, redact, resolve_in_workspace, self_improvement_block_reason,
+    sha256_hex, AuthRequest, BeastError, Capability, Decision, ExecutionProfile, Policy, Result,
+    TaskStatus, Verdict,
 };
 use beast_provider::provider_presets;
 use beast_store::{db_path, Lesson, SessionRow, Store};
@@ -133,6 +133,11 @@ impl App {
 
     pub async fn run(&self, request: RunRequest) -> Result<RunReport> {
         execute(&self.store, &self.config, request).await
+    }
+
+    /// Continue a stored session. See [`engine::resume`] for what is and is not restored.
+    pub async fn resume(&self, session_id: &str, request: RunRequest) -> Result<RunReport> {
+        engine::resume(&self.store, &self.config, session_id, request).await
     }
 
     pub async fn run_isolated(workspace: &Path, request: RunRequest) -> Result<RunReport> {

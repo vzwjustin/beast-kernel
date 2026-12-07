@@ -126,7 +126,6 @@ pub async fn execute(
     let mut budget = request.budget.clone().unwrap_or_else(|| config.budget.clone());
     budget.max_delegations = delegation_ceiling(&profile, &budget);
     let policy = request.policy_override.clone().unwrap_or_else(|| config.policy_for(&workspace));
-    let granted_before = policy.allow.clone();
     let session_id = Uuid::new_v4().to_string();
     let task_id = Uuid::new_v4().to_string();
     let now = now_rfc3339();
@@ -174,15 +173,276 @@ pub async fn execute(
         ))?;
     }
 
+    let prepared = Prepared {
+        workspace,
+        profile,
+        budget,
+        policy,
+        session_id,
+        task_id,
+        transcript: Vec::new(),
+        usage: Usage { started_ms: now_ms(), ..Usage::default() },
+    };
+    drive(store, config, &request, prepared).await
+}
+
+/// Continue a stored session from its recorded events.
+///
+/// The transcript is rebuilt from `model_response`, `tool_result`, and
+/// `session_resumed` events. The model is called again from that point. A
+/// tool call that has no recorded result is answered with an error that says
+/// the outcome is unknown. It is not run a second time by the runtime.
+///
+/// Request, tool-call, token, and cost counts continue from the recorded
+/// usage. The wall clock and the loop-turn count start again for this call.
+///
+/// `request.task` is replaced with the stored objective. The caller supplies
+/// the contract again, because the store keeps only its id.
+pub async fn resume(
+    store: &Store,
+    config: &BeastConfig,
+    session_id: &str,
+    mut request: RunRequest,
+) -> Result<RunReport> {
+    let session = store.session(session_id)?;
+    if session.status == "verified" {
+        return Err(BeastError::Invalid(format!(
+            "session {session_id} is verified; there is nothing to resume"
+        )));
+    }
+    let workspace =
+        request.workspace_override.clone().unwrap_or_else(|| PathBuf::from(&config.workspace));
+    if session.workspace != workspace.display().to_string() {
+        return Err(BeastError::Invalid(format!(
+            "session {session_id} was recorded in {}; refusing to resume it in {}",
+            session.workspace,
+            workspace.display()
+        )));
+    }
+    store.verify_chain(session_id)?;
+    let task = store.task_for_session(session_id)?;
+    let recorded = rebuild_transcript(&store.events(session_id)?)?;
+    request.task = task.objective.clone();
+    let mut budget = request.budget.clone().unwrap_or_else(|| config.budget.clone());
+    budget.max_delegations = delegation_ceiling(&task.profile, &budget);
+    let policy = request.policy_override.clone().unwrap_or_else(|| config.policy_for(&workspace));
+
+    let ends_with_assistant =
+        recorded.messages.last().is_none_or(|message| message.role == Role::Assistant);
+    let continuation = ends_with_assistant.then(|| {
+        format!("Continue the task. The previous run ended with status {}.", session.status)
+    });
+    let mut transcript = vec![
+        Message::text(Role::System, String::new()),
+        Message::text(Role::User, redact(&task.objective)),
+    ];
+    transcript.extend(recorded.messages);
+    if let Some(text) = &continuation {
+        transcript.push(Message::text(Role::User, text.clone()));
+    }
+    store.update_session(session_id, "running", &config.model, &config.provider)?;
+    store.put_task(&Task { status: TaskStatus::Running, ..task.clone() })?;
+    store.append_event(
+        session_id,
+        "session_resumed",
+        serde_json::json!({
+            "from_status": session.status,
+            "interrupted_tool_calls": recorded.interrupted,
+            "continuation": continuation,
+            "model": config.model,
+            "provider": config.provider,
+        }),
+    )?;
+    let prepared = Prepared {
+        workspace,
+        profile: task.profile,
+        budget,
+        policy,
+        session_id: session_id.to_string(),
+        task_id: task.id,
+        transcript,
+        usage: Usage { started_ms: now_ms(), ..recorded.usage },
+    };
+    drive(store, config, &request, prepared).await
+}
+
+/// What a session's events say happened, in the shape the run loop needs.
+#[derive(Debug)]
+struct RecordedRun {
+    /// Assistant, tool, and continuation messages after the first user message.
+    messages: Vec<Message>,
+    usage: Usage,
+    /// Ids of tool calls at the end of the record that have no result.
+    interrupted: Vec<String>,
+}
+
+const INTERRUPTED_RESULT: &str = "interrupted before a result was recorded. Whether the call ran is unknown. Inspect the workspace before repeating it.";
+
+/// Rebuild the transcript and usage from recorded events.
+///
+/// The same events always give the same messages, so a session can be resumed
+/// more than once. A `model_response` without a recorded message is an error:
+/// the tool calls of that turn cannot be recovered from its text.
+fn rebuild_transcript(events: &[beast_kernel::Event]) -> Result<RecordedRun> {
+    fn flush(pending: &mut Vec<(String, String)>, messages: &mut Vec<Message>) -> Vec<String> {
+        let mut ids = Vec::new();
+        for (id, name) in pending.drain(..) {
+            ids.push(id.clone());
+            messages.push(Message {
+                role: Role::Tool,
+                blocks: vec![ContentBlock::ToolResult {
+                    id,
+                    name,
+                    output: INTERRUPTED_RESULT.into(),
+                    is_error: true,
+                }],
+            });
+        }
+        ids
+    }
+
+    let mut messages = Vec::new();
+    let mut pending: Vec<(String, String)> = Vec::new();
+    let mut usage = Usage::default();
+    let (mut requests, mut tool_calls, mut delegations) = (0u32, 0u32, 0u32);
+    for event in events {
+        let text = |key: &str| event.payload.get(key).and_then(|value| value.as_str());
+        match event.kind.as_str() {
+            "model_request" => requests += 1,
+            "delegation_denied" => delegations += 1,
+            "model_response" => {
+                flush(&mut pending, &mut messages);
+                let message = event.payload.get("message").cloned().ok_or_else(|| {
+                    BeastError::Invalid(
+                        "this session was recorded without its transcript and cannot be resumed"
+                            .into(),
+                    )
+                })?;
+                let message: Message = serde_json::from_value(message)
+                    .map_err(|error| BeastError::Invalid(format!("recorded message: {error}")))?;
+                pending = message
+                    .tool_calls()
+                    .into_iter()
+                    .map(|call| (call.id.to_string(), call.name.to_string()))
+                    .collect();
+                if let Some(recorded) = event.payload.get("usage") {
+                    usage = serde_json::from_value(recorded.clone())
+                        .map_err(|error| BeastError::Invalid(format!("recorded usage: {error}")))?;
+                }
+                messages.push(message);
+            }
+            "tool_result" => {
+                tool_calls += 1;
+                let name = text("name").unwrap_or("").to_string();
+                if name == "spawn_agent" {
+                    delegations += 1;
+                }
+                let Some(id) = text("id") else { continue };
+                pending.retain(|(open, _)| open != id);
+                messages.push(Message {
+                    role: Role::Tool,
+                    blocks: vec![ContentBlock::ToolResult {
+                        id: id.to_string(),
+                        name,
+                        output: text("output").unwrap_or("").to_string(),
+                        is_error: event
+                            .payload
+                            .get("is_error")
+                            .and_then(|value| value.as_bool())
+                            .unwrap_or(false),
+                    }],
+                });
+            }
+            "session_resumed" => {
+                flush(&mut pending, &mut messages);
+                if let Some(continuation) = text("continuation") {
+                    messages.push(Message::text(Role::User, continuation));
+                }
+            }
+            _ => {}
+        }
+    }
+    let interrupted = flush(&mut pending, &mut messages);
+    usage.requests = requests;
+    usage.tool_calls = tool_calls;
+    usage.delegations = delegations;
+    Ok(RecordedRun { messages, usage, interrupted })
+}
+
+/// Redact every string in a message before it is stored in an event.
+fn redact_message(message: &Message) -> Message {
+    fn redact_value(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::String(text) => serde_json::Value::String(redact(text)),
+            serde_json::Value::Array(items) => items.iter().map(redact_value).collect(),
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.iter().map(|(key, item)| (key.clone(), redact_value(item))).collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    Message {
+        role: message.role.clone(),
+        blocks: message
+            .blocks
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text { text } => ContentBlock::Text { text: redact(text) },
+                ContentBlock::ToolCall { id, name, arguments } => ContentBlock::ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    arguments: redact_value(arguments),
+                },
+                ContentBlock::ToolResult { id, name, output, is_error } => {
+                    ContentBlock::ToolResult {
+                        id: id.clone(),
+                        name: name.clone(),
+                        output: redact(output),
+                        is_error: *is_error,
+                    }
+                }
+            })
+            .collect(),
+    }
+}
+
+/// State a run loop starts from. A new session starts empty. A resumed
+/// session starts from the transcript and usage its events recorded.
+struct Prepared {
+    workspace: PathBuf,
+    profile: ExecutionProfile,
+    budget: Budget,
+    policy: Policy,
+    session_id: String,
+    task_id: String,
+    transcript: Vec<Message>,
+    usage: Usage,
+}
+
+async fn drive(
+    store: &Store,
+    config: &BeastConfig,
+    request: &RunRequest,
+    prepared: Prepared,
+) -> Result<RunReport> {
+    let Prepared {
+        workspace,
+        profile,
+        budget,
+        policy,
+        session_id,
+        task_id,
+        mut transcript,
+        mut usage,
+    } = prepared;
+    let granted_before = policy.allow.clone();
     let api_key = read_api_key(config);
     let provider = build_provider(config, request.script.clone());
     let mut failover_pending = request.failover_script.clone();
-    let mut usage = Usage { started_ms: now_ms(), ..Usage::default() };
     let mut status = TaskStatus::Running;
     let mut provider_error = None;
     let mut assistant = String::new();
     let mut stagnation = StagnationDetector::default();
-    let mut transcript = Vec::new();
     let isolation = network_isolation_available();
     let mut turns = 0u32;
     let names = visible_tool_names(&profile);
@@ -291,7 +551,12 @@ pub async fn execute(
         store.append_event(
             &session_id,
             "model_response",
-            serde_json::json!({"text": assistant, "tool_calls": calls.len()}),
+            serde_json::json!({
+                "text": assistant,
+                "tool_calls": calls.len(),
+                "message": redact_message(&generated.message),
+                "usage": usage,
+            }),
         )?;
         transcript.push(generated.message);
         if calls.is_empty() {
@@ -358,6 +623,7 @@ pub async fn execute(
                 &session_id,
                 "tool_result",
                 serde_json::json!({
+                    "id": id,
                     "name": name,
                     "is_error": output.is_error,
                     "exit_code": exit_code,
@@ -884,10 +1150,8 @@ mod tests {
         let store = Store::open(&db_path(dir.path())).unwrap();
         let config = crate::BeastConfig::for_workspace(dir.path());
         let mut request = super::RunRequest::task("fix the overflow");
-        request.budget = Some(beast_kernel::Budget {
-            max_loop_turns: 0,
-            ..beast_kernel::Budget::default()
-        });
+        request.budget =
+            Some(beast_kernel::Budget { max_loop_turns: 0, ..beast_kernel::Budget::default() });
         request.script = Some(vec![beast_provider::ScriptStep::Text { text: "done".into() }]);
 
         let report = super::execute(&store, &config, request).await.unwrap();

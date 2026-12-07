@@ -20,6 +20,8 @@ cargo build --release
 
 `beast run` without `--script` calls an OpenAI-compatible or Anthropic Messages endpoint. Set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, or pass `--provider`, `--model`, and `--base-url`. The key is read from the environment and is not written into the session log.
 
+`beast resume <session-id>` continues a stored session in place. It rebuilds the conversation from the event log and calls the model again. Pass `--contract` again if the result should be verified. A tool call that was cut off is reported to the model as unknown and is not run a second time. A verified session is refused. `beast session show <id>` prints a session without running it.
+
 `beast doctor` lists what this build can and cannot do. Unavailable items stay unavailable.
 
 ## Subscriptions

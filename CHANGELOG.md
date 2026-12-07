@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `beast resume <session>` continues a stored session. Before this change it printed the session row and did not call the model. `beast session show <id>` still prints the row.
+- `model_response` events now store the redacted assistant message and the cumulative usage. `tool_result` events store the call id. Sessions recorded before this change cannot be resumed and are refused with a message that says so.
+- A tool call that has no recorded result is answered on resume with an error that says the outcome is unknown. The runtime does not run it a second time.
 - Subscription spend through the official CLIs, under the contract in `docs/adr/0005-official-subscription-clis.md`. Commands: `beast subscriptions` and `beast connect <id>` for `claude`, `codex`, `gemini`, and `cursor`.
 - Child-only removal of the API-key variables that move Claude, Codex, and Gemini onto API billing: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `GEMINI_API_KEY`, and `GOOGLE_API_KEY`.
 - SwiftUI source for a native macOS app at `apps/macos`, built on a Mac with `apps/macos/build-app.sh`. It has not been compiled or launched in this environment. Linux cannot compile it. No `.app` is claimed.

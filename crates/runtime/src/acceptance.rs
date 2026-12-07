@@ -611,3 +611,209 @@ fn architecture_forbids_app_depending_on_kernel() {
     let clean = check_architecture(allowed.path()).unwrap();
     assert!(clean.is_empty(), "{clean:?}");
 }
+
+fn sum_contract() -> beast_verify::Contract {
+    load_contract(
+        r#"
+id = "sum"
+[[requirements]]
+type = "file_contains"
+id = "body"
+path = "demo.py"
+text = "return a + b"
+"#,
+    )
+    .unwrap()
+}
+
+fn events_of(application: &App, session: &str, kind: &str) -> Vec<serde_json::Value> {
+    application
+        .store
+        .events(session)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == kind)
+        .map(|event| event.payload)
+        .collect()
+}
+
+#[tokio::test]
+async fn interrupted_session_resumes_with_its_transcript_and_is_then_verified() {
+    let dir = workspace();
+    fs::write(dir.path().join("demo.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    let application = app(dir.path());
+    let mut first = RunRequest::task("fix add so it returns a sum");
+    first.script = Some(vec![ScriptStep::Tool {
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path": "demo.py"}),
+    }]);
+    first.contract = Some(sum_contract());
+    first.budget = Some(Budget { max_loop_turns: 1, ..Budget::default() });
+    let stopped = application.run(first).await.unwrap();
+    assert_eq!(stopped.status, TaskStatus::BudgetExhausted, "{stopped:?}");
+    assert_ne!(stopped.verdict, Verdict::Verified);
+
+    let mut second = RunRequest::task("this text is replaced by the stored objective");
+    second.script = Some(vec![
+        ScriptStep::Tool {
+            name: "write_file".into(),
+            arguments: serde_json::json!({
+                "path": "demo.py",
+                "content": "def add(a, b):\n    return a + b\n"
+            }),
+        },
+        ScriptStep::Text { text: "I updated add.".into() },
+    ]);
+    second.contract = Some(sum_contract());
+    let resumed = application.resume(&stopped.session_id, second).await.unwrap();
+
+    assert_eq!(resumed.session_id, stopped.session_id);
+    assert_eq!(resumed.task_id, stopped.task_id);
+    assert_eq!(resumed.verdict, Verdict::Verified, "{resumed:?}");
+    assert_eq!(application.store.session(&stopped.session_id).unwrap().status, "verified");
+    application.store.verify_chain(&stopped.session_id).unwrap();
+    let certificate = resumed.certificate.unwrap();
+    assert_eq!(certificate.objective, "fix add so it returns a sum");
+    // Evidence from before the interruption is still in the certificate.
+    assert!(certificate.tool_evidence.iter().any(|tool| tool.name == "read_file"));
+    assert!(certificate.tool_evidence.iter().any(|tool| tool.name == "write_file"));
+    // Requests continue from the recorded count: one before, two after.
+    assert_eq!(resumed.usage.requests, 3);
+    assert_eq!(resumed.usage.tool_calls, 2);
+
+    let requests = events_of(&application, &stopped.session_id, "model_request");
+    // System, user, the recorded read_file call, and its recorded result.
+    assert_eq!(requests[1]["messages"], 4, "{requests:?}");
+    let resumes = events_of(&application, &stopped.session_id, "session_resumed");
+    assert_eq!(resumes.len(), 1);
+    assert_eq!(resumes[0]["from_status"], "budget_exhausted");
+
+    let again = application.resume(&stopped.session_id, RunRequest::task("")).await;
+    assert!(again.unwrap_err().to_string().contains("nothing to resume"));
+}
+
+#[tokio::test]
+async fn a_tool_call_without_a_result_is_reported_unknown_and_is_not_run_on_resume() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut first = RunRequest::task("write the marker");
+    first.script = Some(vec![ScriptStep::Tool {
+        name: "write_file".into(),
+        arguments: serde_json::json!({"path": "marker.txt", "content": "x"}),
+    }]);
+    // The call is recorded and never executed: the state a crash leaves behind.
+    first.budget = Some(Budget { max_tool_calls: 0, ..Budget::default() });
+    let stopped = application.run(first).await.unwrap();
+    let session = stopped.session_id.clone();
+    assert!(!dir.path().join("marker.txt").exists());
+    assert!(events_of(&application, &session, "tool_result").is_empty());
+    application.store.update_session(&session, "running", "mock", "mock").unwrap();
+
+    let mut second = RunRequest::task("");
+    second.script = Some(vec![ScriptStep::Text { text: "I did not repeat the write.".into() }]);
+    let resumed = application.resume(&session, second).await.unwrap();
+    assert!(!dir.path().join("marker.txt").exists(), "the runtime re-ran an interrupted call");
+    assert_ne!(resumed.verdict, Verdict::Verified);
+    let resumes = events_of(&application, &session, "session_resumed");
+    assert_eq!(resumes[0]["from_status"], "running");
+    assert_eq!(resumes[0]["interrupted_tool_calls"], serde_json::json!(["call-1"]));
+    assert!(resumes[0]["continuation"].is_null());
+    // System, user, the call, and the synthetic "unknown outcome" result.
+    assert_eq!(events_of(&application, &session, "model_request")[1]["messages"], 4);
+
+    // A second resume rebuilds the same history, then adds one continuation.
+    let mut third = RunRequest::task("");
+    third.script = Some(vec![ScriptStep::Text { text: "still nothing to do".into() }]);
+    application.resume(&session, third).await.unwrap();
+    let resumes = events_of(&application, &session, "session_resumed");
+    assert_eq!(resumes[1]["interrupted_tool_calls"], serde_json::json!([]));
+    assert!(resumes[1]["continuation"].as_str().unwrap().contains("Continue the task"));
+    // The four above, the assistant text, and the continuation.
+    assert_eq!(events_of(&application, &session, "model_request")[2]["messages"], 6);
+    application.store.verify_chain(&session).unwrap();
+}
+
+#[tokio::test]
+async fn resume_does_not_reset_the_tool_call_budget() {
+    let dir = workspace();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(dir.path().join(name), name).unwrap();
+    }
+    let application = app(dir.path());
+    let read = |path: &str| ScriptStep::Tool {
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path": path}),
+    };
+    let budget = Budget { max_tool_calls: 1, ..Budget::default() };
+    let mut first = RunRequest::task("read the files");
+    first.script = Some(vec![read("a.txt"), read("b.txt")]);
+    first.budget = Some(budget.clone());
+    let stopped = application.run(first).await.unwrap();
+    assert_eq!(stopped.status, TaskStatus::BudgetExhausted);
+    assert_eq!(events_of(&application, &stopped.session_id, "tool_result").len(), 1);
+
+    let mut second = RunRequest::task("");
+    second.script = Some(vec![read("c.txt")]);
+    second.budget = Some(budget);
+    let resumed = application.resume(&stopped.session_id, second).await.unwrap();
+    assert_eq!(resumed.status, TaskStatus::BudgetExhausted, "{resumed:?}");
+    assert_eq!(events_of(&application, &stopped.session_id, "tool_result").len(), 1);
+}
+
+#[tokio::test]
+async fn resume_refuses_another_workspace_and_a_session_without_a_transcript() {
+    let dir = workspace();
+    let other = workspace();
+    let application = app(dir.path());
+    let mut first = RunRequest::task("say something");
+    first.script = Some(vec![ScriptStep::Text { text: "something".into() }]);
+    let report = application.run(first).await.unwrap();
+
+    let mut elsewhere = RunRequest::task("");
+    elsewhere.workspace_override = Some(other.path().to_path_buf());
+    let error = application.resume(&report.session_id, elsewhere).await.unwrap_err();
+    assert!(error.to_string().contains("refusing to resume"), "{error}");
+
+    // A session whose response event has no recorded message, as older trees wrote it.
+    let mut row = crate::new_session_row(dir.path(), "mock", "mock");
+    row.workspace = application.config.workspace.clone();
+    application.store.create_session(&row).unwrap();
+    application
+        .store
+        .put_task(&beast_kernel::Task {
+            id: "old-task".into(),
+            session_id: row.id.clone(),
+            objective: "old".into(),
+            profile: ExecutionProfile::Lightweight,
+            status: TaskStatus::Interrupted,
+            acceptance: vec![],
+        })
+        .unwrap();
+    application
+        .store
+        .append_event(&row.id, "model_response", serde_json::json!({"text": "hi", "tool_calls": 1}))
+        .unwrap();
+    let before = application.store.events(&row.id).unwrap().len();
+    let error = application.resume(&row.id, RunRequest::task("")).await.unwrap_err();
+    assert!(error.to_string().contains("without its transcript"), "{error}");
+    assert_eq!(application.store.events(&row.id).unwrap().len(), before);
+
+    let missing = application.resume("no-such-session", RunRequest::task("")).await;
+    assert!(missing.is_err());
+}
+
+#[tokio::test]
+async fn a_secret_in_a_tool_call_is_not_stored_in_the_recorded_transcript() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("write the config");
+    request.script = Some(vec![ScriptStep::Tool {
+        name: "write_file".into(),
+        arguments: serde_json::json!({"path": "config.txt", "content": "key sk-abcdefghij1234"}),
+    }]);
+    let report = application.run(request).await.unwrap();
+    let stored =
+        serde_json::to_string(&application.store.events(&report.session_id).unwrap()).unwrap();
+    assert!(!stored.contains("sk-abcdefghij1234"), "{stored}");
+    assert!(stored.contains("[REDACTED]"));
+}

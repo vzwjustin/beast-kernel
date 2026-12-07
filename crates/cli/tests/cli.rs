@@ -993,3 +993,31 @@ fn write_exe(path: &std::path::Path, body: &str) {
         std::fs::set_permissions(path, permissions).unwrap();
     }
 }
+
+#[test]
+fn resume_continues_the_same_session_and_session_show_does_not_run_it() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let script = dir.path().join("script.json");
+    std::fs::write(&script, r#"[{"type":"text","text":"first answer"}]"#).unwrap();
+    let id = scripted_session(dir.path(), &script);
+
+    let shown = beast(dir.path(), &["session", "show", &id, "--json"]);
+    assert!(shown.status.success(), "{}", String::from_utf8_lossy(&shown.stderr));
+    let replay = String::from_utf8(beast(dir.path(), &["replay", &id]).stdout).unwrap();
+    assert!(!replay.contains("session_resumed"), "{replay}");
+
+    std::fs::write(&script, r#"[{"type":"text","text":"second answer"}]"#).unwrap();
+    let resumed =
+        beast(dir.path(), &["resume", &id, "--script", script.to_str().unwrap(), "--json"]);
+    let body = String::from_utf8(resumed.stdout).unwrap();
+    assert!(body.contains(&id), "{body}\n{}", String::from_utf8_lossy(&resumed.stderr));
+    assert!(body.contains("second answer"), "{body}");
+    // No contract was given, so the resumed session is still not verified.
+    assert_eq!(resumed.status.code(), Some(1), "{body}");
+    let replay = String::from_utf8(beast(dir.path(), &["replay", &id]).stdout).unwrap();
+    assert!(replay.contains("session_resumed"), "{replay}");
+
+    let missing = beast(dir.path(), &["resume", "no-such-session"]);
+    assert!(!missing.status.success());
+}

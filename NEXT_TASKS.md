@@ -10,5 +10,9 @@
 8. `apply_improvement` uses `self_improvement_block_reason`. A counterfactual class of `not_a_fix` does not verify the contract. `eval_gate` does not emit a SWE-bench or Terminal-Bench score.
 9. Leave the subscription adapters at Implemented until a machine with the official CLIs, already signed in, has exercised `beast subscriptions` and `beast connect <id>`. A missing binary is not a pass, and the row stays short of Verified until that run exists.
 10. Leave the macOS app at Implemented until `apps/macos/build-app.sh` has been run on a Mac and the app has been launched. Linux cannot compile the SwiftUI sources. Do not record a `.app` from a Linux tree.
+11. `beast resume` has no lock. Add a session lease with a heartbeat so a session that is live in another process is refused, and test it with two processes.
+12. Store the contract with the session so `beast resume` verifies without `--contract`. A resumed session must not be able to swap in a weaker contract. Compare the stored hash.
+13. Resume was exercised with the scripted provider only. Run it against the local OpenAI and Anthropic SSE fixtures to confirm both wire formats accept the rebuilt tool-call history.
+14. Tests need `bwrap` on PATH. On Ubuntu that is `apt-get install bubblewrap`.
 
 Do not start a swarm, a vector database, or a Kubernetes runner for these tasks.

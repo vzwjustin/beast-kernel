@@ -2,14 +2,18 @@
 
 - Model context windows in the built-in registry are placeholders. `verified_limits` is true only for the mock cards this repository owns. Live cards must be treated as unverified.
 - Token counts are `(chars + 3) / 4` unless the provider returns usage. Cost is estimated from the card and is separate from a provider invoice. The current estimator uses `div_ceil`.
-- Shell isolation is `unshare --net --map-root-user` or a fail-closed refusal. It is not a filesystem sandbox. The probe result is whatever `doctor` prints on that machine.
+- Shell network isolation is `unshare --net --map-root-user` or a fail-closed refusal. The filesystem sandbox is bubblewrap when `bwrap` is installed. Without it the sandboxed run is refused, and the test `bwrap_run_creates_cwd_file_and_leaves_host_parent_untouched` fails. The probe result is whatever `doctor` prints on that machine.
 - The patch applier matches hunks as exact line sequences. It is not `git apply`.
-- The symbol index is a line regex for a few languages. Imports are inferred. Cycles use that inferred graph.
+- The symbol index uses tree-sitter for Rust, Python, TypeScript, TSX, and Go, and a line regex otherwise. Imports are inferred. Cycles use that inferred graph.
 - `beast serve` is a blocking status page on one connection at a time. It does not stream a live session.
-- The Ratatui view renders one frame in tests. There is no keyboard event loop.
-- MCP support is newline-delimited `initialize` and `tools/list`. There is no `tools/call` client and no MCP server.
-- ACP is not implemented.
-- Workers are local processes with a SQLite lease. There is no SSH transport.
+- The Ratatui key loop was driven by injected events and one pseudoterminal session. A person has not used it.
+- MCP is newline-delimited JSON-RPC on stdio, as a client for `tools/list` and `tools/call` and as a server in `beast mcp`. There is no TCP or HTTP transport and no authorization flow. The client was tested against a fake server only.
+- ACP answers `initialize`, `session/new`, `session/prompt`, and `session/cancel`. It is not a full client.
+- Workers are local processes with a SQLite lease. SSH supervision spawns at most four commands. It is not a fleet.
+- `beast resume` cannot tell a crashed session from one that is still running in another process. Both have the status `running`. Resuming a live session would run two loops on one event chain.
+- A resumed session gets a new wall-clock budget and a new loop-turn count. Request, tool-call, token-estimate, and cost-estimate counts continue from the last recorded model response. Filter byte counts recorded after that response are not restored.
+- The resumed transcript is the redacted one from the event log. A redacted value in an earlier tool call is not restored for the model.
+- The contract is not stored with the session. `beast resume` verifies only when `--contract` is passed again.
 - Self-improvement is a path denylist, not a trained optimizer.
 - The redactor covers common assignment and token shapes. It will miss a secret that does not match those patterns.
 - HTTPS tool requests are refused with an unavailable result. There is no TLS client in the tool.

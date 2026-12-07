@@ -56,8 +56,22 @@ enum Commands {
         #[arg(long)]
         profile: Option<String>,
     },
-    /// Show a stored session. This does not re-execute the model.
-    Resume { session: String },
+    /// Continue a stored session from its recorded events. This calls the model again.
+    ///
+    /// A verified session is refused. `session show` prints a session without running it.
+    Resume {
+        session: String,
+        #[arg(long)]
+        script: Option<PathBuf>,
+        #[arg(long)]
+        contract: Option<PathBuf>,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+    },
     /// List or show sessions.
     Session {
         #[command(subcommand)]
@@ -289,45 +303,23 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         }
         Commands::Run { task, script, contract, provider, model, base_url, profile } => {
             let mut application = App::open(&workspace)?;
-            if let Some(provider) = provider {
-                application.config.provider = provider;
-            }
-            if let Some(model) = model {
-                application.config.model = model;
-            }
-            if let Some(base_url) = base_url {
-                application.config.base_url = Some(base_url);
-            }
-            let mut request = RunRequest::task(task);
-            if let Some(path) = script {
-                let text = fs::read_to_string(path)?;
-                request.script = Some(
-                    serde_json::from_str(&text)
-                        .map_err(|error| beast_kernel::BeastError::Invalid(error.to_string()))?,
-                );
-            }
-            if let Some(path) = contract {
-                request.contract = Some(load_contract_file(&path)?);
-            }
+            apply_model_flags(&mut application, provider, model, base_url);
+            let mut request = scripted_request(task, script, contract)?;
             request.profile = profile.as_deref().map(parse_profile).transpose()?;
             let report = application.run(request).await?;
-            print_value(
-                cli.json,
-                &serde_json::json!({
-                    "session_id": report.session_id,
-                    "task_id": report.task_id,
-                    "status": format!("{:?}", report.status),
-                    "verdict": report.verdict.to_string(),
-                    "assistant": report.assistant_text,
-                    "delegations": report.delegations,
-                    "provider_error": report.provider_error,
-                    "limitations": report.limitations,
-                }),
-            );
+            print_report(cli.json, &report);
             Ok(exit_for_verdict(&report.verdict))
         }
-        Commands::Resume { session }
-        | Commands::Session { action: SessionAction::Show { id: session } } => {
+        Commands::Resume { session, script, contract, provider, model, base_url } => {
+            let mut application = App::open(&workspace)?;
+            apply_model_flags(&mut application, provider, model, base_url);
+            // The stored objective replaces this placeholder task.
+            let request = scripted_request(String::new(), script, contract)?;
+            let report = application.resume(&session, request).await?;
+            print_report(cli.json, &report);
+            Ok(exit_for_verdict(&report.verdict))
+        }
+        Commands::Session { action: SessionAction::Show { id: session } } => {
             let application = App::open(&workspace)?;
             let row = application.store.session(&session)?;
             print_value(cli.json, &row);
@@ -889,6 +881,58 @@ fn print_value(json: bool, value: &impl serde::Serialize) {
         serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into())
     };
     println!("{rendered}");
+}
+
+fn apply_model_flags(
+    application: &mut App,
+    provider: Option<String>,
+    model: Option<String>,
+    base_url: Option<String>,
+) {
+    if let Some(provider) = provider {
+        application.config.provider = provider;
+    }
+    if let Some(model) = model {
+        application.config.model = model;
+    }
+    if let Some(base_url) = base_url {
+        application.config.base_url = Some(base_url);
+    }
+}
+
+fn scripted_request(
+    task: String,
+    script: Option<PathBuf>,
+    contract: Option<PathBuf>,
+) -> beast_kernel::Result<RunRequest> {
+    let mut request = RunRequest::task(task);
+    if let Some(path) = script {
+        let text = fs::read_to_string(path)?;
+        request.script = Some(
+            serde_json::from_str(&text)
+                .map_err(|error| beast_kernel::BeastError::Invalid(error.to_string()))?,
+        );
+    }
+    if let Some(path) = contract {
+        request.contract = Some(load_contract_file(&path)?);
+    }
+    Ok(request)
+}
+
+fn print_report(json: bool, report: &beast_runtime::RunReport) {
+    print_value(
+        json,
+        &serde_json::json!({
+            "session_id": report.session_id,
+            "task_id": report.task_id,
+            "status": format!("{:?}", report.status),
+            "verdict": report.verdict.to_string(),
+            "assistant": report.assistant_text,
+            "delegations": report.delegations,
+            "provider_error": report.provider_error,
+            "limitations": report.limitations,
+        }),
+    );
 }
 
 #[cfg(test)]
