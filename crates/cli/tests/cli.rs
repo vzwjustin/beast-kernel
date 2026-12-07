@@ -499,6 +499,80 @@ fn graph_importers_prints_a_rs() {
 }
 
 #[test]
+fn search_prints_a_matching_comment_and_rejects_an_empty_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let relative = "src/note.rs";
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join(relative),
+        "// unique-cli-needle-92b0\nfn file_body_should_stay_hidden_92b0() {}\n",
+    )
+    .unwrap();
+
+    let found = beast(dir.path(), &["search", "unique-cli-needle-92b0"]);
+    assert!(found.status.success(), "{}", String::from_utf8_lossy(&found.stderr));
+    let stdout = String::from_utf8(found.stdout).unwrap();
+    assert!(
+        stdout.lines().any(|line| line == "src/note.rs:1:// unique-cli-needle-92b0"),
+        "{stdout}"
+    );
+
+    let empty = beast(dir.path(), &["search", ""]);
+    assert!(!empty.status.success(), "empty query should fail");
+    let empty_out = String::from_utf8_lossy(&empty.stdout);
+    let empty_err = String::from_utf8_lossy(&empty.stderr);
+    assert!(empty_err.contains("query"), "{empty_err}");
+    assert!(!empty_out.contains("unique-cli-needle-92b0"), "{empty_out}");
+    assert!(!empty_err.contains("unique-cli-needle-92b0"), "{empty_err}");
+    assert!(!empty_out.contains("file_body_should_stay_hidden_92b0"), "{empty_out}");
+    assert!(!empty_err.contains("file_body_should_stay_hidden_92b0"), "{empty_err}");
+
+    let missing = beast(dir.path(), &["search"]);
+    assert!(!missing.status.success(), "{}", String::from_utf8_lossy(&missing.stderr));
+    let missing_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&missing.stdout),
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    assert!(!missing_text.contains("unique-cli-needle-92b0"), "{missing_text}");
+    assert!(!missing_text.contains("file_body_should_stay_hidden_92b0"), "{missing_text}");
+
+    let miss = beast(dir.path(), &["search", "no-such-cli-needle-92b0"]);
+    assert!(miss.status.success(), "{}", String::from_utf8_lossy(&miss.stderr));
+    let miss_out = String::from_utf8(miss.stdout).unwrap();
+    assert!(miss_out.contains("(none)"), "{miss_out}");
+    assert!(!miss_out.contains("unique-cli-needle-92b0"), "{miss_out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn search_does_not_print_a_symlink_outside_the_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = "outside-cli-only-92b0";
+    std::fs::write(outside.path().join("secret.rs"), format!("// {secret}\n")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).unwrap();
+    std::fs::write(dir.path().join("inside.rs"), "// unique-cli-needle-92b0\n").unwrap();
+
+    let leaked = beast(dir.path(), &["search", secret]);
+    assert!(leaked.status.success(), "{}", String::from_utf8_lossy(&leaked.stderr));
+    let leaked_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&leaked.stdout),
+        String::from_utf8_lossy(&leaked.stderr)
+    );
+    assert!(!leaked_text.contains(secret), "{leaked_text}");
+    assert!(String::from_utf8_lossy(&leaked.stdout).contains("(none)"), "{leaked_text}");
+
+    let found = beast(dir.path(), &["search", "unique-cli-needle-92b0"]);
+    assert!(found.status.success(), "{}", String::from_utf8_lossy(&found.stderr));
+    let stdout = String::from_utf8(found.stdout).unwrap();
+    assert!(stdout.contains("inside.rs"), "{stdout}");
+    assert!(stdout.contains("unique-cli-needle-92b0"), "{stdout}");
+    assert!(!stdout.contains(secret), "{stdout}");
+}
+
+#[test]
 fn lsp_initialize_names_beast_and_advertises_document_symbols() {
     use std::io::Write;
     use std::process::Stdio;
