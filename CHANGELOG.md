@@ -99,4 +99,13 @@ Also in this tree:
 - An unknown model id is rejected and does not change `verified_limits`. Hover returns the indexed name and kind on that line, with no invented documentation. DAP `pause` and `terminate` stay unsupported. MCP `sampling/createMessage` is denied. ACP `fs/writeTextFile` does not create a file. SSH plans that contain `ForwardAgent` are refused. Experiment programs named `env` or `busybox`, or a program that starts with `-`, are refused.
 - `g` and `G` move the mission scroll when search is closed. Jest `PASS` lines can be filtered without hiding `FAIL`. A text scan lists Rust tests whose bodies contain no assertion. Duplicate context bodies are reported and do not change what the compiler keeps.
 
+Also in this tree:
+
+- Go identifier calls are inferred symbols. Selector calls such as `pkg.Helper()` are not recorded.
+- `beast gaps` lists Rust tests in a workspace file whose bodies contain no assertion. A path outside the workspace is not read. `beast checkpoint diff` prints paths unique to each checkpoint and does not restore files.
+- `sessions_in_workspace` matches the workspace string exactly.
+- A pipe into `bash` and `chmod -R 777` are refused before a shell starts. A Hugging Face `hf_` token is redacted. An empty provider name is rejected and does not change `verified_limits`.
+- Document highlight returns the indexed name, kind, and line. It does not invent a column. DAP `disconnect` and `restart` stay unsupported. MCP `resources/subscribe` is denied. ACP `terminal/create` does not spawn. SSH plans that contain `DynamicForward` or `RemoteForward` are refused. Experiment programs named `curl`, `wget`, `nc`, `ncat`, or `socat` are refused before a worktree is created.
+- Ctrl-d and Ctrl-u page the mission scroll when search is closed. A diff scan lists added tests that contain no assertion. A loop-turn stop records `loop turn limit`. A failed budget check records that check's own error. PHPUnit success lines can be filtered without hiding `FAILURES`. The word `assertions` in a count is not treated as an assertion failure. `assert_eq`, `panic`, and `FAILED` stay protected.
+
 Not in this version: a live model-limit probe, a signed-in subscription CLI run, a compiled Mac app, a worker fleet, an official benchmark score, and a formal proof.
