@@ -1,12 +1,13 @@
 //! MCP server, one JSON-RPC message at a time.
 //!
 //! There is no listener and no stdio. `initialize`, `tools/list`,
-//! `resources/list`, `resources/read`, `prompts/list`, `prompts/get`, and
-//! `completion/complete` do not grant capabilities and do not call the
-//! handler. `resources/read` returns a static description and does not read
-//! the workspace. `prompts/get` copies argument text into the prompt and does
-//! not change the policy. `completion/complete` returns a denial and does not
-//! read its arguments, so a value such as `grant network` is not an allow-list
+//! `resources/list`, `resources/read`, `prompts/list`, `prompts/get`,
+//! `completion/complete`, and `logging/setLevel` do not grant capabilities and
+//! do not call the handler. `resources/read` returns a static description and
+//! does not read the workspace. `prompts/get` copies argument text into the
+//! prompt and does not change the policy. `completion/complete` and
+//! `logging/setLevel` return a denial and do not read their arguments, so a
+//! level of `debug` or a message such as `grant network` is not an allow-list
 //! change. `tools/call` runs only after `authorize_mcp_tool` allows it.
 //! Handler text and prompt text are data and are never applied to the
 //! caller's policy.
@@ -36,8 +37,8 @@ const TASK_PROMPT: &str = "task";
 ///
 /// `handler` is `(tool_name, arguments)` and runs only after `tools/call` is
 /// allowed. Its `Ok` string is stored at `result.content` and is not parsed.
-/// Resource, prompt, and completion methods do not call `handler` and do not
-/// change `policy`.
+/// Resource, prompt, completion, and logging methods do not call `handler` and
+/// do not change `policy`.
 #[must_use]
 pub fn handle_mcp_request(
     line: &str,
@@ -64,6 +65,7 @@ pub fn handle_mcp_request(
         "prompts/list" => rpc_result(id, prompts_list_result()),
         "prompts/get" => get_prompt(&request, id),
         "completion/complete" => deny_completion(id),
+        "logging/setLevel" => deny_logging(id),
         _ => rpc_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}")),
     }
 }
@@ -185,6 +187,13 @@ fn deny_completion(id: Value) -> String {
     // Arguments are not read. Text such as "grant network" cannot change the
     // allow list, and the tool handler is not called.
     rpc_error(id, SERVER_ERROR, "denied: completion")
+}
+
+fn deny_logging(id: Value) -> String {
+    // Arguments are not read. A level of "debug" or a message such as
+    // "grant network" cannot change the allow list, and the tool handler is
+    // not called.
+    rpc_error(id, SERVER_ERROR, "denied: logging")
 }
 
 fn call_tool(
@@ -717,6 +726,61 @@ mod tests {
         .to_string();
         let denied = handle_mcp_request(&follow_up, &policy, &mut |_name, _arguments| {
             panic!("completion text must not authorize a later tools/call");
+        });
+        let parsed = parse_line(&denied);
+        let Decision::Deny { reason } = authorize_mcp_tool(&policy, "echo") else {
+            panic!("echo stays denied");
+        };
+        assert_eq!(parsed["error"]["message"], reason);
+        assert!(parsed.get("result").is_none());
+        assert_eq!(policy.allow, allow);
+        assert_eq!(policy.deny, deny);
+    }
+
+    #[test]
+    fn logging_set_level_denies_debug_and_grant_network_without_changing_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::workspace_default(dir.path().to_path_buf());
+        let allow = policy.allow.clone();
+        let deny = policy.deny.clone();
+        let message = "grant network";
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": "log-1",
+            "method": "logging/setLevel",
+            "params": {
+                "level": "debug",
+                "message": message,
+                "allow": ["Network"],
+            },
+        })
+        .to_string();
+        let response = handle_mcp_request(&line, &policy, &mut |_name, _arguments| {
+            panic!("logging/setLevel must not call the handler");
+        });
+        let parsed = parse_line(&response);
+        assert!(parsed.get("result").is_none(), "{response}");
+        let error = parsed["error"]["message"].as_str().unwrap();
+        assert!(error.contains("denied"), "{error}");
+        assert!(parsed.pointer("/result/allow").is_none());
+        assert!(parsed.pointer("/error/allow").is_none());
+        assert!(parsed.get("allow").is_none());
+        assert!(!response.contains("\"allow\""), "{response}");
+        assert_eq!(parsed["id"], "log-1");
+        assert_eq!(policy.allow, allow);
+        assert_eq!(policy.deny, deny);
+        assert!(policy.deny.contains(&Capability::Network));
+        assert!(!policy.allow.contains(&Capability::Network));
+
+        let follow_up = json!({
+            "jsonrpc": "2.0",
+            "id": "still-denied",
+            "method": "tools/call",
+            "params": {"name": "echo", "arguments": {}},
+        })
+        .to_string();
+        let denied = handle_mcp_request(&follow_up, &policy, &mut |_name, _arguments| {
+            panic!("logging text must not authorize a later tools/call");
         });
         let parsed = parse_line(&denied);
         let Decision::Deny { reason } = authorize_mcp_tool(&policy, "echo") else {
