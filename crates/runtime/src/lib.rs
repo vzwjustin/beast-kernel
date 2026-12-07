@@ -715,6 +715,7 @@ pub fn status_name(status: &TaskStatus) -> &'static str {
         TaskStatus::Rejected => "rejected",
         TaskStatus::Failed => "failed",
         TaskStatus::BudgetExhausted => "budget_exhausted",
+        TaskStatus::Unverified => "unverified",
         TaskStatus::Interrupted => "interrupted",
     }
 }

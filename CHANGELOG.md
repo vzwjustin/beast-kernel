@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A run that ends normally with no contract, or with an incomplete one, now has status `unverified`. It was `interrupted`, which read as a run that was cut off. Stored tasks with the old status still load.
 - Fixed: `beast init` replaced an existing `.beast/config.toml` with the defaults. It now keeps the file. It also no longer writes a boundary rule for `beast-kernel` into every workspace, or a `.beast/contracts/workspace.toml` that nothing read. A workspace with no rule file has no boundary rules.
 - Fixed: a filter compiled its regular expressions on every call. Each pattern is now compiled once per process. `beast benchmark` in a debug build went from 6.1 seconds to 0.2 seconds for 201 applications.
 - Fixed: the `git` tool and the dirty-file check ran `git` with the caller's environment. They now use the same scrubbed command as the status reader, and the tool refuses a mutating subcommand through the shared check.

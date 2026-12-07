@@ -64,6 +64,10 @@ async fn session_against_openai_compatible_provider() {
     assert_ne!(report.verdict, Verdict::Verified);
     assert!(report.provider_error.is_none());
     application.store.verify_chain(&report.session_id).unwrap();
+    // A run that ends normally with no contract is unverified. It was not
+    // cut off, and the stored session says the same as the report.
+    assert_eq!(report.status, TaskStatus::Unverified);
+    assert_eq!(application.store.session(&report.session_id).unwrap().status, "unverified");
 }
 
 #[tokio::test]

@@ -1416,7 +1416,7 @@ struct RunEnd {
 ///
 /// A run that failed, ran out of budget, or was blocked is not verified: its
 /// status stands. Otherwise the contract check decides, and a run with no
-/// contract is `interrupted`, never `verified`.
+/// contract, or with an incomplete one, is `unverified`.
 fn finish_run(
     store: &Store,
     config: &BeastConfig,
@@ -1460,7 +1460,7 @@ fn finish_run(
         (_, Verdict::Rejected) => TaskStatus::Rejected,
         (_, Verdict::Blocked) => TaskStatus::Blocked,
         (_, Verdict::BudgetExhausted) => TaskStatus::BudgetExhausted,
-        _ => TaskStatus::Interrupted,
+        _ => TaskStatus::Unverified,
     };
     let mut limitations = vec![
         "token figures are estimates unless the provider reported usage".into(),
