@@ -9,6 +9,9 @@ use std::process::{Command, Stdio};
 use beast_kernel::{CheckResult, CheckStatus, Verdict};
 use serde::Deserialize;
 
+mod evalset;
+pub use evalset::{eval_gate, EvalPlan};
+
 mod mining;
 
 pub use mining::{mine_assertions, mined_assertions_are_not_a_verdict};
