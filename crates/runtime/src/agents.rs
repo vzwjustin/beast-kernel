@@ -254,9 +254,12 @@ pub(crate) async fn run_batch(
     // session takes the Nth scripted run whatever the children then do.
     let mut children: Vec<Child> = Vec::with_capacity(plans.len());
     for plan in plans {
+        // The row of this call, once it exists, so a failure after it ends it too.
+        let mut made = None;
         let recorded = (|| -> Result<(usize, String)> {
             let ordinal = store.agents_of(session_id)?.len();
             let agent = store.create_agent(session_id, plan.role.as_str(), &redact(&plan.task))?;
+            made = Some(agent.clone());
             store.append_event(
                 session_id,
                 "agent_spawned",
@@ -268,12 +271,10 @@ pub(crate) async fn run_batch(
             Ok(recorded) => recorded,
             Err(error) => {
                 // No row of the batch is left queued.
-                for child in &children {
-                    let _ = store.finish_agent(
-                        &child.agent,
-                        AgentState::Failed.as_str(),
-                        &error.to_string(),
-                    );
+                let earlier = children.iter().map(|child| child.agent.clone());
+                for agent in earlier.chain(made) {
+                    let _ =
+                        store.finish_agent(&agent, AgentState::Failed.as_str(), &error.to_string());
                 }
                 return Err(error);
             }
