@@ -241,6 +241,22 @@ impl Store {
         Ok(rows)
     }
 
+    /// Sessions whose workspace string equals `workspace`, in `list_sessions` order.
+    ///
+    /// Matching is the whole string. A prefix or a parent directory does not match.
+    /// An empty workspace returns an empty vec. This does not create sessions or
+    /// rewrite events.
+    pub fn sessions_in_workspace(&self, workspace: &str) -> Result<Vec<SessionRow>> {
+        if workspace.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .list_sessions()?
+            .into_iter()
+            .filter(|session| session.workspace == workspace)
+            .collect())
+    }
+
     pub fn append_event(
         &self,
         session_id: &str,
@@ -1468,5 +1484,47 @@ mod tests {
         assert!(dest.session("s").is_err());
         assert!(dest.events("imported:s").unwrap().is_empty());
         assert_eq!(dest.list_sessions().unwrap(), vec![local]);
+    }
+
+    #[test]
+    fn sessions_in_workspace_matches_the_workspace_string_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let session = |id: &str, created_at: &str, workspace: &str| SessionRow {
+            id: id.into(),
+            created_at: created_at.into(),
+            updated_at: created_at.into(),
+            provider: "mock".into(),
+            model: "mock".into(),
+            status: "running".into(),
+            workspace: workspace.into(),
+            parent_id: None,
+        };
+        store.create_session(&session("a2", "2020-01-01T00:00:03Z", "/tmp/beast-a")).unwrap();
+        store.create_session(&session("b", "2020-01-01T00:00:02Z", "/tmp/beast-b")).unwrap();
+        store.create_session(&session("a1", "2020-01-01T00:00:01Z", "/tmp/beast-a")).unwrap();
+        store.create_session(&session("blank", "2020-01-01T00:00:04Z", "")).unwrap();
+        store.append_event("a1", "note", serde_json::json!({"text": "keep"})).unwrap();
+
+        let listed = store.list_sessions().unwrap();
+        let events_before = store.events("a1").unwrap();
+        let in_a = store.sessions_in_workspace("/tmp/beast-a").unwrap();
+        let ids: Vec<_> = in_a.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["a1", "a2"]);
+        assert!(in_a.iter().all(|row| row.workspace == "/tmp/beast-a"));
+        assert_eq!(
+            in_a,
+            listed
+                .iter()
+                .filter(|row| row.workspace == "/tmp/beast-a")
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        assert!(store.sessions_in_workspace("/tmp/beast").unwrap().is_empty());
+        assert!(store.sessions_in_workspace("/tmp").unwrap().is_empty());
+        assert!(store.sessions_in_workspace("").unwrap().is_empty());
+        assert_eq!(store.list_sessions().unwrap(), listed);
+        assert_eq!(store.events("a1").unwrap(), events_before);
+        store.verify_chain("a1").unwrap();
     }
 }
