@@ -626,6 +626,118 @@ fn reduce_keeps_only_the_line_containing_the_needle() {
 }
 
 #[test]
+fn gaps_prints_test_empty_and_none_when_the_test_asserts() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty_path = dir.path().join("empty.rs");
+    std::fs::write(&empty_path, "fn test_empty() {}").unwrap();
+    std::fs::write(dir.path().join("ok.rs"), "fn test_ok() { assert_eq!(1, 1); }").unwrap();
+
+    let empty = beast(dir.path(), &["gaps", "empty.rs"]);
+    assert!(empty.status.success(), "{}", String::from_utf8_lossy(&empty.stderr));
+    assert_eq!(String::from_utf8(empty.stdout).unwrap(), "test_empty\n");
+
+    let ok = beast(dir.path(), &["gaps", "ok.rs"]);
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    assert_eq!(String::from_utf8(ok.stdout).unwrap(), "(none)\n");
+
+    let inside = beast(dir.path(), &["gaps", empty_path.to_str().unwrap()]);
+    assert!(inside.status.success(), "{}", String::from_utf8_lossy(&inside.stderr));
+    assert_eq!(String::from_utf8(inside.stdout).unwrap(), "test_empty\n");
+}
+
+#[test]
+fn gaps_rejects_parent_and_absolute_paths_outside_the_workspace_without_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("empty.rs"), "fn test_empty() {}").unwrap();
+
+    let outside = tempfile::tempdir().unwrap();
+    let secret = "fn test_secret_gap_92b0() {}";
+    let outside_file = outside.path().join("secret.rs");
+    std::fs::write(&outside_file, secret).unwrap();
+
+    let parent = beast(dir.path(), &["gaps", "sub/../empty.rs"]);
+    assert!(!parent.status.success(), "parent path should fail");
+    let parent_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&parent.stdout),
+        String::from_utf8_lossy(&parent.stderr)
+    );
+    assert!(parent_text.contains("workspace"), "{parent_text}");
+    assert!(!parent_text.contains("test_empty"), "{parent_text}");
+    assert!(parent.stdout.is_empty(), "{parent_text}");
+
+    let dotted = dir.path().join("sub").join("..").join("empty.rs");
+    let absolute_parent = beast(dir.path(), &["gaps", dotted.to_str().unwrap()]);
+    assert!(!absolute_parent.status.success(), "absolute parent path should fail");
+    let dotted_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&absolute_parent.stdout),
+        String::from_utf8_lossy(&absolute_parent.stderr)
+    );
+    assert!(dotted_text.contains("workspace"), "{dotted_text}");
+    assert!(!dotted_text.contains("test_empty"), "{dotted_text}");
+    assert!(absolute_parent.stdout.is_empty(), "{dotted_text}");
+
+    let escaped = beast(dir.path(), &["gaps", outside_file.to_str().unwrap()]);
+    assert!(!escaped.status.success(), "absolute path outside the workspace should fail");
+    let escaped_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&escaped.stdout),
+        String::from_utf8_lossy(&escaped.stderr)
+    );
+    assert!(escaped_text.contains("workspace"), "{escaped_text}");
+    assert!(!escaped_text.contains("test_secret_gap_92b0"), "{escaped_text}");
+    assert!(escaped.stdout.is_empty(), "{escaped_text}");
+}
+
+#[test]
+fn checkpoint_diff_prints_unique_paths_and_a_missing_id_does_not_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = beast(dir.path(), &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+
+    let left_path = dir.path().join("a.rs");
+    let right_path = dir.path().join("c.rs");
+    std::fs::write(&left_path, "left-bytes-92b0").unwrap();
+    std::fs::write(&right_path, "right-bytes-92b0").unwrap();
+
+    let left = beast(dir.path(), &["checkpoint", "create", "s", "a.rs", "--json"]);
+    assert!(left.status.success(), "{}", String::from_utf8_lossy(&left.stderr));
+    let left_id = json_string_field(&String::from_utf8(left.stdout).unwrap(), "checkpoint");
+
+    let right = beast(dir.path(), &["checkpoint", "create", "s", "c.rs", "--json"]);
+    assert!(right.status.success(), "{}", String::from_utf8_lossy(&right.stderr));
+    let right_id = json_string_field(&String::from_utf8(right.stdout).unwrap(), "checkpoint");
+
+    let shared = beast(dir.path(), &["checkpoint", "create", "s", "a.rs", "--json"]);
+    assert!(shared.status.success(), "{}", String::from_utf8_lossy(&shared.stderr));
+    let shared_id = json_string_field(&String::from_utf8(shared.stdout).unwrap(), "checkpoint");
+
+    std::fs::write(&left_path, "changed-left").unwrap();
+    std::fs::write(&right_path, "changed-right").unwrap();
+
+    let diff = beast(dir.path(), &["checkpoint", "diff", &left_id, &right_id]);
+    assert!(diff.status.success(), "{}", String::from_utf8_lossy(&diff.stderr));
+    assert_eq!(String::from_utf8(diff.stdout).unwrap(), "only left: a.rs\nonly right: c.rs\n");
+    assert_eq!(std::fs::read_to_string(&left_path).unwrap(), "changed-left");
+    assert_eq!(std::fs::read_to_string(&right_path).unwrap(), "changed-right");
+
+    let same = beast(dir.path(), &["checkpoint", "diff", &left_id, &shared_id]);
+    assert!(same.status.success(), "{}", String::from_utf8_lossy(&same.stderr));
+    let same_out = String::from_utf8(same.stdout).unwrap();
+    assert!(!same_out.contains("only left:"), "{same_out}");
+    assert!(!same_out.contains("only right:"), "{same_out}");
+    assert_eq!(std::fs::read_to_string(&left_path).unwrap(), "changed-left");
+    assert_eq!(std::fs::read_to_string(&right_path).unwrap(), "changed-right");
+
+    let missing = beast(dir.path(), &["checkpoint", "diff", "missing-checkpoint", &right_id]);
+    assert!(!missing.status.success(), "missing checkpoint id should fail");
+    assert_eq!(std::fs::read_to_string(&left_path).unwrap(), "changed-left");
+    assert_eq!(std::fs::read_to_string(&right_path).unwrap(), "changed-right");
+}
+
+#[test]
 fn reduce_rejects_an_empty_needle_without_reading_stdin() {
     use std::process::Stdio;
 
