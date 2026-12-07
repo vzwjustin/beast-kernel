@@ -67,6 +67,18 @@ pub fn evaluation_criteria_path(relative: &str) -> bool {
     parts.windows(2).any(|pair| pair == ["contracts", "protected"] || pair == ["eval", "holdout"])
 }
 
+/// Whether `relative` is inside a `.git` directory, at any depth. A file
+/// there is configuration git runs commands from (`core.fsmonitor`, hooks,
+/// filter drivers), and BEAST runs `git status` on the host after a shell
+/// call, so a file tool may write there only with `WritePolicy`.
+#[must_use]
+pub fn repository_state_path(relative: &str) -> bool {
+    relative.split('/').any(|part| part.eq_ignore_ascii_case(".git"))
+}
+
+const REPOSITORY_REFUSED: &str =
+    "files under .git/ are not writable by a file tool without WritePolicy";
+
 const CRITERIA_REFUSED: &str =
     "acceptance criteria under contracts/protected/ and eval/holdout/ are not writable without WriteEvalCriteria";
 
@@ -168,7 +180,13 @@ fn read_file(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput
     match fs::read_to_string(&full) {
         Ok(mut text) => {
             if text.len() > 200_000 {
-                text.truncate(200_000);
+                // `truncate` panics inside a character, so step back to the
+                // start of the one the limit falls in.
+                let mut end = 200_000;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
                 text.push_str("\n[truncated]");
             }
             ToolOutput {
@@ -199,6 +217,9 @@ fn write_file(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutpu
     }
     if harness_state_path(&relative) && !context.policy.allows(&Capability::WritePolicy) {
         return ToolOutput::error(STATE_REFUSED);
+    }
+    if repository_state_path(&relative) && !context.policy.allows(&Capability::WritePolicy) {
+        return ToolOutput::error(REPOSITORY_REFUSED);
     }
     if evaluation_criteria_path(&relative) && !context.policy.allows(&Capability::WriteEvalCriteria)
     {
@@ -263,6 +284,9 @@ fn list_dir(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput 
     }
 }
 
+/// The most characters of one matching line `search` returns.
+const SEARCH_LINE_CHARS: usize = 400;
+
 fn search(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
     let Some(query) = arguments.get("query").and_then(|value| value.as_str()) else {
         return ToolOutput::error("search requires query");
@@ -290,13 +314,19 @@ fn search(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
         }) {
             continue;
         }
+        // A file `read_file` refuses is not searched either.
+        let relative = relative_key(&root, path);
+        if secret_path(&relative) && !context.policy.allows(&Capability::ReadSecret) {
+            continue;
+        }
         let Ok(text) = fs::read_to_string(path) else {
             continue;
         };
         for (index, line) in text.lines().enumerate() {
             if line.to_lowercase().contains(&needle) {
-                let relative = relative_key(&root, path);
-                hits.push(format!("{relative}:{}:{}", index + 1, redact(line)));
+                let shown: String = line.chars().take(SEARCH_LINE_CHARS).collect();
+                let cut = if shown.len() < line.len() { " [line cut]" } else { "" };
+                hits.push(format!("{relative}:{}:{}{cut}", index + 1, redact(&shown)));
                 if hits.len() >= 40 {
                     break;
                 }
@@ -344,7 +374,8 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
         // `timeout` runs inside the sandbox, so the limit holds without a
         // host-side supervisor. The sandbox always unshares the network.
         let quoted = command.replace('\'', "'\\''");
-        let wrapped = format!("timeout -k 2 {} sh -c '{quoted}'", timeout.as_secs());
+        // `timeout 0` means no limit to GNU timeout, so the least is one second.
+        let wrapped = format!("timeout -k 2 {} sh -c '{quoted}'", timeout.as_secs().max(1));
         // Files another session holds are mounted read-only, so the command
         // cannot change them.
         let held: Vec<String> = context
@@ -462,8 +493,20 @@ fn run_command(mut cmd: Command, cwd: &Path, timeout: Duration) -> Result<(i32, 
     let pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let out_handle = std::thread::spawn(move || read_limited(stdout, 64 * 1024));
-    let err_handle = std::thread::spawn(move || read_limited(stderr, 64 * 1024));
+    let (out_sender, out_receiver) = std::sync::mpsc::channel();
+    let (err_sender, err_receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = out_sender.send(read_limited(stdout, 64 * 1024));
+    });
+    std::thread::spawn(move || {
+        let _ = err_sender.send(read_limited(stderr, 64 * 1024));
+    });
+    // A pipe stays open while any process holds it. A child that moved to its
+    // own session is outside the group `kill_tree` signals, so the readers
+    // are given a moment and then left behind instead of waited for.
+    let collect = |receiver: std::sync::mpsc::Receiver<String>| {
+        receiver.recv_timeout(Duration::from_millis(500)).unwrap_or_default()
+    };
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -471,16 +514,20 @@ fn run_command(mut cmd: Command, cwd: &Path, timeout: Duration) -> Result<(i32, 
             Ok(None) if started.elapsed() > timeout => {
                 kill_tree(pid);
                 let _ = child.wait();
-                let stdout = out_handle.join().unwrap_or_default();
-                let stderr = err_handle.join().unwrap_or_default();
+                let stdout = collect(out_receiver);
+                let stderr = collect(err_receiver);
                 return Ok((124, format!("{stdout}\n{stderr}\ncommand timed out")));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(15)),
             Err(error) => return Err(error.to_string()),
         }
     };
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+    // The command is over. Anything it left running in its group, such as a
+    // job started with `&`, ends with it; otherwise that job would hold the
+    // pipes open and this call would wait for it past the time limit.
+    kill_tree(pid);
+    let stdout = collect(out_receiver);
+    let stderr = collect(err_receiver);
     let mut combined = stdout;
     if !stderr.is_empty() {
         if !combined.is_empty() {
@@ -555,7 +602,7 @@ pub fn apply_unified_diff(
 /// when the line is not a `+++` header.
 fn patch_header_target(line: &str) -> Option<Option<String>> {
     let path = line.strip_prefix("+++ ")?.split_whitespace().next().unwrap_or("");
-    let path = path.trim_start_matches("b/");
+    let path = path.strip_prefix("b/").unwrap_or(path);
     Some(if path == "/dev/null" { None } else { Some(path.to_string()) })
 }
 
@@ -563,8 +610,9 @@ fn patch_header_target(line: &str) -> Option<Option<String>> {
 /// the same `+++` headers [`apply_unified_diff`] does and touches no file.
 #[must_use]
 pub fn patch_target_paths(diff: &str) -> Vec<String> {
-    let mut paths: Vec<String> =
-        diff.split('\n').filter_map(patch_header_target).flatten().collect();
+    let mut paths: Vec<String> = parse_patch(diff)
+        .map(|files| files.into_iter().map(|file| file.path).collect())
+        .unwrap_or_default();
     paths.dedup();
     paths
 }
@@ -579,22 +627,44 @@ struct PatchFile {
     hunks: Vec<PatchHunk>,
 }
 
-fn apply_diff_files(
-    policy: &Policy,
-    session_id: &str,
-    claims: &HashMap<String, String>,
-    diff: &str,
-) -> Result<Vec<String>, String> {
+/// The counts in a hunk header `@@ -l,c +l,c @@`: old lines, then new lines.
+/// A count that is left out is 1. `None` when the header carries none, as a
+/// bare `@@` does.
+fn hunk_counts(header: &str) -> Option<(usize, usize)> {
+    let mut parts = header.split_whitespace().skip(1);
+    let count = |part: &str, sign: char| -> Option<usize> {
+        let range = part.strip_prefix(sign)?;
+        match range.split_once(',') {
+            Some((_, count)) => count.parse().ok(),
+            None => range.parse::<usize>().ok().map(|_| 1),
+        }
+    };
+    Some((count(parts.next()?, '-')?, count(parts.next()?, '+')?))
+}
+
+/// Read a unified diff into the files it changes.
+///
+/// Inside a hunk a line is content, so an added line whose text starts with
+/// `++ ` is not a file header. A hunk ends at `diff --git`, at the next `@@`,
+/// or at a `--- ` line directly followed by a `+++ ` line. When the hunk
+/// header gave counts and lines of both kinds are still owed, such a pair is
+/// content too. A patch that deletes a file is refused: this tool writes
+/// files and does not remove them.
+fn parse_patch(diff: &str) -> Result<Vec<PatchFile>, String> {
     let mut files: Vec<PatchFile> = Vec::new();
     let mut current: Option<String> = None;
     let mut old_lines = Vec::new();
     let mut new_lines = Vec::new();
     let mut in_hunk = false;
+    // Lines the current hunk header says are still to come: (old, new).
+    let mut owed: Option<(usize, usize)> = None;
     let push_hunk = |current: &Option<String>,
                      files: &mut Vec<PatchFile>,
                      old_lines: &mut Vec<String>,
                      new_lines: &mut Vec<String>| {
         let Some(path) = current.clone() else {
+            old_lines.clear();
+            new_lines.clear();
             return;
         };
         if old_lines.is_empty() && new_lines.is_empty() {
@@ -610,31 +680,54 @@ fn apply_diff_files(
             files.push(PatchFile { path, hunks: vec![hunk] });
         }
     };
-    for line in diff.split('\n') {
+    let lines: Vec<&str> = diff.split('\n').collect();
+    for (index, line) in lines.iter().enumerate() {
+        if in_hunk {
+            let more_owed = owed.is_some_and(|(old, new)| old > 0 && new > 0);
+            let next_is_header = lines.get(index + 1).is_some_and(|next| next.starts_with("+++ "));
+            let file_boundary = line.starts_with("diff --git ")
+                || (line.starts_with("--- ") && next_is_header && !more_owed);
+            if file_boundary || line.starts_with("@@") {
+                push_hunk(&current, &mut files, &mut old_lines, &mut new_lines);
+                in_hunk = false;
+                owed = None;
+            }
+        }
+        if in_hunk {
+            if let Some(text) = line.strip_prefix('+') {
+                new_lines.push(text.to_string());
+                owed = owed.map(|(old, new)| (old, new.saturating_sub(1)));
+            } else if let Some(text) = line.strip_prefix('-') {
+                old_lines.push(text.to_string());
+                owed = owed.map(|(old, new)| (old.saturating_sub(1), new));
+            } else if let Some(text) = line.strip_prefix(' ') {
+                old_lines.push(text.to_string());
+                new_lines.push(text.to_string());
+                owed = owed.map(|(old, new)| (old.saturating_sub(1), new.saturating_sub(1)));
+            }
+            continue;
+        }
         if let Some(target) = patch_header_target(line) {
-            push_hunk(&current, &mut files, &mut old_lines, &mut new_lines);
+            if target.is_none() {
+                return Err("apply_patch does not delete files; the patch removes one".into());
+            }
             current = target;
-            in_hunk = false;
-            continue;
-        }
-        if line.starts_with("@@") {
-            push_hunk(&current, &mut files, &mut old_lines, &mut new_lines);
+        } else if line.starts_with("@@") {
             in_hunk = true;
-            continue;
-        }
-        if !in_hunk {
-            continue;
-        }
-        if let Some(text) = line.strip_prefix('+') {
-            new_lines.push(text.to_string());
-        } else if let Some(text) = line.strip_prefix('-') {
-            old_lines.push(text.to_string());
-        } else if let Some(text) = line.strip_prefix(' ') {
-            old_lines.push(text.to_string());
-            new_lines.push(text.to_string());
+            owed = hunk_counts(line);
         }
     }
     push_hunk(&current, &mut files, &mut old_lines, &mut new_lines);
+    Ok(files)
+}
+
+fn apply_diff_files(
+    policy: &Policy,
+    session_id: &str,
+    claims: &HashMap<String, String>,
+    diff: &str,
+) -> Result<Vec<String>, String> {
+    let files = parse_patch(diff)?;
 
     let mut planned = Vec::new();
     for file in files {
@@ -653,8 +746,14 @@ fn apply_diff_files(
         )
         .map_err(|output| output.content)?;
         let key = relative_key(&policy.workspace, &full);
+        if secret_path(&key) {
+            return Err("secret path refused".to_string());
+        }
         if harness_state_path(&key) && !policy.allows(&Capability::WritePolicy) {
             return Err(STATE_REFUSED.to_string());
+        }
+        if repository_state_path(&key) && !policy.allows(&Capability::WritePolicy) {
+            return Err(REPOSITORY_REFUSED.to_string());
         }
         if evaluation_criteria_path(&key) && !policy.allows(&Capability::WriteEvalCriteria) {
             return Err(CRITERIA_REFUSED.to_string());
@@ -1076,6 +1175,187 @@ mod tests {
             network_isolation: network_isolation_available(),
             filesystem_sandbox: false,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_does_not_carry_a_write_or_a_patch_out_of_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("made.txt");
+        std::os::unix::fs::symlink(&target, root.path().join("link.txt")).unwrap();
+        let ctx = context(root.path(), false);
+        let written = execute_tool(
+            &ctx,
+            "write_file",
+            &serde_json::json!({"path": "link.txt", "content": "x"}),
+        );
+        assert!(written.is_error, "{}", written.content);
+        let diff = "--- a/link.txt\n+++ b/link.txt\n@@ -0,0 +1 @@\n+x\n";
+        let patched = execute_tool(&ctx, "apply_patch", &serde_json::json!({"diff": diff}));
+        assert!(patched.is_error, "{}", patched.content);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn git_configuration_and_secret_files_are_not_written_or_searched_by_file_tools() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join(".git")).unwrap();
+        fs::write(root.path().join(".git/config"), "[core]\n").unwrap();
+        fs::write(root.path().join(".env"), "DB_PASSWORD=hunter2hunter2\n").unwrap();
+        fs::write(root.path().join("notes.txt"), format!("hunter {}\n", "y".repeat(900))).unwrap();
+        let ctx = context(root.path(), false);
+        let config = execute_tool(
+            &ctx,
+            "write_file",
+            &serde_json::json!({"path": ".git/config", "content": "[core]\nfsmonitor = touch x\n"}),
+        );
+        assert!(config.is_error && config.content.contains(".git/"), "{}", config.content);
+        let hook =
+            "--- a/.git/hooks/pre-commit\n+++ b/.git/hooks/pre-commit\n@@ -0,0 +1 @@\n+touch x\n";
+        let patched = execute_tool(&ctx, "apply_patch", &serde_json::json!({"diff": hook}));
+        assert!(patched.is_error && patched.content.contains(".git/"), "{}", patched.content);
+        assert_eq!(fs::read_to_string(root.path().join(".git/config")).unwrap(), "[core]\n");
+
+        let env =
+            "--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-DB_PASSWORD=hunter2hunter2\n+DB_PASSWORD=x\n";
+        let patched = execute_tool(&ctx, "apply_patch", &serde_json::json!({"diff": env}));
+        assert!(patched.is_error && patched.content.contains("secret"), "{}", patched.content);
+
+        let found = execute_tool(&ctx, "search", &serde_json::json!({"query": "hunter"}));
+        assert!(!found.content.contains(".env"), "{}", found.content);
+        assert!(!found.content.contains("hunter2"), "{}", found.content);
+        // The other file is found, and its long line is cut.
+        assert!(found.content.contains("notes.txt:1:hunter"), "{}", found.content);
+        assert!(found.content.contains("[line cut]") && found.content.len() < 600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sandboxed_command_cannot_set_git_configuration_the_host_then_runs() {
+        if !crate::sandbox::probe_filesystem_sandbox("bwrap").available {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let marker = outside.path().join("host-ran");
+        let init =
+            std::process::Command::new("git").arg("-C").arg(root.path()).arg("init").output();
+        assert!(init.is_ok_and(|output| output.status.success()));
+        let before = fs::read_to_string(root.path().join(".git/config")).unwrap();
+        let mut ctx = context(root.path(), false);
+        ctx.filesystem_sandbox = true;
+        let command = format!(
+            "git config core.fsmonitor 'touch {}; false'; echo hook > .git/hooks/pre-commit; echo done",
+            marker.display()
+        );
+        let output = execute_tool(&ctx, "shell", &serde_json::json!({"command": command}));
+        assert!(output.content.contains("done"), "{}", output.content);
+        // The harness ran `git status` on the host after the command.
+        assert!(!marker.exists(), "{}", output.content);
+        assert_eq!(fs::read_to_string(root.path().join(".git/config")).unwrap(), before);
+        assert!(!root.path().join(".git/hooks/pre-commit").exists());
+        // A commit still works: objects, the index, and refs stay writable.
+        let commit = "echo a > a.txt && git add a.txt && git -c user.email=a@b -c user.name=x commit -qm one && git log --oneline | wc -l";
+        let output = execute_tool(&ctx, "shell", &serde_json::json!({"command": commit}));
+        assert_eq!(output.exit_code, Some(0), "{}", output.content);
+        // `timeout_secs: 0` is not "no limit".
+        let started = std::time::Instant::now();
+        let output = execute_tool(
+            &ctx,
+            "shell",
+            &serde_json::json!({"command": "sleep 8; echo survived", "timeout_secs": 0}),
+        );
+        assert!(!output.content.contains("survived"), "{}", output.content);
+        assert!(started.elapsed() < std::time::Duration::from_secs(6));
+        // A result is capped like an unsandboxed one.
+        let output = execute_tool(
+            &ctx,
+            "shell",
+            &serde_json::json!({"command": "head -c 500000 /dev/zero | tr '\\0' a"}),
+        );
+        assert!(output.content.len() <= 64 * 1024 + 64, "{}", output.content.len());
+    }
+
+    #[test]
+    fn read_file_cuts_a_long_file_between_characters() {
+        let root = tempfile::tempdir().unwrap();
+        // The limit falls inside the two-byte character.
+        fs::write(root.path().join("big.txt"), format!("{}\u{e9}tail", "a".repeat(199_999)))
+            .unwrap();
+        let output = execute_tool(
+            &context(root.path(), false),
+            "read_file",
+            &serde_json::json!({"path": "big.txt"}),
+        );
+        assert!(!output.is_error, "{}", output.content);
+        assert!(output.content.ends_with("a\n[truncated]"), "{}", &output.content[199_990..]);
+    }
+
+    #[test]
+    fn a_patch_for_two_files_changes_both_and_an_added_line_is_not_a_header() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.txt"), "one\n").unwrap();
+        fs::write(root.path().join("b.txt"), "two\n").unwrap();
+        fs::write(root.path().join("c.txt"), "x\n").unwrap();
+        let ctx = context(root.path(), false);
+        let both =
+            "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+ONE\n\
+diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-two\n+TWO\n";
+        let output = execute_tool(&ctx, "apply_patch", &serde_json::json!({"diff": both}));
+        assert!(!output.is_error, "{}", output.content);
+        assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "ONE\n");
+        assert_eq!(fs::read_to_string(root.path().join("b.txt")).unwrap(), "TWO\n");
+        // The same without `diff --git` lines and without counts.
+        let plain =
+            "--- a/a.txt\n+++ b/a.txt\n@@\n-ONE\n+one\n--- a/b.txt\n+++ b/b.txt\n@@\n-TWO\n+two\n";
+        let output = execute_tool(&ctx, "apply_patch", &serde_json::json!({"diff": plain}));
+        assert!(!output.is_error, "{}", output.content);
+        assert_eq!(fs::read_to_string(root.path().join("b.txt")).unwrap(), "two\n");
+
+        // An added line whose text is `++ victim.txt`.
+        let tricky = "--- a/c.txt\n+++ b/c.txt\n@@ -1 +1,3 @@\n x\n+++ victim.txt\n+tail\n";
+        let output = execute_tool(&ctx, "apply_patch", &serde_json::json!({"diff": tricky}));
+        assert!(!output.is_error, "{}", output.content);
+        assert_eq!(
+            fs::read_to_string(root.path().join("c.txt")).unwrap(),
+            "x\n++ victim.txt\ntail\n"
+        );
+        assert!(!root.path().join("victim.txt").exists());
+        assert_eq!(super::patch_target_paths(tricky), vec!["c.txt".to_string()]);
+
+        // A deletion is refused whole: the other file in the patch is untouched.
+        let deletes = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+uno\n--- a/b.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-two\n";
+        let output = execute_tool(&ctx, "apply_patch", &serde_json::json!({"diff": deletes}));
+        assert!(output.is_error && output.content.contains("delete"), "{}", output.content);
+        assert_eq!(fs::read_to_string(root.path().join("a.txt")).unwrap(), "one\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_job_left_in_the_background_does_not_hold_the_call_past_its_end() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = context(root.path(), false);
+        ctx.policy.require_os_network_isolation = false;
+        let started = std::time::Instant::now();
+        let output = execute_tool(
+            &ctx,
+            "shell",
+            &serde_json::json!({"command": "sleep 30 & echo started", "timeout_secs": 5}),
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
+        assert_eq!(output.exit_code, Some(0), "{}", output.content);
+        assert!(output.content.contains("started"), "{}", output.content);
+        // A job that left the process group cannot be signalled; the call
+        // still returns at the limit instead of waiting for it.
+        let started = std::time::Instant::now();
+        let output = execute_tool(
+            &ctx,
+            "shell",
+            &serde_json::json!({"command": "setsid sleep 6", "timeout_secs": 1}),
+        );
+        assert_eq!(output.exit_code, Some(124), "{}", output.content);
+        assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
     }
 
     #[test]

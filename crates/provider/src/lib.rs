@@ -283,14 +283,17 @@ impl ModelProvider for HttpProvider {
                     &request.api_key,
                 )));
             }
-            let mut collected = String::new();
+            // Bytes are joined before they are decoded: a chunk can end in the
+            // middle of a character.
+            let mut bytes = Vec::new();
             let mut stream = response.bytes_stream();
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|error| {
                     BeastError::Provider(scrub(&error.to_string(), &request.api_key))
                 })?;
-                collected.push_str(&String::from_utf8_lossy(&chunk));
+                bytes.extend_from_slice(&chunk);
             }
+            let collected = String::from_utf8_lossy(&bytes);
             let parsed = match self.protocol {
                 Protocol::OpenAiChat => parse_openai_sse(&collected),
                 Protocol::AnthropicMessages => parse_anthropic_sse(&collected),
@@ -537,6 +540,31 @@ mod tests {
         let provider = HttpProvider::openai(url);
         let response = provider.generate(request("secret-key")).await.unwrap();
         assert!(response.message.plain_text().contains("ok"));
+    }
+
+    #[tokio::test]
+    async fn a_character_split_across_two_writes_arrives_whole() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"caf\u{e9} na\u{ef}ve\"}}]}\n\ndata: [DONE]\n\n";
+        let bytes = body.as_bytes().to_vec();
+        // The cut is between the two bytes of the first accented letter.
+        let cut = body.find('\u{e9}').unwrap() + 1;
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let header =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(&bytes[..cut]).await.unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            socket.write_all(&bytes[cut..]).await.unwrap();
+        });
+        let provider = HttpProvider::openai(format!("http://{addr}/v1"));
+        let response = provider.generate(request("k")).await.unwrap();
+        assert_eq!(response.message.plain_text(), "caf\u{e9} na\u{ef}ve");
     }
 
     #[tokio::test]

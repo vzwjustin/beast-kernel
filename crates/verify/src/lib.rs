@@ -3,7 +3,7 @@
 //! Implementation agents may propose changes. This module decides whether the
 //! evidence satisfies the contract. A green compile is not acceptance.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -111,18 +111,92 @@ pub fn with_standing(contract: Option<Contract>, standing: Vec<Contract>) -> Opt
 
 /// The files a unified diff names, without the `a/` and `b/` prefixes.
 fn diff_files(diff: &str) -> Vec<String> {
-    let mut files: Vec<String> = diff
-        .lines()
-        .filter_map(|line| line.strip_prefix("+++ ").or_else(|| line.strip_prefix("--- ")))
-        .filter_map(|rest| rest.split_whitespace().next())
-        .filter(|name| *name != "/dev/null")
-        .map(|name| {
-            name.strip_prefix("a/").or_else(|| name.strip_prefix("b/")).unwrap_or(name).to_string()
-        })
-        .collect();
+    let mut files = diff_paths(diff);
     files.sort();
     files.dedup();
     files
+}
+
+/// Every path a diff names, in order, with repeats.
+///
+/// Read from `diff --git` lines, `---` and `+++` lines, and `rename` and
+/// `copy` lines, so a binary change, a pure rename, and a mode change are
+/// seen though they have no `---` line. A name ends at a tab, not at a
+/// space, and a name git put in double quotes is unquoted; its octal escapes
+/// are left as written.
+fn diff_paths(diff: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let lines: Vec<&str> = diff.lines().collect();
+    let body = hunk_body(&lines);
+    for (line, _) in lines.iter().zip(&body).filter(|(_, body)| !**body) {
+        let line = line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some((left, right)) = git_header_paths(rest) {
+                paths.push(left);
+                paths.push(right);
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ ").or_else(|| line.strip_prefix("--- ")) {
+            paths.extend(unified_file_path(rest));
+        } else if let Some(rest) = ["rename from ", "rename to ", "copy from ", "copy to "]
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+        {
+            let name = unquoted(rest.trim_end());
+            if !name.is_empty() {
+                paths.push(name.to_string());
+            }
+        }
+    }
+    paths
+}
+
+/// For each line of a diff, whether it is inside the body of a hunk.
+///
+/// The body is counted from the hunk's `@@ -a,b +c,d @@` line, so a removed
+/// line whose text starts with `-- ` and an added one starting with `++ `
+/// stay content, though they are written `--- ...` and `+++ ...` like a file
+/// header. A hunk line that cannot be read marks no body.
+fn hunk_body(lines: &[&str]) -> Vec<bool> {
+    let mut body = vec![false; lines.len()];
+    let (mut old_left, mut new_left) = (0u64, 0u64);
+    for (index, line) in lines.iter().enumerate() {
+        if old_left == 0 && new_left == 0 {
+            if let Some(counts) = hunk_line_counts(line) {
+                (old_left, new_left) = counts;
+            }
+            continue;
+        }
+        body[index] = true;
+        match line.as_bytes().first() {
+            Some(b'-') => old_left = old_left.saturating_sub(1),
+            Some(b'+') => new_left = new_left.saturating_sub(1),
+            // "\ No newline at end of file" is no line of either side.
+            Some(b'\\') => {}
+            _ => {
+                old_left = old_left.saturating_sub(1);
+                new_left = new_left.saturating_sub(1);
+            }
+        }
+    }
+    body
+}
+
+/// The old and new line counts on a `@@ -a,b +c,d @@` line. A count that is
+/// left out is 1.
+fn hunk_line_counts(line: &str) -> Option<(u64, u64)> {
+    let (old, rest) = line.strip_prefix("@@ -")?.split_once(" +")?;
+    let (new, _) = rest.split_once(" @@")?;
+    let count = |range: &str| match range.split_once(',') {
+        Some((_, count)) => count.parse::<u64>().ok(),
+        None => Some(1),
+    };
+    Some((count(old)?, count(new)?))
+}
+
+/// `name` without the double quotes git puts around a name with special
+/// characters.
+fn unquoted(name: &str) -> &str {
+    name.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).unwrap_or(name)
 }
 
 /// Whether a standing contract applies to a change. Without a diff the
@@ -200,20 +274,33 @@ expect_exit = 0
 /// without repeats.
 ///
 /// Three line shapes are read: `test NAME ... FAILED` from cargo,
-/// `FAILED NAME` from pytest's summary (the text after ` - ` is dropped), and
+/// `FAILED NAME` and `ERROR NAME` from pytest's summary (the reason after
+/// ` - ` is dropped), and
 /// `--- FAIL: NAME` from go. Output in another shape yields nothing, so an
 /// empty list is not evidence that the run passed.
 #[must_use]
 pub fn failing_tests(output: &str) -> Vec<String> {
-    let mut names: Vec<String> = output
+    let plain = without_color(output);
+    let mut names: Vec<String> = plain
         .lines()
         .filter_map(|line| {
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("test ") {
                 return rest.strip_suffix(" ... FAILED").map(str::to_string);
             }
+            // `ERROR path - reason` is a file pytest could not collect.
             if let Some(rest) = line.strip_prefix("FAILED ") {
-                return rest.split(" - ").next().map(|name| name.trim().to_string());
+                return Some(pytest_name(rest).to_string());
+            }
+            // A log line can start with `ERROR` too, so the name must be a
+            // Python file.
+            if let Some(rest) = line.strip_prefix("ERROR ") {
+                let name = pytest_name(rest);
+                return name
+                    .split("::")
+                    .next()
+                    .is_some_and(|file| file.ends_with(".py"))
+                    .then(|| name.to_string());
             }
             let rest = line.strip_prefix("--- FAIL: ")?;
             rest.split_whitespace().next().map(str::to_string)
@@ -223,6 +310,37 @@ pub fn failing_tests(output: &str) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// The test id at the start of a pytest summary line. The reason follows
+/// ` - `; a parametrised id such as `test_sub[a - b]` holds one too, so the
+/// cut is the first ` - ` after the last `]`.
+fn pytest_name(rest: &str) -> &str {
+    let after_id = rest.rfind(']').map_or(0, |close| close + 1);
+    let end = rest[after_id..].find(" - ").map_or(rest.len(), |found| after_id + found);
+    rest[..end].trim()
+}
+
+/// `text` without ANSI colour sequences, which a runner writes around
+/// `FAILED` when it believes it has a terminal.
+fn without_color(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        if character != '\u{1b}' {
+            plain.push(character);
+            continue;
+        }
+        // `ESC [ ... letter`
+        if characters.next() == Some('[') {
+            for code in characters.by_ref() {
+                if code.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        }
+    }
+    plain
 }
 
 pub fn classify_failures(baseline: &[String], current: &[String]) -> (Vec<String>, Vec<String>) {
@@ -266,6 +384,18 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
         .partition(|contract| standing_applies(contract, changed.as_deref()));
     let protect_tests =
         request.contract.protect_tests || applied.iter().any(|contract| contract.protect_tests);
+
+    // A contract that protects tests asks for a check that needs the diff.
+    // Without one the check did not happen, and the run cannot be verified.
+    let integrity_unchecked = protect_tests && request.diff.is_none();
+    if integrity_unchecked {
+        checks.push(CheckResult {
+            id: "test_integrity".into(),
+            status: CheckStatus::Skipped,
+            detail: "protect_tests is set and no diff was available, so no test file was checked"
+                .into(),
+        });
+    }
 
     let mut cheating = request.diff.map(scan_test_diff).unwrap_or_default();
     let protected = request.diff.map(protected_diff_paths).unwrap_or_default();
@@ -335,7 +465,7 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
         Verdict::Blocked
     } else if checks.iter().any(|check| check.status == CheckStatus::Unmet) {
         Verdict::Rejected
-    } else if requirements_run == 0 {
+    } else if requirements_run == 0 || integrity_unchecked {
         // A contract with no requirement proves nothing. The failure-set and
         // integrity checks can reject a run, and cannot verify one alone.
         Verdict::Incomplete
@@ -349,7 +479,25 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
 fn run_requirement(workspace: &Path, requirement: &Requirement) -> CheckResult {
     match requirement {
         Requirement::FileContains { id, path, text } => {
-            let full = workspace_file(workspace, path);
+            // Every string contains the empty one, so empty text proves nothing.
+            if text.is_empty() {
+                return CheckResult {
+                    id: id.clone(),
+                    status: CheckStatus::Unmet,
+                    detail: "the requirement's text is empty, which any file satisfies".into(),
+                };
+            }
+            // The file must be inside the workspace, with links followed.
+            let full = match beast_kernel::resolve_in_workspace(workspace, Path::new(path)) {
+                Ok(full) => full,
+                Err(error) => {
+                    return CheckResult {
+                        id: id.clone(),
+                        status: CheckStatus::Unmet,
+                        detail: format!("{path} is not a file in the workspace: {error}"),
+                    }
+                }
+            };
             match std::fs::read_to_string(&full) {
                 Ok(body) if body.contains(text) => CheckResult {
                     id: id.clone(),
@@ -437,32 +585,19 @@ fn run_command(
 /// checks stay in [`scan_test_diff`].
 pub fn protected_diff_paths(diff: &str) -> Vec<String> {
     let mut paths = Vec::new();
-    for line in diff.lines() {
-        let line = line.trim_end_matches('\r');
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            if let Some((left, right)) = git_header_paths(rest) {
-                push_protected(&mut paths, left);
-                push_protected(&mut paths, right);
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("+++ ").or_else(|| line.strip_prefix("--- ")) {
-            if let Some(path) = unified_file_path(rest) {
-                push_protected(&mut paths, path);
-            }
+    for path in diff_paths(diff) {
+        if is_protected_diff_path(&path) && !paths.contains(&path) {
+            paths.push(path);
         }
     }
     paths
 }
 
-fn push_protected(paths: &mut Vec<String>, path: String) {
-    if is_protected_diff_path(&path) && !paths.contains(&path) {
-        paths.push(path);
-    }
-}
-
+/// The name on a `---` or `+++` line, without its `a/` or `b/` prefix.
+/// `None` for `/dev/null`. The name ends at a tab: a plain `diff -u` writes
+/// a tab and a date after it, and git writes a tab after a name with a space.
 fn unified_file_path(rest: &str) -> Option<String> {
-    let token = rest.split_whitespace().next()?;
+    let token = unquoted(rest.split('\t').next().unwrap_or(rest).trim_end());
     if token == "/dev/null" {
         return None;
     }
@@ -474,24 +609,33 @@ fn unified_file_path(rest: &str) -> Option<String> {
     }
 }
 
+/// The two names on a `diff --git` line. Either both are quoted or neither.
 fn git_header_paths(rest: &str) -> Option<(String, String)> {
-    let body = rest.trim().strip_prefix("a/")?;
-    let split = body.find(" b/")?;
-    let left = &body[..split];
-    let right = body[split + " b/".len()..].trim_end();
+    let rest = rest.trim();
+    let (left, right) = if let Some(quoted) = rest.strip_prefix("\"a/") {
+        let split = quoted.find("\" \"b/")?;
+        (&quoted[..split], quoted[split + "\" \"b/".len()..].strip_suffix('"')?)
+    } else {
+        let body = rest.strip_prefix("a/")?;
+        let split = body.find(" b/")?;
+        (&body[..split], &body[split + " b/".len()..])
+    };
     if left.is_empty() || right.is_empty() {
         return None;
     }
     Some((left.to_string(), right.to_string()))
 }
 
+/// A path is protected by its components, so `src/websecurity/x.rs` is not
+/// under `security/`, and a file named exactly `eval/holdout` is protected.
 fn is_protected_diff_path(path: &str) -> bool {
-    path.contains("eval/holdout/")
-        || path.contains("contracts/protected/")
-        || path.contains("security/")
-        || path.contains("/scorer/")
-        || path.starts_with("scorer/")
-        || path.rsplit('/').next() == Some("scorer.rs")
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let Some((name, directories)) = parts.split_last() else {
+        return false;
+    };
+    parts.windows(2).any(|pair| pair == ["eval", "holdout"] || pair == ["contracts", "protected"])
+        || directories.iter().any(|part| *part == "security" || *part == "scorer")
+        || *name == "scorer.rs"
 }
 
 pub fn scan_test_diff(diff: &str) -> Vec<String> {
@@ -500,12 +644,41 @@ pub fn scan_test_diff(diff: &str) -> Vec<String> {
     let mut removed_asserts = 0i32;
     let mut added_asserts = 0i32;
     let mut in_hunk = false;
-    for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("+++ ") {
+    let lines: Vec<&str> = diff.lines().collect();
+    let body = hunk_body(&lines);
+    for (index, line) in lines.iter().enumerate() {
+        // A `---` line directly followed by a `+++` line starts a file, unless
+        // the hunk's own line counts say both are still its content.
+        let next = lines.get(index + 1).copied().unwrap_or("");
+        let header = if body[index] {
+            (None, None)
+        } else {
+            (line.strip_prefix("--- "), next.strip_prefix("+++ "))
+        };
+        if let (Some(old), Some(new)) = header {
             flush_assert_delta(&current, removed_asserts, added_asserts, &mut findings);
-            current = clean_diff_path(rest);
             removed_asserts = 0;
             added_asserts = 0;
+            in_hunk = false;
+            // A deleted file is named only on its `---` line.
+            match (unified_file_path(old), unified_file_path(new)) {
+                (_, Some(path)) => current = path,
+                (Some(path), None) => {
+                    if is_test_path(&path) {
+                        findings.push(format!("{path}: test file deleted"));
+                    }
+                    // Its removed assertions are the deletion, already reported.
+                    current = String::from("unknown");
+                }
+                (None, None) => current = String::from("unknown"),
+            }
+            continue;
+        }
+        let previous = index.checked_sub(1).map_or("", |before| lines[before]);
+        if line.starts_with("+++ ") && previous.starts_with("--- ") && !in_hunk && !body[index] {
+            continue;
+        }
+        if line.starts_with("diff --git ") {
             in_hunk = false;
             continue;
         }
@@ -517,24 +690,84 @@ pub fn scan_test_diff(diff: &str) -> Vec<String> {
             continue;
         }
         if let Some(added) = line.strip_prefix('+') {
-            if added.starts_with("+++") {
-                continue;
+            if let Some(marker) = skip_marker(added) {
+                findings.push(format!("{current}: added {marker}"));
             }
-            if added.contains("#[ignore]") {
-                findings.push(format!("{current}: added #[ignore]"));
-            }
-            if added.contains("assert!(true)") || added.contains("assert_eq!(1, 1)") {
+            if is_tautology(added) {
                 findings.push(format!("{current}: added a tautological assertion"));
             }
             added_asserts += count_asserts(added);
         } else if let Some(removed) = line.strip_prefix('-') {
-            if !removed.starts_with("---") {
-                removed_asserts += count_asserts(removed);
-            }
+            removed_asserts += count_asserts(removed);
         }
     }
     flush_assert_delta(&current, removed_asserts, added_asserts, &mut findings);
     findings
+}
+
+/// The marker on `line` that stops a test from running, if it has one.
+/// `#[ignore]` covers `#[ignore = "reason"]`, and a `cfg` that is never true
+/// removes the test from the build.
+fn skip_marker(line: &str) -> Option<&'static str> {
+    let code = uncommented(line);
+    let dense: String = code.chars().filter(|character| !character.is_whitespace()).collect();
+    if dense.contains("#[ignore]") || dense.contains("#[ignore=") {
+        return Some("#[ignore]");
+    }
+    if dense.contains("#[cfg(any())]") || dense.contains("#[cfg(not(test))]") {
+        return Some("a cfg that removes the test");
+    }
+    [
+        "@pytest.mark.skip",
+        "@unittest.skip",
+        "pytest.skip(",
+        "it.skip(",
+        "test.skip(",
+        "describe.skip(",
+        "t.Skip(",
+        "@Disabled",
+        "@Ignore",
+    ]
+    .iter()
+    .any(|marker| dense.contains(marker))
+    .then_some("a skip marker")
+}
+
+/// Whether `line` holds an assertion that cannot fail, however it is spaced.
+fn is_tautology(line: &str) -> bool {
+    let code = uncommented(line);
+    let dense: String = code.chars().filter(|character| !character.is_whitespace()).collect();
+    [
+        "assert!(true)",
+        "assert_eq!(1,1)",
+        "assert_eq!(true,true)",
+        "assert(true)",
+        "assertTrue(True)",
+    ]
+    .iter()
+    .any(|form| dense.contains(form))
+        || code.trim().trim_end_matches(';') == "assert True"
+}
+
+/// `line` without a trailing `//` comment, or empty when the whole line is a
+/// `//` or `#` comment. `#[` and `#!` start a Rust attribute, not a comment,
+/// and `://` is part of a URL.
+fn uncommented(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//")
+        || (trimmed.starts_with('#') && !trimmed.starts_with("#[") && !trimmed.starts_with("#!"))
+    {
+        return "";
+    }
+    let mut from = 0;
+    while let Some(found) = line[from..].find("//") {
+        let at = from + found;
+        if at == 0 || !line[..at].ends_with(':') {
+            return &line[..at];
+        }
+        from = at + 2;
+    }
+    line
 }
 
 fn flush_assert_delta(path: &str, removed: i32, added: i32, findings: &mut Vec<String>) {
@@ -543,18 +776,37 @@ fn flush_assert_delta(path: &str, removed: i32, added: i32, findings: &mut Vec<S
     }
 }
 
-fn clean_diff_path(rest: &str) -> String {
-    let path = rest.split_whitespace().next().unwrap_or(rest);
-    path.trim_start_matches("b/").to_string()
-}
-
+/// Whether `path` is a test file by its name: a `test`, `tests`, `spec`, or
+/// `__tests__` directory, or a file name that starts with `test_` or
+/// `tests.`, is `test.<ext>`, or ends with `_test`, `_tests`, `.test`,
+/// `.spec`, or `Test` before its extension. `src/latest.rs` is not one.
 fn is_test_path(path: &str) -> bool {
-    let lower = path.to_lowercase();
-    lower.contains("test") || lower.ends_with("_test.rs") || lower.contains(".spec.")
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let Some((name, directories)) = parts.split_last() else {
+        return false;
+    };
+    if directories.iter().any(|part| {
+        matches!(part.to_lowercase().as_str(), "test" | "tests" | "spec" | "specs" | "__tests__")
+    }) {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    let lower_stem = stem.to_lowercase();
+    let lower_name = name.to_lowercase();
+    lower_stem == "test"
+        || lower_stem == "tests"
+        || lower_stem.starts_with("test_")
+        || lower_stem.ends_with("_test")
+        || lower_stem.ends_with("_tests")
+        || lower_name.contains(".test.")
+        || lower_name.contains(".spec.")
+        || (stem.ends_with("Test") || stem.ends_with("Tests"))
 }
 
 fn count_asserts(line: &str) -> i32 {
-    if line.contains("assert!(true)") || line.contains("assert_eq!(1, 1)") {
+    // A commented-out assertion does not run, so it is not one.
+    let line = uncommented(line);
+    if is_tautology(line) {
         return 0;
     }
     // Rust macros are counted one by one, so dropping one of two assertions
@@ -565,11 +817,6 @@ fn count_asserts(line: &str) -> i32 {
     macros.max(other)
 }
 
-#[must_use]
-pub fn workspace_file(workspace: &Path, relative: &str) -> PathBuf {
-    workspace.join(relative)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -578,6 +825,121 @@ mod tests {
     };
     use beast_kernel::{CheckStatus, Verdict};
     use std::fs;
+
+    fn protected(body: &str) -> super::Contract {
+        load_contract(&format!("id = \"c\"\nprotect_tests = true\n{body}")).unwrap()
+    }
+
+    #[test]
+    fn deleting_or_disabling_a_protected_test_is_weakening() {
+        let deleted = "--- a/tests/api.rs\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-#[test]\n-fn t() { assert_eq!(f(), 3); }\n";
+        assert_eq!(scan_test_diff(deleted), vec!["tests/api.rs: test file deleted"]);
+        for (added, finding) in [
+            ("#[ignore = \"flaky\"]", "#[ignore]"),
+            ("#[cfg(any())]", "cfg"),
+            ("    assert!( true );", "tautological"),
+            ("@pytest.mark.skip(reason=\"later\")", "skip marker"),
+        ] {
+            let diff = format!(
+                "--- a/tests/a.rs\n+++ b/tests/a.rs\n@@ -1 +1,2 @@\n fn t() {{}}\n+{added}\n"
+            );
+            let found = scan_test_diff(&diff);
+            assert!(found.iter().any(|line| line.contains(finding)), "{added}: {found:?}");
+        }
+        // Commenting an assertion out removes it.
+        let commented = "--- a/tests/a.rs\n+++ b/tests/a.rs\n@@ -1 +1 @@\n-    assert_eq!(f(), 3);\n+    // assert_eq!(f(), 3);\n";
+        assert_eq!(scan_test_diff(commented), vec!["tests/a.rs: assertion count dropped by 1"]);
+        // An added line whose text is `++ x;` does not end the file's scan.
+        let tricky = "--- a/tests/a.rs\n+++ b/tests/a.rs\n@@ -1,2 +1,2 @@\n+++ x;\n-    assert_eq!(f(), 3);\n";
+        assert_eq!(scan_test_diff(tricky), vec!["tests/a.rs: assertion count dropped by 1"]);
+        // Files that only have `test` inside a longer word are not tests.
+        let latest =
+            "--- a/src/latest.rs\n+++ b/src/latest.rs\n@@ -1 +0,0 @@\n-    debug_assert!(x);\n";
+        assert!(scan_test_diff(latest).is_empty());
+        let verified = verify(VerifyRequest {
+            workspace: std::path::Path::new("."),
+            contract: &protected("[[requirements]]\ntype = \"command\"\nid = \"c\"\ncommand = \"exit 0\"\nexpect_exit = 0\n"),
+            baseline_failures: &[],
+            current_failures: &[],
+            diff: Some(deleted),
+        });
+        assert_eq!(verified.verdict, Verdict::Rejected);
+    }
+
+    #[test]
+    fn a_file_requirement_needs_text_and_a_file_inside_the_workspace() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("o.txt"), "secret-outside").unwrap();
+        fs::write(dir.path().join("README.md"), "hello").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path().join("o.txt"), dir.path().join("link.txt"))
+            .unwrap();
+        let outside_path = outside.path().join("o.txt").display().to_string();
+        let name = outside.path().file_name().unwrap().to_string_lossy().to_string();
+        for (path, text) in [
+            ("README.md", ""),
+            (outside_path.as_str(), "secret-outside"),
+            (&format!("../{name}/o.txt"), "secret-outside"),
+            ("link.txt", "secret-outside"),
+        ] {
+            let contract = load_contract(&format!(
+                "id = \"c\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"f\"\npath = \"{path}\"\ntext = \"{text}\"\n"
+            ))
+            .unwrap();
+            let outcome = verify(VerifyRequest {
+                workspace: dir.path(),
+                contract: &contract,
+                baseline_failures: &[],
+                current_failures: &[],
+                diff: None,
+            });
+            assert_ne!(outcome.verdict, Verdict::Verified, "{path:?} {text:?}");
+            assert_eq!(outcome.checks[0].status, CheckStatus::Unmet, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_diff_names_files_on_git_rename_and_binary_lines_and_keeps_spaces() {
+        let binary = "diff --git a/src/api/schema.bin b/src/api/schema.bin\nBinary files a/src/api/schema.bin and b/src/api/schema.bin differ\n";
+        assert_eq!(super::diff_files(binary), vec!["src/api/schema.bin"]);
+        let renamed = "diff --git a/src/api/v1.rs b/src/legacy/v1.rs\nsimilarity index 100%\nrename from src/api/v1.rs\nrename to src/legacy/v1.rs\n";
+        assert_eq!(super::diff_files(renamed), vec!["src/api/v1.rs", "src/legacy/v1.rs"]);
+        let spaced = "--- a/src/my dir/x.rs\t\n+++ b/src/my dir/x.rs\t\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(super::diff_files(spaced), vec!["src/my dir/x.rs"]);
+        let dated = "--- old/a.txt\t2026-01-01 00:00:00\n+++ new/a.txt\t2026-01-02 00:00:00\n";
+        assert_eq!(super::diff_files(dated), vec!["new/a.txt", "old/a.txt"]);
+        let quoted = "diff --git \"a/eval/holdout/caf\\303\\251.txt\" \"b/eval/holdout/caf\\303\\251.txt\"\nold mode 100644\nnew mode 100755\n";
+        assert_eq!(protected_diff_paths(quoted).len(), 1);
+        assert_eq!(
+            protected_diff_paths("--- a/eval/holdout\n+++ b/eval/holdout\n"),
+            vec!["eval/holdout"]
+        );
+        assert!(protected_diff_paths("--- a/src/websecurity/x.rs\n+++ b/src/websecurity/x.rs\n")
+            .is_empty());
+        assert_eq!(
+            protected_diff_paths("--- a/security/p.toml\n+++ b/security/p.toml\n"),
+            vec!["security/p.toml"]
+        );
+    }
+
+    #[test]
+    fn failure_names_keep_parametrised_ids_and_survive_colour() {
+        let output = "FAILED tests/test_m.py::test_sub[a - b] - AssertionError\n\
+FAILED tests/test_m.py::test_sub[a - c] - AssertionError: x - y\n\
+ERROR tests/broken.py - ImportError: no module\n\
+ERROR beast: storage: database is locked\n\
+test tests::t ... \u{1b}[31mFAILED\u{1b}[0m\n";
+        assert_eq!(
+            super::failing_tests(output),
+            vec![
+                "tests/broken.py",
+                "tests/test_m.py::test_sub[a - b]",
+                "tests/test_m.py::test_sub[a - c]",
+                "tests::t",
+            ]
+        );
+    }
 
     #[test]
     fn failed_command_rejects_acceptance() {
@@ -782,7 +1144,12 @@ expect_exit = 0
         assert_eq!(status(&outcome, "stub_scan"), Some(CheckStatus::Unmet));
         assert_eq!(status(&run(&contract, None), "api/schema"), Some(CheckStatus::Unmet));
         std::fs::write(dir.path().join("schema.ok"), "").unwrap();
-        assert_eq!(run(&contract, None).verdict, Verdict::Verified);
+        // Every requirement is met now, and the scoped contract protects
+        // tests. With no diff that check did not happen.
+        let unchecked = run(&contract, None);
+        assert_eq!(status(&unchecked, "api/schema"), Some(CheckStatus::Satisfied));
+        assert_eq!(status(&unchecked, "test_integrity"), Some(CheckStatus::Skipped));
+        assert_eq!(unchecked.verdict, Verdict::Incomplete);
 
         // With no task contract the standing ones are the contract. When none
         // of them applies, nothing was checked and the run is incomplete.
@@ -922,6 +1289,23 @@ expect_exit = 0
             outcome.checks[0].detail.contains("127")
                 || outcome.checks[0].status == beast_kernel::CheckStatus::Unmet
         );
+    }
+
+    #[test]
+    fn a_removed_and_an_added_line_inside_a_hunk_are_never_a_file_header() {
+        // A SQL comment edited in place: the removed line is written `--- ...`
+        // and the added one `+++ ...`, exactly like a file header.
+        let diff = "--- a/tests/query_test.rs\n+++ b/tests/query_test.rs\n@@ -1,3 +1,2 @@\n--- eval/holdout/old note\n+++ src/new note\n-assert_eq!(rows, 3);\n context\n";
+        let findings = scan_test_diff(diff);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].starts_with("tests/query_test.rs: "), "{findings:?}");
+        assert!(protected_diff_paths(diff).is_empty(), "{:?}", protected_diff_paths(diff));
+        // A second file of a plain `diff -u`, with no `diff --git` line
+        // between the hunks, is still a new file.
+        let two = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n--- a/tests/a_test.rs\n+++ b/tests/a_test.rs\n@@ -1 +0,0 @@\n-assert!(ok);\n";
+        let findings = scan_test_diff(two);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].starts_with("tests/a_test.rs: "), "{findings:?}");
     }
 
     #[test]

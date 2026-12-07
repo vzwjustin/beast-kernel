@@ -75,6 +75,9 @@ pub fn compile(components: &[Component], token_budget: u32) -> CompiledContext {
         right
             .trust
             .cmp(&left.trust)
+            // Of two components with the same text, the mandatory one must
+            // be the copy that is kept: the other can be cut for the budget.
+            .then(right.mandatory.cmp(&left.mandatory))
             .then(right.priority.cmp(&left.priority))
             .then(left.id.cmp(&right.id))
     });
@@ -408,6 +411,23 @@ mod tests {
         active_memories, compact, compile, component_from_text, explain, lint, mark_stale, Trust,
     };
     use beast_kernel::{ContentBlock, MemoryClass, MemoryRecord, Message, Role, VerificationState};
+
+    #[test]
+    fn a_mandatory_requirement_is_not_dropped_as_a_copy_of_an_optional_note() {
+        let requirement = "MUST keep the public API stable";
+        let mut note = component_from_text("a-note", "notes", Trust::User, false, requirement);
+        note.priority = 200;
+        let compiled = compile(
+            &[
+                note,
+                component_from_text("b-req", "requirements", Trust::User, true, requirement),
+                component_from_text("filler", "filler", Trust::User, true, &"x ".repeat(400)),
+            ],
+            50,
+        );
+        assert!(compiled.system.contains(requirement), "{}", compiled.system);
+        assert!(compiled.selected.iter().any(|kept| kept.id == "b-req" && kept.mandatory));
+    }
 
     #[test]
     fn mandatory_requirement_survives_a_tiny_budget() {

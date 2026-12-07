@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 use beast_context::{compile, component_from_text, Trust};
 use beast_filters::{apply, FilterMode, FilterPack};
 use beast_kernel::{
-    delegation_ceiling, estimate_tokens, infer_profile, now_ms, now_rfc3339, redact, sha256_hex,
-    BeastError, Budget, CheckResult, ContentBlock, EvidenceCertificate, ExecutionProfile,
-    MemoryClass, MemoryRecord, Message, Policy, Result, Role, Task, TaskStatus, ToolEvidence,
-    Usage, Verdict, VerificationState,
+    delegation_ceiling, infer_profile, now_ms, now_rfc3339, redact, sha256_hex, BeastError, Budget,
+    CheckResult, ContentBlock, EvidenceCertificate, ExecutionProfile, MemoryClass, MemoryRecord,
+    Message, Policy, Result, Role, Task, TaskStatus, ToolEvidence, Usage, Verdict,
+    VerificationState,
 };
 use beast_provider::{
     builtin_registry, estimate_cost_micros, subscription_spec, GenerateRequest, GenerateResponse,
@@ -49,9 +49,12 @@ pub struct RunRequest {
     /// `current_failures`, with `sh -c` in the workspace and the caller's own
     /// permissions. It comes from the caller, never from model text.
     pub test_command: Option<String>,
-    /// Take the diff from `git diff HEAD` at the end of the run. `execute`
-    /// sets it when a test command is given and the tree was clean at the start.
+    /// Take the diff from git at the end of the run. `execute` sets it when
+    /// no diff was supplied and the tree was clean at the start.
     pub diff_from_git: bool,
+    /// The revision the run started at. The end diff is taken against it, so
+    /// a commit made during the run stays in the diff.
+    pub diff_base: Option<String>,
 }
 
 /// One run of a test command.
@@ -97,14 +100,40 @@ pub fn run_test_command(workspace: &std::path::Path, command: &str) -> Result<Te
     })
 }
 
-/// The change in the workspace against `HEAD` as a unified diff: tracked
-/// files from `git diff HEAD`, then each untracked file that git does not
-/// ignore as an added file. `None` outside a git repository.
+/// The change in the workspace against `HEAD`. See `workspace_diff_against`.
 pub(crate) fn workspace_diff(workspace: &std::path::Path) -> Option<String> {
+    workspace_diff_against(workspace, "HEAD")
+}
+
+/// The commit `HEAD` names. `None` outside a git repository and in one with
+/// no commit yet.
+fn head_revision(workspace: &std::path::Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let revision = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (output.status.success() && !revision.is_empty()).then_some(revision)
+}
+
+/// The change in the workspace against revision `base` as a unified diff:
+/// tracked files from `git diff <base>`, which covers commits made since
+/// `base` and uncommitted edits, then each untracked file that git does not
+/// ignore as an added file. `None` outside a git repository.
+pub(crate) fn workspace_diff_against(workspace: &std::path::Path, base: &str) -> Option<String> {
     let git = |args: &[&str]| {
-        std::process::Command::new("git").arg("-C").arg(workspace).args(args).output().ok()
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
     };
-    let tracked = git(&["diff", "--no-ext-diff", "HEAD", "--"])?;
+    let tracked = git(&["diff", "--no-ext-diff", base, "--"])?;
     if !tracked.status.success() {
         return None;
     }
@@ -142,6 +171,7 @@ impl RunRequest {
             follow_up: None,
             test_command: None,
             diff_from_git: false,
+            diff_base: None,
         }
     }
 }
@@ -285,12 +315,19 @@ pub async fn execute(
                 .await
                 .map_err(|error| BeastError::Invalid(format!("test command: {error}")))??;
             request.baseline_failures = run.failure_set();
-            request.diff_from_git = request.diff.is_none()
-                && workspace_diff(&workspace).is_some_and(|diff| diff.trim().is_empty());
             Some(run)
         }
         None => None,
     };
+    // In a tree that is clean at the start, everything that differs from the
+    // start revision at the end is this run's change, with or without a test
+    // command and whether or not the run commits it.
+    if request.diff.is_none()
+        && workspace_diff(&workspace).is_some_and(|diff| diff.trim().is_empty())
+    {
+        request.diff_base = head_revision(&workspace);
+        request.diff_from_git = request.diff_base.is_some();
+    }
     let profile = infer_profile(&request.task, request.profile.clone().or(config.profile.clone()));
     let mut budget = request.budget.clone().unwrap_or_else(|| config.budget.clone());
     budget.max_delegations = delegation_ceiling(&profile, &budget);
@@ -476,6 +513,7 @@ fn record_test_run(
 
 fn has_verification_inputs(request: &RunRequest) -> bool {
     request.diff.is_some()
+        || request.diff_from_git
         || request.test_command.is_some()
         || !request.baseline_failures.is_empty()
         || !request.current_failures.is_empty()
@@ -496,6 +534,7 @@ fn record_verification_inputs(store: &Store, session_id: &str, request: &RunRequ
             "diff": request.diff.as_deref().map(redact),
             "test_command": request.test_command.as_deref().map(redact),
             "diff_from_git": request.diff_from_git,
+            "diff_base": request.diff_base,
         }),
     )?;
     Ok(())
@@ -527,6 +566,7 @@ fn restore_verification_inputs(
     request.test_command = text("test_command");
     request.diff_from_git =
         stored.payload.get("diff_from_git").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    request.diff_base = text("diff_base");
     Ok(())
 }
 
@@ -913,11 +953,10 @@ async fn drive(
     let owner = prepared.lease_owner.clone();
     let result = drive_leased(store, config, request, prepared).await;
     // Claims guard files against a second run in the same workspace while
-    // this one is live. They end with the run, like the lease.
-    let unclaimed = store.release_claims(&session_id);
-    let released = store.release_session_lease(&session_id, &owner);
+    // this one is live. They end with the run, like the lease, unless another
+    // run took the session over: then they are that run's.
+    let released = store.release_run(&session_id, &owner);
     let report = result?;
-    unclaimed?;
     released?;
     Ok(report)
 }
@@ -1025,8 +1064,6 @@ async fn drive_leased(
                 "selected": compiled.selected.iter().map(|item| &item.id).collect::<Vec<_>>(),
             }),
         )?;
-        usage.input_tokens_estimate =
-            usage.input_tokens_estimate.saturating_add(u64::from(compiled.estimated_tokens));
         if transcript.is_empty() {
             transcript.push(Message::text(Role::System, compiled.system.clone()));
             transcript.push(Message::text(Role::User, redact(&request.task)));
@@ -1049,6 +1086,12 @@ async fn drive_leased(
             )?;
             transcript = compaction.messages;
         }
+        // What this request sends: the whole transcript, tool calls and
+        // their results included, not only the compiled system text.
+        let sent_tokens =
+            transcript.iter().map(beast_context::message_tokens).fold(0u32, u32::saturating_add);
+        usage.input_tokens_estimate =
+            usage.input_tokens_estimate.saturating_add(u64::from(sent_tokens));
         turns += 1;
         usage.requests += 1;
         store.append_event(
@@ -1078,7 +1121,7 @@ async fn drive_leased(
                 break;
             }
         };
-        account_usage(&mut usage, &generated, card.as_ref(), compiled.estimated_tokens);
+        account_usage(&mut usage, &generated, card.as_ref(), sent_tokens);
         assistant = redact(&generated.message.plain_text());
         let calls: Vec<(String, String, serde_json::Value)> = generated
             .message
@@ -1270,8 +1313,25 @@ async fn drive_leased(
                 recheck_payload(&redact(command), &added, again),
             )?;
         }
-        let diff = if request.diff_from_git { workspace_diff(&workspace) } else { None };
-        measured = Some((run.failure_set(), diff));
+        measured = Some((run.failure_set(), None));
+    }
+    if request.diff_from_git {
+        // A session stored before the start revision was recorded has none.
+        let base = request.diff_base.clone().unwrap_or_else(|| "HEAD".into());
+        let dir = workspace.clone();
+        let diff = keep_lease(
+            store,
+            &session_id,
+            &lease_owner,
+            tokio::task::spawn_blocking(move || workspace_diff_against(&dir, &base)),
+        )
+        .await?
+        .map_err(|error| BeastError::Invalid(format!("git diff: {error}")))?;
+        let failures = match measured.take() {
+            Some((failures, _)) => failures,
+            None => request.current_failures.clone(),
+        };
+        measured = Some((failures, diff));
     }
     let stopped =
         matches!(status, TaskStatus::Failed | TaskStatus::BudgetExhausted | TaskStatus::Blocked);
@@ -1454,7 +1514,11 @@ fn finish_run(
             TaskStatus::Failed => Verdict::Incomplete,
             _ => Verdict::Incomplete,
         };
-        (verdict, Vec::new(), current_failures.clone(), Vec::new())
+        // No contract check ran. The failure sets are still compared, so a
+        // failure the baseline had is not reported as this run's.
+        let (preexisting, fresh) =
+            beast_verify::classify_failures(&request.baseline_failures, current_failures);
+        (verdict, Vec::new(), fresh, preexisting)
     };
     status = match (&status, &verdict) {
         (TaskStatus::Failed, _) => TaskStatus::Failed,
@@ -1672,7 +1736,9 @@ fn account_usage(
     if let Some(tokens) = generated.usage.cached_tokens {
         usage.cached_tokens = usage.cached_tokens.saturating_add(tokens);
     }
-    let output_estimate = u64::from(estimate_tokens(&generated.message.plain_text()));
+    // Tool-call arguments are generated tokens too: a file written through
+    // `write_file` is output the model produced.
+    let output_estimate = u64::from(beast_context::message_tokens(&generated.message));
     usage.output_tokens_estimate = usage.output_tokens_estimate.saturating_add(output_estimate);
     if let Some(card) = card {
         usage.estimated_cost_micros = usage
@@ -1813,6 +1879,8 @@ async fn run_tool_call(
     } = env;
     let command =
         arguments.get("command").and_then(|value| value.as_str()).unwrap_or("").to_string();
+    // A run that crashed never released its claims. Its lease has run out.
+    store.release_stale_claims(now_ms())?;
     let context = ToolContext {
         policy: policy.clone(),
         session_id: session_id.to_string(),

@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+Bug hunt, run loop and store:
+
+- Fixed: a run that weakened a test and committed the change was verified. The diff was taken with `git diff HEAD` at the end, which a commit empties. It is taken against the revision the run started at.
+- Fixed: without `--test-command` a run took no diff at all, so a contract with `protect_tests = true` verified a run without checking any test file. In a clean git tree every run takes a diff now.
+- Changed: a contract with `protect_tests = true` and no diff ends `incomplete` with a skipped `test_integrity` check. It was `verified`. This is the case outside git, in a tree with uncommitted changes at the start, and for `beast verify` without `--diff`.
+- Fixed: two runs in one workspace could fail with `database is locked`, leaving a session marked running. An event append read first and took the write lock second. It takes the write lock first.
+- Fixed: a read error while appending an event started a second hash chain at `genesis`. It is returned as an error.
+- Fixed: a file claimed by a run that crashed stayed claimed for good, and every later write to it was refused. A claim whose session holds no live lease is dropped.
+- Fixed: a run that lost its session lease released the claims of the run that took the session over. Claims are released only by the lease holder, with the lease, in one transaction.
+- Fixed: `max_requests = N` allowed N + 1 requests.
+- Fixed: the input-token estimate counted only the system text of each request, and the output estimate ignored tool-call arguments, so a run that wrote large files stayed far under its token and cost limits. Both count the whole message.
+- Fixed: a run with no contract listed every failing test as a new failure, including those the baseline had.
+
+Bug hunt, verification, filters, and provider streams:
+
+- Fixed: the protected-path and test-weakening checks read only `+++ b/` lines. A deleted test file, a rename, a mode change, a quoted file name, and a diff made with `--no-prefix` were not seen. They are read now, and a deleted test file is a finding.
+- Fixed: a removed line starting with `-- ` or an added line starting with `++ ` was read as a file header, which moved later findings to the wrong file or lost them. A hunk's content is counted from its `@@` line, so the two together are content too.
+- Fixed: the test-weakening check missed `#[ignore = "..."]`, `@pytest.mark.skipif`, `it.skip(`, `t.Skip(`, and an assertion replaced by `assert!(true)`. An assertion inside a comment no longer counts as one.
+- Fixed: `src/websecurity/` was treated as the protected `security/` directory, and `contest.rs` and `latest.py` as test files. Paths are compared by component.
+- Fixed: a `file_contains` requirement with an empty text was met by any file, and it read a path through a symbolic link that left the workspace.
+- Fixed: test names were read wrongly from coloured output and from a pytest parameter containing ` - `, so the same failure counted as a new one. A pytest collection error was not counted as a failure.
+- Fixed: the output filter removed every later copy of a repeated line across the whole output, so the second of two identical errors vanished. Only a run of the same line is collapsed, with a count.
+- Fixed: the filter kept one line after an error and none of the end of the output, so a compiler note or a final summary was cut. It keeps three lines after and the last three lines. `fatal` counts as an error word.
+- Fixed: a command whose own output had a line starting `exit_status:` could be read as the harness's status line. Such a line is prefixed `output> `.
+- Fixed: an `error` event in an Anthropic or OpenAI stream, and an error body sent with status 200, ended as an empty successful reply. They are returned as errors.
+- Fixed: two OpenAI tool calls sent without an `index` were merged into one. A tool call with no arguments is `{}`, not an empty string.
+- Fixed: a character split across two network reads became replacement characters. The bytes are decoded once the stream ends.
+- Fixed: context compilation dropped a mandatory component as a duplicate when an optional one with the same text and a higher priority came first, and the optional copy could then be cut for the budget.
+
+Bug hunt, permission layer:
+
+- Fixed: `write_file` and `apply_patch` followed a symbolic link whose target did not exist yet and created the target, anywhere on the machine. Such a link is now refused.
+- Fixed: with the filesystem sandbox on, a shell command could write `.git/config` or a hook, and the `git status` BEAST runs on the host afterwards executed it outside the sandbox. `.git/config` and `.git/hooks` are read-only in the sandbox, and the file tools refuse any path under `.git/` without `WritePolicy`.
+- Fixed: `beast evolve` wrote into `eval/holdout`, `security/`, and `contracts/protected` when the path reached them through `..`, a symbolic link, or another letter case, and it wrote `.beast/` and `.git/`. The guard now also checks the resolved path.
+- Fixed: `search` printed lines from `.env` and other files `read_file` refuses, and `apply_patch` rewrote them. Both now apply the secret-path rule. A matching line is cut at 400 characters.
+- Fixed: redaction missed `DB_PASSWORD=...`, `client_secret=...`, `secret_access_key`, a quoted JSON key, a quoted value with spaces, an opaque token after `Authorization: Bearer` or `Basic`, and the password in a URL.
+- Fixed: `read_file` panicked on a file over 200,000 bytes when the limit fell inside a multi-byte character.
+- Fixed: `apply_patch` failed on any diff that changed two files, read an added line starting with `++ ` as a file header and reported success while dropping lines, and skipped a file deletion without saying so. A patch that deletes a file is now refused whole.
+- Fixed: a shell call waited for a job left running with `&` past its time limit, and waited the full run of a job started with `setsid`. In the sandbox, `timeout_secs: 0` meant no limit and the output was not capped.
 - `beast doctor` has a `subscription_runs` entry: what a run through an official CLI does, and that it is read-only through Claude Code.
 - Fixed: a subscription CLI was started in the directory `beast` was called from, so with `--workspace` it worked on the wrong directory. It is started in the run's workspace. Found by a live run whose CLI tried to write into the caller's directory and was stopped by its own permission check.
 - Fixed: a run through a subscription CLI was recorded with the configured model name, `mock-fast` unless one was set, though the CLI chooses its own model. The session, its events, and the certificate now name `claude-cli`, `codex-cli`, `gemini-cli`, or `cursor-cli`. Found by the first live run through Claude Code.

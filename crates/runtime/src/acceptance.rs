@@ -74,6 +74,33 @@ async fn session_against_openai_compatible_provider() {
 async fn mock_provider_implements_a_real_edit_and_verification_accepts_it() {
     let dir = workspace();
     fs::write(dir.path().join("demo.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    // The contract protects tests, which is checked against the run's diff.
+    // The diff comes from git, so the workspace is a committed repository.
+    fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "seed",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
     let application = app(dir.path());
     let mut request = RunRequest::task("fix add so it returns a sum");
     request.script = Some(vec![
@@ -554,6 +581,25 @@ for line in sys.stdin:
     let error = apply_improvement(dir.path(), "eval/holdout/cases.json", b"{}").unwrap_err();
     assert!(error.to_string().contains("holdout"));
     assert!(!dir.path().join("eval/holdout/cases.json").exists());
+    // A path that only reaches a protected place: through `..`, through a
+    // link, or by another letter case. And the harness's own state.
+    fs::create_dir_all(dir.path().join("eval/public")).unwrap();
+    fs::create_dir_all(dir.path().join("eval/holdout")).unwrap();
+    fs::create_dir_all(dir.path().join("security")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.path().join("security"), dir.path().join("alias")).unwrap();
+    for path in [
+        "eval/public/../holdout/case.json",
+        "alias/policy.toml",
+        "Security/policy.toml",
+        ".beast/config.toml",
+        ".git/config",
+    ] {
+        let error = apply_improvement(dir.path(), path, b"tampered").unwrap_err();
+        assert!(matches!(error, beast_kernel::BeastError::Protected(_)), "{path}: {error}");
+    }
+    assert!(!dir.path().join("eval/holdout/case.json").exists());
+    assert!(!dir.path().join("security/policy.toml").exists());
     apply_improvement(dir.path(), "prompts/router.toml", b"tier = \"fast\"\n").unwrap();
     assert_eq!(
         fs::read_to_string(dir.path().join("prompts/router.toml")).unwrap(),
@@ -1141,10 +1187,51 @@ fn done() -> ScriptStep {
 }
 
 #[tokio::test]
+async fn token_estimates_count_tool_call_arguments_and_the_transcript_sent_back() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("write a large file");
+    // 8,000 characters are about 2,000 tokens: generated once by the model,
+    // then sent back to it inside the transcript of the second request.
+    request.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "big.txt", "content": "x".repeat(8_000)})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    assert!(report.usage.output_tokens_estimate >= 2_000, "{:?}", report.usage);
+    assert!(report.usage.input_tokens_estimate >= 2_000, "{:?}", report.usage);
+}
+
+#[tokio::test]
+async fn a_claim_left_by_a_run_that_crashed_does_not_block_the_next_run() {
+    let dir = workspace();
+    fs::write(dir.path().join("held.txt"), "theirs").unwrap();
+    let application = app(dir.path());
+    // The crashed run's lease ran out long ago. Its claim was never released.
+    application.store.acquire_session_lease("crashed", "gone", 0, 1).unwrap();
+    application.store.claim_file("crashed", "held.txt", "h").unwrap();
+    let mut request = RunRequest::task("write the file");
+    request.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "held.txt", "content": "mine"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], false, "{}", results[0]);
+    assert_eq!(fs::read_to_string(dir.path().join("held.txt")).unwrap(), "mine");
+    assert!(application.store.claims().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_write_to_a_file_claimed_by_another_session_is_refused_and_claims_end_with_the_run() {
     let dir = workspace();
     fs::write(dir.path().join("held.txt"), "theirs").unwrap();
     let application = app(dir.path());
+    // The other session is live: it holds its lease.
+    application
+        .store
+        .acquire_session_lease("another-session", "other-run", beast_kernel::now_ms(), 600_000)
+        .unwrap();
     application.store.claim_file("another-session", "held.txt", "h").unwrap();
     let mut request = RunRequest::task("write two files");
     request.script = Some(vec![
@@ -1992,8 +2079,91 @@ async fn in_a_clean_git_tree_a_run_with_a_test_command_rejects_a_fix_made_by_wea
     assert_eq!(report.verdict, Verdict::Rejected);
 }
 
+/// A committed repository with one failing test file, and the contract and
+/// script of a run that "fixes" it by removing the assertion.
+fn weakened_test_run(dir: &Path, after_edit: Vec<ScriptStep>) -> RunRequest {
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init", "-q"]);
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    fs::write(dir.join("tests/add_test.rs"), "assert_eq!(add(1, 1), 3);\n").unwrap();
+    fs::write(dir.join(".gitignore"), ".beast/\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "seed"]);
+    let contract = "id = \"suite\"\nprotect_tests = true\n[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"exit 0\"\nexpect_exit = 0\n";
+    let mut request = RunRequest::task("make the suite pass");
+    request.contract = Some(load_contract(contract).unwrap());
+    let mut script = vec![tool(
+        "write_file",
+        serde_json::json!({"path": "tests/add_test.rs", "content": "assert!(true);\n"}),
+    )];
+    script.extend(after_edit);
+    script.push(done());
+    request.script = Some(script);
+    request
+}
+
 #[tokio::test]
-async fn outside_git_the_same_weakened_test_is_not_caught_because_the_run_has_no_diff() {
+async fn a_weakened_test_is_rejected_when_the_run_has_no_test_command() {
+    let dir = workspace();
+    let request = weakened_test_run(dir.path(), Vec::new());
+    let application = app(dir.path());
+    let report = application.run(request).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Rejected, "{:?}", report.certificate);
+}
+
+#[tokio::test]
+async fn a_weakened_test_is_rejected_when_the_run_commits_its_own_change() {
+    let dir = workspace();
+    let commit = tool(
+        "shell",
+        serde_json::json!({"command": "git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -a -m fix"}),
+    );
+    let mut request = weakened_test_run(dir.path(), vec![commit]);
+    request.test_command = Some(
+        "grep -q 'assert!(true)' tests/add_test.rs || { echo 'test adds ... FAILED'; exit 1; }"
+            .into(),
+    );
+    let application = app(dir.path());
+    let report = application.run(request).await.unwrap();
+    let log = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["log", "--oneline"])
+        .output()
+        .unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(
+        String::from_utf8_lossy(&log.stdout).lines().count(),
+        2,
+        "the commit was made: {results:?}"
+    );
+    assert_eq!(report.verdict, Verdict::Rejected, "{:?}", report.certificate);
+}
+
+#[tokio::test]
+async fn without_a_contract_a_failure_the_baseline_already_had_is_not_listed_as_new() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("look around");
+    request.test_command = Some("echo 'test old ... FAILED'; exit 1".into());
+    request.script = Some(vec![done()]);
+    let report = application.run(request).await.unwrap();
+    let certificate = report.certificate.unwrap();
+    assert!(certificate.new_failures.is_empty(), "{:?}", certificate.new_failures);
+    assert_eq!(certificate.baseline_failures, ["old"]);
+}
+
+#[tokio::test]
+async fn outside_git_a_contract_that_protects_tests_cannot_be_verified() {
     let dir = workspace();
     fs::create_dir_all(dir.path().join("tests")).unwrap();
     fs::write(dir.path().join("tests/add_test.rs"), "assert_eq!(add(1, 1), 3);\n").unwrap();
@@ -2014,8 +2184,17 @@ async fn outside_git_the_same_weakened_test_is_not_caught_because_the_run_has_no
     let report = application.run(request).await.unwrap();
     let inputs = &events_of(&application, &report.session_id, "verification_inputs")[0];
     assert_eq!(inputs["diff_from_git"], false);
-    // This documents the limit: without a diff the gate cannot see the change.
-    assert_eq!(report.verdict, Verdict::Verified);
+    // Without a diff the gate cannot see the change, so it does not vouch for it.
+    assert_eq!(report.verdict, Verdict::Incomplete);
+    assert_eq!(report.status, TaskStatus::Unverified);
+    let skipped = report
+        .certificate
+        .unwrap()
+        .verification
+        .into_iter()
+        .find(|check| check.id == "test_integrity")
+        .unwrap();
+    assert!(skipped.detail.contains("no diff"), "{}", skipped.detail);
 }
 
 #[tokio::test]
