@@ -7,6 +7,7 @@ mod budget;
 mod error;
 mod event;
 mod evidence;
+mod limit;
 mod memory;
 mod message;
 mod permission;
@@ -17,6 +18,7 @@ pub use budget::{now_ms, Budget, Usage};
 pub use error::{BeastError, Result};
 pub use event::{chain_hash, now_rfc3339, sha256_hex, Event};
 pub use evidence::{CheckResult, CheckStatus, EvidenceCertificate, ToolEvidence, Verdict};
+pub use limit::{parse_limit_snapshot, unprobed_limit, LimitSnapshot};
 pub use memory::{MemoryClass, MemoryRecord, VerificationState};
 pub use message::{estimate_tokens, ContentBlock, Message, Role};
 pub use permission::{
