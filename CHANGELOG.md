@@ -11,6 +11,11 @@ Sub-agents:
 - Added: a child that changes files outside its worktree is recorded as failed and nothing it made is applied. A change to the parent's policy or acceptance files is put back.
 - Added: `[agents.roles.<role>]` in `.beast/config.toml` sets a role's `model`, `max_requests`, and `max_tokens`.
 - Added: agent rows with a lifecycle (`queued`, `running`, `done`, `failed`, `cancelled`, `crashed`). Stopping the parent stops the child. An agent whose parent run died is marked `crashed` and its worktree removed at the next run or `beast agents`.
+- Added: several `spawn_agent` calls in one model turn run as a batch, at most `[agents] max_parallel` (default 2; 0 or 1 means one at a time) at once. Each child gets an equal share of the requests, tokens, cost, and tool calls the parent has left. Diffs are applied in call order after every child has ended; a later diff that clashes with an earlier one is not applied and names that agent.
+- Added: a `spawn_agent` call with the same role and task as an agent of the session, or as an earlier call of the turn, is refused, starts nothing, and is not counted as a delegation.
+- Added: an `agent_batch` event, and `max_parallel` in `beast agents`.
+- Changed: a child in its private worktree takes and honours no file claims. Its change still reaches the parent only as a patch applied under the parent's claims.
+- Added: the scripted provider takes a `tools` step that returns several tool calls in one reply.
 - Changed: `beast agents` lists whether sub-agents are enabled, the roles, and the agents recorded in the workspace. It printed a fixed note.
 - Fixed: the shell guard removed an empty guarded directory that existed before the command, and a guarded file past the 2,000-file watch limit.
 

@@ -1560,7 +1560,10 @@ fn review(
 
 fn print_agents_text(report: &serde_json::Value) {
     if report["enabled"] == true {
-        println!("sub-agents: enabled, one at a time");
+        match report["max_parallel"].as_u64().unwrap_or(1) {
+            0 | 1 => println!("sub-agents: enabled, one at a time"),
+            many => println!("sub-agents: enabled, up to {many} at a time"),
+        }
     } else {
         println!("sub-agents: disabled; {}", report["how_to_enable"].as_str().unwrap_or(""));
     }

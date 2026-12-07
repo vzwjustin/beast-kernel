@@ -158,6 +158,13 @@ impl GenerateResponse {
     }
 }
 
+/// One tool call of a [`ScriptStep::Tools`] reply.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ScriptCall {
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ScriptStep {
@@ -167,6 +174,10 @@ pub enum ScriptStep {
     Tool {
         name: String,
         arguments: serde_json::Value,
+    },
+    /// One reply that holds several tool calls, in this order.
+    Tools {
+        calls: Vec<ScriptCall>,
     },
     Fail {
         message: String,
@@ -248,6 +259,25 @@ impl ModelProvider for ScriptedProvider {
                     },
                     usage: TokenUsage::default(),
                     events: vec!["tool_call".into(), TRUNCATED.into()],
+                })
+            }
+            ScriptStep::Tools { calls } => {
+                let turn = self.calls();
+                Ok(GenerateResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        blocks: calls
+                            .into_iter()
+                            .enumerate()
+                            .map(|(at, call)| ContentBlock::ToolCall {
+                                id: format!("call-{turn}-{at}"),
+                                name: call.name,
+                                arguments: call.arguments,
+                            })
+                            .collect(),
+                    },
+                    usage: TokenUsage::default(),
+                    events: vec!["tool_call".into()],
                 })
             }
             ScriptStep::Tool { name, arguments } => {
@@ -517,8 +547,8 @@ fn anthropic_body(request: &GenerateRequest) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        sse_text_delta, GenerateRequest, HttpProvider, ModelProvider, ScriptStep, ScriptedProvider,
-        ToolSpec,
+        sse_text_delta, GenerateRequest, HttpProvider, ModelProvider, ScriptCall, ScriptStep,
+        ScriptedProvider, ToolSpec,
     };
     use beast_kernel::{ContentBlock, Message, Role};
     use std::time::Duration;
@@ -598,6 +628,25 @@ mod tests {
         assert_eq!(sse_text_delta(openai).as_deref(), Some("lo"));
         assert_eq!(sse_text_delta("data: [DONE]"), None);
         assert_eq!(sse_text_delta("event: ping"), None);
+    }
+
+    #[tokio::test]
+    async fn a_tools_step_is_one_reply_with_each_call_under_its_own_id() {
+        let provider = ScriptedProvider::new(vec![ScriptStep::Tools {
+            calls: vec![
+                ScriptCall { name: "a".into(), arguments: serde_json::json!({"n": 1}) },
+                ScriptCall { name: "b".into(), arguments: serde_json::json!({"n": 2}) },
+            ],
+        }]);
+        let reply = provider.generate(request("")).await.unwrap();
+        let calls = reply.message.tool_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[0].name, calls[1].name), ("a", "b"));
+        assert_ne!(calls[0].id, calls[1].id);
+        let step: ScriptStep =
+            serde_json::from_str(r#"{"type":"tools","calls":[{"name":"a","arguments":{}}]}"#)
+                .unwrap();
+        assert!(matches!(step, ScriptStep::Tools { calls } if calls.len() == 1));
     }
 
     #[tokio::test]

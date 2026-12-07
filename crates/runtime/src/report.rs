@@ -481,6 +481,7 @@ pub fn agents_report(store: &Store, workspace: &Path, config: &BeastConfig) -> R
         .collect();
     let mut report = json!({
         "enabled": enabled,
+        "max_parallel": config.agents.max_parallel,
         "roles": roles,
         "agents": agents,
     });
@@ -514,6 +515,7 @@ mod agents_report_tests {
         let report = agents_report(&store, workspace, &config).unwrap();
         assert_eq!(report["roles"].as_array().unwrap().len(), 5);
         assert_eq!(report["enabled"], false);
+        assert_eq!(report["max_parallel"], 2);
         assert!(report["how_to_enable"].as_str().unwrap().contains("spawn_agent"));
         let agents = report["agents"].as_array().unwrap();
         assert_eq!(agents.len(), 2);

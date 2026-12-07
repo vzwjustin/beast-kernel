@@ -44,6 +44,12 @@ pub struct RunRequest {
     pub budget: Option<Budget>,
     pub policy_override: Option<Policy>,
     pub workspace_override: Option<PathBuf>,
+    /// The run works in a private worktree made for it. File claims guard one
+    /// workspace against two runs writing the same path, and a private copy
+    /// cannot be raced, so this run neither takes nor honours them. Its change
+    /// reaches the shared workspace only as a patch the parent applies under
+    /// its own claims.
+    pub isolated: bool,
     /// A new user message for a resumed session. `execute` ignores it.
     pub follow_up: Option<String>,
     /// A test command the run measures itself with. It runs before the model
@@ -214,6 +220,7 @@ impl RunRequest {
             budget: None,
             policy_override: None,
             workspace_override: None,
+            isolated: false,
             follow_up: None,
             test_command: None,
             diff_from_git: false,
@@ -1389,38 +1396,106 @@ async fn drive_leased(
             break;
         }
         let mut stop = false;
-        for (id, name, arguments) in calls {
-            if usage.since(&allowance).tool_calls >= budget.max_tool_calls {
-                status = TaskStatus::BudgetExhausted;
-                store.append_event(
-                    &session_id,
-                    "budget_exhausted",
-                    serde_json::json!({"reason": tool_call_limit_reason(budget.max_tool_calls)}),
-                )?;
-                stop = true;
-                break;
-            }
-            let signature = format!("{name}:{arguments}");
-            if stagnation.observe(&signature).is_some() {
-                store.append_event(
-                    &session_id,
-                    "stagnation",
-                    serde_json::json!({"signature": signature}),
-                )?;
-                status = TaskStatus::Blocked;
-                stop = true;
-                break;
-            }
-            // A call while the tool is not offered is answered with an error
-            // that names the missing setting. It does not count and does not
-            // stop the run.
-            if name == crate::agents::SPAWN_AGENT && delegating {
-                usage.delegations += 1;
-                if usage.delegations > budget.max_delegations {
+        let mut waiting: VecDeque<(String, String, serde_json::Value)> = calls.into();
+        // The `spawn_agent` calls of the turn are decided together, when the
+        // first of them is reached, and then run as one batch.
+        let mut spawn_plans: std::collections::HashMap<usize, SpawnPlan> =
+            std::collections::HashMap::new();
+        let mut spawns_planned = false;
+        let mut index = 0usize;
+        while let Some((id, name, arguments)) = waiting.pop_front() {
+            let at = index;
+            index += 1;
+            let mut prepared = None;
+            if name == crate::agents::SPAWN_AGENT {
+                if !spawns_planned {
+                    spawns_planned = true;
+                    let mut asked = vec![(at, &arguments)];
+                    asked.extend(
+                        waiting
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, call)| call.1 == crate::agents::SPAWN_AGENT)
+                            .map(|(later, call)| (at + 1 + later, &call.2)),
+                    );
+                    let planning = ToolCallEnv {
+                        store,
+                        config,
+                        policy: &policy,
+                        session_id: &session_id,
+                        workspace: &workspace,
+                        lease_owner: &lease_owner,
+                        extensions: &extensions,
+                        isolation,
+                        private: request.isolated,
+                        spawn: crate::agents::SpawnEnv {
+                            request,
+                            budget: &budget,
+                            allowance: &allowance,
+                            profile: &profile,
+                            delegating,
+                        },
+                    };
+                    spawn_plans =
+                        plan_spawns(planning, &mut usage, &mut stagnation, &asked).await?;
+                }
+                match spawn_plans.remove(&at) {
+                    Some(SpawnPlan::Answered(done)) => prepared = Some(done),
+                    Some(SpawnPlan::Stop(why)) => {
+                        match why {
+                            SpawnStop::ToolCalls => {
+                                status = TaskStatus::BudgetExhausted;
+                                store.append_event(
+                                    &session_id,
+                                    "budget_exhausted",
+                                    serde_json::json!({
+                                        "reason": tool_call_limit_reason(budget.max_tool_calls)
+                                    }),
+                                )?;
+                            }
+                            SpawnStop::Stagnation(signature) => {
+                                store.append_event(
+                                    &session_id,
+                                    "stagnation",
+                                    serde_json::json!({"signature": signature}),
+                                )?;
+                                status = TaskStatus::Blocked;
+                            }
+                            SpawnStop::Delegation => {
+                                store.append_event(
+                                    &session_id,
+                                    "delegation_denied",
+                                    serde_json::json!({"reason": "delegation ceiling"}),
+                                )?;
+                                status = TaskStatus::Blocked;
+                            }
+                        }
+                        stop = true;
+                        break;
+                    }
+                    None => {
+                        return Err(BeastError::Invalid(
+                            "a spawn_agent call of this turn was not planned".into(),
+                        ));
+                    }
+                }
+            } else {
+                if usage.since(&allowance).tool_calls >= budget.max_tool_calls {
+                    status = TaskStatus::BudgetExhausted;
                     store.append_event(
                         &session_id,
-                        "delegation_denied",
-                        serde_json::json!({"reason": "delegation ceiling"}),
+                        "budget_exhausted",
+                        serde_json::json!({"reason": tool_call_limit_reason(budget.max_tool_calls)}),
+                    )?;
+                    stop = true;
+                    break;
+                }
+                let signature = format!("{name}:{arguments}");
+                if stagnation.observe(&signature).is_some() {
+                    store.append_event(
+                        &session_id,
+                        "stagnation",
+                        serde_json::json!({"signature": signature}),
                     )?;
                     status = TaskStatus::Blocked;
                     stop = true;
@@ -1436,6 +1511,7 @@ async fn drive_leased(
                 lease_owner: &lease_owner,
                 extensions: &extensions,
                 isolation,
+                private: request.isolated,
                 spawn: crate::agents::SpawnEnv {
                     request,
                     budget: &budget,
@@ -1444,7 +1520,8 @@ async fn drive_leased(
                     delegating,
                 },
             };
-            let mut result = run_tool_call(tools_for_call, &mut usage, id, name, arguments).await?;
+            let mut result =
+                run_tool_call(tools_for_call, &mut usage, id, name, arguments, prepared).await?;
             let signal = match result.blocks.first_mut() {
                 Some(ContentBlock::ToolResult { id, name, output, is_error }) => {
                     let signal = error_streak.observe(name, output, *is_error);
@@ -1478,6 +1555,37 @@ async fn drive_leased(
                 status = TaskStatus::Blocked;
                 stop = true;
                 break;
+            }
+        }
+        // A spawn call that stopped the run before it was reached was counted
+        // when it was decided. It is not recorded, so it is not counted.
+        if spawn_plans.values().any(|plan| matches!(plan, SpawnPlan::Stop(SpawnStop::Delegation))) {
+            usage.delegations = usage.delegations.saturating_sub(1);
+        }
+        // Children of the batch have already run, and the model is owed a
+        // result for each of them even though the run stops before its turn.
+        for (at, (id, name, arguments)) in (index..).zip(waiting) {
+            if let Some(SpawnPlan::Answered(done)) = spawn_plans.remove(&at) {
+                let env = ToolCallEnv {
+                    store,
+                    config,
+                    policy: &policy,
+                    session_id: &session_id,
+                    workspace: &workspace,
+                    lease_owner: &lease_owner,
+                    extensions: &extensions,
+                    isolation,
+                    private: request.isolated,
+                    spawn: crate::agents::SpawnEnv {
+                        request,
+                        budget: &budget,
+                        allowance: &allowance,
+                        profile: &profile,
+                        delegating,
+                    },
+                };
+                transcript
+                    .push(run_tool_call(env, &mut usage, id, name, arguments, Some(done)).await?);
             }
         }
         if stop {
@@ -1993,7 +2101,155 @@ struct ToolCallEnv<'a> {
     lease_owner: &'a str,
     extensions: &'a std::sync::Arc<crate::extensions::Extensions>,
     isolation: bool,
+    /// Whether the run has a private worktree, so claims do not apply.
+    private: bool,
     spawn: crate::agents::SpawnEnv<'a>,
+}
+
+/// What the run loop decided for one `spawn_agent` call of a turn before any
+/// call of the turn ran.
+enum SpawnPlan {
+    /// The call was answered: it ran as part of the batch, or a hook or a
+    /// check refused it.
+    Answered(PreparedSpawn),
+    /// The call stops the run, as the same check would for any other tool.
+    Stop(SpawnStop),
+}
+
+enum SpawnStop {
+    ToolCalls,
+    Stagnation(String),
+    Delegation,
+}
+
+/// A `spawn_agent` call that was already answered.
+struct PreparedSpawn {
+    /// What the pre-tool hooks reported.
+    outcomes: Vec<(String, String)>,
+    answer: beast_tools::ToolOutput,
+    /// Whether a pre-tool hook refused the call, so no post-tool hook runs.
+    refused: bool,
+    /// Whether the call counts as a delegation when the session is resumed.
+    counted: bool,
+}
+
+/// Decide the `spawn_agent` calls of one model turn together, in call order,
+/// then run those that may run as one batch. `asked` holds each call's place
+/// in the turn and its arguments; the first is the call the loop is at.
+///
+/// Per call, in order: the tool-call limit, stagnation, and the delegation
+/// ceiling stop the run as they would for any tool, and a call past one of
+/// them is not part of the batch. A call that repeats work is refused and is
+/// not a delegation. Then the pre-tool hooks run; a call one refuses is
+/// answered with its refusal. The checks see the counts from before the batch,
+/// as the children have not run.
+async fn plan_spawns(
+    env: ToolCallEnv<'_>,
+    usage: &mut Usage,
+    stagnation: &mut StagnationDetector,
+    asked: &[(usize, &serde_json::Value)],
+) -> Result<std::collections::HashMap<usize, SpawnPlan>> {
+    let ToolCallEnv {
+        store,
+        config,
+        policy,
+        session_id,
+        workspace,
+        lease_owner,
+        extensions,
+        isolation,
+        private: _,
+        spawn,
+    } = env;
+    let first = asked.first().map_or(0, |(at, _)| *at);
+    let mut plans = std::collections::HashMap::new();
+    // The call's place, its arguments, what its hooks reported, and whether it counts.
+    type Admitted<'a> = (usize, &'a serde_json::Value, Vec<(String, String)>, bool);
+    let mut admitted: Vec<Admitted<'_>> = Vec::new();
+    let mut earlier = Vec::new();
+    for &(at, arguments) in asked {
+        let ahead = u32::try_from(at - first).unwrap_or(u32::MAX);
+        if usage.since(spawn.allowance).tool_calls.saturating_add(ahead)
+            >= spawn.budget.max_tool_calls
+        {
+            plans.insert(at, SpawnPlan::Stop(SpawnStop::ToolCalls));
+            break;
+        }
+        let signature = format!("{}:{arguments}", crate::agents::SPAWN_AGENT);
+        if stagnation.observe(&signature).is_some() {
+            plans.insert(at, SpawnPlan::Stop(SpawnStop::Stagnation(signature)));
+            break;
+        }
+        // A call while the tool is not offered is answered with an error that
+        // names the missing setting. It does not count. Nor does one that
+        // repeats work: it starts nothing.
+        let mut counted = false;
+        let mut key = None;
+        if spawn.delegating {
+            key = crate::agents::key_of(arguments);
+            let repeats = match &key {
+                Some(key) => crate::agents::repeat_of(store, session_id, key, &earlier)?.is_some(),
+                None => false,
+            };
+            if !repeats {
+                counted = true;
+                usage.delegations += 1;
+                if usage.delegations > spawn.budget.max_delegations {
+                    plans.insert(at, SpawnPlan::Stop(SpawnStop::Delegation));
+                    break;
+                }
+            }
+        }
+        let (before, hook_policy) = (extensions.clone(), policy.clone());
+        let hook_tool = crate::agents::SPAWN_AGENT.to_string();
+        let hook_env = hook_detail(arguments);
+        let pre = tokio::task::spawn_blocking(move || {
+            run_pre_hooks(&hook_policy, &before, isolation, &hook_tool, &hook_env)
+        });
+        let (refusal, outcomes) = keep_lease(store, session_id, lease_owner, pre)
+            .await?
+            .map_err(|error| BeastError::Tool(error.to_string()))?;
+        match refusal {
+            Some(refusal) => {
+                plans.insert(
+                    at,
+                    SpawnPlan::Answered(PreparedSpawn {
+                        outcomes,
+                        answer: refusal,
+                        refused: true,
+                        counted,
+                    }),
+                );
+            }
+            None => {
+                earlier.push(key);
+                admitted.push((at, arguments, outcomes, counted));
+            }
+        }
+    }
+    if admitted.is_empty() {
+        return Ok(plans);
+    }
+    let parent = crate::agents::Parent {
+        store,
+        config,
+        policy,
+        workspace,
+        session_id,
+        lease_owner,
+        extensions,
+        isolation,
+        env: spawn,
+    };
+    let arguments: Vec<&serde_json::Value> = admitted.iter().map(|call| call.1).collect();
+    let answers = crate::agents::run_batch(parent, usage, &arguments).await?;
+    for ((at, _, outcomes, counted), answer) in admitted.into_iter().zip(answers) {
+        plans.insert(
+            at,
+            SpawnPlan::Answered(PreparedSpawn { outcomes, answer, refused: false, counted }),
+        );
+    }
+    Ok(plans)
 }
 
 /// The `recheck` event for a second measurement of the failures in `added`.
@@ -2102,6 +2358,7 @@ async fn run_tool_call(
     id: String,
     name: String,
     arguments: serde_json::Value,
+    prepared: Option<PreparedSpawn>,
 ) -> Result<Message> {
     let ToolCallEnv {
         store,
@@ -2112,16 +2369,19 @@ async fn run_tool_call(
         lease_owner,
         extensions,
         isolation,
-        spawn,
+        private,
+        spawn: _,
     } = env;
     let command =
         arguments.get("command").and_then(|value| value.as_str()).unwrap_or("").to_string();
+    let spawn_counted = prepared.as_ref().is_some_and(|done| done.counted);
+    let spawn_answer = prepared;
     // A run that crashed never released its claims. Its lease has run out.
     store.release_stale_claims(now_ms())?;
     let context = ToolContext {
         policy: policy.clone(),
         session_id: session_id.to_string(),
-        claims: store.claims()?,
+        claims: if private { std::collections::HashMap::new() } else { store.claims()? },
         network_isolation: isolation,
         filesystem_sandbox: config.filesystem_sandbox,
     };
@@ -2129,18 +2389,41 @@ async fn run_tool_call(
     let tool_args = arguments.clone();
     let hooks = extensions.clone();
     let detail = hook_detail(&arguments);
-    let pre_claim =
-        claim_before_write(store, session_id, workspace, &name, &arguments, &context.claims)?;
+    let pre_claim = if private {
+        PreClaim::NotNeeded
+    } else {
+        claim_before_write(store, session_id, workspace, &name, &arguments, &context.claims)?
+    };
     let (output, hook_outcomes) = if let PreClaim::Refused(message) = &pre_claim {
         (beast_tools::ToolOutput::error(message.clone()), vec![])
+    } else if let Some(done) = spawn_answer {
+        // The children ran as a batch before this call was reached, and the
+        // pre-tool hooks ran with them. The post-tool hooks run here, as for
+        // any tool.
+        let PreparedSpawn { outcomes, answer, refused, .. } = done;
+        if refused {
+            (answer, outcomes)
+        } else {
+            let (after, policy) = (extensions.clone(), context.policy.clone());
+            let (hook_tool, answered) = (tool_name.clone(), answer.clone());
+            let post = tokio::task::spawn_blocking(move || {
+                run_post_hooks(&policy, &after, isolation, &hook_tool, &detail, &answered)
+            });
+            let mut outcomes = outcomes;
+            outcomes.extend(
+                keep_lease(store, session_id, lease_owner, post)
+                    .await?
+                    .map_err(|error| BeastError::Tool(error.to_string()))?,
+            );
+            (answer, outcomes)
+        }
     } else if name == crate::hypotheses::HYPOTHESIS
         || name == crate::raw_output::TOOL_OUTPUT
         || name == crate::code_index::CODE_INDEX
-        || name == crate::agents::SPAWN_AGENT
     {
-        // These tools read session state or the code index, or run a child
-        // session, so the run loop answers them itself. Hooks still run
-        // around it, off the async thread, as for any tool.
+        // These tools read session state or the code index, so the run loop
+        // answers them itself. Hooks still run around it, off the async
+        // thread, as for any tool.
         let (before, policy) = (extensions.clone(), context.policy.clone());
         let (hook_tool, hook_env) = (tool_name.clone(), detail.clone());
         let pre = tokio::task::spawn_blocking(move || {
@@ -2154,19 +2437,6 @@ async fn run_tool_call(
             None => {
                 let answer = if name == crate::hypotheses::HYPOTHESIS {
                     crate::hypotheses::handle(store, session_id, workspace, &arguments)?
-                } else if name == crate::agents::SPAWN_AGENT {
-                    let parent = crate::agents::Parent {
-                        store,
-                        config,
-                        policy: &context.policy,
-                        workspace,
-                        session_id,
-                        lease_owner,
-                        extensions,
-                        isolation,
-                        env: spawn,
-                    };
-                    crate::agents::handle(parent, usage, &arguments).await?
                 } else if name == crate::code_index::CODE_INDEX {
                     // Indexing reads the whole tree, so it runs off the async thread.
                     let (dir, asked) = (workspace.to_path_buf(), arguments.clone());
@@ -2227,7 +2497,8 @@ async fn run_tool_call(
             serde_json::json!({"tool": name, "reason": redact(&output.content)}),
         )?;
     }
-    let effects = record_file_effects(store, session_id, workspace, &name, &arguments, &output)?;
+    let effects =
+        record_file_effects(store, session_id, workspace, &name, &arguments, &output, !private)?;
     if !effects.claim_conflicts.is_empty() {
         store.append_event(
             session_id,
@@ -2281,7 +2552,7 @@ async fn run_tool_call(
         "output": stored,
         "files": output.files_touched,
     });
-    if name == crate::agents::SPAWN_AGENT && !spawn.delegating {
+    if name == crate::agents::SPAWN_AGENT && !spawn_counted {
         // The loop did not count this call as a delegation, and a resume must not.
         recorded["not_counted"] = serde_json::json!(true);
     }

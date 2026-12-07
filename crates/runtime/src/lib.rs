@@ -116,6 +116,9 @@ pub struct PolicyConfig {
 /// Sub-agent settings in `.beast/config.toml`:
 ///
 /// ```toml
+/// [agents]
+/// max_parallel = 2
+///
 /// [agents.roles.reviewer]
 /// model = "mock-premium"
 /// max_requests = 6
@@ -123,12 +126,25 @@ pub struct PolicyConfig {
 ///
 /// Role names are `implementer`, `test_engineer`, `investigator`, `reviewer`,
 /// and `security`. A role with no entry runs on the parent's model and budget.
-/// Sub-agents run one at a time.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `max_parallel` is how many sub-agents started by one model turn run at the
+/// same time; 0 or 1 runs them one at a time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentsConfig {
     #[serde(default)]
     pub roles: BTreeMap<AgentRole, RoleConfig>,
+    #[serde(default = "default_max_parallel")]
+    pub max_parallel: u32,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self { roles: BTreeMap::new(), max_parallel: default_max_parallel() }
+    }
+}
+
+fn default_max_parallel() -> u32 {
+    2
 }
 
 /// What one role overrides. Unset fields keep the parent's values.
@@ -601,7 +617,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "spawn_agent_in_run_loop",
         true,
-        "with [policy] allow = [\"spawn_agent\"] and budget.max_delegations above 0 (never on a lightweight task) the model is offered spawn_agent(role, task). It runs a child session, one at a time, in a detached git worktree of the workspace's HEAD (uncommitted edits are not visible to it), under the role's narrowed policy and the parent's remaining budget, with a child that cannot spawn. The parent's hooks, filter packs, and standing contracts apply to it. The worktree is always removed. An implementer or test_engineer change comes back as a diff applied to the parent under the parent's policy and claims, all files or none; a diff that renames, deletes, changes a mode, holds binary data, creates a file that already exists, or no longer matches is not applied and is returned as text, and a child that did not finish normally has nothing applied. Read-only roles never have anything applied. Files git ignores are not carried back, an executable bit is not kept, and a file is rewritten with a final newline. max_tokens of a role caps input and output tokens each. Sub-agents run one after another. A shell command in a child is not confined to the worktree: a change it makes to the parent's policy or acceptance files is put back, and any other change to the parent's files fails the agent and is reported, not undone. A child under a subscription CLI provider runs that CLI's own agent. A run that crashes leaves its agent rows running until the next run marks them crashed and removes their worktrees. Not exercised: a real model driving spawn_agent, and a child with filesystem_sandbox on",
+        "with [policy] allow = [\"spawn_agent\"] and budget.max_delegations above 0 (never on a lightweight task) the model is offered spawn_agent(role, task). It runs a child session in a detached git worktree of the workspace's HEAD (uncommitted edits are not visible to it), under the role's narrowed policy and the parent's remaining budget, with a child that cannot spawn. The parent's hooks, filter packs, and standing contracts apply to it. The worktree is always removed. An implementer or test_engineer change comes back as a diff applied to the parent under the parent's policy and claims, all files or none; a diff that renames, deletes, changes a mode, holds binary data, creates a file that already exists, or no longer matches is not applied and is returned as text, and a child that did not finish normally has nothing applied. Read-only roles never have anything applied. Files git ignores are not carried back, an executable bit is not kept, and a file is rewritten with a final newline. max_tokens of a role caps input and output tokens each. Several spawn_agent calls in one model turn are one batch: their children run at the same time on one task, at most [agents] max_parallel (default 2; 0 or 1 means one at a time) at once, each with an equal share of what the parent has left (requests, tokens, cost, tool calls; wall time is not split). A batch's diffs are applied in call order after every child has ended; a diff that no longer applies because an earlier child of the batch changed the same file is not applied and is returned as text, naming that agent. A call with the same role and task as an agent already recorded for the session or as an earlier call of its batch is refused and starts nothing. Limits: children of a batch cannot see each other's changes, so tasks that depend on each other must go in separate turns; a change one child makes outside its worktree cannot be attributed, so every child of that batch is recorded as failed and nothing from it is applied; the children run as futures of the parent's one task and share its store connection, so their run loops interleave at awaits (shell commands and git run on blocking threads) and are not CPU-parallel; spawn calls of a turn run together at the position of the first one, so a non-spawn tool placed between them runs after the batch though its result keeps its place; checks on the tool-call budget for the later calls of a batch use the counts from before the batch. A shell command in a child is not confined to the worktree: a change it makes to the parent's policy or acceptance files is put back, and any other change to the parent's files fails the agent and is reported, not undone. A child under a subscription CLI provider runs that CLI's own agent. A run that crashes leaves its agent rows running until the next run marks them crashed and removes their worktrees. Not exercised: a real model driving spawn_agent, and a child with filesystem_sandbox on",
     ));
     reports.push(report(
         "hypothesis_ledger_in_run_loop",
@@ -883,6 +899,11 @@ mod agents_config_tests {
         let plain = parse("").unwrap();
         assert_eq!(plain.agents, AgentsConfig::default());
         assert!(plain.agents.roles.is_empty());
+        assert_eq!(plain.agents.max_parallel, 2);
+        assert_eq!(config.agents.max_parallel, 2, "a table without it keeps the default");
+        assert_eq!(parse("[agents]\nmax_parallel = 4\n").unwrap().agents.max_parallel, 4);
+        assert_eq!(parse("[agents]\nmax_parallel = 0\n").unwrap().agents.max_parallel, 0);
+        assert!(parse("[agents]\nmax_parallel = -1\n").is_err());
 
         assert!(parse("[agents.roles.boss]\nmodel = \"x\"\n").is_err());
         assert!(parse("[agents]\nbogus = 1\n").is_err());
