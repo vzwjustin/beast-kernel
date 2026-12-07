@@ -29,6 +29,9 @@ pub enum BeastError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Other(String),
+    /// The user stopped the request. It says nothing about the provider.
+    #[error("interrupted by the user")]
+    Interrupted,
 }
 
 impl BeastError {
@@ -43,6 +46,8 @@ impl BeastError {
             Self::Provider(_) => 6,
             Self::Unavailable(_) => 7,
             Self::Conflict(_) => 8,
+            // As a process stopped by Ctrl+C reports.
+            Self::Interrupted => 130,
             Self::NotFound(_) | Self::Tool(_) | Self::Storage(_) | Self::Io(_) | Self::Other(_) => {
                 1
             }

@@ -98,18 +98,60 @@ impl ToolOutput {
     }
 }
 
+/// How a shell command is cut off from the network on this OS.
+#[cfg(target_os = "macos")]
+pub const NETWORK_ISOLATION: &str = "sandbox-exec with a Seatbelt profile that denies network, Apple events, and LaunchServices opens; mach services stay reachable, so it is weaker than a network namespace";
+#[cfg(not(target_os = "macos"))]
+pub const NETWORK_ISOLATION: &str = "unshare --net --map-root-user";
+
+/// The macOS Seatbelt profile: what the user may do, except any network
+/// access (loopback and local sockets included), sending Apple events, and
+/// opening apps or documents through LaunchServices. The last two are the
+/// known ways a command starts a process outside the sandbox that has the
+/// network, such as `open -a Terminal x.command`. Other mach services stay
+/// reachable, so this is weaker than a network namespace, and it is not a
+/// filesystem sandbox.
+#[cfg(target_os = "macos")]
+const NO_NETWORK_PROFILE: &str =
+    "(version 1)(allow default)(deny network*)(deny appleevent-send)(deny lsopen)";
+
 #[must_use]
 pub fn network_isolation_available() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
-        Command::new("unshare")
-            .args(["--net", "--map-root-user", "true"])
+        isolated_shell("true")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .map(|status| status.success())
             .unwrap_or(false)
     })
+}
+
+/// `sh -c command` with no network. See [`isolated`].
+fn isolated_shell(command: &str) -> Command {
+    let shell = if cfg!(target_os = "macos") { "/bin/sh" } else { "sh" };
+    let mut wrapped = isolated(shell);
+    wrapped.args(["-c", command]);
+    wrapped
+}
+
+/// `program` with no network: in a new network namespace on Linux, under the
+/// Seatbelt profile on macOS. The caller adds the program's arguments.
+/// `sandbox-exec` is named by absolute path so `PATH` cannot swap it.
+pub(crate) fn isolated(program: &str) -> Command {
+    #[cfg(target_os = "macos")]
+    {
+        let mut wrapped = Command::new("/usr/bin/sandbox-exec");
+        wrapped.args(["-p", NO_NETWORK_PROFILE, program]);
+        wrapped
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut wrapped = Command::new("unshare");
+        wrapped.args(["--net", "--map-root-user", "--", program]);
+        wrapped
+    }
 }
 
 pub fn execute_tool(
@@ -306,7 +348,9 @@ fn search(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
             continue;
         }
         let path = entry.path();
-        if path.components().any(|component| {
+        // Only directories inside the workspace are skipped; the workspace may
+        // itself sit under a `target` or `node_modules` directory.
+        if path.strip_prefix(&root).unwrap_or(path).components().any(|component| {
             matches!(
                 component.as_os_str().to_str(),
                 Some("target" | ".git" | ".beast" | "node_modules")
@@ -468,9 +512,7 @@ fn run_shell(
     isolate_net: bool,
 ) -> Result<(i32, String), String> {
     let cmd = if isolate_net {
-        let mut wrapped = Command::new("unshare");
-        wrapped.args(["--net", "--map-root-user", "--", "sh", "-c", command]);
-        wrapped
+        isolated_shell(command)
     } else {
         let mut wrapped = Command::new("sh");
         wrapped.arg("-c").arg(command);
@@ -618,6 +660,8 @@ pub fn patch_target_paths(diff: &str) -> Vec<String> {
 }
 
 struct PatchHunk {
+    /// The old line number the header gives (`@@ -l,c`), when it gives one.
+    old_start: Option<usize>,
     old_lines: Vec<String>,
     new_lines: Vec<String>,
 }
@@ -642,6 +686,12 @@ fn hunk_counts(header: &str) -> Option<(usize, usize)> {
     Some((count(parts.next()?, '-')?, count(parts.next()?, '+')?))
 }
 
+/// The old start line in a hunk header `@@ -l,c +l,c @@`. `None` for a bare `@@`.
+fn hunk_start(header: &str) -> Option<usize> {
+    let range = header.split_whitespace().nth(1)?.strip_prefix('-')?;
+    range.split(',').next()?.parse().ok()
+}
+
 /// Read a unified diff into the files it changes.
 ///
 /// Inside a hunk a line is content, so an added line whose text starts with
@@ -658,10 +708,12 @@ fn parse_patch(diff: &str) -> Result<Vec<PatchFile>, String> {
     let mut in_hunk = false;
     // Lines the current hunk header says are still to come: (old, new).
     let mut owed: Option<(usize, usize)> = None;
+    let mut start: Option<usize> = None;
     let push_hunk = |current: &Option<String>,
                      files: &mut Vec<PatchFile>,
                      old_lines: &mut Vec<String>,
-                     new_lines: &mut Vec<String>| {
+                     new_lines: &mut Vec<String>,
+                     old_start: Option<usize>| {
         let Some(path) = current.clone() else {
             old_lines.clear();
             new_lines.clear();
@@ -671,6 +723,7 @@ fn parse_patch(diff: &str) -> Result<Vec<PatchFile>, String> {
             return;
         }
         let hunk = PatchHunk {
+            old_start,
             old_lines: std::mem::take(old_lines),
             new_lines: std::mem::take(new_lines),
         };
@@ -688,7 +741,7 @@ fn parse_patch(diff: &str) -> Result<Vec<PatchFile>, String> {
             let file_boundary = line.starts_with("diff --git ")
                 || (line.starts_with("--- ") && next_is_header && !more_owed);
             if file_boundary || line.starts_with("@@") {
-                push_hunk(&current, &mut files, &mut old_lines, &mut new_lines);
+                push_hunk(&current, &mut files, &mut old_lines, &mut new_lines, start);
                 in_hunk = false;
                 owed = None;
             }
@@ -715,9 +768,10 @@ fn parse_patch(diff: &str) -> Result<Vec<PatchFile>, String> {
         } else if line.starts_with("@@") {
             in_hunk = true;
             owed = hunk_counts(line);
+            start = hunk_start(line);
         }
     }
-    push_hunk(&current, &mut files, &mut old_lines, &mut new_lines);
+    push_hunk(&current, &mut files, &mut old_lines, &mut new_lines, start);
     Ok(files)
 }
 
@@ -769,9 +823,15 @@ fn apply_diff_files(
             String::new()
         };
         let mut lines = split_keep(original.as_str());
+        // Lines earlier hunks added (or removed) move where a later one lands.
+        let mut shift: isize = 0;
         for hunk in file.hunks {
-            lines = replace_sequence(&lines, &hunk.old_lines, &hunk.new_lines)
+            let hint = hunk.old_start.map(|start| start.saturating_add_signed(shift));
+            lines = replace_sequence(&lines, &hunk.old_lines, &hunk.new_lines, hint)
                 .ok_or_else(|| format!("hunk context did not match {relative}"))?;
+            let added = isize::try_from(hunk.new_lines.len()).unwrap_or(isize::MAX);
+            let removed = isize::try_from(hunk.old_lines.len()).unwrap_or(isize::MAX);
+            shift = shift.saturating_add(added - removed);
         }
         let mut body = lines.join("\n");
         if !body.is_empty() {
@@ -807,24 +867,33 @@ fn split_keep(text: &str) -> Vec<String> {
     lines
 }
 
-fn replace_sequence(lines: &[String], old: &[String], new: &[String]) -> Option<Vec<String>> {
+/// Replace the `old` lines with `new`. `hint` is the hunk header's old start
+/// line: the match nearest it is taken, and lines with no old side are
+/// inserted after line `hint` (`@@ -2,0` inserts after line 2). Without a
+/// hint the first match is taken and an insertion goes to the start.
+fn replace_sequence(
+    lines: &[String],
+    old: &[String],
+    new: &[String],
+    hint: Option<usize>,
+) -> Option<Vec<String>> {
+    let splice = |at: usize, len: usize| {
+        let mut next = lines[..at].to_vec();
+        next.extend(new.iter().cloned());
+        next.extend(lines[at + len..].iter().cloned());
+        next
+    };
     if old.is_empty() {
-        let mut next = new.to_vec();
-        next.extend(lines.iter().cloned());
-        return Some(next);
+        return Some(splice(hint.unwrap_or(0).min(lines.len()), 0));
     }
     if lines.len() < old.len() {
         return None;
     }
-    for start in 0..=lines.len() - old.len() {
-        if lines[start..start + old.len()] == *old {
-            let mut next = lines[..start].to_vec();
-            next.extend(new.iter().cloned());
-            next.extend(lines[start + old.len()..].iter().cloned());
-            return Some(next);
-        }
-    }
-    None
+    let target = hint.map_or(0, |line| line.saturating_sub(1));
+    (0..=lines.len() - old.len())
+        .filter(|start| lines[*start..*start + old.len()] == *old)
+        .min_by_key(|start| start.abs_diff(target))
+        .map(|start| splice(start, old.len()))
 }
 
 fn git(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
@@ -1347,7 +1416,11 @@ diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-two\n+TWO\n"
         assert_eq!(output.exit_code, Some(0), "{}", output.content);
         assert!(output.content.contains("started"), "{}", output.content);
         // A job that left the process group cannot be signalled; the call
-        // still returns at the limit instead of waiting for it.
+        // still returns at the limit instead of waiting for it. `setsid` is a
+        // util-linux command that macOS does not ship.
+        if !cfg!(target_os = "linux") {
+            return;
+        }
         let started = std::time::Instant::now();
         let output = execute_tool(
             &ctx,
@@ -1613,6 +1686,58 @@ diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-two\n+TWO\n"
         assert!(!output.is_error);
         assert!(!output.content.contains("supersecretvalue123"));
         assert!(output.content.contains("[REDACTED]"));
+    }
+
+    /// The isolated shell cannot reach a listener that the same shell reaches
+    /// without isolation, and the command's own exit status comes through.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_sandbox_cuts_a_shell_off_from_the_network() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connect = format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}");
+        let timeout = std::time::Duration::from_secs(10);
+        let (open, _) = crate::run_shell(&connect, root.path(), timeout, false).unwrap();
+        assert_eq!(open, 0, "the listener must be reachable without the sandbox");
+        let (isolated, _) = crate::run_shell(&connect, root.path(), timeout, true).unwrap();
+        assert_ne!(isolated, 0, "the sandboxed shell reached the network");
+        let (status, output) =
+            crate::run_shell("echo inside; exit 7", root.path(), timeout, true).unwrap();
+        assert_eq!((status, output.trim()), (7, "inside"));
+        assert!(network_isolation_available());
+    }
+
+    #[test]
+    fn a_hunk_lands_at_its_line_number_not_the_first_matching_text() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("cfg.txt");
+        fs::write(&file, "a\nb\nc\nx = 1\nd\nx = 1\n").unwrap();
+        let ctx = context(root.path(), false);
+        // An insertion after line 2, then a change to the second `x = 1` (line 6,
+        // line 7 once the insertion has moved it).
+        let diff =
+            "--- a/cfg.txt\n+++ b/cfg.txt\n@@ -2,0 +3 @@\n+INSERTED\n@@ -6 +7 @@\n-x = 1\n+x = 2\n";
+        let patched = execute_tool(&ctx, "apply_patch", &serde_json::json!({"diff": diff}));
+        assert!(!patched.is_error, "{}", patched.content);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a\nb\nINSERTED\nc\nx = 1\nd\nx = 2\n");
+        // A header with no line number still takes the first match.
+        let bare = "--- a/cfg.txt\n+++ b/cfg.txt\n@@\n-x = 1\n+x = 3\n";
+        let patched = execute_tool(&ctx, "apply_patch", &serde_json::json!({"diff": bare}));
+        assert!(!patched.is_error, "{}", patched.content);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a\nb\nINSERTED\nc\nx = 3\nd\nx = 2\n");
+    }
+
+    #[test]
+    fn search_finds_files_in_a_workspace_that_sits_under_a_target_directory() {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("target").join("project");
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(root.join("lib.rs"), "fn needle() {}\n").unwrap();
+        fs::write(root.join("target").join("built.rs"), "fn needle() {}\n").unwrap();
+        let output =
+            execute_tool(&context(&root, false), "search", &serde_json::json!({"query": "needle"}));
+        assert_eq!(output.content, "lib.rs:1:fn needle() {}", "{}", output.content);
     }
 
     #[test]

@@ -145,7 +145,7 @@ fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
         .join("\n")
 }
 
-fn open_terminal() -> io::Result<ratatui::DefaultTerminal> {
+pub(crate) fn open_terminal() -> io::Result<ratatui::DefaultTerminal> {
     match ratatui::try_init() {
         Ok(terminal) => Ok(terminal),
         Err(error) => {

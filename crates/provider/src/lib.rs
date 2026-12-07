@@ -11,7 +11,7 @@ mod route;
 mod subscription;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,6 +46,51 @@ pub struct ToolSpec {
 
 pub type DeltaHandler = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Something a provider reports besides its reply: a complete text message,
+/// or its account of the finished turn. Text deltas go to
+/// [`GenerateRequest::on_delta`] instead. It is shown live and never recorded;
+/// the reply the provider returns is what the run records.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Activity {
+    Text(String),
+    /// The CLI's own account of the finished turn. A subscription reports an
+    /// API-equivalent cost; nothing is billed by BEAST.
+    Done {
+        cost_usd: Option<f64>,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+    },
+}
+
+pub type ActivityHandler = Arc<dyn Fn(Activity) + Send + Sync>;
+
+/// How a stopped request reads in the event log: the display text of
+/// [`BeastError::Interrupted`], which a provider returns when the user stops
+/// it through [`GenerateRequest::cancel`].
+pub const INTERRUPTED: &str = "interrupted by the user";
+
+fn cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// `future`'s output, or an [`INTERRUPTED`] error once the cancel flag is set.
+/// The flag is checked every 50 ms, so a stalled connection still stops.
+async fn unless_cancelled<T>(
+    cancel: Option<&Arc<AtomicBool>>,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, BeastError> {
+    let Some(flag) = cancel else { return Ok(future.await) };
+    let stopped = async {
+        while !flag.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        value = future => Ok(value),
+        () = stopped => Err(BeastError::Interrupted),
+    }
+}
+
 #[derive(Clone)]
 pub struct GenerateRequest {
     pub model: String,
@@ -54,6 +99,21 @@ pub struct GenerateRequest {
     pub api_key: String,
     pub timeout: Duration,
     pub on_delta: Option<DeltaHandler>,
+    /// Live reports from a provider that has them, such as the Claude Code
+    /// CLI's cost for a turn.
+    pub on_activity: Option<ActivityHandler>,
+    /// Set to stop the request. A provider checks it while it waits and then
+    /// fails with [`BeastError::Interrupted`].
+    pub cancel: Option<Arc<AtomicBool>>,
+    /// The BEAST session this request belongs to. A subscription CLI that
+    /// keeps its own conversation keeps it under this id.
+    pub session_id: Option<String>,
+    /// An earlier turn of this session already got a reply, so a CLI that
+    /// keeps a conversation continues it instead of starting one.
+    pub continues: bool,
+    /// The subscription CLI permission mode the user chose: `acceptEdits` or
+    /// `plan`. Any other value is not passed on.
+    pub permission_mode: Option<String>,
     /// The most tokens the model may write in one reply. Sent as `max_tokens`
     /// on the Messages API. The OpenAI-compatible request does not carry it.
     pub max_output_tokens: u32,
@@ -268,9 +328,10 @@ impl ModelProvider for HttpProvider {
             } else {
                 builder.bearer_auth(&request.api_key)
             };
-            let response = builder.send().await.map_err(|error| {
-                BeastError::Provider(scrub(&error.to_string(), &request.api_key))
-            })?;
+            let response =
+                unless_cancelled(request.cancel.as_ref(), builder.send()).await?.map_err(
+                    |error| BeastError::Provider(scrub(&error.to_string(), &request.api_key)),
+                )?;
             if response.status().as_u16() == 429 && attempt == 1 {
                 tokio::time::sleep(Duration::from_millis(15)).await;
                 continue;
@@ -284,14 +345,27 @@ impl ModelProvider for HttpProvider {
                 )));
             }
             // Bytes are joined before they are decoded: a chunk can end in the
-            // middle of a character.
+            // middle of a character. A watcher gets each complete line's text
+            // delta as it arrives; the reply is parsed from the whole body.
             let mut bytes = Vec::new();
+            let mut line = Vec::new();
+            let mut streamed = false;
             let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
+            while let Some(chunk) = unless_cancelled(request.cancel.as_ref(), stream.next()).await?
+            {
                 let chunk = chunk.map_err(|error| {
                     BeastError::Provider(scrub(&error.to_string(), &request.api_key))
                 })?;
                 bytes.extend_from_slice(&chunk);
+                let Some(callback) = &request.on_delta else { continue };
+                line.extend_from_slice(&chunk);
+                while let Some(end) = line.iter().position(|byte| *byte == b'\n') {
+                    let complete: Vec<u8> = line.drain(..=end).collect();
+                    if let Some(text) = sse_text_delta(&String::from_utf8_lossy(&complete)) {
+                        streamed = true;
+                        callback(&text);
+                    }
+                }
             }
             let collected = String::from_utf8_lossy(&bytes);
             let parsed = match self.protocol {
@@ -299,17 +373,29 @@ impl ModelProvider for HttpProvider {
                 Protocol::AnthropicMessages => parse_anthropic_sse(&collected),
             }
             .map_err(BeastError::Provider)?;
-            if let Some(callback) = &request.on_delta {
-                if let Some(text) = parsed.message.blocks.iter().find_map(|block| match block {
-                    ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                }) {
-                    callback(text);
+            // A server that ignored `stream: true`, or a last line with no
+            // newline, streamed nothing: the watcher gets the reply at once.
+            if let Some(callback) = request.on_delta.as_ref().filter(|_| !streamed) {
+                let text = parsed.message.plain_text();
+                if !text.is_empty() {
+                    callback(&text);
                 }
             }
             return Ok(parsed);
         }
     }
+}
+
+/// The reply text one SSE `data:` line adds: an Anthropic `text_delta` or an
+/// OpenAI chat `delta.content`.
+fn sse_text_delta(line: &str) -> Option<String> {
+    let data = line.trim().strip_prefix("data:")?.trim();
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    let anthropic = value.pointer("/delta/text").filter(|_| {
+        value.pointer("/delta/type").and_then(|kind| kind.as_str()) == Some("text_delta")
+    });
+    let text = anthropic.or_else(|| value.pointer("/choices/0/delta/content"))?.as_str()?;
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 fn scrub(text: &str, secret: &str) -> String {
@@ -431,7 +517,8 @@ fn anthropic_body(request: &GenerateRequest) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        GenerateRequest, HttpProvider, ModelProvider, ScriptStep, ScriptedProvider, ToolSpec,
+        sse_text_delta, GenerateRequest, HttpProvider, ModelProvider, ScriptStep, ScriptedProvider,
+        ToolSpec,
     };
     use beast_kernel::{ContentBlock, Message, Role};
     use std::time::Duration;
@@ -492,8 +579,25 @@ mod tests {
             api_key: api_key.into(),
             timeout: Duration::from_secs(2),
             on_delta: None,
+            on_activity: None,
+            cancel: None,
+            session_id: None,
+            continues: false,
+            permission_mode: None,
             max_output_tokens: 4096,
         }
+    }
+
+    #[test]
+    fn sse_lines_give_their_text_delta_for_both_protocols() {
+        let anthropic = r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}"#;
+        assert_eq!(sse_text_delta(anthropic).as_deref(), Some("Hel"));
+        let json = r#"data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{"}}"#;
+        assert_eq!(sse_text_delta(json), None);
+        let openai = r#"data: {"choices":[{"delta":{"content":"lo"}}]}"#;
+        assert_eq!(sse_text_delta(openai).as_deref(), Some("lo"));
+        assert_eq!(sse_text_delta("data: [DONE]"), None);
+        assert_eq!(sse_text_delta("event: ping"), None);
     }
 
     #[tokio::test]

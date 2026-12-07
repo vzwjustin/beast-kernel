@@ -1187,6 +1187,38 @@ fn done() -> ScriptStep {
 }
 
 #[tokio::test]
+async fn a_follow_up_message_grants_a_fresh_budget_and_a_bare_resume_does_not() {
+    let dir = workspace();
+    let application = app(dir.path());
+    // One request: the tool call uses it, so the run stops before its reply.
+    let tight = Budget { max_requests: 1, ..Budget::default() };
+    let mut first = RunRequest::task("look around");
+    first.script = Some(vec![tool("list_dir", serde_json::json!({"path": "."})), done()]);
+    first.budget = Some(tight.clone());
+    let report = application.run(first).await.unwrap();
+    assert_eq!(report.status, TaskStatus::BudgetExhausted);
+    let session = report.session_id;
+
+    // A resume with no message keeps counting against the spent budget.
+    let mut bare = RunRequest::task(String::new());
+    bare.script = Some(vec![done()]);
+    bare.budget = Some(tight.clone());
+    let again = application.resume(&session, bare).await.unwrap();
+    assert_eq!(again.status, TaskStatus::BudgetExhausted);
+
+    // A message from the user is consent to spend a fresh budget.
+    let mut follow = RunRequest::task(String::new());
+    follow.follow_up = Some("keep going".into());
+    follow.script = Some(vec![done()]);
+    follow.budget = Some(tight);
+    let resumed = application.resume(&session, follow).await.unwrap();
+    assert_ne!(resumed.status, TaskStatus::BudgetExhausted);
+    assert_eq!(resumed.assistant_text, "done");
+    // The session's totals still count everything.
+    assert_eq!(resumed.usage.requests, 2);
+}
+
+#[tokio::test]
 async fn token_estimates_count_tool_call_arguments_and_the_transcript_sent_back() {
     let dir = workspace();
     let application = app(dir.path());
@@ -1371,6 +1403,8 @@ async fn file_tools_cannot_write_harness_state_so_a_model_cannot_install_a_hook(
     assert!(!dir.path().join(".beast/hooks.toml").exists());
 }
 
+// Needs bubblewrap, which only exists on Linux.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_filesystem_sandbox_confines_shell_writes_to_the_workspace_and_enforces_the_timeout() {
     let dir = workspace();
@@ -1854,6 +1888,8 @@ async fn a_file_a_shell_call_wrote_is_claimed_so_another_live_run_cannot_overwri
     assert!(first.store.claims().unwrap().is_empty());
 }
 
+// Needs bubblewrap, which only exists on Linux.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn in_the_filesystem_sandbox_a_shell_call_cannot_change_a_file_another_live_run_holds() {
     let dir = workspace();

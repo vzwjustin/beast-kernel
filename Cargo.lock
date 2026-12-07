@@ -238,6 +238,7 @@ dependencies = [
  "async-trait",
  "beast-kernel",
  "futures",
+ "nix 0.32.0",
  "reqwest",
  "serde",
  "serde_json",
@@ -298,6 +299,7 @@ dependencies = [
  "beast-runtime",
  "crossterm",
  "ratatui",
+ "unicode-width",
 ]
 
 [[package]]

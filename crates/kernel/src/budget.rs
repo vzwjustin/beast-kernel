@@ -82,6 +82,27 @@ impl Usage {
         }
         Ok(())
     }
+
+    /// What was spent since `base`, the usage when an allowance began: the
+    /// counters are differences and the clock is this usage's own. Delegations
+    /// are not spending, so they stay whole.
+    #[must_use]
+    pub fn since(&self, base: &Usage) -> Usage {
+        Usage {
+            input_tokens_estimate: self
+                .input_tokens_estimate
+                .saturating_sub(base.input_tokens_estimate),
+            output_tokens_estimate: self
+                .output_tokens_estimate
+                .saturating_sub(base.output_tokens_estimate),
+            requests: self.requests.saturating_sub(base.requests),
+            tool_calls: self.tool_calls.saturating_sub(base.tool_calls),
+            estimated_cost_micros: self
+                .estimated_cost_micros
+                .saturating_sub(base.estimated_cost_micros),
+            ..self.clone()
+        }
+    }
 }
 
 #[must_use]
@@ -95,6 +116,29 @@ pub fn now_ms() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::{Budget, Usage};
+
+    #[test]
+    fn spending_since_a_base_is_checked_against_a_fresh_budget() {
+        let budget = Budget::default();
+        let spent = Usage {
+            input_tokens_estimate: budget.max_input_tokens + 10,
+            requests: 7,
+            tool_calls: 40,
+            delegations: 1,
+            started_ms: 5,
+            ..Usage::default()
+        };
+        assert!(spent.check(&budget, 5).is_err());
+        let later = Usage {
+            input_tokens_estimate: spent.input_tokens_estimate + 100,
+            requests: 8,
+            ..spent.clone()
+        };
+        let fresh = later.since(&spent);
+        assert_eq!((fresh.input_tokens_estimate, fresh.requests, fresh.tool_calls), (100, 1, 0));
+        assert_eq!((fresh.delegations, fresh.started_ms), (1, 5));
+        assert!(Usage { delegations: 0, ..fresh }.check(&budget, 5).is_ok());
+    }
 
     #[test]
     fn a_request_limit_of_n_allows_n_requests_and_no_more() {

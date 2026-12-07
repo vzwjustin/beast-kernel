@@ -39,10 +39,10 @@ use beast_verify::Contract;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub use beast_provider::{ModelCard, RouteDecision, ScriptStep};
+pub use beast_provider::{Activity, ModelCard, RouteDecision, ScriptStep};
 pub use engine::{
     execute, explain_session, run_test_command, visible_tool_names, RunReport, RunRequest,
-    StagnationDetector, TestRun,
+    StagnationDetector, TestRun, Watch,
 };
 pub use mcp::{mcp_call_tool, mcp_list_tools, McpCall};
 pub use mcp_server::handle_mcp_request;
@@ -428,7 +428,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         report(
             "os_network_isolation",
             beast_tools::network_isolation_available(),
-            "unshare --net --map-root-user",
+            beast_tools::NETWORK_ISOLATION,
         ),
         report("git", command_ok("git", &["--version"]), "git executable"),
         report("rustc", command_ok("rustc", &["--version"]), "rustc executable"),
@@ -474,7 +474,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "subscription_runs",
         true,
-        "beast run --provider claude, codex, gemini, or cursor hands the task to that official CLI, started in the workspace, and records its answer under the name <id>-cli. Such a run is read-only through Claude Code by the owner's decision: claude -p refuses a write nobody approved and BEAST passes it no permission setting, so a task that needs an edit ends rejected. The CLI applies its own permissions outside BEAST's path jail, and no token count or cost is recorded. Claude answered live prompts on 2026-12-07; the Codex, Gemini, and Cursor CLIs were run only as fakes",
+        "beast run --provider claude drives Claude Code as a model only: its built-in tools, MCP servers, slash commands, and the user's CLAUDE.md, hooks, plugins, and skills are off, and it asks for BEAST's tools in <tool_call> blocks that BEAST runs under its own policy, path jail, hooks, and budget. Claude ran real BEAST-driven tasks on 2026-12-07. Codex, Gemini, and Cursor still run their own agents with their own permissions, outside BEAST's path jail, and were run only as fakes. Runs are recorded under the name <id>-cli; the CLI's own token count and cost are shown live but not recorded",
     ));
     reports.push(report(
         "lessons_on_failures",

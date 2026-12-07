@@ -11,6 +11,7 @@ publish.workspace = true
 async-trait.workspace = true
 beast-kernel.workspace = true
 futures.workspace = true
+nix.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

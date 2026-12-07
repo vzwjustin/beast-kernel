@@ -4,7 +4,7 @@
 
 BEAST spends a Claude, Codex, Cursor, or Gemini subscription by executing the official CLI. The invocations are:
 
-- Claude: `claude -p --output-format json`, after `claude auth login`. See the [headless](https://code.claude.com/docs/en/headless) and [authentication](https://code.claude.com/docs/en/authentication) pages.
+- Claude: `claude -p --output-format stream-json --verbose --include-partial-messages --tools "" --strict-mcp-config --disable-slash-commands --safe-mode --system-prompt-file <file>`, with the prompt on stdin, after `claude auth login`. BEAST drives it: Claude has no tools of its own and asks for BEAST tools in `<tool_call>` blocks, which BEAST runs under its policy. See the [headless](https://code.claude.com/docs/en/headless) and [authentication](https://code.claude.com/docs/en/authentication) pages.
 - Codex: `codex exec --json --sandbox workspace-write`, after `codex login`. The sandbox flag is `workspace-write`. BEAST does not pass `danger-full-access`. See [Codex auth](https://developers.openai.com/codex/auth) and [non-interactive mode](https://developers.openai.com/codex/non-interactive-mode).
 - Gemini: `gemini -p`. Sign-in is an interactive `gemini` session with the Google account that holds Google AI Pro or Ultra. BEAST does not spawn a Gemini login. See [Gemini CLI authentication](https://geminicli.com/docs/get-started/authentication/).
 - Cursor: the `agent` or `cursor-agent` binary, and only when that binary's `--help` documents `-p` or `--print`. Login is `<binary> login` only when help lists `login`. The vendor page is [Cursor headless](https://cursor.com/docs/cli/headless). The help text of the installed binary is the gate BEAST uses.
@@ -19,7 +19,7 @@ For the child process only, BEAST removes the environment variables that switch 
 
 BEAST does not read `~/.claude`, `~/.codex/auth.json`, Gemini credential caches, or Cursor tokens. It does not impersonate those clients.
 
-The official CLI enforces its own permissions. That enforcement is outside BEAST's path jail.
+Claude acts only through BEAST's tools. Codex, Gemini, and Cursor run their own agents: those CLIs enforce their own permissions, outside BEAST's path jail.
 
 HTTP adapters stay as ADR 0002 describes them. Native Gemini, Bedrock, and Hugging Face adapters remain unavailable. The subscription path does not add those parsers.
 

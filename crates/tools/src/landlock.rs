@@ -11,6 +11,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[cfg(target_os = "linux")]
 use landlock::{
     AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, ABI,
 };
@@ -99,10 +100,17 @@ fn in_probe_binary() -> bool {
     name == "beast-landlock-probe"
 }
 
+/// Landlock exists only on Linux; elsewhere the ruleset is never enforced.
+#[cfg(not(target_os = "linux"))]
+fn enforce_write_ruleset(_allowed: &Path) -> bool {
+    false
+}
+
 /// Write access for Landlock ABI v3, which includes truncate.
 ///
 /// `std::fs::write` opens with `O_TRUNC`. ABI v3 is the first one that can
 /// deny that, and this kernel's Landlock ABI is newer than v3.
+#[cfg(target_os = "linux")]
 fn enforce_write_ruleset(allowed: &Path) -> bool {
     let abi = ABI::V3;
     let access = AccessFs::from_write(abi);

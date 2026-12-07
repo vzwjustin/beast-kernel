@@ -49,6 +49,10 @@ fn subscriptions_probe_official_clis_and_connect_does_not_spawn_an_empty_login()
     write_exe(
         &bin.join("claude"),
         r#"#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "  --tools <tools...>  --strict-mcp-config  --disable-slash-commands  --safe-mode  --include-partial-messages"
+  exit 0
+fi
 if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
   echo "logged in"
   exit 0
@@ -62,6 +66,7 @@ if [ "$1" = "-p" ]; then
     echo "api key leaked" >&2
     exit 3
   fi
+  printf '%s\n' '{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}'
   printf '%s\n' '{"result":"claude says hi"}'
   exit 0
 fi
@@ -144,7 +149,7 @@ exit 1
     );
     assert!(run_body.contains("\"provider_error\":null"), "{run_body}");
     assert!(
-        run_body.contains("this turn was executed by the official subscription CLI. BEAST did not read its tokens."),
+        run_body.contains("the model was the official Claude Code CLI with its own tools, MCP servers, and commands turned off. BEAST ran every tool call under its policy. BEAST did not read its tokens."),
         "{run_body}"
     );
     assert!(!run_body.contains("sk-should-not-leak"), "{run_body}");

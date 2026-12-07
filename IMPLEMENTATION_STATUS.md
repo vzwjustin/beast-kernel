@@ -21,6 +21,7 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Router, no parallel premium | Verified | route tests; `parallel_premium` stays false |
 | Files, patch, search, git read | Verified | tools tests |
 | Shell with unshare or fail-closed | Verified | tools and acceptance tests accept either outcome |
+| Shell network isolation on macOS | Verified | `sandbox-exec` with a deny-network Seatbelt profile. `the_macos_sandbox_cuts_a_shell_off_from_the_network` reaches a local listener without it and fails to with it, using `/usr/bin/nc` from stock macOS |
 | HTTP deny without Network | Verified | tools and acceptance tests |
 | Compose cannot escape the jail | Verified | tools and acceptance tests |
 | Context compiler | Verified | context tests and model-switch acceptance test. Two memories of one class no longer displace each other |

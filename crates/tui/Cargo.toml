@@ -11,6 +11,7 @@ publish.workspace = true
 beast-runtime.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
+unicode-width.workspace = true
 
 [lints]
 workspace = true
