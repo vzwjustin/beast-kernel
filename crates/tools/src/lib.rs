@@ -1313,6 +1313,21 @@ mod tests {
         assert_eq!(read("eval/holdout/case.txt"), "expected 6\n");
     }
 
+    #[test]
+    fn a_guarded_file_past_the_watch_limit_is_not_removed_as_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("eval/holdout")).unwrap();
+        for index in 0..2050 {
+            fs::write(root.join(format!("eval/holdout/case{index:04}.txt")), "x\n").unwrap();
+        }
+        let mut ctx = context(root, false);
+        ctx.policy.require_os_network_isolation = false;
+        let output = execute_tool(&ctx, "shell", &serde_json::json!({ "command": "true" }));
+        assert!(!output.is_error, "{}", output.content);
+        assert_eq!(fs::read_dir(root.join("eval/holdout")).unwrap().count(), 2050);
+    }
+
     fn context(root: &std::path::Path, allow_network: bool) -> ToolContext {
         let mut policy = Policy::workspace_default(root.to_path_buf());
         policy.require_os_network_isolation = true;
