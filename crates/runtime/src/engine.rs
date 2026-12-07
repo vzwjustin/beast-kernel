@@ -44,6 +44,68 @@ pub struct RunRequest {
     pub workspace_override: Option<PathBuf>,
     /// A new user message for a resumed session. `execute` ignores it.
     pub follow_up: Option<String>,
+    /// A test command the run measures itself with. It runs before the model
+    /// loop to fill `baseline_failures` and after it to fill
+    /// `current_failures`, with `sh -c` in the workspace and the caller's own
+    /// permissions. It comes from the caller, never from model text.
+    pub test_command: Option<String>,
+    /// Take the diff from `git diff HEAD` at the end of the run. `execute`
+    /// sets it when a test command is given and the tree was clean at the start.
+    pub diff_from_git: bool,
+}
+
+/// One run of a test command.
+#[derive(Clone, Debug)]
+pub struct TestRun {
+    pub exit_code: Option<i32>,
+    pub passed: bool,
+    /// Failing test names read from the output. Empty for an unknown format.
+    pub failures: Vec<String>,
+    pub output: String,
+}
+
+/// The name recorded as a failure when a test command failed and no failing
+/// test name was recognised in its output.
+const UNNAMED_TEST_FAILURE: &str = "<test command failed>";
+
+impl TestRun {
+    /// The failure set of this run. A failed run with no recognised name
+    /// still counts as one failure, so it is never read as a pass.
+    #[must_use]
+    pub fn failure_set(&self) -> Vec<String> {
+        if !self.passed && self.failures.is_empty() {
+            return vec![UNNAMED_TEST_FAILURE.to_string()];
+        }
+        self.failures.clone()
+    }
+}
+
+/// Run `command` with `sh -c` in `workspace` and read the failing test names.
+pub fn run_test_command(workspace: &std::path::Path, command: &str) -> Result<TestRun> {
+    let output =
+        std::process::Command::new("sh").arg("-c").arg(command).current_dir(workspace).output()?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(TestRun {
+        exit_code: output.status.code(),
+        passed: output.status.success(),
+        failures: beast_verify::failing_tests(&text),
+        output: text,
+    })
+}
+
+/// `git diff HEAD` of the workspace, or `None` outside a git repository.
+fn git_diff_head(workspace: &std::path::Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["diff", "--no-ext-diff", "HEAD", "--"])
+        .output()
+        .ok()?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 impl RunRequest {
@@ -62,6 +124,8 @@ impl RunRequest {
             policy_override: None,
             workspace_override: None,
             follow_up: None,
+            test_command: None,
+            diff_from_git: false,
         }
     }
 }
@@ -128,10 +192,25 @@ pub fn visible_tool_names(profile: &ExecutionProfile) -> Vec<&'static str> {
 pub async fn execute(
     store: &Store,
     config: &BeastConfig,
-    request: RunRequest,
+    mut request: RunRequest,
 ) -> Result<RunReport> {
     let workspace =
         request.workspace_override.clone().unwrap_or_else(|| PathBuf::from(&config.workspace));
+    // The baseline is measured before anything is recorded, so the stored
+    // verification inputs carry it.
+    let baseline_run = match request.test_command.clone() {
+        Some(command) => {
+            let dir = workspace.clone();
+            let run = tokio::task::spawn_blocking(move || run_test_command(&dir, &command))
+                .await
+                .map_err(|error| BeastError::Invalid(format!("test command: {error}")))??;
+            request.baseline_failures = run.failure_set();
+            request.diff_from_git = request.diff.is_none()
+                && git_diff_head(&workspace).is_some_and(|diff| diff.trim().is_empty());
+            Some(run)
+        }
+        None => None,
+    };
     let profile = infer_profile(&request.task, request.profile.clone().or(config.profile.clone()));
     let mut budget = request.budget.clone().unwrap_or_else(|| config.budget.clone());
     budget.max_delegations = delegation_ceiling(&profile, &budget);
@@ -144,7 +223,15 @@ pub async fn execute(
     // that sees the new session cannot resume it ahead of this run.
     let lease_owner = Uuid::new_v4().to_string();
     store.acquire_session_lease(&session_id, &lease_owner, now_ms(), LEASE_TTL_MS)?;
-    let recorded = record_new_session(store, &request, &row, &task_id, &profile, &now);
+    let recorded =
+        record_new_session(store, &request, &row, &task_id, &profile, &now).and_then(|()| {
+            match (&baseline_run, &request.test_command) {
+                (Some(run), Some(command)) => {
+                    record_test_run(store, &session_id, "baseline", command, run)
+                }
+                _ => Ok(()),
+            }
+        });
     if let Err(error) = recorded {
         store.release_session_lease(&session_id, &lease_owner)?;
         return Err(error);
@@ -274,8 +361,30 @@ fn contract_hash(contract: &beast_verify::Contract) -> String {
     sha256_hex(&serde_json::to_vec(contract).unwrap_or_default())
 }
 
+fn record_test_run(
+    store: &Store,
+    session_id: &str,
+    phase: &str,
+    command: &str,
+    run: &TestRun,
+) -> Result<()> {
+    store.append_event(
+        session_id,
+        "tests_measured",
+        serde_json::json!({
+            "phase": phase,
+            "command": redact(command),
+            "exit_code": run.exit_code,
+            "passed": run.passed,
+            "failures": run.failure_set(),
+        }),
+    )?;
+    Ok(())
+}
+
 fn has_verification_inputs(request: &RunRequest) -> bool {
     request.diff.is_some()
+        || request.test_command.is_some()
         || !request.baseline_failures.is_empty()
         || !request.current_failures.is_empty()
 }
@@ -293,6 +402,8 @@ fn record_verification_inputs(store: &Store, session_id: &str, request: &RunRequ
             "baseline_failures": request.baseline_failures,
             "current_failures": request.current_failures,
             "diff": request.diff.as_deref().map(redact),
+            "test_command": request.test_command.as_deref().map(redact),
+            "diff_from_git": request.diff_from_git,
         }),
     )?;
     Ok(())
@@ -318,7 +429,12 @@ fn restore_verification_inputs(
     };
     request.baseline_failures = names("baseline_failures");
     request.current_failures = names("current_failures");
-    request.diff = stored.payload.get("diff").and_then(|value| value.as_str()).map(String::from);
+    let text =
+        |key: &str| stored.payload.get(key).and_then(|value| value.as_str()).map(String::from);
+    request.diff = text("diff");
+    request.test_command = text("test_command");
+    request.diff_from_git =
+        stored.payload.get("diff_from_git").and_then(serde_json::Value::as_bool).unwrap_or(false);
     Ok(())
 }
 
@@ -951,11 +1067,27 @@ async fn drive_leased(
     }
 
     debug_assert_eq!(policy.allow, granted_before);
+    let mut measured = None;
+    if let Some(command) = &request.test_command {
+        let (dir, shell_command) = (workspace.clone(), command.clone());
+        let run = keep_lease(
+            store,
+            &session_id,
+            &lease_owner,
+            tokio::task::spawn_blocking(move || run_test_command(&dir, &shell_command)),
+        )
+        .await?
+        .map_err(|error| BeastError::Invalid(format!("test command: {error}")))??;
+        record_test_run(store, &session_id, "current", command, &run)?;
+        let diff = if request.diff_from_git { git_diff_head(&workspace) } else { None };
+        measured = Some((run.failure_set(), diff));
+    }
     finish_run(
         store,
         config,
         request,
         RunEnd {
+            measured,
             workspace,
             profile,
             policy,
@@ -1035,6 +1167,9 @@ async fn ask_model(
 
 /// How the model loop left a run, handed to [`finish_run`].
 struct RunEnd {
+    /// The failure set and the git diff the run measured at its end, when it
+    /// has a test command. They replace the ones in the request.
+    measured: Option<(Vec<String>, Option<String>)>,
     workspace: PathBuf,
     profile: ExecutionProfile,
     policy: Policy,
@@ -1060,6 +1195,7 @@ fn finish_run(
     end: RunEnd,
 ) -> Result<RunReport> {
     let RunEnd {
+        measured,
         workspace,
         profile,
         policy,
@@ -1071,6 +1207,10 @@ fn finish_run(
         provider_error,
         isolation,
     } = end;
+    let (current_failures, diff) = match &measured {
+        Some((failures, diff)) => (failures, diff.as_deref().or(request.diff.as_deref())),
+        None => (&request.current_failures, request.diff.as_deref()),
+    };
     let outcome = if let Some(contract) = &request.contract {
         if matches!(status, TaskStatus::Failed | TaskStatus::BudgetExhausted | TaskStatus::Blocked)
         {
@@ -1080,16 +1220,16 @@ fn finish_run(
                 contract,
                 workspace: &workspace,
                 baseline_failures: &request.baseline_failures,
-                current_failures: &request.current_failures,
-                diff: request.diff.as_deref(),
+                current_failures,
+                diff,
             };
             // With a diff, a baseline failure that disappears through a
             // test-only change is rejected as not a fix.
-            Some(match request.diff.as_deref() {
+            Some(match diff {
                 Some(diff) => verify_with_counterfactual(
                     verify_request,
                     &request.baseline_failures,
-                    &request.current_failures,
+                    current_failures,
                     diff,
                 ),
                 None => verify(verify_request),
@@ -1107,7 +1247,7 @@ fn finish_run(
             TaskStatus::Failed => Verdict::Incomplete,
             _ => Verdict::Incomplete,
         };
-        (verdict, Vec::new(), request.current_failures.clone(), Vec::new())
+        (verdict, Vec::new(), current_failures.clone(), Vec::new())
     };
     status = match (&status, &verdict) {
         (TaskStatus::Failed, _) => TaskStatus::Failed,

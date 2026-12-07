@@ -1887,3 +1887,126 @@ async fn a_resume_verifies_with_the_failure_sets_the_session_was_started_with() 
     assert!(fixed.certificate.unwrap().new_failures.is_empty());
     assert_eq!(events_of(&application, &started.session_id, "verification_inputs").len(), 2);
 }
+
+#[tokio::test]
+async fn a_run_with_a_test_command_measures_its_own_baseline_and_current_failures() {
+    let dir = workspace();
+    fs::write(dir.path().join("fails.txt"), "test old::kept ... FAILED\n").unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("break one more test");
+    request.test_command = Some("cat fails.txt; test ! -s fails.txt".into());
+    request.contract = Some(load_contract("id = \"baseline\"\nprotect_tests = true\n").unwrap());
+    request.script = Some(vec![
+        tool(
+            "shell",
+            serde_json::json!({"command": "echo 'test new::panic ... FAILED' >> fails.txt"}),
+        ),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Rejected);
+    let certificate = report.certificate.unwrap();
+    assert_eq!(certificate.baseline_failures, ["old::kept"]);
+    assert_eq!(certificate.new_failures, ["new::panic"]);
+    let measured = events_of(&application, &report.session_id, "tests_measured");
+    assert_eq!(measured.len(), 2);
+    assert_eq!(measured[0]["phase"], "baseline");
+    assert_eq!(measured[1]["failures"], serde_json::json!(["new::panic", "old::kept"]));
+
+    // A resume measures again with the stored command and keeps the baseline.
+    let mut second = RunRequest::task("");
+    second.script = Some(vec![
+        tool(
+            "shell",
+            serde_json::json!({"command": "echo 'test old::kept ... FAILED' > fails.txt"}),
+        ),
+        done(),
+    ]);
+    let resumed = application.resume(&report.session_id, second).await.unwrap();
+    let certificate = resumed.certificate.unwrap();
+    assert!(certificate.new_failures.is_empty(), "{:?}", certificate.new_failures);
+    assert_eq!(certificate.baseline_failures, ["old::kept"]);
+}
+
+#[tokio::test]
+async fn a_test_command_that_fails_without_a_recognised_name_still_counts_as_a_failure() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("break the build");
+    request.test_command = Some("test ! -e broken".into());
+    request.contract = Some(load_contract("id = \"baseline\"\nprotect_tests = true\n").unwrap());
+    request.script =
+        Some(vec![tool("shell", serde_json::json!({"command": "touch broken"})), done()]);
+    let report = application.run(request).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Rejected);
+    assert_eq!(report.certificate.unwrap().new_failures, ["<test command failed>"]);
+}
+
+#[tokio::test]
+async fn in_a_clean_git_tree_a_run_with_a_test_command_rejects_a_fix_made_by_weakening_the_test() {
+    let dir = workspace();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init", "-q"]);
+    fs::create_dir_all(dir.path().join("tests")).unwrap();
+    fs::write(dir.path().join("tests/add_test.rs"), "assert_eq!(add(1, 1), 3);\n").unwrap();
+    fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "seed"]);
+    let application = app(dir.path());
+    let command =
+        "grep -q 'assert!(true)' tests/add_test.rs || { echo 'test adds ... FAILED'; exit 1; }";
+    let contract = "id = \"suite\"\nprotect_tests = true\n[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"exit 0\"\nexpect_exit = 0\n";
+    let mut request = RunRequest::task("make the suite pass");
+    request.test_command = Some(command.into());
+    request.contract = Some(load_contract(contract).unwrap());
+    request.script = Some(vec![
+        tool(
+            "write_file",
+            serde_json::json!({"path": "tests/add_test.rs", "content": "assert!(true);\n"}),
+        ),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let inputs = &events_of(&application, &report.session_id, "verification_inputs")[0];
+    assert_eq!(inputs["diff_from_git"], true, "{inputs}");
+    assert_eq!(inputs["baseline_failures"], serde_json::json!(["adds"]));
+    let current = &events_of(&application, &report.session_id, "tests_measured")[1];
+    assert_eq!(current["passed"], true, "{current}");
+    // The tests pass now, and only because the assertion was removed.
+    assert_eq!(report.verdict, Verdict::Rejected);
+}
+
+#[tokio::test]
+async fn outside_git_the_same_weakened_test_is_not_caught_because_the_run_has_no_diff() {
+    let dir = workspace();
+    fs::create_dir_all(dir.path().join("tests")).unwrap();
+    fs::write(dir.path().join("tests/add_test.rs"), "assert_eq!(add(1, 1), 3);\n").unwrap();
+    let application = app(dir.path());
+    let command =
+        "grep -q 'assert!(true)' tests/add_test.rs || { echo 'test adds ... FAILED'; exit 1; }";
+    let contract = "id = \"suite\"\nprotect_tests = true\n[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"exit 0\"\nexpect_exit = 0\n";
+    let mut request = RunRequest::task("make the suite pass");
+    request.test_command = Some(command.into());
+    request.contract = Some(load_contract(contract).unwrap());
+    request.script = Some(vec![
+        tool(
+            "write_file",
+            serde_json::json!({"path": "tests/add_test.rs", "content": "assert!(true);\n"}),
+        ),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let inputs = &events_of(&application, &report.session_id, "verification_inputs")[0];
+    assert_eq!(inputs["diff_from_git"], false);
+    // This documents the limit: without a diff the gate cannot see the change.
+    assert_eq!(report.verdict, Verdict::Verified);
+}

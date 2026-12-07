@@ -40,7 +40,8 @@ use uuid::Uuid;
 
 pub use beast_provider::{ModelCard, RouteDecision, ScriptStep};
 pub use engine::{
-    execute, explain_session, visible_tool_names, RunReport, RunRequest, StagnationDetector,
+    execute, explain_session, run_test_command, visible_tool_names, RunReport, RunRequest,
+    StagnationDetector, TestRun,
 };
 pub use mcp::{mcp_call_tool, mcp_list_tools, McpCall};
 pub use mcp_server::handle_mcp_request;

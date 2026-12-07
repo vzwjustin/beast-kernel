@@ -1901,3 +1901,39 @@ fn review_blocks_a_weakened_test_and_a_protected_path_and_passes_a_plain_change(
     assert!(!bad.status.success());
     assert!(!dir.path().join("x").exists());
 }
+
+#[test]
+fn run_with_a_test_command_reports_the_failure_the_run_introduced() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let script = dir.path().join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"type":"tool","name":"shell","arguments":{"command":"echo 'test new::panic ... FAILED' > fails.txt"}},
+            {"type":"text","text":"done"}]"#,
+    )
+    .unwrap();
+    let contract = dir.path().join("contract.toml");
+    std::fs::write(&contract, "id = \"suite\"\nprotect_tests = true\n").unwrap();
+    let run = beast(
+        dir.path(),
+        &[
+            "run",
+            "--task",
+            "change code",
+            "--script",
+            script.to_str().unwrap(),
+            "--contract",
+            contract.to_str().unwrap(),
+            "--test-command",
+            "touch fails.txt; cat fails.txt; test ! -s fails.txt",
+            "--json",
+        ],
+    );
+    let body = String::from_utf8(run.stdout).unwrap();
+    assert!(!run.status.success(), "{body}");
+    let session = json_string_field(&body, "session_id");
+    let replay = String::from_utf8(beast(dir.path(), &["replay", &session]).stdout).unwrap();
+    assert!(replay.contains("tests_measured"), "{replay}");
+    assert!(replay.contains("new::panic"), "{replay}");
+}

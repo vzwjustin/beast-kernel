@@ -60,6 +60,11 @@ enum Commands {
         /// Ignore `.beast/config.toml` and run with the built-in defaults.
         #[arg(long, conflicts_with_all = ["provider", "model", "base_url"])]
         isolated: bool,
+        /// Run this test command before and after the run, with `sh -c` and
+        /// your own permissions. The failing tests become the baseline and the
+        /// current failure sets the contract is verified with.
+        #[arg(long)]
+        test_command: Option<String>,
     },
     /// Continue a stored session from its recorded events. This calls the model again.
     ///
@@ -500,9 +505,20 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             );
             Ok(0)
         }
-        Commands::Run { task, script, contract, provider, model, base_url, profile, isolated } => {
+        Commands::Run {
+            task,
+            script,
+            contract,
+            provider,
+            model,
+            base_url,
+            profile,
+            isolated,
+            test_command,
+        } => {
             let mut request = scripted_request(task, script, contract)?;
             request.profile = profile.as_deref().map(parse_profile).transpose()?;
+            request.test_command = test_command;
             let report = if isolated {
                 App::run_isolated(&workspace, request).await?
             } else {
@@ -1348,14 +1364,8 @@ fn run_tests(
             .collect(),
         None => Vec::new(),
     };
-    let output =
-        std::process::Command::new("sh").arg("-c").arg(&command).current_dir(workspace).output()?;
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let failures = beast_verify::failing_tests(&text);
+    let run = beast_runtime::run_test_command(workspace, &command)?;
+    let (text, failures, passed) = (run.output, run.failures, run.passed);
     let (preexisting, new_failures) = beast_verify::classify_failures(&known, &failures);
     let fixed: Vec<&String> = known.iter().filter(|name| !failures.contains(name)).collect();
     if let Some(path) = &write_baseline {
@@ -1365,7 +1375,6 @@ fn run_tests(
         }
         std::fs::write(path, body)?;
     }
-    let passed = output.status.success();
     if !passed && failures.is_empty() {
         eprintln!("note: the command failed and no failing test name was recognised in its output");
         eprint!("{}", beast_kernel::redact(&tail(&text, 40)));
@@ -1374,7 +1383,7 @@ fn run_tests(
         json,
         &serde_json::json!({
             "command": command,
-            "exit_code": output.status.code(),
+            "exit_code": run.exit_code,
             "passed": passed,
             "failures": failures,
             "new_failures": new_failures,
