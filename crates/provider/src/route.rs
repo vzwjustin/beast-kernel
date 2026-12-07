@@ -281,6 +281,17 @@ pub fn require_provider(card: &ModelCard) -> Result<ModelCard, String> {
     Ok(card.clone())
 }
 
+/// Return a clone of `card` when `context_window` is nonzero.
+///
+/// A context window of 0 is an error. The error names `window`. The clone
+/// keeps the card's `context_window` and `verified_limits`.
+pub fn require_window(card: &ModelCard) -> Result<ModelCard, String> {
+    if card.context_window == 0 {
+        return Err("window is zero".into());
+    }
+    Ok(card.clone())
+}
+
 pub fn route(registry: &[ModelCard], request: &RouteRequest) -> Result<RouteDecision, String> {
     let mut eligible: Vec<&ModelCard> = registry
         .iter()
@@ -366,8 +377,8 @@ fn score(card: &ModelCard, stats: &HashMap<String, ModelStat>) -> f64 {
 mod tests {
     use super::{
         builtin_registry, card_ignoring_unverified_snapshot, estimate_cost_micros, load_registry,
-        require_provider, route, route_named, route_nonzero_window, route_under_ceiling, ModelCard,
-        ModelStat, RouteRequest,
+        require_provider, require_window, route, route_named, route_nonzero_window,
+        route_under_ceiling, ModelCard, ModelStat, RouteRequest,
     };
     use beast_kernel::ExecutionProfile;
     use std::collections::HashMap;
@@ -670,6 +681,44 @@ verified_limits = true
             let card = require_provider(&seed).unwrap();
             assert_eq!(card.id, seed.id);
             assert_eq!(card.provider, seed.provider);
+            assert_eq!(card.context_window, seed.context_window);
+            assert!(!card.verified_limits, "{}", seed.id);
+            assert!(!seed.verified_limits, "{}", seed.id);
+        }
+        assert!(saw_remote);
+    }
+
+    #[test]
+    fn require_window_rejects_zero() {
+        let card = card_with_window("empty-window", 0);
+        let error = require_window(&card).unwrap_err();
+        assert!(error.contains("window"), "{error}");
+        assert_eq!(card.context_window, 0);
+        assert!(!card.verified_limits);
+    }
+
+    #[test]
+    fn require_window_returns_window_1000_unchanged() {
+        let mut card = card_with_window("window-1000", 1_000);
+        card.verified_limits = false;
+        let returned = require_window(&card).unwrap();
+        assert_eq!(format!("{returned:?}"), format!("{card:?}"));
+        assert_eq!(returned.context_window, 1_000);
+        assert!(!returned.verified_limits);
+        assert_eq!(card.context_window, 1_000);
+        assert!(!card.verified_limits);
+    }
+
+    #[test]
+    fn require_window_keeps_builtin_remote_cards_unverified() {
+        let mut saw_remote = false;
+        for seed in builtin_registry() {
+            if seed.local {
+                continue;
+            }
+            saw_remote = true;
+            let card = require_window(&seed).unwrap();
+            assert_eq!(card.id, seed.id);
             assert_eq!(card.context_window, seed.context_window);
             assert!(!card.verified_limits, "{}", seed.id);
             assert!(!seed.verified_limits, "{}", seed.id);
