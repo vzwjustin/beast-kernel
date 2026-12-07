@@ -941,7 +941,7 @@ async fn drive_leased(
     } = prepared;
     let granted_before = policy.allow.clone();
     let api_key = read_api_key(config);
-    let provider = build_provider(config, request.script.clone());
+    let provider = build_provider(config, &workspace, request.script.clone());
     let mut failover_pending = request.failover_script.clone();
     let mut status = TaskStatus::Running;
     let mut provider_error = None;
@@ -1597,12 +1597,16 @@ fn subscription_config(config: &BeastConfig, request: &RunRequest) -> Option<Bea
     Some(BeastConfig { model: format!("{}-cli", spec.id), ..config.clone() })
 }
 
-fn build_provider(config: &BeastConfig, script: Option<Vec<ScriptStep>>) -> Box<dyn ModelProvider> {
+fn build_provider(
+    config: &BeastConfig,
+    workspace: &std::path::Path,
+    script: Option<Vec<ScriptStep>>,
+) -> Box<dyn ModelProvider> {
     if script.is_some() || config.provider == "mock" {
         return Box::new(ScriptedProvider::new(script.unwrap_or_default()));
     }
     if subscription_spec(&config.provider).is_some() {
-        return Box::new(SubscriptionProvider::new(config.provider.clone()));
+        return Box::new(SubscriptionProvider::new(config.provider.clone(), workspace));
     }
     let base =
         config.base_url.clone().filter(|url| !url.is_empty()).unwrap_or_else(|| {

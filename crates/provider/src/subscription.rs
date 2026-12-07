@@ -129,12 +129,15 @@ pub fn parse_subscription_output(
 pub struct SubscriptionProvider {
     id: String,
     path_env: Option<String>,
+    /// The directory the CLI is started in. An official CLI works on the
+    /// directory it starts in, so this is the run's workspace.
+    workspace: PathBuf,
 }
 
 impl SubscriptionProvider {
     #[must_use]
-    pub fn new(id: impl Into<String>) -> Self {
-        Self { id: id.into(), path_env: None }
+    pub fn new(id: impl Into<String>, workspace: impl Into<PathBuf>) -> Self {
+        Self { id: id.into(), path_env: None, workspace: workspace.into() }
     }
 }
 
@@ -147,10 +150,11 @@ impl ModelProvider for SubscriptionProvider {
     async fn generate(&self, request: GenerateRequest) -> Result<GenerateResponse, BeastError> {
         let id = self.id.clone();
         let path_env = self.path_env.clone();
+        let workspace = self.workspace.clone();
         // The API key is not moved into the child. Subscription CLIs use their own login.
         let GenerateRequest { messages, timeout, on_delta, .. } = request;
         let text = tokio::task::spawn_blocking(move || {
-            execute_subscription(&id, path_env.as_deref(), &messages, timeout)
+            execute_subscription(&id, path_env.as_deref(), &workspace, &messages, timeout)
         })
         .await
         .map_err(|error| BeastError::Provider(redact(&error.to_string())))??;
@@ -232,7 +236,7 @@ fn probe_status(spec: &SubscriptionSpec, binary: &Path) -> Option<bool> {
         return None;
     }
     let args = owned_args(spec.status_args);
-    let output = run_command(binary, &args, STATUS_TIMEOUT, spec.env_remove).ok()?;
+    let output = run_command(binary, &args, STATUS_TIMEOUT, spec.env_remove, None).ok()?;
     interpret_sign_in(output.exit_code, &output.stdout, &output.stderr)
 }
 
@@ -251,6 +255,7 @@ fn installed_detail(spec: &SubscriptionSpec, signed_in: Option<bool>) -> String 
 fn execute_subscription(
     id: &str,
     path_env: Option<&str>,
+    workspace: &Path,
     messages: &[Message],
     timeout: Duration,
 ) -> Result<String, BeastError> {
@@ -271,13 +276,15 @@ fn execute_subscription(
         }
     }
     let args = run_args(spec.id, &prompt);
-    let captured = run_command(&binary, &args, timeout, spec.env_remove).map_err(|error| {
-        let message = match error {
-            CaptureError::TimedOut => format!("{} CLI timed out", spec.name),
-            CaptureError::Io(message) => message,
-        };
-        BeastError::Provider(redact(&message))
-    })?;
+    let captured = run_command(&binary, &args, timeout, spec.env_remove, Some(workspace)).map_err(
+        |error| {
+            let message = match error {
+                CaptureError::TimedOut => format!("{} CLI timed out", spec.name),
+                CaptureError::Io(message) => message,
+            };
+            BeastError::Provider(redact(&message))
+        },
+    )?;
     parse_subscription_output(spec.id, &captured.stdout, &captured.stderr, captured.exit_code)
         .map_err(BeastError::Provider)
 }
@@ -389,7 +396,7 @@ fn help_tokens(help: &str) -> impl Iterator<Item = &str> {
 }
 
 fn help_text(binary: &Path, env_remove: &[&str]) -> Option<String> {
-    let output = run_command(binary, &["--help".into()], HELP_TIMEOUT, env_remove).ok()?;
+    let output = run_command(binary, &["--help".into()], HELP_TIMEOUT, env_remove, None).ok()?;
     Some(format!("{}{}", output.stdout, output.stderr))
 }
 
@@ -465,8 +472,12 @@ fn run_command(
     args: &[String],
     timeout: Duration,
     env_remove: &[&str],
+    directory: Option<&Path>,
 ) -> Result<Captured, CaptureError> {
     let mut command = Command::new(program);
+    if let Some(directory) = directory {
+        command.current_dir(directory);
+    }
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for key in env_remove {
         command.env_remove(key);
@@ -565,9 +576,31 @@ mod tests {
     }
 
     fn provider(id: &str, path_env: &str) -> SubscriptionProvider {
-        let mut provider = SubscriptionProvider::new(id);
+        provider_in(id, path_env, std::env::temp_dir())
+    }
+
+    fn provider_in(id: &str, path_env: &str, workspace: PathBuf) -> SubscriptionProvider {
+        let mut provider = SubscriptionProvider::new(id, workspace);
         provider.path_env = Some(path_env.to_string());
         provider
+    }
+
+    #[tokio::test]
+    async fn the_cli_is_started_in_the_workspace_and_not_where_beast_was_called() {
+        let bin = temp_dir();
+        let workspace = temp_dir();
+        // The fake CLI answers with its own working directory.
+        write_exe(&bin.join("gemini"), "#!/bin/sh\npwd\n");
+        let path_env = format!("{}:/usr/bin:/bin", bin.display());
+        let response = provider_in("gemini", &path_env, workspace.clone())
+            .generate(request(""))
+            .await
+            .unwrap();
+        let started_in = PathBuf::from(response.message.plain_text().trim());
+        assert_eq!(started_in.canonicalize().unwrap(), workspace.canonicalize().unwrap());
+        assert_ne!(started_in.canonicalize().unwrap(), std::env::current_dir().unwrap());
+        let _ = fs::remove_dir_all(&bin);
+        let _ = fs::remove_dir_all(&workspace);
     }
 
     fn request(api_key: &str) -> GenerateRequest {
