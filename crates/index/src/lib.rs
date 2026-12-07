@@ -2,15 +2,16 @@
 //!
 //! Function, class, struct, and type names for Rust, Python, TypeScript, TSX,
 //! and Go come from Tree-sitter and are marked [`ParserKind::TreeSitter`].
-//! A Rust, Python, TypeScript, or TSX call whose function or callee is a bare
-//! identifier, such as `helper()`, is stored from that same tree as a symbol
-//! of kind `call` with [`Relationship::Inferred`]. It is not a definition. A
-//! function definition keeps its existing kind (`fn`, `def`, `function`, and
-//! the rest) and [`Relationship::Parsed`]. A method call such as `obj.helper()`
-//! is not recorded. Go definitions stay definitions; a Go call is not stored.
-//! If Tree-sitter returns no syntax tree, that file uses the grammar-light line
-//! parser and those symbols stay [`ParserKind::Line`]. The line parser does not
-//! record calls. Import, `from`, and `use` edges are [`Relationship::Inferred`].
+//! A Rust, Python, TypeScript, TSX, or Go call whose function or callee is a
+//! bare identifier, such as `helper()`, is stored from that same tree as a
+//! symbol of kind `call` with [`Relationship::Inferred`]. It is not a
+//! definition. A function definition keeps its existing kind (`fn`, `def`,
+//! `function`, `func`, and the rest) and [`Relationship::Parsed`]. A method or
+//! selector call such as `obj.helper()`, `obj.Helper()`, or `pkg.Helper()` is
+//! not recorded. If Tree-sitter returns no syntax tree, that file uses the
+//! grammar-light line parser and those symbols stay [`ParserKind::Line`]. The
+//! line parser does not record calls. Import, `from`, and `use` edges are
+//! [`Relationship::Inferred`].
 //! This crate does not claim compiler-verified call graphs.
 //!
 //! [`search_content`] is a separate literal line scan of the same source files.
@@ -246,10 +247,22 @@ fn parse_typescript_with(
     }
 }
 
-/// Go definitions only. A Go call is not stored, whether or not a tree exists.
+/// Go definitions stay [`Relationship::Parsed`] with their existing kind.
+/// A call expression whose function field is a bare identifier, such as
+/// `helper()`, is an extra symbol of kind `call` and [`Relationship::Inferred`].
+/// Both use [`ParserKind::TreeSitter`]. A selector call such as `obj.Helper()`
+/// or `pkg.Helper()` is not recorded. If Tree-sitter returns no tree,
+/// [`parse_go_lines`] records definitions only and does not invent calls.
 fn parse_go(path: &str, text: &str, index: &mut CodeIndex) {
     if let Some(tree) = syntax_tree(text, tree_sitter_go::LANGUAGE.into()) {
-        collect_named_symbols(path, text.as_bytes(), tree.root_node(), index, &go_symbol);
+        collect_definitions_and_plain_calls(
+            path,
+            text.as_bytes(),
+            tree.root_node(),
+            index,
+            &go_symbol,
+            "call_expression",
+        );
         capture_go_imports(path, text, index);
     } else {
         parse_go_lines(path, text, index);
@@ -287,28 +300,11 @@ fn collect_rust_symbols(path: &str, source: &[u8], node: Node<'_>, index: &mut C
     }
 }
 
-fn collect_named_symbols(
-    path: &str,
-    source: &[u8],
-    node: Node<'_>,
-    index: &mut CodeIndex,
-    symbol: &impl Fn(Node<'_>, &[u8]) -> Option<(String, &'static str)>,
-) {
-    if let Some((name, kind)) = symbol(node, source) {
-        push_parsed_symbol(index, name, kind, path, node_line(node), ParserKind::TreeSitter);
-    }
-    for child_index in 0..node.named_child_count() {
-        if let Some(child) = node.named_child(child_index) {
-            collect_named_symbols(path, source, child, index, symbol);
-        }
-    }
-}
-
 /// Definitions stay [`Relationship::Parsed`] with their existing kind.
 /// A call node whose `function` or `callee` field is a bare identifier is an
 /// extra symbol of kind `call` and [`Relationship::Inferred`]. Both use
 /// [`ParserKind::TreeSitter`]. `call_kind` is `call` for Python and
-/// `call_expression` for TypeScript and TSX.
+/// `call_expression` for TypeScript, TSX, and Go.
 fn collect_definitions_and_plain_calls(
     path: &str,
     source: &[u8],
@@ -498,7 +494,7 @@ fn parse_typescript_lines(path: &str, text: &str, index: &mut CodeIndex) {
 }
 
 /// Line-parser symbols for Go. Used when Tree-sitter returns no tree.
-/// Every symbol recorded here is [`ParserKind::Line`].
+/// Every symbol recorded here is [`ParserKind::Line`]. Calls are not recorded.
 fn parse_go_lines(path: &str, text: &str, index: &mut CodeIndex) {
     for_trimmed_lines(text, |line_no, trimmed| {
         capture_prefix(path, line_no, trimmed, &["func "], index);
@@ -999,7 +995,10 @@ fn documented() {
             call_records_in(&index, "sample.tsx"),
             vec![("helper".into(), 1, Relationship::Inferred, ParserKind::TreeSitter)]
         );
-        assert!(call_records_in(&index, "sample.go").is_empty());
+        assert_eq!(
+            call_records_in(&index, "sample.go"),
+            vec![("helper".into(), 4, Relationship::Inferred, ParserKind::TreeSitter)]
+        );
 
         let helper_callers = callers_of(&index, "helper");
         assert!(helper_callers.iter().any(|hit| hit == "sample.py:2 helper"), "{helper_callers:?}");
@@ -1008,10 +1007,7 @@ fn documented() {
             helper_callers.iter().any(|hit| hit == "sample.tsx:1 helper"),
             "{helper_callers:?}"
         );
-        assert!(
-            helper_callers.iter().all(|hit| !hit.starts_with("sample.go:")),
-            "{helper_callers:?}"
-        );
+        assert!(helper_callers.iter().any(|hit| hit == "sample.go:4 helper"), "{helper_callers:?}");
         assert_eq!(callers_of(&index, "documented"), Vec::<String>::new());
         assert_eq!(callers_of(&index, "Documented"), Vec::<String>::new());
 
@@ -1042,6 +1038,7 @@ fn documented() {
                 ("Crate".into(), "struct".into()),
                 ("Documented".into(), "func".into()),
                 ("Method".into(), "func".into()),
+                ("helper".into(), "call".into()),
             ]
         );
         assert!(index.symbols.iter().filter(|symbol| symbol.kind != "call").all(|symbol| {
@@ -1141,6 +1138,94 @@ fn documented() {
             symbol.path == "sample.ts"
                 && symbol.name == "documented"
                 && symbol.kind == "function"
+                && symbol.parser == ParserKind::Line
+                && symbol.relationship == Relationship::Parsed
+        }));
+    }
+
+    #[test]
+    fn go_records_plain_identifier_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("sample.go"),
+            "\
+package sample
+
+func documented() {
+    helper()
+    obj.Helper()
+    pkg.Helper()
+}
+",
+        )
+        .unwrap();
+        let index = index_path(dir.path()).unwrap();
+
+        let documented = index
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "documented" && symbol.kind == "func")
+            .expect("func documented");
+        assert_eq!(documented.line, 3);
+        assert_eq!(documented.relationship, Relationship::Parsed);
+        assert_eq!(documented.parser, ParserKind::TreeSitter);
+        assert_eq!(
+            call_records_in(&index, "sample.go"),
+            vec![("helper".into(), 4, Relationship::Inferred, ParserKind::TreeSitter)]
+        );
+        assert!(callers_of(&index, "helper").iter().any(|hit| hit == "sample.go:4 helper"));
+        assert_eq!(callers_of(&index, "documented"), Vec::<String>::new());
+        assert_eq!(callers_of(&index, "Helper"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn go_call_and_definition_stay_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("sample.go"),
+            "package sample\n\nfunc helper() {}\n\nfunc documented() {\n    helper()\n}\n",
+        )
+        .unwrap();
+        let index = index_path(dir.path()).unwrap();
+        let named: Vec<_> = index
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.path == "sample.go" && symbol.name == "helper")
+            .collect();
+        assert_eq!(named.len(), 2);
+        assert_eq!(
+            named.iter().filter(|symbol| symbol.relationship == Relationship::Parsed).count(),
+            1
+        );
+        assert!(named.iter().any(|symbol| {
+            symbol.kind == "func"
+                && symbol.relationship == Relationship::Parsed
+                && symbol.parser == ParserKind::TreeSitter
+        }));
+        assert!(named.iter().any(|symbol| {
+            symbol.kind == "call"
+                && symbol.relationship == Relationship::Inferred
+                && symbol.parser == ParserKind::TreeSitter
+        }));
+        assert_eq!(callers_of(&index, "helper"), vec!["sample.go:6 helper".to_string()]);
+        assert_eq!(callers_of(&index, "documented"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn go_line_parser_does_not_record_identifier_calls() {
+        let mut index = CodeIndex::default();
+        parse_go_lines(
+            "sample.go",
+            "func documented() {\n    helper()\n    obj.Helper()\n    pkg.Helper()\n}\n",
+            &mut index,
+        );
+        assert!(index.symbols.iter().all(|symbol| symbol.kind != "call"));
+        assert_eq!(callers_of(&index, "helper"), Vec::<String>::new());
+        assert_eq!(callers_of(&index, "documented"), Vec::<String>::new());
+        assert!(index.symbols.iter().any(|symbol| {
+            symbol.path == "sample.go"
+                && symbol.name == "documented"
+                && symbol.kind == "func"
                 && symbol.parser == ParserKind::Line
                 && symbol.relationship == Relationship::Parsed
         }));
