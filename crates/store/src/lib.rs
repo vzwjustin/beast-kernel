@@ -811,6 +811,17 @@ impl Store {
         self.append_event(&id, "fork", serde_json::json!({"parent": parent_id}))?;
         Ok(id)
     }
+
+    /// Loads the child, requires `parent_id`, and verifies that parent's chain.
+    ///
+    /// Does not delete the child or rewrite parent events.
+    pub fn fork_parent_chain_ok(&self, child_id: &str) -> Result<()> {
+        let child = self.session(child_id)?;
+        let parent_id = child
+            .parent_id
+            .ok_or_else(|| BeastError::Invalid(format!("session {child_id} has no parent")))?;
+        self.verify_chain(&parent_id)
+    }
 }
 
 fn map_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
@@ -907,6 +918,44 @@ mod tests {
             .unwrap();
         }
         assert!(store.verify_chain("s").is_err());
+    }
+
+    #[test]
+    fn fork_parent_chain_ok_accepts_a_fork_and_rejects_a_tampered_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let now = now_rfc3339();
+        store
+            .create_session(&SessionRow {
+                id: "s".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                provider: "mock".into(),
+                model: "mock-fast".into(),
+                status: "running".into(),
+                workspace: dir.path().display().to_string(),
+                parent_id: None,
+            })
+            .unwrap();
+        store.append_event("s", "note", serde_json::json!({"text": "next"})).unwrap();
+        let child_id = store.fork_session("s").unwrap();
+
+        store.fork_parent_chain_ok(&child_id).unwrap();
+        assert_eq!(store.session(&child_id).unwrap().status, "forked");
+        assert!(store.fork_parent_chain_ok("s").is_err());
+
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "UPDATE events SET payload = '{\"text\":\"tampered\"}' WHERE kind = 'note'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(store.fork_parent_chain_ok(&child_id).is_err());
+        let child = store.session(&child_id).unwrap();
+        assert_eq!(child.status, "forked");
+        assert_eq!(child.parent_id.as_deref(), Some("s"));
     }
 
     #[test]
