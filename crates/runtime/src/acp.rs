@@ -4,14 +4,14 @@
 //! tool callback. `initialize` and `session/new` do not grant capabilities.
 //! `session/prompt` copies the prompt into `result.content`. That text is
 //! untrusted data and is never applied to the caller's policy.
+//! `session/list` returns those ids in insertion order with a cancelled flag
+//! and does not include prompt text.
 //! `authenticate` rejects credentials and does not copy them into the response.
 //! `fs/readTextFile` is denied and does not open the path.
 //! `session/requestPermission` does not grant network.
 
 // The crate root only declares `mod acp` and does not re-export these items.
 #![allow(dead_code)]
-
-use std::collections::HashMap;
 
 use beast_kernel::Policy;
 use serde_json::{json, Value};
@@ -36,19 +36,26 @@ enum SessionStatus {
     Cancelled,
 }
 
-/// Session ids created by `session/new`.
+/// Session ids created by `session/new`, in insertion order.
 ///
-/// A cancelled id stays known so a later prompt can be refused.
+/// A cancelled id stays known so a later prompt can be refused and so
+/// `session/list` can still report it. Prompt text is not stored.
 #[derive(Debug, Default)]
 pub struct AcpState {
-    sessions: HashMap<String, SessionStatus>,
+    sessions: Vec<Session>,
+}
+
+#[derive(Debug)]
+struct Session {
+    id: String,
+    status: SessionStatus,
 }
 
 /// Answer one ACP-style JSON-RPC line.
 ///
-/// `policy` is borrowed and is not updated. Prompt text is not a grant.
-/// Credential fields are not copied into the response. `fs/readTextFile` does
-/// not open its path.
+/// `policy` is borrowed and is not updated. Prompt text is not a grant and is
+/// not copied by `session/list`. Credential fields are not copied into the
+/// response. `fs/readTextFile` does not open its path.
 #[must_use]
 pub fn handle_acp_request(line: &str, state: &mut AcpState, policy: &Policy) -> String {
     // Shared borrow: allow and deny cannot be replaced from this handler.
@@ -71,6 +78,7 @@ pub fn handle_acp_request(line: &str, state: &mut AcpState, policy: &Policy) -> 
         "session/new" => new_session(id, state),
         "session/prompt" => prompt_session(&request, id, state),
         "session/cancel" => cancel_session(&request, id, state),
+        "session/list" => list_sessions(id, state),
         // Spec spellings are refused the same way. Neither opens a file nor
         // edits the borrowed allow and deny lists.
         "session/requestPermission"
@@ -165,8 +173,26 @@ fn initialize_result() -> Value {
 
 fn new_session(id: Value, state: &mut AcpState) -> String {
     let session_id = Uuid::new_v4().to_string();
-    state.sessions.insert(session_id.clone(), SessionStatus::Open);
+    state.sessions.push(Session { id: session_id.clone(), status: SessionStatus::Open });
     rpc_result(id, json!({ "sessionId": session_id }))
+}
+
+/// Ids created by `session/new`, in insertion order.
+///
+/// Each entry is the id plus `cancelled`. Prompt text is not stored, so a
+/// prompt sent earlier cannot appear in this response.
+fn list_sessions(id: Value, state: &AcpState) -> String {
+    let sessions: Vec<Value> = state
+        .sessions
+        .iter()
+        .map(|session| {
+            json!({
+                "sessionId": session.id,
+                "cancelled": session.status == SessionStatus::Cancelled,
+            })
+        })
+        .collect();
+    rpc_result(id, json!({ "sessions": sessions }))
 }
 
 fn prompt_session(request: &Value, id: Value, state: &AcpState) -> String {
@@ -178,7 +204,11 @@ fn prompt_session(request: &Value, id: Value, state: &AcpState) -> String {
     let Some(prompt) = params.and_then(|value| value.get("prompt")).and_then(Value::as_str) else {
         return rpc_error(id, INVALID_PARAMS, "invalid params: session/prompt requires prompt");
     };
-    match state.sessions.get(session_id) {
+    match state
+        .sessions
+        .iter()
+        .find_map(|session| (session.id == session_id).then_some(session.status))
+    {
         Some(SessionStatus::Open) => rpc_result(id, json!({ "content": prompt })),
         Some(SessionStatus::Cancelled) => rpc_error(id, SERVER_ERROR, "session cancelled"),
         None => rpc_error(id, SERVER_ERROR, "unknown session"),
@@ -191,13 +221,11 @@ fn cancel_session(request: &Value, id: Value, state: &mut AcpState) -> String {
     else {
         return rpc_error(id, INVALID_PARAMS, "invalid params: session/cancel requires sessionId");
     };
-    match state.sessions.get_mut(session_id) {
-        Some(status) => {
-            *status = SessionStatus::Cancelled;
-            rpc_result(id, json!({ "ok": true }))
-        }
-        None => rpc_error(id, SERVER_ERROR, "unknown session"),
-    }
+    let Some(session) = state.sessions.iter_mut().find(|session| session.id == session_id) else {
+        return rpc_error(id, SERVER_ERROR, "unknown session");
+    };
+    session.status = SessionStatus::Cancelled;
+    rpc_result(id, json!({ "ok": true }))
 }
 
 fn rpc_result(id: Value, result: Value) -> String {
@@ -420,6 +448,102 @@ mod tests {
             assert_eq!(again["id"], "second");
             assert_policy_unchanged(&policy, &allow, &deny);
         }
+    }
+
+    #[test]
+    fn session_list_returns_ids_in_insertion_order_without_prompt_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::workspace_default(dir.path().to_path_buf());
+        let allow = policy.allow.clone();
+        let deny = policy.deny.clone();
+        let mut state = AcpState::default();
+        let secret = "super-secret-prompt";
+
+        let empty_raw = handle_acp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "list-empty",
+                "method": "session/list",
+            })
+            .to_string(),
+            &mut state,
+            &policy,
+        );
+        assert!(!empty_raw.contains('\n'), "{empty_raw}");
+        assert!(!empty_raw.contains(secret), "{empty_raw}");
+        let empty = parse_line(&empty_raw);
+        assert!(empty.get("error").is_none(), "{empty}");
+        assert_eq!(empty["id"], "list-empty");
+        assert_eq!(empty["result"]["sessions"], json!([]));
+        assert_policy_unchanged(&policy, &allow, &deny);
+
+        let mut created = Vec::new();
+        for request_id in ["new-a", "new-b", "new-c"] {
+            let parsed = call(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": "session/new",
+                })
+                .to_string(),
+                &mut state,
+                &policy,
+            );
+            created.push(parsed["result"]["sessionId"].as_str().unwrap().to_string());
+        }
+        assert_eq!(state.sessions.len(), 3);
+
+        let prompted = call(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "prompt",
+                "method": "session/prompt",
+                "params": {"sessionId": created[2], "prompt": secret},
+            })
+            .to_string(),
+            &mut state,
+            &policy,
+        );
+        assert_eq!(prompted["result"]["content"], secret);
+
+        let cancelled = call(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "cancel",
+                "method": "session/cancel",
+                "params": {"sessionId": created[1]},
+            })
+            .to_string(),
+            &mut state,
+            &policy,
+        );
+        assert_eq!(cancelled["result"]["ok"], json!(true));
+
+        let list_line = json!({
+            "jsonrpc": "2.0",
+            "id": "list",
+            "method": "session/list",
+            "params": {"prompt": secret},
+        })
+        .to_string();
+        assert!(list_line.contains(secret));
+        let raw = handle_acp_request(&list_line, &mut state, &policy);
+        assert!(!raw.contains('\n'), "{raw}");
+        assert!(!raw.contains('\r'), "{raw}");
+        assert!(!raw.contains(secret), "{raw}");
+        let parsed = parse_line(&raw);
+        assert!(parsed.get("error").is_none(), "{parsed}");
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], "list");
+        let sessions = parsed["result"]["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 3);
+        assert_eq!(sessions[0], json!({"sessionId": created[0], "cancelled": false}));
+        assert_eq!(sessions[1], json!({"sessionId": created[1], "cancelled": true}));
+        assert_eq!(sessions[2], json!({"sessionId": created[2], "cancelled": false}));
+        assert!(parsed["result"].get("content").is_none());
+        assert!(parsed["result"].get("prompt").is_none());
+        assert_eq!(state.sessions.len(), 3);
+        assert_policy_unchanged(&policy, &allow, &deny);
     }
 
     #[test]
