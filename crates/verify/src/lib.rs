@@ -18,6 +18,9 @@ pub use service_contract::{network_denied_is_not_success, service_contract_examp
 mod mining;
 
 pub use mining::{mine_assertions, mined_assertions_are_not_a_verdict};
+mod ddmin;
+
+pub use ddmin::ddmin;
 mod counterfactual_gate;
 
 pub use counterfactual_gate::verify_with_counterfactual;
