@@ -725,56 +725,21 @@ async fn drive_leased(
                 "tools": names,
             }),
         )?;
-        let asked = Instant::now();
-        let answer = keep_lease(
+        let asking = ModelAsk {
             store,
-            &session_id,
-            &lease_owner,
-            provider.generate(generate_request(config, &transcript, &tools, &api_key)),
-        )
-        .await?;
-        let latency = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
-        store.record_model_stat(&config.model, answer.is_ok(), latency)?;
-        let generated = match answer {
+            config,
+            session_id: &session_id,
+            lease_owner: &lease_owner,
+            transcript: &transcript,
+            tools: &tools,
+            api_key: &api_key,
+        };
+        let generated = match ask_model(asking, provider.as_ref(), &mut failover_pending).await? {
             Ok(response) => response,
             Err(error) => {
-                match take_failover(&mut failover_pending, config, &transcript, &tools, &api_key)
-                    .await
-                {
-                    Some(Ok(response)) => {
-                        store.append_event(
-                            &session_id,
-                            "provider_failure",
-                            serde_json::json!({"error": redact(&error.to_string())}),
-                        )?;
-                        store.append_event(
-                            &session_id,
-                            "provider_failover",
-                            serde_json::json!({"to": "mock"}),
-                        )?;
-                        response
-                    }
-                    Some(Err(fallback_error)) => {
-                        store.append_event(
-                            &session_id,
-                            "provider_failure",
-                            serde_json::json!({"error": redact(&fallback_error.to_string())}),
-                        )?;
-                        provider_error = Some(fallback_error.to_string());
-                        status = TaskStatus::Failed;
-                        break;
-                    }
-                    None => {
-                        store.append_event(
-                            &session_id,
-                            "provider_failure",
-                            serde_json::json!({"error": redact(&error.to_string())}),
-                        )?;
-                        provider_error = Some(error.to_string());
-                        status = TaskStatus::Failed;
-                        break;
-                    }
-                }
+                provider_error = Some(error);
+                status = TaskStatus::Failed;
+                break;
             }
         };
         account_usage(&mut usage, &generated, card.as_ref(), compiled.estimated_tokens);
@@ -870,6 +835,69 @@ async fn drive_leased(
             isolation,
         },
     )
+}
+
+/// What one model request needs from the run.
+struct ModelAsk<'a> {
+    store: &'a Store,
+    config: &'a BeastConfig,
+    session_id: &'a str,
+    lease_owner: &'a str,
+    transcript: &'a [Message],
+    tools: &'a [ToolSpec],
+    api_key: &'a str,
+}
+
+/// Send one request, keeping the lease alive while it is out, and record the
+/// model's latency and outcome. When the provider fails, the failover script
+/// is tried once. The inner error is the provider's message after every
+/// option failed; the outer error is a store or lease failure.
+async fn ask_model(
+    ask: ModelAsk<'_>,
+    provider: &dyn ModelProvider,
+    failover_pending: &mut Option<Vec<ScriptStep>>,
+) -> Result<std::result::Result<GenerateResponse, String>> {
+    let ModelAsk { store, config, session_id, lease_owner, transcript, tools, api_key } = ask;
+    let failure = |error: &dyn std::fmt::Display| {
+        store.append_event(
+            session_id,
+            "provider_failure",
+            serde_json::json!({"error": redact(&error.to_string())}),
+        )
+    };
+    let asked = Instant::now();
+    let answer = keep_lease(
+        store,
+        session_id,
+        lease_owner,
+        provider.generate(generate_request(config, transcript, tools, api_key)),
+    )
+    .await?;
+    let latency = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
+    store.record_model_stat(&config.model, answer.is_ok(), latency)?;
+    let error = match answer {
+        Ok(response) => return Ok(Ok(response)),
+        Err(error) => error,
+    };
+    match take_failover(failover_pending, config, transcript, tools, api_key).await {
+        Some(Ok(response)) => {
+            failure(&error)?;
+            store.append_event(
+                session_id,
+                "provider_failover",
+                serde_json::json!({"to": "mock"}),
+            )?;
+            Ok(Ok(response))
+        }
+        Some(Err(fallback_error)) => {
+            failure(&fallback_error)?;
+            Ok(Err(fallback_error.to_string()))
+        }
+        None => {
+            failure(&error)?;
+            Ok(Err(error.to_string()))
+        }
+    }
 }
 
 /// How the model loop left a run, handed to [`finish_run`].
