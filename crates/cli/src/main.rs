@@ -2,6 +2,7 @@
 //!
 //! Commands here call the runtime. A command that is not implemented is not advertised.
 
+mod mcp_serve;
 mod mission;
 
 use std::fs;
@@ -139,6 +140,8 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1:47321")]
         bind: String,
     },
+    /// Read newline-delimited JSON-RPC from stdin and write one JSON line per request.
+    Mcp,
     /// Print shell completions.
     Completions { shell: String },
 }
@@ -432,6 +435,10 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             serve(&bind, &workspace)?;
             Ok(0)
         }
+        Commands::Mcp => {
+            let policy = mcp_serve::load_policy(&workspace)?;
+            mcp_serve::serve_stdio(&policy)
+        }
         Commands::Completions { shell } => {
             let shell = match shell.as_str() {
                 "bash" => Shell::Bash,
@@ -459,26 +466,7 @@ fn serve(bind: &str, workspace: &std::path::Path) -> beast_kernel::Result<()> {
         let _ = stream.read(&mut buffer);
         let request = String::from_utf8_lossy(&buffer);
         let path = request.split_whitespace().nth(1).unwrap_or("/");
-        let body = if path.starts_with("/api/doctor") {
-            serde_json::to_string_pretty(&doctor(workspace)).unwrap_or_else(|_| "[]".into())
-        } else if path.starts_with("/api/benchmark") {
-            serde_json::to_string_pretty(&run_benchmark()).unwrap_or_else(|_| "{}".into())
-        } else {
-            let doctor_json =
-                serde_json::to_string(&doctor(workspace)).unwrap_or_else(|_| "[]".into());
-            format!(
-                "<!doctype html><html><head><meta charset=\"utf-8\"><title>BEAST</title>\
-<style>body{{margin:0;background:#12140f;color:#e6e2d3;font:14px/1.45 ui-monospace,monospace}}\
-main{{max-width:880px;margin:32px auto;padding:0 16px}}h1{{font-size:20px;letter-spacing:.08em}}\
-table{{border-collapse:collapse;width:100%}}td{{border-top:1px solid #2c3124;padding:6px 8px}}\
-.ok{{color:#b6d18a}}.no{{color:#e0a18a}}</style></head><body><main>\
-<h1>BEAST MISSION CONTROL</h1>\
-<p>Local status for this workspace. Unavailable capabilities stay unavailable.</p>\
-<div id=\"rows\"></div><script>const rows={doctor_json};\
-document.getElementById('rows').innerHTML='<table>'+rows.map(r=>'<tr><td class=\"'+(r.available?'ok':'no')+'\">'+r.name+'</td><td>'+r.detail+'</td></tr>').join('')+'</table>';</script>\
-</main></body></html>"
-            )
-        };
+        let body = status_body(path, workspace);
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             if path.starts_with("/api/") { "application/json" } else { "text/html; charset=utf-8" },
@@ -488,6 +476,30 @@ document.getElementById('rows').innerHTML='<table>'+rows.map(r=>'<tr><td class=\
         let _ = stream.write_all(body.as_bytes());
     }
     Ok(())
+}
+
+/// Body bytes for one status-page request. This does not bind a port.
+#[must_use]
+fn status_body(path: &str, workspace: &std::path::Path) -> String {
+    if path.starts_with("/api/doctor") {
+        serde_json::to_string_pretty(&doctor(workspace)).unwrap_or_else(|_| "[]".into())
+    } else if path.starts_with("/api/benchmark") {
+        serde_json::to_string_pretty(&run_benchmark()).unwrap_or_else(|_| "{}".into())
+    } else {
+        let doctor_json = serde_json::to_string(&doctor(workspace)).unwrap_or_else(|_| "[]".into());
+        format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>BEAST</title>\
+<style>body{{margin:0;background:#12140f;color:#e6e2d3;font:14px/1.45 ui-monospace,monospace}}\
+main{{max-width:880px;margin:32px auto;padding:0 16px}}h1{{font-size:20px;letter-spacing:.08em}}\
+table{{border-collapse:collapse;width:100%}}td{{border-top:1px solid #2c3124;padding:6px 8px}}\
+.ok{{color:#b6d18a}}.no{{color:#e0a18a}}</style></head><body><main>\
+<h1>BEAST MISSION CONTROL</h1>\
+<p>Local status for this workspace. Unavailable capabilities stay unavailable.</p>\
+<div id=\"rows\"></div><script>const rows={doctor_json};\
+document.getElementById('rows').innerHTML='<table>'+rows.map(r=>'<tr><td class=\"'+(r.available?'ok':'no')+'\">'+r.name+'</td><td>'+r.detail+'</td></tr>').join('')+'</table>';</script>\
+</main></body></html>"
+        )
+    }
 }
 
 fn connect_subscription(workspace: &Path, id: &str, json: bool) -> beast_kernel::Result<u8> {
@@ -573,4 +585,16 @@ fn print_value(json: bool, value: &impl serde::Serialize) {
         serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into())
     };
     println!("{rendered}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::status_body;
+
+    #[test]
+    fn doctor_api_body_contains_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = status_body("/api/doctor", dir.path());
+        assert!(body.contains("sqlite"), "{body}");
+    }
 }

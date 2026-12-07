@@ -192,6 +192,79 @@ fn mission_without_keys_prints_the_objective() {
     assert!(replay_text.contains(&session), "{replay_text}");
 }
 
+#[test]
+fn mcp_stdio_denies_echo_names_beast_and_stops_at_eof() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use beast_kernel::Decision;
+    use beast_runtime::authorize_mcp_tool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let init = beast(dir.path(), &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let policy = beast_runtime::BeastConfig::load(dir.path()).unwrap().policy_for(dir.path());
+    let Decision::Deny { reason } = authorize_mcp_tool(&policy, "echo") else {
+        panic!("default policy must deny echo");
+    };
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_beast"))
+        .arg("--workspace")
+        .arg(dir.path())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("beast binary");
+    let mut stdin = child.stdin.take().expect("stdin");
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "echo", "arguments": {"text": "hi"}},
+        })
+    )
+    .unwrap();
+    drop(stdin);
+
+    let start = Instant::now();
+    let output = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break child.wait_with_output().expect("wait"),
+            Ok(None) if start.elapsed() > Duration::from_secs(8) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("beast mcp did not stop at EOF");
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(error) => panic!("try_wait failed: {error}"),
+        }
+    };
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    let initialized: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(initialized["result"]["serverInfo"]["name"], "beast");
+    assert!(initialized.get("error").is_none(), "{initialized}");
+    let denied: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert!(denied.get("result").is_none(), "{denied}");
+    assert_eq!(denied["error"]["message"], reason);
+    assert!(stdout.contains(&reason), "{stdout}");
+}
+
 fn json_string_field(body: &str, key: &str) -> String {
     let marker = format!("\"{key}\":\"");
     let rest = body.split(&marker).nth(1).unwrap_or_else(|| panic!("missing {key} in {body}"));

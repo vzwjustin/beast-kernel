@@ -8,7 +8,7 @@ use std::io::{self, IsTerminal};
 use beast_runtime::Cockpit;
 use beast_tui::{draw_mission, handle_key, MissionView};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use ratatui::backend::TestBackend;
+use ratatui::backend::{Backend, TestBackend};
 use ratatui::Terminal;
 
 const SCREEN_WIDTH: u16 = 80;
@@ -65,10 +65,39 @@ pub(crate) fn run_interactive(cockpit: &Cockpit) -> beast_kernel::Result<u8> {
         return Err(beast_kernel::BeastError::Other("no terminal is attached".to_string()));
     }
     let mut terminal = open_terminal()?;
-    let result = interactive_loop(&mut terminal, cockpit);
+    let result = interactive_loop(&mut terminal, cockpit, crossterm::event::read);
     ratatui::restore();
     result?;
     Ok(0)
+}
+
+/// Draw and apply events until the view quits.
+///
+/// `next_event` supplies the next crossterm event. The interactive command
+/// passes [`crossterm::event::read`]. A test can pass a closure instead, which
+/// does not read stdin. Events that are not keys leave the view unchanged.
+fn interactive_loop<B, F>(
+    terminal: &mut Terminal<B>,
+    cockpit: &Cockpit,
+    mut next_event: F,
+) -> io::Result<MissionView>
+where
+    B: Backend,
+    F: FnMut() -> io::Result<Event>,
+{
+    let mut view = MissionView::default();
+    loop {
+        terminal
+            .draw(|frame| draw_mission(frame, cockpit, &view))
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if let Event::Key(key) = next_event()? {
+            view = handle_key(view, key);
+            if view.quit {
+                break;
+            }
+        }
+    }
+    Ok(view)
 }
 
 fn press(code: KeyCode) -> KeyEvent {
@@ -105,25 +134,17 @@ fn open_terminal() -> io::Result<ratatui::DefaultTerminal> {
     }
 }
 
-fn interactive_loop(terminal: &mut ratatui::DefaultTerminal, cockpit: &Cockpit) -> io::Result<()> {
-    let mut view = MissionView::default();
-    loop {
-        terminal.draw(|frame| draw_mission(frame, cockpit, &view))?;
-        if let Event::Key(key) = crossterm::event::read()? {
-            view = handle_key(view, key);
-            if view.quit {
-                break;
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{parse_keys, replay_keys};
+    use std::io::IsTerminal;
+
+    use super::{
+        interactive_loop, parse_keys, replay_keys, run_interactive, SCREEN_HEIGHT, SCREEN_WIDTH,
+    };
     use beast_runtime::Cockpit;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
 
     fn sample() -> Cockpit {
         Cockpit {
@@ -168,5 +189,28 @@ mod tests {
         let ignored = replay_keys(&sample(), &parse_keys("x"));
         assert!(!ignored.quit);
         assert_eq!(ignored.scroll, 0);
+    }
+
+    #[test]
+    fn q_ends_the_loop_and_a_non_key_event_does_not_quit() {
+        let backend = TestBackend::new(SCREEN_WIDTH, SCREEN_HEIGHT);
+        let mut terminal = Terminal::new(backend).expect("test backend");
+        let events = [Event::FocusGained, Event::Key(press(KeyCode::Char('q')))];
+        let mut index = 0;
+        let view = interactive_loop(&mut terminal, &sample(), || {
+            let event = events.get(index).cloned().expect("loop read past the supplied events");
+            index += 1;
+            Ok(event)
+        })
+        .expect("loop");
+        assert!(view.quit);
+        assert_eq!(index, events.len());
+    }
+
+    #[test]
+    fn interactive_refuses_a_non_terminal_without_reading_stdin() {
+        assert!(!std::io::stdin().is_terminal(), "refusing to read a real terminal");
+        let error = run_interactive(&sample()).expect_err("non-terminal must be refused");
+        assert!(error.to_string().contains("no terminal is attached"), "{error}");
     }
 }
