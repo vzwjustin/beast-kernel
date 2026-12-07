@@ -2,7 +2,7 @@
 
 BEAST is a local engineering runtime for coding agents. A model proposes the next step. The runtime decides whether a tool may run, records what happened, and refuses to call the work verified unless a contract check actually passed.
 
-The first slice is a Rust workspace you can run without a database server or a paid model. A scripted provider drives the same loop the HTTP providers use.
+The first slice is a Rust workspace you can run without a database server or a paid model. A scripted provider drives the same loop the HTTP providers use. When the official CLI is installed and the user has signed in, BEAST spends that Claude, Codex, Cursor, or Gemini subscription by running the CLI.
 
 ## What you can do
 
@@ -14,11 +14,38 @@ cargo build --release
   --script examples/noop.json --json
 ./target/release/beast mission --session <id>
 ./target/release/beast serve --bind 127.0.0.1:47321
+./target/release/beast subscriptions
+./target/release/beast connect <id>
 ```
 
 `beast run` without `--script` calls an OpenAI-compatible or Anthropic Messages endpoint. Set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, or pass `--provider`, `--model`, and `--base-url`. The key is read from the environment and is not written into the session log.
 
 `beast doctor` lists what this build can and cannot do. Unavailable items stay unavailable.
+
+## Subscriptions
+
+`beast subscriptions` lists the official CLIs. `beast connect <id>` connects one of them. The ids are `claude`, `codex`, `gemini`, and `cursor`.
+
+BEAST spends the subscription by executing the official CLI:
+
+| Id | Command | Sign-in |
+| --- | --- | --- |
+| `claude` | `claude -p --output-format json` | `claude auth login` |
+| `codex` | `codex exec --json --sandbox workspace-write` | `codex login` |
+| `gemini` | `gemini -p` | Interactive `gemini`, with the Google account that holds Google AI Pro or Ultra. BEAST does not spawn a login. |
+| `cursor` | `agent` or `cursor-agent`, only when that binary's `--help` documents `-p` or `--print` | `<binary> login`, only when help lists `login` |
+
+Codex is started with `--sandbox workspace-write`. BEAST does not pass `danger-full-access`.
+
+BEAST does not read `~/.claude`, `~/.codex/auth.json`, Gemini credential caches, or Cursor tokens, and it does not impersonate those clients. For the child process only, it removes the variables that switch the official CLI onto API billing and off the subscription: `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` for Claude, `OPENAI_API_KEY` and `CODEX_API_KEY` for Codex, and `GEMINI_API_KEY` and `GOOGLE_API_KEY` for Gemini.
+
+The official CLI enforces its own permissions. That enforcement is outside BEAST's path jail. See `SECURITY.md` and `docs/adr/0005-official-subscription-clis.md`.
+
+The OpenAI-compatible and Anthropic Messages calls above stay on the HTTP path. Those requests still read `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` from this process.
+
+## macOS app
+
+`apps/macos` is a native SwiftUI app. It does not use a web view. On a Mac, `apps/macos/build-app.sh` builds it. Linux cannot compile it. The checks recorded for this tree have not compiled or launched it, and they have not produced a `.app`.
 
 ## Layout
 
