@@ -41,10 +41,10 @@ pub fn commit_experiment_result(
 /// `name` uses the rules in `beast_tools::create_experiment_worktree`, so `..`
 /// and slashes are rejected. `program` must be a single file name with no `/`
 /// and no whitespace. `sh`, `bash`, `bwrap`, `python`, `python3`, `node`,
-/// `perl`, `ruby`, `env`, and `busybox` are refused, as is any name whose
-/// first character is `-`. Refusal happens before a worktree is created and
-/// before a child is spawned. The child is `Command::new(program)` with
-/// `args` and `current_dir` set to the worktree.
+/// `perl`, `ruby`, `env`, `busybox`, `curl`, `wget`, `nc`, `ncat`, and `socat`
+/// are refused, as is any name whose first character is `-`. Refusal happens
+/// before a worktree is created and before a child is spawned. The child is
+/// `Command::new(program)` with `args` and `current_dir` set to the worktree.
 /// No shell is used. The summary passed to `commit_experiment_result` contains
 /// the program name and the exit code, along with the revision recorded when
 /// the worktree was created. A primary checkout that moves before that commit
@@ -78,6 +78,11 @@ fn validate_program(program: &str) -> Result<()> {
                 | "ruby"
                 | "env"
                 | "busybox"
+                | "curl"
+                | "wget"
+                | "nc"
+                | "ncat"
+                | "socat"
         )
     {
         return Err(BeastError::Invalid(format!("experiment program '{program}' is refused")));
@@ -302,6 +307,11 @@ mod tests {
             ("ruby", "refused"),
             ("env", "refused"),
             ("busybox", "refused"),
+            ("curl", "refused"),
+            ("wget", "refused"),
+            ("nc", "refused"),
+            ("ncat", "refused"),
+            ("socat", "refused"),
             ("-", "refused"),
             ("-rf", "refused"),
             ("--", "refused"),
@@ -363,6 +373,11 @@ mod tests {
             "ruby",
             "env",
             "busybox",
+            "curl",
+            "wget",
+            "nc",
+            "ncat",
+            "socat",
             "-rf",
             "beast-allowed-probe",
         ] {
@@ -393,7 +408,10 @@ mod tests {
         let repo = workspace.join("repo");
         let marker = workspace.join("spawned");
         let (store, session_id) = open_session(&workspace);
-        for program in ["python", "python3", "node", "perl", "ruby", "env", "busybox", "-rf"] {
+        for program in [
+            "python", "python3", "node", "perl", "ruby", "env", "busybox", "curl", "wget", "nc",
+            "ncat", "socat", "-rf",
+        ] {
             let error = run_checked_experiment(&store, &session_id, &repo, "exp", program, &[])
                 .unwrap_err();
             let message = error.to_string();
