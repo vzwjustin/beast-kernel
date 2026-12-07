@@ -3,9 +3,10 @@
 //! This plans and runs remote commands one at a time, at most four in a call.
 //! It is not a worker fleet and it is not Kubernetes. A plan is produced only
 //! when the host is safe to pass as one argument, neither the host nor the
-//! remote command contains `ProxyCommand`, `LocalForward`, or a newline, and
-//! `revision_matches` is still true. `run_ssh_worker` starts `program` with
-//! [`std::process::Command`] and never invokes `sh -c`.
+//! remote command contains `ProxyCommand`, `LocalForward`, `IdentityFile`,
+//! `ProxyJump`, `-W`, or a newline, and `revision_matches` is still true.
+//! `run_ssh_worker` starts `program` with [`std::process::Command`] and never
+//! invokes `sh -c`.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -24,9 +25,9 @@ pub struct SshPlan {
 ///
 /// An empty host, a host that contains whitespace or quotes, and a host that
 /// starts with `-` are rejected. A host or remote command that contains
-/// `ProxyCommand`, `LocalForward`, or a newline is refused and no plan is
-/// returned. When `revision_matches` is false the error contains `base revision
-/// moved` and no plan is returned.
+/// `ProxyCommand`, `LocalForward`, `IdentityFile`, `ProxyJump`, `-W`, or a
+/// newline is refused and no plan is returned. When `revision_matches` is false
+/// the error contains `base revision moved` and no plan is returned.
 pub fn plan_ssh_worker(
     host: &str,
     remote_command: &str,
@@ -160,7 +161,9 @@ fn supervise_one(program: &str, job: &SshJob) -> SshOutcome {
 }
 
 fn refuse_ssh_text(value: &str) -> Result<(), String> {
-    if value.contains('\n') || value.contains("ProxyCommand") || value.contains("LocalForward") {
+    const REFUSED: &[&str] =
+        &["\n", "ProxyCommand", "LocalForward", "IdentityFile", "ProxyJump", "-W"];
+    if REFUSED.iter().any(|needle| value.contains(needle)) {
         return Err("ssh option refused".to_string());
     }
     Ok(())
@@ -452,6 +455,46 @@ exit {exit_code}
             ("build.example", "echo LocalForward"),
             ("build.example", "echo\ntrue"),
             ("build.example", "LocalForward 127.0.0.1:22"),
+        ];
+        for (index, (host, remote_command)) in cases.into_iter().enumerate() {
+            let case_dir = dir.path().join(format!("case-{index}"));
+            std::fs::create_dir(&case_dir).unwrap();
+            let marker = case_dir.join("ran.marker");
+            let program = install_marking_ssh(&case_dir, &marker);
+            let error = plan_ssh_worker(host, remote_command, true).unwrap_err();
+            assert!(error.contains("refused"), "{host:?} {remote_command:?}: {error}");
+            let outcomes = supervise_ssh_workers(
+                program.to_str().unwrap(),
+                &[SshJob {
+                    host: host.to_string(),
+                    remote_command: remote_command.to_string(),
+                    revision_matches: true,
+                }],
+            );
+            assert_eq!(outcomes.len(), 1, "{host}");
+            assert_eq!(outcomes[0].host, host, "{host}");
+            assert_eq!(outcomes[0].status, "rejected", "{host}");
+            assert!(outcomes[0].detail.contains("refused"), "{}", outcomes[0].detail);
+            assert!(!marker.exists(), "refused plan must not spawn ssh for {host:?}");
+        }
+    }
+
+    #[test]
+    fn identity_file_proxy_jump_and_stdio_forward_are_refused_without_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            ("IdentityFile", "true"),
+            ("ProxyJump", "true"),
+            ("-W", "true"),
+            ("build.IdentityFile.example", "uname -a"),
+            ("build.ProxyJump.example", "uname -a"),
+            ("db.-W.example", "uname -a"),
+            ("build.example", "echo IdentityFile"),
+            ("build.example", "echo ProxyJump"),
+            ("build.example", "-W"),
+            ("build.example", "-oIdentityFile=/tmp/id_ed25519"),
+            ("build.example", "-oProxyJump=bastion.example"),
+            ("build.example", "nc -W 1 bastion.example 22"),
         ];
         for (index, (host, remote_command)) in cases.into_iter().enumerate() {
             let case_dir = dir.path().join(format!("case-{index}"));
