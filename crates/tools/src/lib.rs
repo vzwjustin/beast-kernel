@@ -20,6 +20,9 @@ pub use landlock::{landlock_probe, optional_tool_available, LandlockProbe, LANDL
 mod git_status;
 pub use git_status::{git_mutation_refused, git_status};
 
+mod secret_paths;
+use secret_paths::secret_path;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
@@ -126,6 +129,10 @@ fn read_file(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput
             .err()
             .unwrap_or_else(|| ToolOutput::error("denied"));
     };
+    let relative = relative_key(&context.policy.workspace, &full);
+    if secret_path(&relative) && !context.policy.allows(&Capability::ReadSecret) {
+        return ToolOutput::error("secret path refused");
+    }
     match fs::read_to_string(&full) {
         Ok(mut text) => {
             if text.len() > 200_000 {
@@ -155,6 +162,9 @@ fn write_file(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutpu
         Err(output) => return output,
     };
     let relative = relative_key(&context.policy.workspace, &full);
+    if secret_path(&relative) {
+        return ToolOutput::error("secret path refused");
+    }
     if let Some(holder) = context.claims.get(&relative) {
         if holder != &context.session_id {
             return ToolOutput::error(format!("{relative} is claimed by {holder}"));
@@ -895,6 +905,86 @@ mod tests {
         let body = fs::read_to_string(root.path().join("demo.py")).unwrap();
         assert!(body.contains("return a + b"));
         assert!(!body.contains("return a - b"));
+    }
+
+    #[test]
+    fn read_file_refuses_secret_env_without_returning_the_body() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(".env"), "TOKEN=hidden-value\n").unwrap();
+        let ctx = context(root.path(), false);
+        assert!(!ctx.policy.allows(&Capability::ReadSecret));
+        let output = execute_tool(&ctx, "read_file", &serde_json::json!({"path": ".env"}));
+        assert!(output.is_error, "{}", output.content);
+        assert!(output.content.contains("secret"), "{}", output.content);
+        assert!(!output.content.contains("hidden-value"), "{}", output.content);
+    }
+
+    #[test]
+    fn read_secret_capability_allows_secret_file_read() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(".env"), "visible-body\n").unwrap();
+        let mut ctx = context(root.path(), false);
+        ctx.policy.deny.retain(|capability| *capability != Capability::ReadSecret);
+        ctx.policy.allow.push(Capability::ReadSecret);
+        assert!(ctx.policy.allows(&Capability::ReadSecret));
+        let output = execute_tool(&ctx, "read_file", &serde_json::json!({"path": ".env"}));
+        assert!(!output.is_error, "{}", output.content);
+        assert!(output.content.contains("visible-body"), "{}", output.content);
+    }
+
+    #[test]
+    fn write_file_refuses_secret_path_without_creating_or_modifying_it() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = context(root.path(), false);
+        assert!(ctx.policy.allows(&Capability::WriteFile));
+        let created = execute_tool(
+            &ctx,
+            "write_file",
+            &serde_json::json!({"path": ".env", "content": "TOKEN=hidden-value"}),
+        );
+        assert!(created.is_error, "{}", created.content);
+        assert!(created.content.contains("secret"), "{}", created.content);
+        assert!(!created.content.contains("hidden-value"), "{}", created.content);
+        assert!(!root.path().join(".env").exists());
+
+        fs::write(root.path().join("key.pem"), "TOKEN=hidden-value\n").unwrap();
+        let modified = execute_tool(
+            &ctx,
+            "write_file",
+            &serde_json::json!({"path": "key.pem", "content": "TOKEN=replaced"}),
+        );
+        assert!(modified.is_error, "{}", modified.content);
+        assert!(modified.content.contains("secret"), "{}", modified.content);
+        assert!(!modified.content.contains("replaced"), "{}", modified.content);
+        assert_eq!(
+            fs::read_to_string(root.path().join("key.pem")).unwrap(),
+            "TOKEN=hidden-value\n"
+        );
+
+        let nested = execute_tool(
+            &ctx,
+            "write_file",
+            &serde_json::json!({"path": ".ssh/config", "content": "Host *\n"}),
+        );
+        assert!(nested.is_error, "{}", nested.content);
+        assert!(nested.content.contains("secret"), "{}", nested.content);
+        assert!(!root.path().join(".ssh").exists());
+    }
+
+    #[test]
+    fn notes_env_is_readable_and_writable() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = context(root.path(), false);
+        let written = execute_tool(
+            &ctx,
+            "write_file",
+            &serde_json::json!({"path": "notes.env", "content": "TOPIC=public\n"}),
+        );
+        assert!(!written.is_error, "{}", written.content);
+        assert_eq!(fs::read_to_string(root.path().join("notes.env")).unwrap(), "TOPIC=public\n");
+        let output = execute_tool(&ctx, "read_file", &serde_json::json!({"path": "notes.env"}));
+        assert!(!output.is_error, "{}", output.content);
+        assert!(output.content.contains("TOPIC=public"), "{}", output.content);
     }
 
     #[test]
