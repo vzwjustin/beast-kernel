@@ -14,6 +14,9 @@ static REDACTORS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"\bAKIA[0-9A-Z]{16}\b",
         // Slack: xoxb-, xoxp-, xoxa-, xoxr-, or xoxs- plus at least 10 token characters.
         r"\bxox[bpars]-[A-Za-z0-9-]{10,}\b",
+        // GitLab personal access tokens: glpat- plus at least 20 letters, digits, or hyphens.
+        // No trailing word boundary: a hyphen is a token character, so the run is consumed whole.
+        r"\bglpat-[A-Za-z0-9-]{20,}",
     ]
     .into_iter()
     .map(|pattern| Regex::new(pattern).expect("redaction pattern"))
@@ -203,5 +206,35 @@ mod tests {
         for sample in samples {
             assert_eq!(redact(sample), sample, "{sample}");
         }
+    }
+
+    #[test]
+    fn gitlab_personal_access_tokens_are_removed() {
+        let secret = "glpat-aaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(secret, format!("glpat-{}", "a".repeat(20)));
+        let cleaned = redact(&format!("see {secret} now"));
+        assert!(!cleaned.contains(secret));
+        assert!(cleaned.contains("[REDACTED]"));
+        assert_eq!(cleaned, "see [REDACTED] now");
+
+        let mixed = format!("glpat-{}", "ab-12".repeat(4));
+        let cleaned = redact(&format!("see {mixed} now"));
+        assert!(!cleaned.contains(&mixed));
+        assert!(cleaned.contains("[REDACTED]"));
+        assert_eq!(cleaned, "see [REDACTED] now");
+
+        let hyphens = format!("glpat-{}", "-".repeat(20));
+        let cleaned = redact(&format!("see {hyphens} now"));
+        assert!(!cleaned.contains(&hyphens));
+        assert_eq!(cleaned, "see [REDACTED] now");
+    }
+
+    #[test]
+    fn gitlab_word_without_token_survives() {
+        assert_eq!(redact("glpat"), "glpat");
+        let sentence = "A sentence that merely says glpat is unchanged.";
+        assert_eq!(redact(sentence), sentence);
+        let short = format!("glpat-{}", "a".repeat(19));
+        assert_eq!(redact(&short), short);
     }
 }
