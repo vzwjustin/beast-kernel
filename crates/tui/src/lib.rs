@@ -27,34 +27,56 @@ impl Pane {
     }
 }
 
-/// Scroll offset, selected pane, and quit flag for the mission-control loop.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Scroll offset, selected pane, search query, and quit flag for the mission-control loop.
+///
+/// `query` is empty until the operator searches. `searching` is true only while
+/// character keys append to that query.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MissionView {
     pub scroll: u16,
     pub pane: Pane,
     pub quit: bool,
+    pub query: String,
+    pub searching: bool,
 }
 
 /// Apply one key to the mission view.
 ///
-/// `q` quits. `j` and Down scroll down. `k` and Up scroll up. Tab switches pane.
-/// Any other key, including a key release, leaves the view unchanged.
+/// `/` enters search. While searching, character keys append to the query, Backspace
+/// deletes one character, Enter leaves search and keeps the query, and Escape clears
+/// the query and leaves search. `q` quits only when search is closed; during search
+/// it is a query character. `j` and Down scroll down. `k` and Up scroll up. Tab
+/// switches pane. Those navigation keys apply only when search is closed. Any other
+/// key, including a key release, leaves the view unchanged.
 #[must_use]
-pub fn handle_key(state: MissionView, key: KeyEvent) -> MissionView {
+pub fn handle_key(mut state: MissionView, key: KeyEvent) -> MissionView {
     if key.kind == KeyEventKind::Release {
         return state;
     }
-    match key.code {
-        KeyCode::Char('q') => MissionView { quit: true, ..state },
-        KeyCode::Char('j') | KeyCode::Down => {
-            MissionView { scroll: state.scroll.saturating_add(1), ..state }
+    if state.searching {
+        match key.code {
+            KeyCode::Char(ch) => state.query.push(ch),
+            KeyCode::Backspace => {
+                let _ = state.query.pop();
+            }
+            KeyCode::Enter => state.searching = false,
+            KeyCode::Esc => {
+                state.query.clear();
+                state.searching = false;
+            }
+            _ => {}
         }
-        KeyCode::Char('k') | KeyCode::Up => {
-            MissionView { scroll: state.scroll.saturating_sub(1), ..state }
-        }
-        KeyCode::Tab => MissionView { pane: state.pane.toggle(), ..state },
-        _ => state,
+        return state;
     }
+    match key.code {
+        KeyCode::Char('q') => state.quit = true,
+        KeyCode::Char('j') | KeyCode::Down => state.scroll = state.scroll.saturating_add(1),
+        KeyCode::Char('k') | KeyCode::Up => state.scroll = state.scroll.saturating_sub(1),
+        KeyCode::Tab => state.pane = state.pane.toggle(),
+        KeyCode::Char('/') => state.searching = true,
+        _ => {}
+    }
+    state
 }
 
 #[must_use]
@@ -128,18 +150,21 @@ pub fn draw(frame: &mut Frame, cockpit: &Cockpit) {
 /// Render the cockpit plus the scroll position stored on `view`.
 ///
 /// The drawn offset is that scroll, limited to the events that do not fit.
-/// With no events the drawn offset stays 0.
+/// With no events the drawn offset stays 0. An empty query draws every event.
+/// A query draws only the events [`find_events`] would select, and the events pane
+/// title includes that query. No match draws `(none)`.
 pub fn draw_mission(frame: &mut Frame, cockpit: &Cockpit, view: &MissionView) {
     let chunks =
         Layout::vertical([Constraint::Length(5), Constraint::Min(3), Constraint::Length(5)])
             .split(frame.area());
     let header = Paragraph::new(header_lines(cockpit))
         .block(Block::default().title("mission").borders(Borders::ALL));
-    let scroll = shown_scroll(cockpit.events.len(), view.scroll, content_rows(chunks[1]));
-    let events = Paragraph::new(event_lines(cockpit))
+    let (lines, event_count) = mission_events(cockpit, view.query.as_str());
+    let scroll = shown_scroll(event_count, view.scroll, content_rows(chunks[1]));
+    let events = Paragraph::new(lines)
         .scroll((scroll, 0))
         .wrap(Wrap { trim: false })
-        .block(pane_block(format!("events  scroll {scroll}"), view.pane == Pane::Events));
+        .block(pane_block(events_title(scroll, view.query.as_str()), view.pane == Pane::Events));
     let side = Paragraph::new(work_lines(cockpit))
         .wrap(Wrap { trim: false })
         .block(pane_block("work".to_string(), view.pane == Pane::Work));
@@ -178,6 +203,31 @@ fn header_lines(cockpit: &Cockpit) -> Vec<Line<'static>> {
 
 fn event_lines(cockpit: &Cockpit) -> Vec<Line<'_>> {
     cockpit.events.iter().map(|event| Line::from(event.as_str())).collect()
+}
+
+/// Events the mission pane draws, and how many of them can scroll.
+///
+/// An empty query keeps every event. A query keeps the indexes [`find_events`]
+/// would select. No match is one `(none)` line and a scroll length of 0.
+fn mission_events<'a>(cockpit: &'a Cockpit, query: &str) -> (Vec<Line<'a>>, usize) {
+    if query.is_empty() {
+        return (event_lines(cockpit), cockpit.events.len());
+    }
+    let hits = find_events(cockpit, query);
+    let count = hits.len();
+    if hits.is_empty() {
+        return (vec![Line::from("(none)")], 0);
+    }
+    let lines = hits.into_iter().map(|index| Line::from(cockpit.events[index].as_str())).collect();
+    (lines, count)
+}
+
+fn events_title(scroll: u16, query: &str) -> String {
+    if query.is_empty() {
+        format!("events  scroll {scroll}")
+    } else {
+        format!("events  scroll {scroll}  {query}")
+    }
 }
 
 fn work_lines(cockpit: &Cockpit) -> Vec<Line<'static>> {
@@ -430,7 +480,7 @@ mod tests {
         assert_eq!(stayed.scroll, 0);
         let up = handle_key(MissionView::default(), key(KeyCode::Up));
         assert_eq!(up.scroll, 0);
-        let back = handle_key(requested, key(KeyCode::Char('k')));
+        let back = handle_key(requested.clone(), key(KeyCode::Char('k')));
         assert_eq!(back.scroll, 0);
 
         let mut overscrolled = requested;
@@ -584,5 +634,170 @@ mod tests {
         assert!(!empty.contains('%'), "{empty}");
         assert_eq!(cockpit.events, original);
         assert_eq!(find_events(&cockpit, "second-event-fixture"), vec![1]);
+    }
+
+    #[test]
+    fn slash_sec_enter_keeps_the_query_and_hides_the_unmatched_event() {
+        let cockpit = two_events();
+        let original = cockpit.events.clone();
+        let unfiltered = render_mission(&cockpit, &MissionView::default());
+        assert!(unfiltered.contains("user_instruction abcd1234"), "{unfiltered}");
+        assert!(unfiltered.contains("second-event-fixture"), "{unfiltered}");
+
+        let mut view = MissionView::default();
+        assert_eq!(view.query, "");
+        view = handle_key(view, key(KeyCode::Char('/')));
+        for ch in ['s', 'e', 'c'] {
+            view = handle_key(view, key(KeyCode::Char(ch)));
+        }
+        view = handle_key(view, key(KeyCode::Enter));
+        assert_eq!(view.query, "sec");
+        assert!(!view.searching);
+        assert!(!view.quit);
+        assert_eq!(view.scroll, 0);
+        assert_eq!(view.pane, Pane::Events);
+
+        let rendered = render_mission(&cockpit, &view);
+        assert!(rendered.contains("second-event-fixture"), "{rendered}");
+        assert!(!rendered.contains("user_instruction"), "{rendered}");
+        assert!(rendered.contains("sec"), "{rendered}");
+        assert!(!rendered.contains('%'), "{rendered}");
+        assert_eq!(cockpit.events, original);
+
+        let quit = handle_key(view, key(KeyCode::Char('q')));
+        assert!(quit.quit);
+        assert_eq!(quit.query, "sec");
+    }
+
+    #[test]
+    fn escape_after_slash_leaves_the_query_empty() {
+        let started = handle_key(MissionView::default(), key(KeyCode::Char('/')));
+        let cleared = handle_key(started, key(KeyCode::Esc));
+        assert_eq!(cleared.query, "");
+        assert!(!cleared.searching);
+        assert!(!cleared.quit);
+
+        let mut typed = MissionView::default();
+        typed = handle_key(typed, key(KeyCode::Char('/')));
+        for ch in ['s', 'e', 'c'] {
+            typed = handle_key(typed, key(KeyCode::Char(ch)));
+        }
+        assert_eq!(typed.query, "sec");
+        assert!(typed.searching);
+        let cleared = handle_key(typed, key(KeyCode::Esc));
+        assert_eq!(cleared.query, "");
+        assert!(!cleared.searching);
+        let quit = handle_key(cleared, key(KeyCode::Char('q')));
+        assert!(quit.quit);
+        assert_eq!(quit.query, "");
+    }
+
+    #[test]
+    fn q_while_searching_does_not_quit() {
+        let searching = handle_key(MissionView::default(), key(KeyCode::Char('/')));
+        let view = handle_key(searching, key(KeyCode::Char('q')));
+        assert!(!view.quit);
+        assert_eq!(view.query, "q");
+        assert!(view.searching);
+        assert_eq!(view.scroll, 0);
+        assert_eq!(view.pane, Pane::Events);
+    }
+
+    #[test]
+    fn backspace_during_search_deletes_one_character() {
+        let searching = handle_key(MissionView::default(), key(KeyCode::Char('/')));
+        let still_empty = handle_key(searching, key(KeyCode::Backspace));
+        assert_eq!(still_empty.query, "");
+        assert!(still_empty.searching);
+
+        let mut view = still_empty;
+        for ch in ['s', 'e', 'c', 'o'] {
+            view = handle_key(view, key(KeyCode::Char(ch)));
+        }
+        view = handle_key(view, key(KeyCode::Backspace));
+        assert_eq!(view.query, "sec");
+        assert!(view.searching);
+        assert!(!view.quit);
+        let rendered = render_mission(&two_events(), &view);
+        assert!(rendered.contains("second-event-fixture"), "{rendered}");
+        assert!(!rendered.contains("user_instruction"), "{rendered}");
+        assert!(!rendered.contains('%'), "{rendered}");
+    }
+
+    #[test]
+    fn navigation_keys_keep_their_behavior_only_when_not_searching() {
+        let mut view = handle_key(MissionView::default(), key(KeyCode::Char('/')));
+        view = handle_key(view, key(KeyCode::Char('j')));
+        view = handle_key(view, key(KeyCode::Char('k')));
+        assert_eq!(view.query, "jk");
+        assert_eq!(view.scroll, 0);
+        view = handle_key(view, key(KeyCode::Down));
+        view = handle_key(view, key(KeyCode::Up));
+        view = handle_key(view, key(KeyCode::Tab));
+        assert_eq!(view.scroll, 0);
+        assert_eq!(view.pane, Pane::Events);
+        assert_eq!(view.query, "jk");
+        assert!(view.searching);
+
+        let left = handle_key(view, key(KeyCode::Enter));
+        assert!(!left.searching);
+        assert_eq!(left.query, "jk");
+        let scrolled = handle_key(left, key(KeyCode::Char('j')));
+        assert_eq!(scrolled.scroll, 1);
+        assert_eq!(scrolled.query, "jk");
+        assert!(!scrolled.quit);
+        let up = handle_key(scrolled, key(KeyCode::Up));
+        assert_eq!(up.scroll, 0);
+        let down = handle_key(up, key(KeyCode::Down));
+        assert_eq!(down.scroll, 1);
+        let work = handle_key(down, key(KeyCode::Tab));
+        assert_eq!(work.pane, Pane::Work);
+        assert_eq!(work.query, "jk");
+    }
+
+    #[test]
+    fn release_during_search_changes_nothing() {
+        let release_slash =
+            KeyEvent::new_with_kind(KeyCode::Char('/'), KeyModifiers::NONE, KeyEventKind::Release);
+        let view = handle_key(MissionView::default(), release_slash);
+        assert_eq!(view.query, "");
+        assert!(!view.searching);
+        assert!(!view.quit);
+        assert_eq!(view.scroll, 0);
+
+        let mut typed = handle_key(MissionView::default(), key(KeyCode::Char('/')));
+        typed = handle_key(typed, key(KeyCode::Char('a')));
+        let release_char =
+            KeyEvent::new_with_kind(KeyCode::Char('q'), KeyModifiers::NONE, KeyEventKind::Release);
+        let view = handle_key(typed.clone(), release_char);
+        assert_eq!(view.query, "a");
+        assert!(view.searching);
+        assert!(!view.quit);
+        let release_backspace =
+            KeyEvent::new_with_kind(KeyCode::Backspace, KeyModifiers::NONE, KeyEventKind::Release);
+        let view = handle_key(typed, release_backspace);
+        assert_eq!(view.query, "a");
+        assert!(view.searching);
+    }
+
+    #[test]
+    fn unmatched_query_renders_none_and_puts_the_query_in_the_title() {
+        let mut cockpit = two_events();
+        cockpit.unresolved.push("open-question".into());
+        let original = cockpit.events.clone();
+        let mut view = MissionView::default();
+        view = handle_key(view, key(KeyCode::Char('/')));
+        for ch in ['z', 'z', 'z'] {
+            view = handle_key(view, key(KeyCode::Char(ch)));
+        }
+        view = handle_key(view, key(KeyCode::Enter));
+        assert_eq!(view.query, "zzz");
+        let rendered = render_mission(&cockpit, &view);
+        assert!(rendered.contains("(none)"), "{rendered}");
+        assert!(rendered.contains("zzz"), "{rendered}");
+        assert!(!rendered.contains("user_instruction"), "{rendered}");
+        assert!(!rendered.contains("second-event-fixture"), "{rendered}");
+        assert!(!rendered.contains('%'), "{rendered}");
+        assert_eq!(cockpit.events, original);
     }
 }
