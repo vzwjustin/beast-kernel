@@ -4,9 +4,9 @@
 //! It is not a worker fleet and it is not Kubernetes. A plan is produced only
 //! when the host is safe to pass as one argument, neither the host nor the
 //! remote command contains `ProxyCommand`, `LocalForward`, `IdentityFile`,
-//! `ProxyJump`, `-W`, or a newline, and `revision_matches` is still true.
-//! `run_ssh_worker` starts `program` with [`std::process::Command`] and never
-//! invokes `sh -c`.
+//! `ProxyJump`, `-W`, `ForwardAgent`, `LocalCommand`, `PKCS11Provider`, or a
+//! newline, and `revision_matches` is still true. `run_ssh_worker` starts
+//! `program` with [`std::process::Command`] and never invokes `sh -c`.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -25,9 +25,10 @@ pub struct SshPlan {
 ///
 /// An empty host, a host that contains whitespace or quotes, and a host that
 /// starts with `-` are rejected. A host or remote command that contains
-/// `ProxyCommand`, `LocalForward`, `IdentityFile`, `ProxyJump`, `-W`, or a
-/// newline is refused and no plan is returned. When `revision_matches` is false
-/// the error contains `base revision moved` and no plan is returned.
+/// `ProxyCommand`, `LocalForward`, `IdentityFile`, `ProxyJump`, `-W`,
+/// `ForwardAgent`, `LocalCommand`, `PKCS11Provider`, or a newline is refused
+/// and no plan is returned. When `revision_matches` is false the error contains
+/// `base revision moved` and no plan is returned.
 pub fn plan_ssh_worker(
     host: &str,
     remote_command: &str,
@@ -161,8 +162,17 @@ fn supervise_one(program: &str, job: &SshJob) -> SshOutcome {
 }
 
 fn refuse_ssh_text(value: &str) -> Result<(), String> {
-    const REFUSED: &[&str] =
-        &["\n", "ProxyCommand", "LocalForward", "IdentityFile", "ProxyJump", "-W"];
+    const REFUSED: &[&str] = &[
+        "\n",
+        "ProxyCommand",
+        "LocalForward",
+        "IdentityFile",
+        "ProxyJump",
+        "-W",
+        "ForwardAgent",
+        "LocalCommand",
+        "PKCS11Provider",
+    ];
     if REFUSED.iter().any(|needle| value.contains(needle)) {
         return Err("ssh option refused".to_string());
     }
@@ -495,6 +505,46 @@ exit {exit_code}
             ("build.example", "-oIdentityFile=/tmp/id_ed25519"),
             ("build.example", "-oProxyJump=bastion.example"),
             ("build.example", "nc -W 1 bastion.example 22"),
+        ];
+        for (index, (host, remote_command)) in cases.into_iter().enumerate() {
+            let case_dir = dir.path().join(format!("case-{index}"));
+            std::fs::create_dir(&case_dir).unwrap();
+            let marker = case_dir.join("ran.marker");
+            let program = install_marking_ssh(&case_dir, &marker);
+            let error = plan_ssh_worker(host, remote_command, true).unwrap_err();
+            assert!(error.contains("refused"), "{host:?} {remote_command:?}: {error}");
+            let outcomes = supervise_ssh_workers(
+                program.to_str().unwrap(),
+                &[SshJob {
+                    host: host.to_string(),
+                    remote_command: remote_command.to_string(),
+                    revision_matches: true,
+                }],
+            );
+            assert_eq!(outcomes.len(), 1, "{host}");
+            assert_eq!(outcomes[0].host, host, "{host}");
+            assert_eq!(outcomes[0].status, "rejected", "{host}");
+            assert!(outcomes[0].detail.contains("refused"), "{}", outcomes[0].detail);
+            assert!(!marker.exists(), "refused plan must not spawn ssh for {host:?}");
+        }
+    }
+
+    #[test]
+    fn forward_agent_local_command_and_pkcs11_are_refused_without_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            ("ForwardAgent", "true"),
+            ("LocalCommand", "true"),
+            ("PKCS11Provider", "true"),
+            ("build.ForwardAgent.example", "uname -a"),
+            ("build.LocalCommand.example", "uname -a"),
+            ("db.PKCS11Provider.example", "uname -a"),
+            ("build.example", "echo ForwardAgent"),
+            ("build.example", "echo LocalCommand"),
+            ("build.example", "echo PKCS11Provider"),
+            ("build.example", "-oForwardAgent=yes"),
+            ("build.example", "-oLocalCommand=/tmp/local-command"),
+            ("build.example", "-oPKCS11Provider=/usr/lib/opensc-pkcs11.so"),
         ];
         for (index, (host, remote_command)) in cases.into_iter().enumerate() {
             let case_dir = dir.path().join(format!("case-{index}"));
