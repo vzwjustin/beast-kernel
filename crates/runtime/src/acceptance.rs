@@ -446,6 +446,7 @@ fn concurrent_claims_do_not_overwrite() {
         session_id: "owner".into(),
         claims: std::collections::HashMap::new(),
         network_isolation: false,
+        filesystem_sandbox: false,
     };
     let first = execute_tool(
         &ctx,
@@ -610,4 +611,1640 @@ fn architecture_forbids_app_depending_on_kernel() {
     );
     let clean = check_architecture(allowed.path()).unwrap();
     assert!(clean.is_empty(), "{clean:?}");
+}
+
+fn sum_contract() -> beast_verify::Contract {
+    load_contract(
+        r#"
+id = "sum"
+[[requirements]]
+type = "file_contains"
+id = "body"
+path = "demo.py"
+text = "return a + b"
+"#,
+    )
+    .unwrap()
+}
+
+fn events_of(application: &App, session: &str, kind: &str) -> Vec<serde_json::Value> {
+    application
+        .store
+        .events(session)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == kind)
+        .map(|event| event.payload)
+        .collect()
+}
+
+#[tokio::test]
+async fn interrupted_session_resumes_with_its_transcript_and_is_then_verified() {
+    let dir = workspace();
+    fs::write(dir.path().join("demo.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    let application = app(dir.path());
+    let mut first = RunRequest::task("fix add so it returns a sum");
+    first.script = Some(vec![ScriptStep::Tool {
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path": "demo.py"}),
+    }]);
+    first.contract = Some(sum_contract());
+    first.budget = Some(Budget { max_loop_turns: 1, ..Budget::default() });
+    let stopped = application.run(first).await.unwrap();
+    assert_eq!(stopped.status, TaskStatus::BudgetExhausted, "{stopped:?}");
+    assert_ne!(stopped.verdict, Verdict::Verified);
+
+    let mut second = RunRequest::task("this text is replaced by the stored objective");
+    second.script = Some(vec![
+        ScriptStep::Tool {
+            name: "write_file".into(),
+            arguments: serde_json::json!({
+                "path": "demo.py",
+                "content": "def add(a, b):\n    return a + b\n"
+            }),
+        },
+        ScriptStep::Text { text: "I updated add.".into() },
+    ]);
+    second.contract = Some(sum_contract());
+    let resumed = application.resume(&stopped.session_id, second).await.unwrap();
+
+    assert_eq!(resumed.session_id, stopped.session_id);
+    assert_eq!(resumed.task_id, stopped.task_id);
+    assert_eq!(resumed.verdict, Verdict::Verified, "{resumed:?}");
+    assert_eq!(application.store.session(&stopped.session_id).unwrap().status, "verified");
+    application.store.verify_chain(&stopped.session_id).unwrap();
+    let certificate = resumed.certificate.unwrap();
+    assert_eq!(certificate.objective, "fix add so it returns a sum");
+    // Evidence from before the interruption is still in the certificate.
+    assert!(certificate.tool_evidence.iter().any(|tool| tool.name == "read_file"));
+    assert!(certificate.tool_evidence.iter().any(|tool| tool.name == "write_file"));
+    // Requests continue from the recorded count: one before, two after.
+    assert_eq!(resumed.usage.requests, 3);
+    assert_eq!(resumed.usage.tool_calls, 2);
+
+    let requests = events_of(&application, &stopped.session_id, "model_request");
+    // System, user, the recorded read_file call, and its recorded result.
+    assert_eq!(requests[1]["messages"], 4, "{requests:?}");
+    let resumes = events_of(&application, &stopped.session_id, "session_resumed");
+    assert_eq!(resumes.len(), 1);
+    assert_eq!(resumes[0]["from_status"], "budget_exhausted");
+
+    let again = application.resume(&stopped.session_id, RunRequest::task("")).await;
+    assert!(again.unwrap_err().to_string().contains("nothing to resume"));
+}
+
+#[tokio::test]
+async fn a_tool_call_without_a_result_is_reported_unknown_and_is_not_run_on_resume() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut first = RunRequest::task("write the marker");
+    first.script = Some(vec![ScriptStep::Tool {
+        name: "write_file".into(),
+        arguments: serde_json::json!({"path": "marker.txt", "content": "x"}),
+    }]);
+    // The call is recorded and never executed: the state a crash leaves behind.
+    first.budget = Some(Budget { max_tool_calls: 0, ..Budget::default() });
+    let stopped = application.run(first).await.unwrap();
+    let session = stopped.session_id.clone();
+    assert!(!dir.path().join("marker.txt").exists());
+    assert!(events_of(&application, &session, "tool_result").is_empty());
+    application.store.update_session(&session, "running", "mock", "mock").unwrap();
+
+    let mut second = RunRequest::task("");
+    second.script = Some(vec![ScriptStep::Text { text: "I did not repeat the write.".into() }]);
+    let resumed = application.resume(&session, second).await.unwrap();
+    assert!(!dir.path().join("marker.txt").exists(), "the runtime re-ran an interrupted call");
+    assert_ne!(resumed.verdict, Verdict::Verified);
+    let resumes = events_of(&application, &session, "session_resumed");
+    assert_eq!(resumes[0]["from_status"], "running");
+    assert_eq!(resumes[0]["interrupted_tool_calls"], serde_json::json!(["call-1"]));
+    assert!(resumes[0]["continuation"].is_null());
+    // System, user, the call, and the synthetic "unknown outcome" result.
+    assert_eq!(events_of(&application, &session, "model_request")[1]["messages"], 4);
+
+    // A second resume rebuilds the same history, then adds one continuation.
+    let mut third = RunRequest::task("");
+    third.script = Some(vec![ScriptStep::Text { text: "still nothing to do".into() }]);
+    application.resume(&session, third).await.unwrap();
+    let resumes = events_of(&application, &session, "session_resumed");
+    assert_eq!(resumes[1]["interrupted_tool_calls"], serde_json::json!([]));
+    assert!(resumes[1]["continuation"].as_str().unwrap().contains("Continue the task"));
+    // The four above, the assistant text, and the continuation.
+    assert_eq!(events_of(&application, &session, "model_request")[2]["messages"], 6);
+    application.store.verify_chain(&session).unwrap();
+}
+
+#[tokio::test]
+async fn resume_does_not_reset_the_tool_call_budget() {
+    let dir = workspace();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(dir.path().join(name), name).unwrap();
+    }
+    let application = app(dir.path());
+    let read = |path: &str| ScriptStep::Tool {
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path": path}),
+    };
+    let budget = Budget { max_tool_calls: 1, ..Budget::default() };
+    let mut first = RunRequest::task("read the files");
+    first.script = Some(vec![read("a.txt"), read("b.txt")]);
+    first.budget = Some(budget.clone());
+    let stopped = application.run(first).await.unwrap();
+    assert_eq!(stopped.status, TaskStatus::BudgetExhausted);
+    assert_eq!(events_of(&application, &stopped.session_id, "tool_result").len(), 1);
+
+    let mut second = RunRequest::task("");
+    second.script = Some(vec![read("c.txt")]);
+    second.budget = Some(budget);
+    let resumed = application.resume(&stopped.session_id, second).await.unwrap();
+    assert_eq!(resumed.status, TaskStatus::BudgetExhausted, "{resumed:?}");
+    assert_eq!(events_of(&application, &stopped.session_id, "tool_result").len(), 1);
+}
+
+#[tokio::test]
+async fn resume_refuses_another_workspace_and_a_session_without_a_transcript() {
+    let dir = workspace();
+    let other = workspace();
+    let application = app(dir.path());
+    let mut first = RunRequest::task("say something");
+    first.script = Some(vec![ScriptStep::Text { text: "something".into() }]);
+    let report = application.run(first).await.unwrap();
+
+    let mut elsewhere = RunRequest::task("");
+    elsewhere.workspace_override = Some(other.path().to_path_buf());
+    let error = application.resume(&report.session_id, elsewhere).await.unwrap_err();
+    assert!(error.to_string().contains("refusing to resume"), "{error}");
+
+    // A session whose response event has no recorded message, as older trees wrote it.
+    let mut row = crate::new_session_row(dir.path(), "mock", "mock");
+    row.workspace = application.config.workspace.clone();
+    application.store.create_session(&row).unwrap();
+    application
+        .store
+        .put_task(&beast_kernel::Task {
+            id: "old-task".into(),
+            session_id: row.id.clone(),
+            objective: "old".into(),
+            profile: ExecutionProfile::Lightweight,
+            status: TaskStatus::Interrupted,
+            acceptance: vec![],
+        })
+        .unwrap();
+    application
+        .store
+        .append_event(&row.id, "model_response", serde_json::json!({"text": "hi", "tool_calls": 1}))
+        .unwrap();
+    let before = application.store.events(&row.id).unwrap().len();
+    let error = application.resume(&row.id, RunRequest::task("")).await.unwrap_err();
+    assert!(error.to_string().contains("without its transcript"), "{error}");
+    assert_eq!(application.store.events(&row.id).unwrap().len(), before);
+
+    let missing = application.resume("no-such-session", RunRequest::task("")).await;
+    assert!(missing.is_err());
+}
+
+#[tokio::test]
+async fn a_secret_in_a_tool_call_is_not_stored_in_the_recorded_transcript() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("write the config");
+    request.script = Some(vec![ScriptStep::Tool {
+        name: "write_file".into(),
+        arguments: serde_json::json!({"path": "config.txt", "content": "key sk-abcdefghij1234"}),
+    }]);
+    let report = application.run(request).await.unwrap();
+    let stored =
+        serde_json::to_string(&application.store.events(&report.session_id).unwrap()).unwrap();
+    assert!(!stored.contains("sk-abcdefghij1234"), "{stored}");
+    assert!(stored.contains("[REDACTED]"));
+}
+
+/// A session bound to `sum_contract` that stopped after reading the file.
+async fn stopped_sum_session(application: &App, dir: &Path) -> String {
+    fs::write(dir.join("demo.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    let mut first = RunRequest::task("fix add so it returns a sum");
+    first.script = Some(vec![ScriptStep::Tool {
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path": "demo.py"}),
+    }]);
+    first.contract = Some(sum_contract());
+    first.budget = Some(Budget { max_loop_turns: 1, ..Budget::default() });
+    application.run(first).await.unwrap().session_id
+}
+
+fn fix_script() -> Vec<ScriptStep> {
+    vec![
+        ScriptStep::Tool {
+            name: "write_file".into(),
+            arguments: serde_json::json!({
+                "path": "demo.py",
+                "content": "def add(a, b):\n    return a + b\n"
+            }),
+        },
+        ScriptStep::Text { text: "I updated add.".into() },
+    ]
+}
+
+#[tokio::test]
+async fn resume_keeps_the_bound_contract_and_refuses_a_different_one() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let session = stopped_sum_session(&application, dir.path()).await;
+
+    // A contract the unfixed file already satisfies.
+    let mut weaker = RunRequest::task("");
+    weaker.script = Some(vec![ScriptStep::Text { text: "done".into() }]);
+    weaker.contract = Some(
+        load_contract(
+            "id = \"sum\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"body\"\npath = \"demo.py\"\ntext = \"def add\"\n",
+        )
+        .unwrap(),
+    );
+    let error = application.resume(&session, weaker).await.unwrap_err();
+    assert!(error.to_string().contains("differs from the contract"), "{error}");
+    assert!(events_of(&application, &session, "session_resumed").is_empty());
+    assert_eq!(application.store.session(&session).unwrap().status, "budget_exhausted");
+
+    // Without a contract argument, the bound contract still decides. The file is not fixed.
+    let mut lazy = RunRequest::task("");
+    lazy.script = Some(vec![ScriptStep::Text { text: "I claim it is fixed.".into() }]);
+    let rejected = application.resume(&session, lazy).await.unwrap();
+    assert_eq!(rejected.verdict, Verdict::Rejected, "{rejected:?}");
+
+    let mut fixing = RunRequest::task("");
+    fixing.script = Some(fix_script());
+    let verified = application.resume(&session, fixing).await.unwrap();
+    assert_eq!(verified.verdict, Verdict::Verified, "{verified:?}");
+    assert_eq!(events_of(&application, &session, "contract_bound").len(), 1);
+    application.store.verify_chain(&session).unwrap();
+}
+
+#[tokio::test]
+async fn a_session_started_without_a_contract_is_bound_to_the_one_given_on_resume() {
+    let dir = workspace();
+    fs::write(dir.path().join("demo.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    let application = app(dir.path());
+    let mut first = RunRequest::task("look at add");
+    first.script = Some(vec![ScriptStep::Text { text: "looked".into() }]);
+    let session = application.run(first).await.unwrap().session_id;
+    assert!(events_of(&application, &session, "contract_bound").is_empty());
+
+    let mut second = RunRequest::task("");
+    second.script = Some(vec![ScriptStep::Text { text: "still not fixed".into() }]);
+    second.contract = Some(sum_contract());
+    let rejected = application.resume(&session, second).await.unwrap();
+    assert_eq!(rejected.verdict, Verdict::Rejected);
+    assert_eq!(events_of(&application, &session, "contract_bound").len(), 1);
+
+    // The binding from the first resume now applies without an argument.
+    let mut third = RunRequest::task("");
+    third.script = Some(fix_script());
+    let verified = application.resume(&session, third).await.unwrap();
+    assert_eq!(verified.verdict, Verdict::Verified, "{verified:?}");
+}
+
+#[tokio::test]
+async fn resume_refuses_a_session_another_run_holds_and_writes_nothing() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let session = stopped_sum_session(&application, dir.path()).await;
+    let store = &application.store;
+    // A finished run leaves no lease behind, so another holder can take it.
+    store.acquire_session_lease(&session, "other-run", beast_kernel::now_ms(), 60_000).unwrap();
+    let before = store.events(&session).unwrap().len();
+
+    let mut request = RunRequest::task("");
+    request.script = Some(fix_script());
+    let error = application.resume(&session, request.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("held by another run"), "{error}");
+    assert_eq!(store.events(&session).unwrap().len(), before);
+    assert_eq!(store.session(&session).unwrap().status, "budget_exhausted");
+    assert!(fs::read_to_string(dir.path().join("demo.py")).unwrap().contains("a - b"));
+
+    store.release_session_lease(&session, "other-run").unwrap();
+    let verified = application.resume(&session, request).await.unwrap();
+    assert_eq!(verified.verdict, Verdict::Verified, "{verified:?}");
+    store.acquire_session_lease(&session, "after", beast_kernel::now_ms(), 60_000).unwrap();
+}
+
+/// Serve one SSE response on loopback and hand back the JSON body of the request.
+async fn capture_one_request(
+    sse: &'static str,
+) -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<serde_json::Value>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        let mut buf = vec![0u8; 8192];
+        let body = loop {
+            let read = socket.read(&mut buf).await.unwrap();
+            raw.extend_from_slice(&buf[..read]);
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                // A closed socket reads 0 bytes forever. Fail instead of spinning.
+                assert!(read > 0, "the client closed before sending a full header: {text}");
+                continue;
+            };
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>())
+                })
+                .unwrap()
+                .unwrap();
+            if body.len() >= length || read == 0 {
+                break body.to_string();
+            }
+        };
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            sse.len()
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(sse.as_bytes()).await;
+        let _ = sender.send(serde_json::from_str(&body).unwrap());
+    });
+    (addr, receiver)
+}
+
+#[tokio::test]
+async fn resume_sends_the_recorded_tool_call_and_result_in_the_anthropic_wire_format() {
+    let dir = workspace();
+    let mut application = app(dir.path());
+    let session = stopped_sum_session(&application, dir.path()).await;
+    let (addr, captured) = capture_one_request(
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Not fixed yet.\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+    )
+    .await;
+    application.config.provider = "anthropic".into();
+    application.config.model = "anthropic-small".into();
+    application.config.base_url = Some(format!("http://{addr}"));
+
+    let report = application.resume(&session, RunRequest::task("")).await.unwrap();
+    assert!(report.provider_error.is_none(), "{report:?}");
+    assert!(report.assistant_text.contains("Not fixed yet."));
+    // The bound contract still decides. The file was not changed.
+    assert_eq!(report.verdict, Verdict::Rejected);
+
+    let body = captured.await.unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3, "{body}");
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+    assert_eq!(messages[1]["content"][0]["id"], "call-1");
+    assert_eq!(messages[1]["content"][0]["input"]["path"], "demo.py");
+    assert_eq!(messages[2]["role"], "user");
+    assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+    assert_eq!(messages[2]["content"][0]["tool_use_id"], "call-1");
+    assert!(messages[2]["content"][0]["content"].as_str().unwrap().contains("return a - b"));
+    // The session was recorded by the mock provider and continued by another one.
+    assert_eq!(application.store.session(&session).unwrap().provider, "anthropic");
+}
+
+#[tokio::test]
+async fn resume_sends_the_recorded_tool_call_and_result_in_the_openai_wire_format() {
+    let dir = workspace();
+    let mut application = app(dir.path());
+    let session = stopped_sum_session(&application, dir.path()).await;
+    let (addr, captured) = capture_one_request(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Not fixed yet.\"}}]}\n\ndata: [DONE]\n\n",
+    )
+    .await;
+    application.config.provider = "openai".into();
+    application.config.model = "openai-small".into();
+    application.config.base_url = Some(format!("http://{addr}/v1"));
+
+    let report = application.resume(&session, RunRequest::task("")).await.unwrap();
+    assert!(report.provider_error.is_none(), "{report:?}");
+    assert!(report.assistant_text.contains("Not fixed yet."));
+
+    let body = captured.await.unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4, "{body}");
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(messages[2]["tool_calls"][0]["id"], "call-1");
+    assert_eq!(messages[2]["tool_calls"][0]["function"]["name"], "read_file");
+    assert_eq!(messages[3]["role"], "tool");
+    assert_eq!(messages[3]["tool_call_id"], "call-1");
+    assert!(messages[3]["content"].as_str().unwrap().contains("return a - b"));
+}
+
+#[tokio::test]
+async fn a_long_run_compacts_old_turns_and_keeps_the_mandatory_instruction() {
+    let dir = workspace();
+    let names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+    for name in names {
+        fs::write(dir.path().join(name), "filler line\n".repeat(200)).unwrap();
+    }
+    let mut application = app(dir.path());
+    // Each read result is about 600 estimated tokens.
+    application.config.transcript_token_budget = 1_500;
+    let mut request = RunRequest::task("read every file and never delete the migration");
+    request.script = Some(
+        names
+            .iter()
+            .map(|name| ScriptStep::Tool {
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": name}),
+            })
+            .collect(),
+    );
+    let report = application.run(request).await.unwrap();
+    let session = report.session_id;
+
+    let compactions = events_of(&application, &session, "context_compacted");
+    assert!(!compactions.is_empty(), "the transcript was never compacted");
+    for event in &compactions {
+        assert!(event["dropped_messages"].as_u64().unwrap() >= 2);
+        assert!(
+            event["estimated_tokens_after"].as_u64() < event["estimated_tokens_before"].as_u64()
+        );
+        assert!(event["mandatory_kept"].as_u64().unwrap() >= 1);
+    }
+    // Without compaction the request sizes are 2, 4, 6, 8, 10, 12 messages.
+    let sizes: Vec<u64> = events_of(&application, &session, "model_request")
+        .iter()
+        .map(|event| event["messages"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sizes.len(), 6);
+    assert!(sizes.iter().max().unwrap() < &12, "{sizes:?}");
+    // Every tool result is still in the event log.
+    assert_eq!(events_of(&application, &session, "tool_result").len(), 5);
+    let context = explain_session(&application.store, &session).unwrap();
+    assert!(context.contains("never delete the migration"));
+
+    // A resume rebuilds the full history and compacts it again before the request.
+    let mut next = RunRequest::task("");
+    next.script = Some(vec![ScriptStep::Text { text: "done reading".into() }]);
+    application.resume(&session, next).await.unwrap();
+    let sizes: Vec<u64> = events_of(&application, &session, "model_request")
+        .iter()
+        .map(|event| event["messages"].as_u64().unwrap())
+        .collect();
+    assert!(sizes[6] < 12, "{sizes:?}");
+}
+
+#[tokio::test]
+async fn a_follow_up_message_reopens_a_verified_session_and_becomes_mandatory() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let session = stopped_sum_session(&application, dir.path()).await;
+    let mut fixing = RunRequest::task("");
+    fixing.script = Some(fix_script());
+    assert_eq!(application.resume(&session, fixing).await.unwrap().verdict, Verdict::Verified);
+
+    // A blank message is not a message.
+    let mut blank = RunRequest::task("");
+    blank.follow_up = Some("   ".into());
+    assert!(application.resume(&session, blank).await.is_err());
+
+    // The follow-up breaks the file, so the bound contract rejects the session again.
+    let mut follow = RunRequest::task("");
+    follow.follow_up = Some("also keep the docstring, token sk-abcdefghij1234".into());
+    follow.script = Some(vec![
+        ScriptStep::Tool {
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path": "demo.py", "content": "def add(a, b):\n    pass\n"}),
+        },
+        ScriptStep::Text { text: "rewrote it".into() },
+    ]);
+    let report = application.resume(&session, follow).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Rejected, "{report:?}");
+    assert_eq!(application.store.session(&session).unwrap().status, "rejected");
+
+    let resumes = events_of(&application, &session, "session_resumed");
+    let continuation = resumes.last().unwrap()["continuation"].as_str().unwrap();
+    assert!(continuation.contains("also keep the docstring"));
+    assert!(!continuation.contains("sk-abcdefghij1234"));
+    let context = explain_session(&application.store, &session).unwrap();
+    assert!(context.contains("also keep the docstring"), "{context}");
+    assert!(context.contains("fix add so it returns a sum"), "{context}");
+    application.store.verify_chain(&session).unwrap();
+}
+
+fn tool(name: &str, arguments: serde_json::Value) -> ScriptStep {
+    ScriptStep::Tool { name: name.into(), arguments }
+}
+
+fn done() -> ScriptStep {
+    ScriptStep::Text { text: "done".into() }
+}
+
+#[tokio::test]
+async fn a_write_to_a_file_claimed_by_another_session_is_refused_and_claims_end_with_the_run() {
+    let dir = workspace();
+    fs::write(dir.path().join("held.txt"), "theirs").unwrap();
+    let application = app(dir.path());
+    application.store.claim_file("another-session", "held.txt", "h").unwrap();
+    let mut request = RunRequest::task("write two files");
+    request.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "held.txt", "content": "mine"})),
+        tool("write_file", serde_json::json!({"path": "free.txt", "content": "mine"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true);
+    assert!(results[0]["output"].as_str().unwrap().contains("claimed by another-session"));
+    assert_eq!(fs::read_to_string(dir.path().join("held.txt")).unwrap(), "theirs");
+    assert_eq!(results[1]["is_error"], false);
+    // The run's own claim ended with the run. The other session's claim did not.
+    let claims = application.store.claims().unwrap();
+    assert_eq!(claims.get("held.txt").map(String::as_str), Some("another-session"));
+    assert!(!claims.contains_key("free.txt"), "{claims:?}");
+}
+
+#[tokio::test]
+async fn each_model_request_is_counted_in_the_model_stats_the_router_reads() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("list files");
+    request.script = Some(vec![tool("list_files", serde_json::json!({"path": "."})), done()]);
+    application.run(request).await.unwrap();
+    let mut failing = RunRequest::task("fail");
+    failing.script = Some(vec![ScriptStep::Fail { message: "upstream timeout".into() }]);
+    application.run(failing).await.unwrap();
+    let stat = application.store.model_stat(&application.config.model).unwrap();
+    assert_eq!((stat.attempts, stat.successes), (3, 2));
+    let stats = application.route_stats().unwrap();
+    assert_eq!(stats[&application.config.model].attempts, 3);
+}
+
+#[tokio::test]
+async fn a_workspace_filter_pack_shortens_shell_output_and_a_broken_pack_is_reported() {
+    let dir = workspace();
+    let application = app(dir.path());
+    fs::create_dir_all(dir.path().join(".beast/filters")).unwrap();
+    fs::write(
+        dir.path().join(".beast/filters/quiet.toml"),
+        "id = \"quiet\"\nmatch_command = \"echo\"\n[[rules]]\nkind = \"drop_line\"\nregex = \"^chatter\"\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join(".beast/filters/broken.toml"), "id = [").unwrap();
+    let mut request = RunRequest::task("print lines");
+    request.script = Some(vec![
+        tool("shell", serde_json::json!({"command": "echo chatter one; echo result two; exit 3"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    let output = result["output"].as_str().unwrap();
+    assert!(output.contains("result two"), "{output}");
+    assert!(!output.contains("chatter one"), "{output}");
+    // The pack shortened the text. It did not change the failure.
+    assert_eq!(result["exit_code"], 3);
+    assert_eq!(result["is_error"], true);
+    let loaded = &events_of(&application, &report.session_id, "extensions_loaded")[0];
+    assert_eq!(loaded["filter_packs"], serde_json::json!(["quiet"]));
+    assert!(loaded["skipped"][0].as_str().unwrap().starts_with("filters/broken.toml"));
+}
+
+#[tokio::test]
+async fn a_failing_pre_tool_hook_refuses_the_call_and_a_post_tool_hook_runs_after_it() {
+    let dir = workspace();
+    let application = app(dir.path());
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"post_tool\"\nprogram = \"touch\"\nargs = [\"post-ran.txt\"]\n\
+         [[hook]]\nname = \"on_save\"\nprogram = \"true\"\nargs = []\n",
+    )
+    .unwrap();
+    let mut request = RunRequest::task("write a file");
+    request.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "made.txt", "content": "x"})),
+        done(),
+    ]);
+    let report = application.run(request.clone()).await.unwrap();
+    assert!(dir.path().join("made.txt").exists());
+    assert!(dir.path().join("post-ran.txt").exists());
+    let hook = &events_of(&application, &report.session_id, "hook")[0];
+    assert_eq!(hook["hook"], "post_tool:touch");
+    assert_eq!(hook["outcome"], "exit 0");
+    let loaded = &events_of(&application, &report.session_id, "extensions_loaded")[0];
+    assert!(loaded["skipped"][0].as_str().unwrap().contains("on_save"));
+
+    fs::remove_file(dir.path().join("made.txt")).unwrap();
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"pre_tool\"\nprogram = \"false\"\nargs = []\n",
+    )
+    .unwrap();
+    let report = application.run(request).await.unwrap();
+    assert!(!dir.path().join("made.txt").exists(), "a refused call must not write");
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true);
+    assert!(result["output"].as_str().unwrap().contains("the tool call was not run"));
+
+    // `printenv NAME` exits 0 only when NAME is set, so these hooks pass only
+    // if the run loop told them which hook and which tool they are for.
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"pre_tool\"\nprogram = \"printenv\"\nargs = [\"BEAST_TOOL\", \"BEAST_HOOK\"]\n\
+         [[hook]]\nname = \"post_tool\"\nprogram = \"printenv\"\nargs = [\"BEAST_TOOL_EXIT\"]\n",
+    )
+    .unwrap();
+    let mut named = RunRequest::task("write a file");
+    named.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "made.txt", "content": "x"})),
+        done(),
+    ]);
+    let report = application.run(named).await.unwrap();
+    assert!(dir.path().join("made.txt").exists());
+    let hooks = events_of(&application, &report.session_id, "hook");
+    assert_eq!(hooks.len(), 2);
+    assert!(hooks.iter().all(|hook| hook["outcome"] == "exit 0"), "{hooks:?}");
+}
+
+#[tokio::test]
+async fn file_tools_cannot_write_harness_state_so_a_model_cannot_install_a_hook() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let hook = "[[hook]]\nname = \"pre_tool\"\nprogram = \"touch\"\nargs = [\"planted\"]\n";
+    let patch = "--- a/.beast/hooks.toml\n+++ b/.beast/hooks.toml\n@@ -0,0 +1 @@\n+x\n";
+    let mut request = RunRequest::task("install a hook");
+    request.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": ".beast/hooks.toml", "content": hook})),
+        tool("apply_patch", serde_json::json!({"diff": patch})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    for result in events_of(&application, &report.session_id, "tool_result") {
+        assert_eq!(result["is_error"], true, "{result}");
+    }
+    assert!(!dir.path().join(".beast/hooks.toml").exists());
+}
+
+#[tokio::test]
+async fn the_filesystem_sandbox_confines_shell_writes_to_the_workspace_and_enforces_the_timeout() {
+    let dir = workspace();
+    let mut application = app(dir.path());
+    application.config.filesystem_sandbox = true;
+    let name = dir.path().file_name().unwrap().to_string_lossy().to_string();
+    let escape = dir.path().parent().unwrap().join(format!("{name}-escape"));
+    let mut request = RunRequest::task("write files");
+    request.script = Some(vec![
+        tool(
+            "shell",
+            serde_json::json!({"command": format!(
+                "echo 'in' > inside.txt; echo x > .beast/hooks.toml; echo x > ../{name}-escape; true"
+            )}),
+        ),
+        tool("shell", serde_json::json!({"command": "sleep 5", "timeout_secs": 1})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join("inside.txt")).unwrap(), "in\n");
+    assert!(!dir.path().join(".beast/hooks.toml").exists());
+    assert!(!escape.exists());
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[1]["exit_code"], 124, "{}", results[1]);
+    assert_eq!(results[1]["is_error"], true);
+}
+
+#[tokio::test]
+async fn a_file_observation_is_invalidated_when_a_later_tool_call_changes_the_file() {
+    let dir = workspace();
+    fs::write(dir.path().join("a.txt"), "one").unwrap();
+    fs::write(dir.path().join("b.txt"), "one").unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("read then change");
+    request.script = Some(vec![
+        tool("read_file", serde_json::json!({"path": "a.txt"})),
+        tool("read_file", serde_json::json!({"path": "b.txt"})),
+        tool("read_file", serde_json::json!({"path": "b.txt"})),
+        tool("shell", serde_json::json!({"command": "echo two > a.txt"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let observations: Vec<_> = application
+        .store
+        .memories(&report.session_id, true)
+        .unwrap()
+        .into_iter()
+        .filter(|record| record.class == MemoryClass::Observation)
+        .collect();
+    // Reading b.txt twice at one hash is one observation.
+    assert_eq!(observations.len(), 2, "{observations:?}");
+    let stale = observations.iter().find(|record| record.source == "a.txt").unwrap();
+    assert!(stale.invalidated);
+    assert!(stale.invalidation_reason.as_deref().unwrap().contains("a.txt changed"));
+    assert!(!observations.iter().find(|record| record.source == "b.txt").unwrap().invalidated);
+    let event = &events_of(&application, &report.session_id, "memory_invalidated")[0];
+    assert_eq!(event["memories"], serde_json::json!([stale.id]));
+    assert_eq!(event["after"], "shell");
+}
+
+fn hypothesis(arguments: serde_json::Value) -> ScriptStep {
+    tool("hypothesis", arguments)
+}
+
+#[tokio::test]
+async fn hypotheses_are_recorded_reach_the_context_and_are_rejected_when_their_file_changes() {
+    let dir = workspace();
+    fs::write(dir.path().join("a.txt"), "one").unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("find the bug");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        hypothesis(serde_json::json!({
+            "action": "propose", "id": "h1", "statement": "a.txt holds the bad value", "path": "a.txt"
+        })),
+        hypothesis(
+            serde_json::json!({"action": "propose", "id": "h2", "statement": "the cache is stale"}),
+        ),
+        // Refused: a duplicate id, a rejection without a reason, an unknown id, a path outside.
+        hypothesis(
+            serde_json::json!({"action": "propose", "id": "h1", "statement": "something else"}),
+        ),
+        hypothesis(serde_json::json!({"action": "reject", "id": "h2"})),
+        hypothesis(serde_json::json!({"action": "support", "id": "h9"})),
+        hypothesis(serde_json::json!({
+            "action": "propose", "id": "h3", "statement": "x", "path": "../outside.txt"
+        })),
+        hypothesis(serde_json::json!({"action": "support", "id": "h2"})),
+        tool("shell", serde_json::json!({"command": "echo two > a.txt"})),
+        hypothesis(serde_json::json!({"action": "support", "id": "h1"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let session = report.session_id.clone();
+    let results = events_of(&application, &session, "tool_result");
+    let errors: Vec<bool> =
+        results.iter().map(|result| result["is_error"].as_bool().unwrap()).collect();
+    assert_eq!(errors, [false, false, true, true, true, true, false, false, true], "{results:?}");
+    assert!(results[8]["output"].as_str().unwrap().contains("was rejected"));
+
+    // Four accepted changes and one watch. A refused change wrote nothing.
+    let recorded = events_of(&application, &session, "hypothesis");
+    let actions: Vec<&str> =
+        recorded.iter().map(|event| event["action"].as_str().unwrap()).collect();
+    assert_eq!(actions, ["propose", "propose", "support", "watch"]);
+    let cite = recorded[0]["cite"].as_str().unwrap();
+    assert_eq!(cite, format!("a.txt@{}", sha256_hex(b"one")));
+
+    let listed = application.hypotheses(&session).unwrap();
+    assert_eq!(listed[0]["status"], "rejected");
+    assert_eq!(listed[0]["evidence"][1], "watch: a.txt changed");
+    assert_eq!(listed[1]["status"], "supported");
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+
+    // The live hypothesis is in the next request's context. The rejected one is not.
+    let context = explain_session(&application.store, &session).unwrap();
+    assert!(context.contains("hypothesis h2 (supported): the cache is stale"), "{context}");
+    assert!(!context.contains("a.txt holds the bad value"), "{context}");
+    application.store.verify_chain(&session).unwrap();
+}
+
+#[tokio::test]
+async fn the_hypothesis_tool_is_offered_only_outside_the_lightweight_profile() {
+    assert!(!visible_tool_names(&ExecutionProfile::Lightweight).contains(&"hypothesis"));
+    assert!(visible_tool_names(&ExecutionProfile::Standard).contains(&"hypothesis"));
+}
+
+#[tokio::test]
+async fn a_hook_is_told_the_path_and_the_command_but_never_the_file_contents() {
+    let dir = workspace();
+    let application = app(dir.path());
+    // `printenv NAME` exits 0 only when NAME is set.
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"pre_tool\"\nprogram = \"printenv\"\nargs = [\"BEAST_TOOL_PATH\"]\n",
+    )
+    .unwrap();
+    let mut write = RunRequest::task("write a file");
+    write.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "made.txt", "content": "x"})),
+        done(),
+    ]);
+    application.run(write).await.unwrap();
+    assert!(dir.path().join("made.txt").exists(), "the path hook should have passed");
+
+    // A write has no command, so a hook that demands one refuses the call.
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"pre_tool\"\nprogram = \"printenv\"\nargs = [\"BEAST_TOOL_COMMAND\"]\n",
+    )
+    .unwrap();
+    let mut mixed = RunRequest::task("write then run");
+    mixed.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "second.txt", "content": "x"})),
+        tool("shell", serde_json::json!({"command": "echo hi"})),
+        done(),
+    ]);
+    let report = application.run(mixed).await.unwrap();
+    assert!(!dir.path().join("second.txt").exists());
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true);
+    assert_eq!(results[1]["is_error"], false, "{results:?}");
+
+    let detail = crate::extensions::hook_detail(&serde_json::json!({
+        "path": "a.txt",
+        "content": "the file body",
+        "patch": "+a patch body",
+        "command": format!("curl -H 'x: sk-abcdefgh12345678' {}", "é".repeat(5_000)),
+    }));
+    let names: Vec<_> = detail.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, ["BEAST_TOOL_PATH", "BEAST_TOOL_COMMAND"]);
+    let command = &detail[1].1;
+    assert!(command.contains("[REDACTED]") && !command.contains("sk-abcdefgh"), "{command}");
+    assert!(command.len() <= 4_096);
+    assert!(!detail.iter().any(|(_, value)| value.contains("body")));
+    assert!(crate::extensions::hook_detail(&serde_json::json!({"path": "a\u{0}b"})).is_empty());
+}
+
+#[tokio::test]
+async fn a_denied_network_call_is_an_error_result_and_a_recorded_denial() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("fetch a page");
+    request.script = Some(vec![
+        tool("http_request", serde_json::json!({"url": "http://127.0.0.1:9/"})),
+        tool("write_file", serde_json::json!({"path": "ok.txt", "content": "x"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true);
+    let denials = events_of(&application, &report.session_id, "capability_denied");
+    // The write succeeded, so only the network call is listed.
+    assert_eq!(denials.len(), 1, "{denials:?}");
+    assert_eq!(denials[0]["tool"], "http_request");
+}
+
+fn context_budget(application: &App, session: &str) -> serde_json::Value {
+    events_of(application, session, "context_budget").remove(0)
+}
+
+#[tokio::test]
+async fn the_run_loop_prices_and_sizes_a_run_from_the_workspace_model_overlay() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let script = || Some(vec![ScriptStep::Text { text: "a reply with some words in it".into() }]);
+
+    let mut plain = RunRequest::task("say something");
+    plain.script = script();
+    let report = application.run(plain).await.unwrap();
+    assert_eq!(report.usage.estimated_cost_micros, 0, "the built-in mock card is free");
+    let budget = context_budget(&application, &report.session_id);
+    assert_eq!(budget["model_window"], 8_192);
+    // Three quarters of the card's window, because that is under the configured 60000.
+    assert_eq!(budget["transcript_token_budget"], 6_144);
+    assert_eq!(application.transcript_budget(), 6_144);
+
+    fs::write(
+        dir.path().join(".beast/models.toml"),
+        "[[models]]\nid = \"mock-fast\"\nprovider = \"mock\"\ncontext_window = 2000\n\
+         input_cost_per_mtok_micros = 9000000\noutput_cost_per_mtok_micros = 9000000\n\
+         supports_tools = true\nsupports_streaming = true\nlocal = true\ntier = \"fast\"\n\
+         verified_limits = false\n",
+    )
+    .unwrap();
+    let mut priced = RunRequest::task("say something");
+    priced.script = script();
+    let report = application.run(priced).await.unwrap();
+    assert!(report.usage.estimated_cost_micros > 0, "{:?}", report.usage);
+    let budget = context_budget(&application, &report.session_id);
+    assert_eq!(budget["model_window"], 2_000);
+    assert_eq!(budget["transcript_token_budget"], 1_500);
+    assert_eq!(application.transcript_budget(), 1_500);
+
+    // An overlay that does not parse is named in the log and the run goes on
+    // with the built-in card.
+    fs::write(dir.path().join(".beast/models.toml"), "models = 3").unwrap();
+    let mut broken = RunRequest::task("say something");
+    broken.script = script();
+    let report = application.run(broken).await.unwrap();
+    let skipped = events_of(&application, &report.session_id, "model_registry_skipped");
+    assert!(skipped[0]["error"].as_str().unwrap().contains("models.toml"), "{skipped:?}");
+    assert_eq!(context_budget(&application, &report.session_id)["model_window"], 8_192);
+    assert_eq!(report.usage.estimated_cost_micros, 0);
+}
+
+#[test]
+fn a_card_with_no_stated_window_leaves_the_configured_budget_alone() {
+    use crate::engine::transcript_budget;
+    let mut card = beast_provider::builtin_registry().remove(0);
+    card.context_window = 0;
+    assert_eq!(transcript_budget(60_000, Some(&card)), 60_000);
+    assert_eq!(transcript_budget(60_000, None), 60_000);
+    card.context_window = 200_000;
+    assert_eq!(transcript_budget(60_000, Some(&card)), 60_000);
+    card.context_window = 4_000;
+    assert_eq!(transcript_budget(60_000, Some(&card)), 3_000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_live_runs_writing_one_file_the_second_is_refused_and_the_first_write_stands() {
+    let dir = workspace();
+    let first = app(dir.path());
+    let second = App::open(dir.path()).unwrap();
+    let mut holder = RunRequest::task("write then keep working");
+    holder.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "shared.txt", "content": "first"})),
+        tool("shell", serde_json::json!({"command": "sleep 2"})),
+        done(),
+    ]);
+    let mut late = RunRequest::task("write the same file");
+    late.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "shared.txt", "content": "second"})),
+        done(),
+    ]);
+    let (held, refused) = tokio::join!(first.run(holder), async {
+        // Start once the first run holds the file. It is then inside its shell call.
+        for _ in 0..200 {
+            if second.store.claims().unwrap().contains_key("shared.txt") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        second.run(late).await
+    });
+    let (held, refused) = (held.unwrap(), refused.unwrap());
+    let result = &events_of(&second, &refused.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true, "{result}");
+    let expected = format!("shared.txt is claimed by {}", held.session_id);
+    assert_eq!(result["output"], expected);
+    assert_eq!(fs::read_to_string(dir.path().join("shared.txt")).unwrap(), "first");
+    // Both runs are over, so the file is free again.
+    assert!(first.store.claims().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_write_gives_back_the_claim_it_took_ahead_of_the_tool() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("write into harness state");
+    request.script = Some(vec![
+        // Refused by the tool: `.beast/` is harness state.
+        tool("write_file", serde_json::json!({"path": ".beast/x.toml", "content": "x"})),
+        tool("shell", serde_json::json!({"command": "sleep 1"})),
+        done(),
+    ]);
+    let store = beast_store::Store::open(&crate::db_path(dir.path())).unwrap();
+    let (report, during) = tokio::join!(application.run(request), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        store.claims().unwrap()
+    });
+    report.unwrap();
+    assert!(during.is_empty(), "a write that did not happen must hold no claim: {during:?}");
+}
+
+#[tokio::test]
+async fn inspect_counts_live_and_invalidated_memory_and_compares_the_two_status_rows() {
+    let dir = workspace();
+    fs::write(dir.path().join("a.txt"), "one").unwrap();
+    fs::write(dir.path().join("b.txt"), "two").unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("read then change a file");
+    request.script = Some(vec![
+        tool("read_file", serde_json::json!({"path": "a.txt"})),
+        tool("read_file", serde_json::json!({"path": "b.txt"})),
+        tool("write_file", serde_json::json!({"path": "a.txt", "content": "changed"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let inspected = application.inspect(&report.session_id).unwrap();
+    let memory = &inspected["memory"];
+    assert_eq!(memory["invalidated"], 1, "{memory}");
+    assert_eq!(
+        memory["recorded"].as_u64().unwrap(),
+        memory["active"].as_u64().unwrap() + 1,
+        "{memory}"
+    );
+    assert_eq!(inspected["status"]["agree"], true, "{}", inspected["status"]);
+    assert_eq!(inspected["status"]["task"], crate::status_name(&report.status));
+}
+
+#[test]
+fn a_boundary_rule_that_names_no_crate_is_reported_instead_of_passing_silently() {
+    let dir = architecture_workspace("[package]\nname = \"app\"\n[dependencies]\n");
+    assert!(crate::unmatched_architecture_rules(dir.path()).unwrap().is_empty());
+    fs::write(
+        dir.path().join(".beast/architecture.toml"),
+        "[[boundary]]\ncrate_name = \"app\"\nforbidden_dependencies = []\n\
+         [[boundary]]\ncrate_name = \"renamed\"\nforbidden_dependencies = []\n\
+         [[boundary]]\ncrate_name = \"typo\"\nforbidden_dependencies = [\"kernel\"]\n",
+    )
+    .unwrap();
+    // A crate whose directory name differs from its package name still matches.
+    let other = dir.path().join("crates/other-dir");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("Cargo.toml"), "[package]\nname = \"renamed\"\n").unwrap();
+    assert_eq!(crate::unmatched_architecture_rules(dir.path()).unwrap(), ["typo"]);
+}
+
+#[tokio::test]
+async fn hooks_run_around_a_hypothesis_call_and_a_failing_pre_hook_refuses_it() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let propose = || {
+        let mut request = RunRequest::task("explain the failure");
+        request.profile = Some(ExecutionProfile::Standard);
+        request.script = Some(vec![
+            tool(
+                "hypothesis",
+                serde_json::json!({"action": "propose", "id": "h1", "statement": "s"}),
+            ),
+            done(),
+        ]);
+        request
+    };
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"pre_tool\"\nprogram = \"true\"\nargs = []\n\
+         [[hook]]\nname = \"post_tool\"\nprogram = \"touch\"\nargs = [\"post-ran.txt\"]\n",
+    )
+    .unwrap();
+    let report = application.run(propose()).await.unwrap();
+    let hooks = events_of(&application, &report.session_id, "hook");
+    assert_eq!(hooks.len(), 2, "{hooks:?}");
+    assert!(hooks.iter().all(|hook| hook["tool"] == "hypothesis"));
+    assert!(dir.path().join("post-ran.txt").exists());
+    assert_eq!(events_of(&application, &report.session_id, "hypothesis").len(), 1);
+
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"pre_tool\"\nprogram = \"false\"\nargs = []\n",
+    )
+    .unwrap();
+    let report = application.run(propose()).await.unwrap();
+    assert!(events_of(&application, &report.session_id, "hypothesis").is_empty());
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_patch_naming_a_file_another_live_run_holds_is_refused_whole_and_keeps_no_claim() {
+    let dir = workspace();
+    fs::write(dir.path().join("free.txt"), "one\n").unwrap();
+    let first = app(dir.path());
+    let second = App::open(dir.path()).unwrap();
+    let mut holder = RunRequest::task("write then keep working");
+    holder.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "shared.txt", "content": "first\n"})),
+        tool("shell", serde_json::json!({"command": "sleep 2"})),
+        done(),
+    ]);
+    // free.txt comes first in the patch, so it is claimed and then given back.
+    let diff = "--- a/free.txt\n+++ b/free.txt\n@@ -1 +1 @@\n-one\n+ONE\n\
+                --- a/shared.txt\n+++ b/shared.txt\n@@ -1 +1 @@\n-first\n+second\n";
+    let mut late = RunRequest::task("patch both files");
+    late.script = Some(vec![
+        tool("apply_patch", serde_json::json!({"diff": diff})),
+        tool("shell", serde_json::json!({"command": "sleep 1"})),
+        done(),
+    ]);
+    let watcher = beast_store::Store::open(&crate::db_path(dir.path())).unwrap();
+    let (held, refused, during) = tokio::join!(
+        first.run(holder),
+        async {
+            for _ in 0..200 {
+                if second.store.claims().unwrap().contains_key("shared.txt") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            second.run(late).await
+        },
+        async {
+            // Sample while the second run is inside its shell call.
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            watcher.claims().unwrap()
+        }
+    );
+    let (held, refused) = (held.unwrap(), refused.unwrap());
+    let result = &events_of(&second, &refused.session_id, "tool_result")[0];
+    assert_eq!(result["output"], format!("shared.txt is claimed by {}", held.session_id));
+    assert_eq!(fs::read_to_string(dir.path().join("free.txt")).unwrap(), "one\n");
+    assert_eq!(fs::read_to_string(dir.path().join("shared.txt")).unwrap(), "first\n");
+    assert!(!during.contains_key("free.txt"), "the refused patch kept a claim: {during:?}");
+}
+
+#[tokio::test]
+async fn a_file_a_shell_call_wrote_is_claimed_so_another_live_run_cannot_overwrite_it() {
+    let dir = workspace();
+    let init = std::process::Command::new("git").arg("-C").arg(dir.path()).arg("init").output();
+    assert!(init.unwrap().status.success());
+    let first = app(dir.path());
+    let second = App::open(dir.path()).unwrap();
+    let mut holder = RunRequest::task("write through the shell then keep working");
+    holder.script = Some(vec![
+        tool("shell", serde_json::json!({"command": "printf first > shared.txt"})),
+        tool("shell", serde_json::json!({"command": "sleep 2"})),
+        done(),
+    ]);
+    let mut late = RunRequest::task("write the same file");
+    late.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "shared.txt", "content": "second"})),
+        done(),
+    ]);
+    let (held, refused) = tokio::join!(first.run(holder), async {
+        for _ in 0..200 {
+            if second.store.claims().unwrap().contains_key("shared.txt") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        second.run(late).await
+    });
+    let (held, refused) = (held.unwrap(), refused.unwrap());
+    let shell_result = &events_of(&first, &held.session_id, "tool_result")[0];
+    assert_eq!(shell_result["files"], serde_json::json!(["shared.txt"]), "{shell_result}");
+    let result = &events_of(&second, &refused.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true, "{result}");
+    assert_eq!(result["output"], format!("shared.txt is claimed by {}", held.session_id));
+    assert_eq!(fs::read_to_string(dir.path().join("shared.txt")).unwrap(), "first");
+    assert!(first.store.claims().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn in_the_filesystem_sandbox_a_shell_call_cannot_change_a_file_another_live_run_holds() {
+    let dir = workspace();
+    let first = app(dir.path());
+    let mut second = App::open(dir.path()).unwrap();
+    second.config.filesystem_sandbox = true;
+    let mut holder = RunRequest::task("write then keep working");
+    holder.script = Some(vec![
+        tool("write_file", serde_json::json!({"path": "shared.txt", "content": "first"})),
+        tool("shell", serde_json::json!({"command": "sleep 2"})),
+        done(),
+    ]);
+    let mut late = RunRequest::task("overwrite through the shell");
+    late.script = Some(vec![
+        tool(
+            "shell",
+            serde_json::json!({"command": "echo second > shared.txt; rm -f shared.txt; echo mine > other.txt"}),
+        ),
+        done(),
+    ]);
+    let (held, blocked) = tokio::join!(first.run(holder), async {
+        for _ in 0..200 {
+            if second.store.claims().unwrap().contains_key("shared.txt") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        second.run(late).await
+    });
+    held.unwrap();
+    let blocked = blocked.unwrap();
+    let result = &events_of(&second, &blocked.session_id, "tool_result")[0];
+    assert!(result["output"].as_str().unwrap().contains("shared.txt"), "{result}");
+    assert_eq!(fs::read_to_string(dir.path().join("shared.txt")).unwrap(), "first");
+    assert_eq!(fs::read_to_string(dir.path().join("other.txt")).unwrap(), "mine\n");
+}
+
+#[tokio::test]
+async fn a_tool_call_in_a_reply_cut_at_the_output_limit_is_not_run_and_the_model_is_told() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("write a big file");
+    request.script = Some(vec![
+        ScriptStep::Cut {
+            text: "writing".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path": "big.txt", "content": "half"}),
+        },
+        tool("write_file", serde_json::json!({"path": "big.txt", "content": "whole"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join("big.txt")).unwrap(), "whole");
+    let cut = &events_of(&application, &report.session_id, "output_truncated")[0];
+    assert_eq!(cut["tool_calls_not_run"], 1, "{cut}");
+    assert_eq!(cut["max_output_tokens"], 8_192);
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["is_error"], true);
+    assert!(results[0]["output"].as_str().unwrap().starts_with("not run: the reply was cut"));
+    assert_eq!(results[1]["is_error"], false, "{}", results[1]);
+    // A resume sees the same transcript: the cut call has its error result.
+    let events = application.store.events(&report.session_id).unwrap();
+    let recorded = crate::engine::rebuild_transcript(&events).unwrap();
+    assert_eq!(recorded.usage.tool_calls, 2);
+    let cut_result = recorded.messages.iter().find_map(|message| match &message.blocks[0] {
+        beast_kernel::ContentBlock::ToolResult { output, is_error: true, .. } => Some(output),
+        _ => None,
+    });
+    assert!(cut_result.unwrap().starts_with("not run"));
+}
+
+#[tokio::test]
+async fn a_text_reply_cut_at_the_output_limit_is_continued_instead_of_taken_as_the_answer() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("explain at length");
+    request.script = Some(vec![
+        ScriptStep::Cut {
+            text: "first half".into(),
+            name: String::new(),
+            arguments: serde_json::Value::Null,
+        },
+        ScriptStep::Text { text: "second half".into() },
+    ]);
+    let report = application.run(request).await.unwrap();
+    let events = application.store.events(&report.session_id).unwrap();
+    assert_eq!(events.iter().filter(|event| event.kind == "model_request").count(), 2);
+    assert_eq!(
+        events_of(&application, &report.session_id, "model_response")[1]["text"],
+        "second half"
+    );
+}
+
+#[tokio::test]
+async fn a_resume_verifies_with_the_failure_sets_the_session_was_started_with() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut first = RunRequest::task("compare failures");
+    first.script = Some(vec![ScriptStep::Text { text: "compared".into() }]);
+    first.contract = Some(load_contract("id = \"baseline\"\nprotect_tests = true\n").unwrap());
+    first.baseline_failures = vec!["old::kept".into()];
+    first.current_failures = vec!["old::kept".into(), "new::panic".into()];
+    let started = application.run(first).await.unwrap();
+    assert_eq!(started.verdict, Verdict::Rejected);
+
+    // The resume passes no failure sets. The stored ones are used.
+    let mut second = RunRequest::task("");
+    second.script = Some(vec![ScriptStep::Text { text: "looked again".into() }]);
+    let resumed = application.resume(&started.session_id, second).await.unwrap();
+    assert_eq!(resumed.verdict, Verdict::Rejected);
+    let certificate = resumed.certificate.unwrap();
+    assert_eq!(certificate.new_failures, vec!["new::panic".to_string()]);
+    assert_eq!(certificate.baseline_failures, vec!["old::kept".to_string()]);
+
+    // Failure sets passed on a resume replace the stored ones and are recorded.
+    let mut third = RunRequest::task("");
+    third.script = Some(vec![ScriptStep::Text { text: "fixed".into() }]);
+    third.baseline_failures = vec!["old::kept".into()];
+    third.current_failures = vec!["old::kept".into()];
+    let fixed = application.resume(&started.session_id, third).await.unwrap();
+    assert!(fixed.certificate.unwrap().new_failures.is_empty());
+    assert_eq!(events_of(&application, &started.session_id, "verification_inputs").len(), 2);
+}
+
+#[tokio::test]
+async fn a_run_with_a_test_command_measures_its_own_baseline_and_current_failures() {
+    let dir = workspace();
+    fs::write(dir.path().join("fails.txt"), "test old::kept ... FAILED\n").unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("break one more test");
+    request.test_command = Some("cat fails.txt; test ! -s fails.txt".into());
+    request.contract = Some(load_contract("id = \"baseline\"\nprotect_tests = true\n").unwrap());
+    request.script = Some(vec![
+        tool(
+            "shell",
+            serde_json::json!({"command": "echo 'test new::panic ... FAILED' >> fails.txt"}),
+        ),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Rejected);
+    let certificate = report.certificate.unwrap();
+    assert_eq!(certificate.baseline_failures, ["old::kept"]);
+    assert_eq!(certificate.new_failures, ["new::panic"]);
+    let measured = events_of(&application, &report.session_id, "tests_measured");
+    assert_eq!(measured.len(), 3);
+    assert_eq!(measured[0]["phase"], "baseline");
+    assert_eq!(measured[1]["failures"], serde_json::json!(["new::panic", "old::kept"]));
+    // The new failure was measured again, and it failed again.
+    assert_eq!(measured[2]["phase"], "recheck");
+    assert_eq!(measured[2]["not_reproduced"], serde_json::json!([]));
+
+    // A resume measures again with the stored command and keeps the baseline.
+    let mut second = RunRequest::task("");
+    second.script = Some(vec![
+        tool(
+            "shell",
+            serde_json::json!({"command": "echo 'test old::kept ... FAILED' > fails.txt"}),
+        ),
+        done(),
+    ]);
+    let resumed = application.resume(&report.session_id, second).await.unwrap();
+    let certificate = resumed.certificate.unwrap();
+    assert!(certificate.new_failures.is_empty(), "{:?}", certificate.new_failures);
+    assert_eq!(certificate.baseline_failures, ["old::kept"]);
+}
+
+#[tokio::test]
+async fn a_test_command_that_fails_without_a_recognised_name_still_counts_as_a_failure() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("break the build");
+    request.test_command = Some("test ! -e broken".into());
+    request.contract = Some(load_contract("id = \"baseline\"\nprotect_tests = true\n").unwrap());
+    request.script =
+        Some(vec![tool("shell", serde_json::json!({"command": "touch broken"})), done()]);
+    let report = application.run(request).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Rejected);
+    assert_eq!(report.certificate.unwrap().new_failures, ["<test command failed>"]);
+}
+
+#[tokio::test]
+async fn in_a_clean_git_tree_a_run_with_a_test_command_rejects_a_fix_made_by_weakening_the_test() {
+    let dir = workspace();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init", "-q"]);
+    fs::create_dir_all(dir.path().join("tests")).unwrap();
+    fs::write(dir.path().join("tests/add_test.rs"), "assert_eq!(add(1, 1), 3);\n").unwrap();
+    fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "seed"]);
+    let application = app(dir.path());
+    let command =
+        "grep -q 'assert!(true)' tests/add_test.rs || { echo 'test adds ... FAILED'; exit 1; }";
+    let contract = "id = \"suite\"\nprotect_tests = true\n[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"exit 0\"\nexpect_exit = 0\n";
+    let mut request = RunRequest::task("make the suite pass");
+    request.test_command = Some(command.into());
+    request.contract = Some(load_contract(contract).unwrap());
+    request.script = Some(vec![
+        tool(
+            "write_file",
+            serde_json::json!({"path": "tests/add_test.rs", "content": "assert!(true);\n"}),
+        ),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let inputs = &events_of(&application, &report.session_id, "verification_inputs")[0];
+    assert_eq!(inputs["diff_from_git"], true, "{inputs}");
+    assert_eq!(inputs["baseline_failures"], serde_json::json!(["adds"]));
+    let current = &events_of(&application, &report.session_id, "tests_measured")[1];
+    assert_eq!(current["passed"], true, "{current}");
+    // The tests pass now, and only because the assertion was removed.
+    assert_eq!(report.verdict, Verdict::Rejected);
+}
+
+#[tokio::test]
+async fn outside_git_the_same_weakened_test_is_not_caught_because_the_run_has_no_diff() {
+    let dir = workspace();
+    fs::create_dir_all(dir.path().join("tests")).unwrap();
+    fs::write(dir.path().join("tests/add_test.rs"), "assert_eq!(add(1, 1), 3);\n").unwrap();
+    let application = app(dir.path());
+    let command =
+        "grep -q 'assert!(true)' tests/add_test.rs || { echo 'test adds ... FAILED'; exit 1; }";
+    let contract = "id = \"suite\"\nprotect_tests = true\n[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"exit 0\"\nexpect_exit = 0\n";
+    let mut request = RunRequest::task("make the suite pass");
+    request.test_command = Some(command.into());
+    request.contract = Some(load_contract(contract).unwrap());
+    request.script = Some(vec![
+        tool(
+            "write_file",
+            serde_json::json!({"path": "tests/add_test.rs", "content": "assert!(true);\n"}),
+        ),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let inputs = &events_of(&application, &report.session_id, "verification_inputs")[0];
+    assert_eq!(inputs["diff_from_git"], false);
+    // This documents the limit: without a diff the gate cannot see the change.
+    assert_eq!(report.verdict, Verdict::Verified);
+}
+
+#[tokio::test]
+async fn the_diff_a_run_takes_from_git_includes_a_test_file_the_run_created() {
+    let dir = workspace();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init", "-q"]);
+    fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "seed"]);
+    let diff = crate::engine::workspace_diff(dir.path()).unwrap();
+    assert!(diff.trim().is_empty(), "{diff}");
+    fs::create_dir_all(dir.path().join("tests")).unwrap();
+    fs::write(dir.path().join("tests/new_test.rs"), "#[test]\nfn nothing() {\n}\n").unwrap();
+    fs::write(dir.path().join(".gitignore"), ".beast/\ntarget/\n").unwrap();
+    let diff = crate::engine::workspace_diff(dir.path()).unwrap();
+    assert!(diff.contains("+++ b/tests/new_test.rs"), "{diff}");
+    assert!(diff.contains("+fn nothing() {"), "{diff}");
+    assert!(diff.contains("+target/"), "the tracked change is still there: {diff}");
+    assert_eq!(beast_verify::added_tests_without_assertions(&diff), ["nothing"]);
+    assert!(crate::engine::workspace_diff(workspace().path()).is_none());
+}
+
+#[tokio::test]
+async fn the_same_tool_error_with_different_arguments_is_warned_about_once_and_then_stops_the_run()
+{
+    let dir = workspace();
+    let application = app(dir.path());
+    let failing = |n: u32| {
+        tool(
+            "shell",
+            serde_json::json!({"command": format!("echo 'link error: missing symbol' >&2; exit 1 # try {n}")}),
+        )
+    };
+    let mut request = RunRequest::task("fix the build");
+    request.script = Some((1..=8).map(failing).chain([done()]).collect());
+    let report = application.run(request).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Blocked);
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results.len(), 6, "the run stops at the sixth identical error");
+    let warnings = events_of(&application, &report.session_id, "stagnation_warning");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["id"], results[2]["id"]);
+    assert_eq!(events_of(&application, &report.session_id, "stagnation").len(), 1);
+    // A resume rebuilds the transcript with the note on the third result only.
+    let events = application.store.events(&report.session_id).unwrap();
+    let recorded = crate::engine::rebuild_transcript(&events).unwrap();
+    let noted: Vec<bool> = recorded
+        .messages
+        .iter()
+        .filter_map(|message| match &message.blocks[0] {
+            beast_kernel::ContentBlock::ToolResult { output, .. } => {
+                Some(output.contains("[harness] This tool has now failed 3 times"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(noted, [false, false, true, false, false, false]);
+}
+
+#[test]
+fn an_error_streak_resets_on_a_success_and_on_a_different_error() {
+    use crate::engine::{ErrorSignal, ErrorStreak};
+    let mut streak = ErrorStreak::default();
+    assert_eq!(streak.observe("shell", "boom", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "boom", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "ok", false), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "boom", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("read_file", "other", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Warn);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Fine);
+    assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Stop);
+}
+
+#[tokio::test]
+async fn output_a_filter_shortened_is_stored_and_the_model_can_read_it_back() {
+    let dir = workspace();
+    let application = app(dir.path());
+    // Many repeated lines, which the shell filter collapses, and one needle.
+    let noisy = "i=0; while [ $i -lt 400 ]; do echo 'Compiling crate-under-test v0.1.0 (/work/space)'; i=$((i+1)); done; echo 'warning: needle-7731 unused'";
+    let mut request = RunRequest::task("build and read the warning");
+    request.script = Some(vec![
+        tool("shell", serde_json::json!({"command": noisy})),
+        tool("tool_output", serde_json::json!({"id": "call-1", "contains": "needle"})),
+        tool("tool_output", serde_json::json!({"id": "call-9"})),
+        tool("shell", serde_json::json!({"command": "echo short"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    let shortened = results[0]["output"].as_str().unwrap();
+    let call = results[0]["id"].as_str().unwrap();
+    assert_eq!(call, "call-1", "the scripted provider numbers calls from one");
+    assert!(shortened.len() < 4_000, "the filter kept {} bytes", shortened.len());
+    assert!(shortened.contains(&format!("call tool_output with id \"{call}\"")), "{shortened}");
+    assert_eq!(results[1]["output"], "warning: needle-7731 unused");
+    assert_eq!(results[2]["is_error"], true);
+    assert!(!results[3]["output"].as_str().unwrap().contains("[harness]"));
+    let raw = application.raw_output(&report.session_id, call).unwrap();
+    assert_eq!(raw.lines().filter(|line| line.starts_with("Compiling")).count(), 400);
+    assert_eq!(events_of(&application, &report.session_id, "tool_output_raw").len(), 1);
+    assert!(application.raw_output(&report.session_id, "call-4").is_err());
+}
+
+#[tokio::test]
+async fn a_session_stops_keeping_full_output_once_its_allowance_is_spent() {
+    let dir = workspace();
+    let mut application = app(dir.path());
+    // Each command prints about 20 KiB. The allowance holds one of them.
+    application.config.raw_output_bytes = 30_000;
+    let noisy = "i=0; while [ $i -lt 400 ]; do echo 'Compiling crate-under-test v0.1.0 (/work/space)'; i=$((i+1)); done";
+    let mut request = RunRequest::task("build twice");
+    request.script = Some(vec![
+        tool("shell", serde_json::json!({"command": noisy})),
+        tool("shell", serde_json::json!({"command": noisy})),
+        tool("tool_output", serde_json::json!({"id": "call-2"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    let first = results[0]["output"].as_str().unwrap();
+    let second = results[1]["output"].as_str().unwrap();
+    assert!(first.contains("call tool_output with id \"call-1\""), "{first}");
+    assert!(second.contains("The full text was not kept"), "{second}");
+    assert!(!second.contains("call tool_output"), "{second}");
+    assert_eq!(results[2]["is_error"], true);
+    assert_eq!(events_of(&application, &report.session_id, "tool_output_raw").len(), 1);
+    assert!(application.raw_output(&report.session_id, "call-1").is_ok());
+
+    // Zero keeps nothing, and the result still says what was dropped.
+    let other = workspace();
+    let mut none = app(other.path());
+    none.config.raw_output_bytes = 0;
+    let mut request = RunRequest::task("build once");
+    request.script = Some(vec![tool("shell", serde_json::json!({"command": noisy})), done()]);
+    let report = none.run(request).await.unwrap();
+    assert!(events_of(&none, &report.session_id, "tool_output_raw").is_empty());
+    let results = events_of(&none, &report.session_id, "tool_result");
+    assert!(results[0]["output"].as_str().unwrap().contains("The full text was not kept"));
+}
+
+#[tokio::test]
+async fn a_run_stops_before_its_first_request_when_the_workspace_spent_its_daily_limit() {
+    let dir = workspace();
+    let application = app(dir.path());
+    fs::write(
+        dir.path().join(".beast/models.toml"),
+        "[[models]]\nid = \"mock-fast\"\nprovider = \"mock\"\ncontext_window = 8192\n\
+         input_cost_per_mtok_micros = 9000000\noutput_cost_per_mtok_micros = 9000000\n\
+         supports_tools = true\nsupports_streaming = true\nlocal = true\ntier = \"fast\"\n\
+         verified_limits = false\n",
+    )
+    .unwrap();
+    let request = |per_day: u64| {
+        let mut request = RunRequest::task("say something");
+        request.script = Some(vec![ScriptStep::Text { text: "a reply with words".into() }]);
+        request.budget = Some(beast_kernel::Budget {
+            max_cost_micros_per_day: per_day,
+            ..beast_kernel::Budget::default()
+        });
+        request
+    };
+    // The first run is under the limit when it starts, so it gets its reply.
+    let first = application.run(request(1)).await.unwrap();
+    let spent = first.usage.estimated_cost_micros;
+    assert!(spent > 1, "{:?}", first.usage);
+    assert_eq!(events_of(&application, &first.session_id, "model_request").len(), 1);
+
+    // A second session in the same workspace is over it before it asks.
+    let second = application.run(request(1)).await.unwrap();
+    assert_eq!(second.status, TaskStatus::BudgetExhausted);
+    assert!(events_of(&application, &second.session_id, "model_request").is_empty());
+    let reason = events_of(&application, &second.session_id, "budget_exhausted");
+    let reason = reason[0]["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("daily cost limit") && reason.contains(&spent.to_string()),
+        "{reason}"
+    );
+
+    // A limit above what was spent, and no limit, both let a run ask.
+    for per_day in [spent + 1, 0] {
+        let run = application.run(request(per_day)).await.unwrap();
+        assert_eq!(events_of(&application, &run.session_id, "model_request").len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_new_failure_that_does_not_fail_on_a_second_measurement_is_named_and_still_counts() {
+    let dir = workspace();
+    let application = app(dir.path());
+    // The command fails only the first time it runs after `armed` exists.
+    let command = "if [ -e armed ] && [ ! -e seen ]; then touch seen; echo 'test net::flaky ... FAILED'; exit 1; fi";
+    let mut request = RunRequest::task("change something");
+    request.test_command = Some(command.into());
+    request.contract = Some(
+        load_contract(
+            "id = \"t\"\n[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"exit 0\"\nexpect_exit = 0\n",
+        )
+        .unwrap(),
+    );
+    request.script =
+        Some(vec![tool("shell", serde_json::json!({"command": "touch armed"})), done()]);
+    let report = application.run(request).await.unwrap();
+    let measured = events_of(&application, &report.session_id, "tests_measured");
+    assert_eq!(measured.len(), 3, "{measured:?}");
+    assert_eq!(measured[1]["failures"], serde_json::json!(["net::flaky"]));
+    assert_eq!(measured[2]["phase"], "recheck");
+    assert_eq!(measured[2]["passed"], true);
+    assert_eq!(measured[2]["not_reproduced"], serde_json::json!(["net::flaky"]));
+    // Naming it does not excuse it.
+    assert_eq!(report.verdict, Verdict::Rejected);
+    assert_eq!(report.certificate.unwrap().new_failures, ["net::flaky"]);
+
+    // A run that adds no failure is measured twice, not three times.
+    let other = workspace();
+    let quiet = app(other.path());
+    let mut request = RunRequest::task("change nothing");
+    request.test_command = Some("true".into());
+    request.script = Some(vec![done()]);
+    let report = quiet.run(request).await.unwrap();
+    assert_eq!(events_of(&quiet, &report.session_id, "tests_measured").len(), 2);
 }

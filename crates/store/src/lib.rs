@@ -98,6 +98,11 @@ CREATE TABLE IF NOT EXISTS model_stats (
     successes INTEGER NOT NULL,
     total_latency_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS session_leases (
+    session_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    expires_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS lessons (
     id TEXT PRIMARY KEY,
     root_cause TEXT NOT NULL,
@@ -320,6 +325,50 @@ impl Store {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(storage)?;
         Ok(rows)
+    }
+
+    /// Estimated cost, in millionths of a dollar, that model replies stamped
+    /// at or after `since` added across every session in this database.
+    ///
+    /// Each `model_response` event carries its session's running total, so a
+    /// reply's cost is its total less the one before it. `since` is a
+    /// `now_rfc3339` string. Imported sessions are skipped: their events keep
+    /// the time of the run they were copied from.
+    pub fn cost_since(&self, since: &str) -> Result<u64> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id, ts, json_extract(payload, '$.usage.estimated_cost_micros')
+                 FROM events
+                 WHERE kind = 'model_response' AND session_id NOT LIKE 'imported:%'
+                 ORDER BY session_id, id",
+            )
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        let mut total = 0u64;
+        let mut previous: Option<(String, u64)> = None;
+        for (session, ts, cost) in rows {
+            let cost = cost.and_then(|cost| u64::try_from(cost).ok()).unwrap_or(0);
+            let before = match &previous {
+                Some((last, running)) if *last == session => *running,
+                _ => 0,
+            };
+            if ts.as_str() >= since {
+                total = total.saturating_add(cost.saturating_sub(before));
+            }
+            previous = Some((session, cost.max(before)));
+        }
+        Ok(total)
     }
 
     /// Counts of events in `session_id`, grouped by kind and sorted by kind.
@@ -617,32 +666,144 @@ impl Store {
         Ok(())
     }
 
-    pub fn task_status(&self, id: &str) -> Result<String> {
+    /// Take or extend the lease that marks a session as being driven.
+    ///
+    /// One statement decides it, so two connections cannot both win. The
+    /// lease is granted when no one holds it, when `owner` already holds it,
+    /// or when the holder's lease expired at or before `now_ms`. Otherwise
+    /// the error names the remaining time and nothing is written.
+    pub fn acquire_session_lease(
+        &self,
+        session_id: &str,
+        owner: &str,
+        now_ms: u128,
+        ttl_ms: u64,
+    ) -> Result<()> {
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let expires = now.saturating_add(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
         let conn = self.lock()?;
-        conn.query_row("SELECT status FROM tasks WHERE id = ?1", params![id], |row| row.get(0))
-            .map_err(|_| BeastError::NotFound(format!("task {id}")))
+        let changed = conn
+            .execute(
+                "INSERT INTO session_leases (session_id, owner, expires_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id) DO UPDATE SET owner = excluded.owner, expires_ms = excluded.expires_ms
+                 WHERE session_leases.owner = excluded.owner OR session_leases.expires_ms <= ?4",
+                params![session_id, owner, expires, now],
+            )
+            .map_err(storage)?;
+        if changed == 1 {
+            return Ok(());
+        }
+        let held_until: i64 = conn
+            .query_row(
+                "SELECT expires_ms FROM session_leases WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        Err(BeastError::Invalid(format!(
+            "session {session_id} is held by another run for up to {} more ms",
+            held_until.saturating_sub(now)
+        )))
     }
 
-    pub fn claim_file(&self, session_id: &str, path: &str, hash: &str) -> Result<()> {
+    /// Drop the lease if `owner` still holds it. Another owner's lease is left alone.
+    pub fn release_session_lease(&self, session_id: &str, owner: &str) -> Result<()> {
         let conn = self.lock()?;
-        let existing: Option<(String, String)> = conn
-            .query_row(
-                "SELECT session_id, hash FROM claims WHERE path = ?1",
-                params![path],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .ok();
-        if let Some((holder, _)) = existing {
-            if holder != session_id {
-                return Err(BeastError::Conflict(format!("{path} is claimed by session {holder}")));
-            }
-        }
         conn.execute(
-            "INSERT OR REPLACE INTO claims (path, session_id, hash) VALUES (?1, ?2, ?3)",
-            params![path, session_id, hash],
+            "DELETE FROM session_leases WHERE session_id = ?1 AND owner = ?2",
+            params![session_id, owner],
         )
         .map_err(storage)?;
         Ok(())
+    }
+
+    /// Every task whose session was recorded in `workspace`, oldest session first.
+    pub fn tasks_in_workspace(&self, workspace: &str) -> Result<Vec<Task>> {
+        let sessions = self.sessions_in_workspace(workspace)?;
+        let mut tasks = Vec::new();
+        for session in sessions {
+            // A forked or imported session has no task row. Any other failure
+            // is a store that cannot answer, and the listing must not hide it.
+            match self.task_for_session(&session.id) {
+                Ok(task) => tasks.push(task),
+                Err(BeastError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(tasks)
+    }
+
+    /// The most recently written task of a session.
+    pub fn task_for_session(&self, session_id: &str) -> Result<Task> {
+        let conn = self.lock()?;
+        let (id, objective, profile, status, acceptance): (String, String, String, String, String) =
+            conn.query_row(
+                "SELECT id, objective, profile, status, acceptance FROM tasks WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    BeastError::NotFound(format!("task for session {session_id}"))
+                }
+                other => storage(other),
+            })?;
+        let invalid = |error: serde_json::Error| BeastError::Storage(error.to_string());
+        Ok(Task {
+            id,
+            session_id: session_id.to_string(),
+            objective,
+            profile: serde_json::from_str(&profile).map_err(invalid)?,
+            status: serde_json::from_str(&status).map_err(invalid)?,
+            acceptance: serde_json::from_str(&acceptance).map_err(invalid)?,
+        })
+    }
+
+    /// A task's status as the bare word a session row uses, such as `verified`.
+    ///
+    /// The column holds the status as JSON, so the stored text is quoted. A
+    /// value that is not a JSON string is returned as stored.
+    pub fn task_status(&self, id: &str) -> Result<String> {
+        let conn = self.lock()?;
+        let stored: String = conn
+            .query_row("SELECT status FROM tasks WHERE id = ?1", params![id], |row| row.get(0))
+            .map_err(|_| BeastError::NotFound(format!("task {id}")))?;
+        Ok(serde_json::from_str::<String>(&stored).unwrap_or(stored))
+    }
+
+    /// Claim `path` for `session_id`, or refresh the hash of a claim it holds.
+    ///
+    /// One statement decides, so two connections racing for a free path cannot
+    /// both be told they hold it.
+    pub fn claim_file(&self, session_id: &str, path: &str, hash: &str) -> Result<()> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "INSERT INTO claims (path, session_id, hash) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(path) DO UPDATE SET hash = excluded.hash \
+                 WHERE claims.session_id = excluded.session_id",
+                params![path, session_id, hash],
+            )
+            .map_err(storage)?;
+        if changed == 1 {
+            return Ok(());
+        }
+        let holder: String = conn
+            .query_row("SELECT session_id FROM claims WHERE path = ?1", params![path], |row| {
+                row.get(0)
+            })
+            .unwrap_or_else(|_| "another session".to_string());
+        Err(BeastError::Conflict(format!("{path} is claimed by session {holder}")))
+    }
+
+    /// Give up one claim. A claim another session holds is left alone.
+    pub fn release_claim(&self, session_id: &str, path: &str) -> Result<usize> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM claims WHERE session_id = ?1 AND path = ?2",
+            params![session_id, path],
+        )
+        .map_err(storage)
     }
 
     pub fn claim_holder(&self, path: &str) -> Result<Option<String>> {
@@ -653,6 +814,23 @@ impl Store {
             })
             .ok();
         Ok(holder)
+    }
+
+    /// Every claimed path and the session that holds it.
+    pub fn claims(&self) -> Result<std::collections::HashMap<String, String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT path, session_id FROM claims").map_err(storage)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(storage)?;
+        rows.collect::<std::result::Result<_, _>>().map_err(storage)
+    }
+
+    /// Drop every claim `session_id` holds. Returns how many were dropped.
+    pub fn release_claims(&self, session_id: &str) -> Result<usize> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM claims WHERE session_id = ?1", params![session_id])
+            .map_err(storage)
     }
 
     pub fn lease_job(&self, session_id: &str, command: &str) -> Result<String> {
@@ -979,6 +1157,126 @@ mod tests {
     use super::{db_path, Lesson, SessionRow, Store};
     use beast_kernel::{now_rfc3339, MemoryClass, MemoryRecord, VerificationState};
     use std::fs;
+
+    #[test]
+    fn cost_since_adds_each_replys_share_and_skips_old_replies_and_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        for id in ["a", "b", "imported:c"] {
+            store
+                .create_session(&SessionRow {
+                    id: id.into(),
+                    created_at: now_rfc3339(),
+                    updated_at: now_rfc3339(),
+                    provider: "mock".into(),
+                    model: "mock-fast".into(),
+                    status: "running".into(),
+                    workspace: "/w".into(),
+                    parent_id: None,
+                })
+                .unwrap();
+        }
+        let reply = |session: &str, total: u64| {
+            let usage = serde_json::json!({"usage": {"estimated_cost_micros": total}});
+            store.append_event(session, "model_response", usage).unwrap();
+        };
+        // Running totals: a spends 100 then 150 more, b spends 40.
+        reply("a", 100);
+        reply("b", 40);
+        reply("a", 250);
+        reply("imported:c", 9_000);
+        store.append_event("a", "model_response", serde_json::json!({"text": "no usage"})).unwrap();
+        store
+            .append_event(
+                "b",
+                "tool_result",
+                serde_json::json!({"usage": {"estimated_cost_micros": 7}}),
+            )
+            .unwrap();
+        assert_eq!(store.cost_since("2000-01-01T00:00:00.000Z").unwrap(), 290);
+        assert_eq!(store.cost_since("2999-01-01T00:00:00.000Z").unwrap(), 0);
+
+        // The first reply of a moves to last year. Its 100 no longer counts,
+        // and the second reply still counts only its own 150.
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE events SET ts = '2025-01-01T00:00:00.000Z'
+                 WHERE id = (SELECT MIN(id) FROM events WHERE session_id = 'a')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(store.cost_since(&beast_kernel::rfc3339_hours_ago(24)).unwrap(), 190);
+    }
+
+    #[test]
+    fn task_listing_skips_a_session_without_a_task_and_fails_on_an_unreadable_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        for id in ["with-task", "no-task"] {
+            store
+                .create_session(&SessionRow {
+                    id: id.into(),
+                    created_at: format!("2026-01-01T00:00:0{}Z", id.len() % 10),
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                    provider: "mock".into(),
+                    model: "mock-fast".into(),
+                    status: "running".into(),
+                    workspace: "/w".into(),
+                    parent_id: None,
+                })
+                .unwrap();
+        }
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO tasks (id, session_id, objective, profile, status, acceptance)
+                 VALUES ('t', 'with-task', 'do it', '\"standard\"', '\"running\"', '[]')",
+                [],
+            )
+            .unwrap();
+        let listed = store.tasks_in_workspace("/w").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].objective, "do it");
+
+        // A status the store cannot decode is an error, not a shorter list.
+        store.lock().unwrap().execute("UPDATE tasks SET status = 'garbage'", []).unwrap();
+        assert!(matches!(
+            store.tasks_in_workspace("/w"),
+            Err(beast_kernel::BeastError::Storage(_))
+        ));
+    }
+
+    #[test]
+    fn a_live_lease_refuses_a_second_connection_until_it_expires_or_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Store::open(&db_path(dir.path())).unwrap();
+        let second = Store::open(&db_path(dir.path())).unwrap();
+        first.acquire_session_lease("s", "a", 1_000, 60_000).unwrap();
+        // The holder extends its own lease.
+        first.acquire_session_lease("s", "a", 2_000, 60_000).unwrap();
+
+        let error = second.acquire_session_lease("s", "b", 3_000, 60_000).unwrap_err();
+        assert!(error.to_string().contains("held by another run"), "{error}");
+        assert!(error.to_string().contains("59000"), "{error}");
+        // A refused attempt wrote nothing: the first holder can still extend.
+        first.acquire_session_lease("s", "a", 4_000, 60_000).unwrap();
+        // Another session is not affected.
+        second.acquire_session_lease("other", "b", 3_000, 60_000).unwrap();
+
+        // Releasing under the wrong owner leaves the lease in place.
+        second.release_session_lease("s", "b").unwrap();
+        assert!(second.acquire_session_lease("s", "b", 5_000, 60_000).is_err());
+
+        // Expiry at exactly the deadline hands the lease over, and the old holder is then refused.
+        second.acquire_session_lease("s", "b", 64_000, 60_000).unwrap();
+        assert!(first.acquire_session_lease("s", "a", 65_000, 60_000).is_err());
+
+        second.release_session_lease("s", "b").unwrap();
+        first.acquire_session_lease("s", "a", 66_000, 60_000).unwrap();
+    }
 
     #[test]
     fn chain_roundtrip_and_tamper_detection() {
@@ -1584,5 +1882,38 @@ mod tests {
         assert_eq!(store.events("s").unwrap(), events_before);
         store.verify_chain("s").unwrap();
         store.verify_chain("other").unwrap();
+    }
+
+    #[test]
+    fn two_connections_racing_for_free_paths_each_path_gets_exactly_one_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let racers: Vec<_> = ["left", "right"]
+            .into_iter()
+            .map(|session| {
+                let store = Store::open(&path).unwrap();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    (0..200)
+                        .filter(|index| {
+                            store.claim_file(session, &format!("f{index}"), "h").is_ok()
+                        })
+                        .count()
+                })
+            })
+            .collect();
+        let won: usize = racers.into_iter().map(|racer| racer.join().unwrap()).sum();
+        assert_eq!(won, 200, "every path has one holder and no path has two");
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.claims().unwrap().len(), 200);
+        // A holder may refresh its own claim. Releasing someone else's does nothing.
+        let holder = store.claim_holder("f0").unwrap().unwrap();
+        let other = if holder == "left" { "right" } else { "left" };
+        store.claim_file(&holder, "f0", "h2").unwrap();
+        assert!(store.claim_file(other, "f0", "h3").is_err());
+        assert_eq!(store.release_claim(other, "f0").unwrap(), 0);
+        assert_eq!(store.release_claim(&holder, "f0").unwrap(), 1);
     }
 }

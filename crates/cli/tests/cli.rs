@@ -707,8 +707,14 @@ fn gaps_prints_test_empty_and_none_when_the_test_asserts() {
     assert!(empty.status.success(), "{}", String::from_utf8_lossy(&empty.stderr));
     assert_eq!(String::from_utf8(empty.stdout).unwrap(), "test_empty\n");
 
+    assert!(empty.stderr.is_empty(), "a file with no assertion gets no note");
+
     let ok = beast(dir.path(), &["gaps", "ok.rs"]);
     assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&ok.stderr),
+        "note: 1 assertion(s) found in the file; counting them is not a verdict\n"
+    );
     assert_eq!(String::from_utf8(ok.stdout).unwrap(), "(none)\n");
 
     let inside = beast(dir.path(), &["gaps", empty_path.to_str().unwrap()]);
@@ -992,4 +998,991 @@ fn write_exe(path: &std::path::Path, body: &str) {
         permissions.set_mode(0o755);
         std::fs::set_permissions(path, permissions).unwrap();
     }
+}
+
+#[test]
+fn resume_continues_the_same_session_and_session_show_does_not_run_it() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let script = dir.path().join("script.json");
+    std::fs::write(&script, r#"[{"type":"text","text":"first answer"}]"#).unwrap();
+    let id = scripted_session(dir.path(), &script);
+
+    let shown = beast(dir.path(), &["session", "show", &id, "--json"]);
+    assert!(shown.status.success(), "{}", String::from_utf8_lossy(&shown.stderr));
+    let replay = String::from_utf8(beast(dir.path(), &["replay", &id]).stdout).unwrap();
+    assert!(!replay.contains("session_resumed"), "{replay}");
+
+    std::fs::write(&script, r#"[{"type":"text","text":"second answer"}]"#).unwrap();
+    let resumed =
+        beast(dir.path(), &["resume", &id, "--script", script.to_str().unwrap(), "--json"]);
+    let body = String::from_utf8(resumed.stdout).unwrap();
+    assert!(body.contains(&id), "{body}\n{}", String::from_utf8_lossy(&resumed.stderr));
+    assert!(body.contains("second answer"), "{body}");
+    // No contract was given, so the resumed session is still not verified.
+    assert_eq!(resumed.status.code(), Some(1), "{body}");
+    let replay = String::from_utf8(beast(dir.path(), &["replay", &id]).stdout).unwrap();
+    assert!(replay.contains("session_resumed"), "{replay}");
+
+    let missing = beast(dir.path(), &["resume", "no-such-session"]);
+    assert!(!missing.status.success());
+}
+
+fn json_of(output: &std::process::Output) -> serde_json::Value {
+    let text = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(text.trim()).unwrap_or_else(|error| {
+        panic!("{error}: {text}\n{}", String::from_utf8_lossy(&output.stderr))
+    })
+}
+
+#[test]
+fn report_commands_read_a_recorded_session_without_running_it() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    std::fs::write(dir.path().join("note.txt"), "x".repeat(4_000)).unwrap();
+    let script = dir.path().join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"type":"tool","name":"read_file","arguments":{"path":"note.txt"}},{"type":"text","text":"read it"}]"#,
+    )
+    .unwrap();
+    let first = scripted_session(dir.path(), &script);
+    std::fs::write(&script, r#"[{"type":"text","text":"nothing to read"}]"#).unwrap();
+    let second = scripted_session(dir.path(), &script);
+    let events_before = String::from_utf8(beast(dir.path(), &["replay", &first]).stdout).unwrap();
+
+    let tokens = json_of(&beast(dir.path(), &["tokens", &first, "--json"]));
+    assert_eq!(tokens["requests"], 2);
+    assert_eq!(tokens["tool_calls"], 1);
+    assert!(tokens["estimated"]["method"].as_str().unwrap().contains("not a tokenizer"));
+    assert!(tokens["estimated"]["input_tokens"].as_u64().unwrap() > 0);
+
+    let inspected = beast(dir.path(), &["inspect", &first, "--json"]);
+    assert_eq!(inspected.status.code(), Some(0));
+    let inspected = json_of(&inspected);
+    assert_eq!(inspected["event_chain"]["intact"], true);
+    assert_eq!(inspected["certificate"]["hash_matches_body"], true);
+    assert_eq!(inspected["certificate"]["covers_last_event"], true);
+    assert_eq!(inspected["certificate"]["body"]["verdict"], "incomplete");
+
+    let compared = json_of(&beast(dir.path(), &["compare", &first, &second, "--json"]));
+    let differing = compared["differing_fields"].as_array().unwrap();
+    assert!(differing.iter().any(|field| field == "tool_calls"), "{compared}");
+    assert!(!differing.iter().any(|field| field == "objective"), "{compared}");
+    assert_eq!(compared["left"]["tool_calls"], 1);
+    assert_eq!(compared["right"]["tool_calls"], 0);
+
+    let memory = json_of(&beast(dir.path(), &["memory", &first, "--json"]));
+    assert_eq!(memory[0]["class"], "user_instruction");
+    assert_eq!(memory[0]["mandatory"], true);
+
+    let tasks = json_of(&beast(dir.path(), &["tasks", "--json"]));
+    assert_eq!(tasks.as_array().unwrap().len(), 2);
+    assert_eq!(tasks[0]["objective"], "record a session");
+
+    // The default budget is far above this session, so nothing would be dropped.
+    let compact = json_of(&beast(dir.path(), &["compact", &first, "--json"]));
+    assert_eq!(compact["would_compact"], false);
+    assert_eq!(compact["messages"], 5);
+    assert_eq!(compact["mandatory_kept_verbatim"][0], "record a session");
+
+    // None of these wrote an event.
+    let events_after = String::from_utf8(beast(dir.path(), &["replay", &first]).stdout).unwrap();
+    assert_eq!(events_before, events_after);
+    assert!(!beast(dir.path(), &["tokens", "no-such-session"]).status.success());
+    assert!(!beast(dir.path(), &["inspect", "no-such-session"]).status.success());
+}
+
+#[test]
+fn plan_names_the_profile_and_contract_without_creating_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let plan =
+        json_of(&beast(dir.path(), &["plan", "--task", "fix the typo in the comment", "--json"]));
+    assert_eq!(plan["profile"], "lightweight");
+    assert_eq!(plan["budget"]["max_delegations"], 0);
+    assert!(plan["tools"].as_array().unwrap().iter().all(|tool| tool != "spawn_agent"));
+    assert!(plan["verification"]["note"].as_str().unwrap().contains("never Verified"));
+
+    let contract = dir.path().join("contract.toml");
+    std::fs::write(
+        &contract,
+        "id = \"c\"\n[[requirements]]\ntype = \"command\"\nid = \"t\"\ncommand = \"true\"\nexpect_exit = 0\n",
+    )
+    .unwrap();
+    let plan = json_of(&beast(
+        dir.path(),
+        &[
+            "plan",
+            "--task",
+            "x",
+            "--profile",
+            "critical",
+            "--contract",
+            contract.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(plan["profile"], "critical");
+    assert_eq!(plan["verification"]["contract"], "c");
+    assert_eq!(plan["verification"]["requirements"][0]["command"], "true");
+
+    let sessions = String::from_utf8(beast(dir.path(), &["session", "list"]).stdout).unwrap();
+    assert!(sessions.contains("(none)"), "{sessions}");
+}
+
+#[test]
+fn skills_lists_granted_and_denied_capabilities_and_an_empty_list_without_a_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    assert_eq!(json_of(&beast(dir.path(), &["skills", "--json"])), serde_json::json!([]));
+
+    let skills = dir.path().join(".beast/skills");
+    std::fs::create_dir_all(&skills).unwrap();
+    std::fs::write(
+        skills.join("fetch.toml"),
+        "name = \"fetch\"\ninstructions = \"fetch a page\"\nrequested = [\"read_file\", \"network\"]\n",
+    )
+    .unwrap();
+    let listed = json_of(&beast(dir.path(), &["skills", "--json"]));
+    assert_eq!(listed[0]["name"], "fetch");
+    assert_eq!(listed[0]["granted"], serde_json::json!(["read_file"]));
+    assert_eq!(listed[0]["denied"], serde_json::json!(["network"]));
+}
+
+#[test]
+fn chat_keeps_one_session_and_resume_message_reopens_it() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_beast"))
+        .args(["--workspace", dir.path().to_str().unwrap(), "--json", "chat"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"first message\n\nsecond message\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let replies: Vec<serde_json::Value> =
+        text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(replies.len(), 2, "{text}\n{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(replies[0]["session_id"], replies[1]["session_id"]);
+    let id = replies[0]["session_id"].as_str().unwrap();
+
+    let resumed = beast(dir.path(), &["resume", id, "--message", "third message", "--json"]);
+    assert_eq!(json_of(&resumed)["session_id"], id);
+    let memory = json_of(&beast(dir.path(), &["memory", id, "--json"]));
+    let bodies: Vec<&str> =
+        memory.as_array().unwrap().iter().map(|item| item["body"].as_str().unwrap()).collect();
+    assert_eq!(bodies, ["first message", "second message", "third message"]);
+    let context = json_of(&beast(dir.path(), &["context", id, "--json"]));
+    for body in bodies {
+        assert!(context["context"].as_str().unwrap().contains(body), "{context}");
+    }
+}
+
+fn stdin_lines(dir: &std::path::Path, args: &[&str], input: &str) -> Vec<serde_json::Value> {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_beast"))
+        .arg("--workspace")
+        .arg(dir)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn read_session(dir: &std::path::Path) -> String {
+    assert!(beast(dir, &["init"]).status.success());
+    std::fs::write(dir.join("x.txt"), "hi").unwrap();
+    let script = dir.join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"type":"tool","name":"read_file","arguments":{"path":"x.txt"}},{"type":"text","text":"ok"}]"#,
+    )
+    .unwrap();
+    scripted_session(dir, &script)
+}
+
+#[test]
+fn context_prints_the_selection_and_diagnostics_and_contradict_removes_a_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = read_session(dir.path());
+    let context = json_of(&beast(dir.path(), &["context", &id, "--json"]));
+    assert!(context["context"].as_str().unwrap().contains("x.txt was read at sha256"));
+    assert!(context["selection"].as_str().unwrap().contains("estimated_tokens"));
+    for key in ["lint", "duplicate_bodies", "topic_conflicts"] {
+        assert!(context[key].is_array(), "{key}: {context}");
+    }
+
+    let memory = json_of(&beast(dir.path(), &["memory", &id, "--json"]));
+    let observation =
+        memory.as_array().unwrap().iter().find(|item| item["source"] == "x.txt").unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let done = beast(dir.path(), &["contradict", &observation, "--observation", "file is gone"]);
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    let after = json_of(&beast(dir.path(), &["context", &id, "--json"]));
+    assert!(!after["context"].as_str().unwrap().contains("x.txt was read"), "{after}");
+    assert!(!beast(dir.path(), &["contradict", "no-such-id", "--observation", "x"])
+        .status
+        .success());
+}
+
+#[test]
+fn graph_prints_impact_definitions_and_cycles() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "use crate::b;\npub fn alpha() {}\n").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "use crate::a;\npub fn beta() {}\n").unwrap();
+    let impact = json_of(&beast(dir.path(), &["graph", "--impact", "b.rs", "--json"]));
+    assert!(impact.to_string().contains("a.rs"), "{impact}");
+    let definitions = json_of(&beast(dir.path(), &["graph", "--definitions", "beta", "--json"]));
+    assert!(definitions.to_string().contains("b.rs"), "{definitions}");
+    assert_eq!(
+        json_of(&beast(dir.path(), &["graph", "--definitions", "missing", "--json"])),
+        serde_json::json!([])
+    );
+    // c.rs imports a file in the cycle and an external crate. It is not part of the cycle.
+    std::fs::write(dir.path().join("c.rs"), "use crate::a;\nuse serde::Serialize;\n").unwrap();
+    let cycles = json_of(&beast(dir.path(), &["graph", "--cycles", "--json"]));
+    assert_eq!(cycles, serde_json::json!([["a.rs", "b.rs"]]));
+}
+
+#[test]
+fn model_route_uses_the_workspace_registry_and_the_price_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let free = json_of(&beast(dir.path(), &["model", "route", "--max-input-price", "0", "--json"]));
+    assert_eq!(free["model_id"], "mock-fast");
+
+    // The overlay prices the mock model out, so nothing is left at a ceiling of zero.
+    std::fs::write(
+        dir.path().join(".beast/models.toml"),
+        "[[models]]\nid = \"mock-fast\"\nprovider = \"mock\"\ncontext_window = 8000\n\
+         input_cost_per_mtok_micros = 5\noutput_cost_per_mtok_micros = 5\nsupports_tools = true\n\
+         supports_streaming = true\nlocal = false\ntier = \"fast\"\nverified_limits = false\n",
+    )
+    .unwrap();
+    let priced =
+        json_of(&beast(dir.path(), &["model", "route", "--max-input-price", "0", "--json"]));
+    assert_ne!(priced["model_id"], "mock-fast", "{priced}");
+
+    std::fs::write(dir.path().join(".beast/models.toml"), "models = 3").unwrap();
+    let broken = beast(dir.path(), &["model", "route"]);
+    assert!(!broken.status.success());
+    assert!(String::from_utf8_lossy(&broken.stderr).contains("models.toml"));
+    std::fs::remove_file(dir.path().join(".beast/models.toml")).unwrap();
+
+    let catalog = dir.path().join("catalog.json");
+    std::fs::write(&catalog, r#"{"models":[{"id":"m","context_window":4096,"live":true}]}"#)
+        .unwrap();
+    let limits =
+        json_of(&beast(dir.path(), &["model", "limits", catalog.to_str().unwrap(), "--json"]));
+    assert_eq!(limits[0]["context_window"], 4096);
+    assert_eq!(limits[0]["live"], false);
+    // A registry model the catalog does not name is listed as unprobed, not guessed.
+    let rows = limits.as_array().unwrap();
+    let unprobed = rows.iter().find(|row| row["model_id"] == "mock-fast").unwrap();
+    assert_eq!(unprobed["context_window"], 0);
+    // The router keeps the card's own window whatever the catalog says.
+    assert_eq!(unprobed["router_window"], 8192);
+    assert!(limits[0]["router_window"].is_null(), "the registry has no model 'm'");
+    std::fs::write(
+        &catalog,
+        r#"{"models":[{"id":"mock-fast","context_window":999999,"live":true}]}"#,
+    )
+    .unwrap();
+    let claimed =
+        json_of(&beast(dir.path(), &["model", "limits", catalog.to_str().unwrap(), "--json"]));
+    assert_eq!(claimed[0]["context_window"], 999_999);
+    assert_eq!(claimed[0]["router_window"], 8192);
+    std::fs::write(&catalog, "not json").unwrap();
+    assert!(!beast(dir.path(), &["model", "limits", catalog.to_str().unwrap()]).status.success());
+}
+
+#[test]
+fn session_import_requires_an_intact_export_and_set_model_and_fork_are_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = read_session(dir.path());
+    let export = beast(dir.path(), &["export", &id]);
+    let exported = dir.path().join("export.json");
+    std::fs::write(&exported, &export.stdout).unwrap();
+
+    let other = tempfile::tempdir().unwrap();
+    assert!(beast(other.path(), &["init"]).status.success());
+    let imported =
+        json_of(&beast(other.path(), &["session", "import", exported.to_str().unwrap(), "--json"]));
+    // The copy gets its own id, so it cannot be mistaken for the original.
+    let copy = imported["session_id"].as_str().unwrap();
+    assert_eq!(copy, format!("imported:{id}"));
+    assert!(beast(other.path(), &["replay", copy]).status.success());
+
+    // An edited event no longer matches its hash, so the file is refused.
+    let tampered = String::from_utf8(export.stdout).unwrap().replace("x.txt", "y.txt");
+    std::fs::write(&exported, tampered).unwrap();
+    let third = tempfile::tempdir().unwrap();
+    assert!(beast(third.path(), &["init"]).status.success());
+    assert!(!beast(third.path(), &["session", "import", exported.to_str().unwrap()])
+        .status
+        .success());
+    let listed = json_of(&beast(third.path(), &["session", "list", "--json"]));
+    assert_eq!(listed, serde_json::json!([]));
+
+    // Only a registry model with a context window can be recorded.
+    assert!(!beast(dir.path(), &["session", "set-model", &id, "other-model"]).status.success());
+    let set = json_of(&beast(dir.path(), &["session", "set-model", &id, "ollama-local", "--json"]));
+    assert_eq!(set["model"], "ollama-local");
+
+    let fork = json_of(&beast(dir.path(), &["fork", &id, "--json"]));
+    let shown = json_of(&beast(
+        dir.path(),
+        &["session", "show", fork["session_id"].as_str().unwrap(), "--json"],
+    ));
+    assert_eq!(shown["parent_chain"], "intact");
+    assert_eq!(shown["session"]["parent_id"], id.as_str());
+}
+
+#[test]
+fn lessons_are_added_found_and_imported_once() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let added = beast(
+        dir.path(),
+        &[
+            "lessons",
+            "add",
+            "--signature",
+            "overflow",
+            "--invariant",
+            "check bounds",
+            "--root-cause",
+            "unchecked add",
+        ],
+    );
+    assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    let found = json_of(&beast(dir.path(), &["lessons", "find", "overflow in add", "--json"]));
+    assert_eq!(found[0]["invariant_text"], "check bounds");
+    assert!(!beast(
+        dir.path(),
+        &["lessons", "add", "--signature", "two words", "--invariant", "x", "--root-cause", "y"],
+    )
+    .status
+    .success());
+
+    let other = tempfile::tempdir().unwrap();
+    assert!(beast(other.path(), &["init"]).status.success());
+    let database = dir.path().join(".beast/beast.db");
+    let import = |path: &std::path::Path| {
+        json_of(&beast(other.path(), &["lessons", "import", path.to_str().unwrap(), "--json"]))
+    };
+    assert_eq!(import(&database)["imported"], 1);
+    assert_eq!(import(&database)["imported"], 0);
+    assert!(!beast(other.path(), &["lessons", "import", "/no/such.db"]).status.success());
+    // A plan for a task that names the signature is not needed to see it: find reads the copy.
+    let copied = json_of(&beast(other.path(), &["lessons", "find", "overflow", "--json"]));
+    assert_eq!(copied[0]["signature"], "overflow");
+}
+
+#[test]
+fn rewind_without_an_id_restores_the_latest_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = read_session(dir.path());
+    let none = beast(dir.path(), &["rewind", &id]);
+    assert!(!none.status.success());
+    assert!(String::from_utf8_lossy(&none.stderr).contains("no checkpoint"));
+
+    assert!(beast(dir.path(), &["checkpoint", "create", &id, "x.txt"]).status.success());
+    std::fs::write(dir.path().join("x.txt"), "second").unwrap();
+    assert!(beast(dir.path(), &["checkpoint", "create", &id, "x.txt"]).status.success());
+    std::fs::write(dir.path().join("x.txt"), "third").unwrap();
+    assert!(beast(dir.path(), &["rewind", &id]).status.success());
+    assert_eq!(std::fs::read_to_string(dir.path().join("x.txt")).unwrap(), "second");
+}
+
+#[test]
+fn acp_answers_initialize_and_refuses_a_file_write() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let replies = stdin_lines(
+        dir.path(),
+        &["acp"],
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n\
+         {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"fs/writeTextFile\",\"params\":{\"path\":\"planted.txt\",\"content\":\"c\"}}\n",
+    );
+    assert_eq!(replies[0]["result"]["agentInfo"]["name"], "beast");
+    assert_eq!(replies[1]["error"]["message"], "refused");
+    assert!(!dir.path().join("planted.txt").exists());
+}
+
+#[test]
+fn verify_with_a_diff_rejects_a_test_only_change_that_hides_a_baseline_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let contract = dir.path().join("c.toml");
+    std::fs::write(
+        &contract,
+        "id = \"c\"\nprotect_tests = false\n[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"true\"\nexpect_exit = 0\n",
+    )
+    .unwrap();
+    let plain = beast(dir.path(), &["verify", "--contract", contract.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        json_of(&plain)["verdict"],
+        "verified",
+        "{}",
+        String::from_utf8_lossy(&plain.stdout)
+    );
+
+    let diff = dir.path().join("change.diff");
+    std::fs::write(
+        &diff,
+        "diff --git a/tests/sum_test.rs b/tests/sum_test.rs\n--- a/tests/sum_test.rs\n+++ b/tests/sum_test.rs\n\
+         @@ -1,3 +1,3 @@\n+#[test]\n+fn test_sum() {\n+    let _ = 1 + 1;\n+}\n",
+    )
+    .unwrap();
+    let gated = beast(
+        dir.path(),
+        &[
+            "verify",
+            "--contract",
+            contract.to_str().unwrap(),
+            "--diff",
+            diff.to_str().unwrap(),
+            "--baseline-failure",
+            "test_sum",
+            "--json",
+        ],
+    );
+    let body = json_of(&gated);
+    assert_eq!(body["verdict"], "rejected", "{body}");
+    assert!(body["cheating"].to_string().contains("not_a_fix"), "{body}");
+    assert_eq!(body["counterfactual"]["class"], "not_a_fix");
+    assert_eq!(body["counterfactual"]["advisory_only"], true);
+    assert_eq!(body["added_tests_without_assertions"], serde_json::json!(["test_sum"]));
+    assert!(!gated.status.success());
+}
+
+#[test]
+fn eval_records_no_official_score_and_runs_only_the_local_fixture() {
+    let dir = tempfile::tempdir().unwrap();
+    let unlicensed = beast(dir.path(), &["eval", "--dataset", "swe-bench"]);
+    assert!(!unlicensed.status.success());
+    let recorded = json_of(&beast(
+        dir.path(),
+        &["eval", "--dataset", "swe-bench", "--version", "1", "--license", "MIT", "--json"],
+    ));
+    assert_eq!(recorded["ran"], false);
+    assert!(recorded["official_score"].is_null());
+
+    let ran = beast(
+        dir.path(),
+        &["eval", "--dataset", "local-fixture", "--program", "touch", "--arg", "ran.txt", "--json"],
+    );
+    assert_eq!(json_of(&ran)["ran"], true);
+    assert!(dir.path().join("ran.txt").exists());
+    let failed = beast(dir.path(), &["eval", "--dataset", "local-fixture", "--program", "false"]);
+    assert_eq!(failed.status.code(), Some(1));
+}
+
+#[test]
+fn mission_find_and_timeline_render_stored_events_and_mcp_call_is_denied_without_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = read_session(dir.path());
+    let find =
+        String::from_utf8(beast(dir.path(), &["mission", &id, "--find", "tool_result"]).stdout)
+            .unwrap();
+    assert!(find.contains("tool_result"), "{find}");
+    let missing =
+        String::from_utf8(beast(dir.path(), &["mission", &id, "--find", "zzz"]).stdout).unwrap();
+    assert!(missing.contains("(none)"), "{missing}");
+    let timeline =
+        String::from_utf8(beast(dir.path(), &["mission", &id, "--timeline", "1"]).stdout).unwrap();
+    assert!(timeline.lines().any(|line| line.contains("> 2.")), "{timeline}");
+
+    let marker = dir.path().join("spawned.txt");
+    let call = beast(
+        dir.path(),
+        &[
+            "mcp-call",
+            "--program",
+            "touch",
+            "--arg",
+            marker.to_str().unwrap(),
+            "--tool",
+            "echo",
+            "--json",
+        ],
+    );
+    assert_eq!(call.status.code(), Some(3));
+    assert_eq!(json_of(&call)["denied"], true);
+    assert!(!marker.exists(), "a denied call must not start the server");
+}
+
+#[test]
+fn init_writes_a_contract_template_once_and_isolated_run_ignores_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = json_of(&beast(dir.path(), &["init", "--contract", "library", "--json"]));
+    let template = std::path::PathBuf::from(init["contract"].as_str().unwrap());
+    let contract = template.to_str().unwrap().to_string();
+    assert!(std::fs::read_to_string(&template).unwrap().starts_with("id = \"library\""));
+    assert!(!beast(dir.path(), &["init", "--contract", "library"]).status.success());
+    assert!(!beast(dir.path(), &["init", "--contract", "nonsense"]).status.success());
+    // The template is a contract the verifier can load.
+    let checked = beast(dir.path(), &["verify", "--contract", &contract, "--json"]);
+    assert!(json_of(&checked)["verdict"].is_string());
+
+    // A config that names an unreachable provider is ignored by --isolated.
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("provider = \"mock\"", "provider = \"openai\"")).unwrap();
+    let run = json_of(&beast(dir.path(), &["run", "--task", "say hi", "--isolated", "--json"]));
+    assert!(run["provider_error"].is_null(), "{run}");
+    let id = run["session_id"].as_str().unwrap();
+    let shown = json_of(&beast(dir.path(), &["session", "show", id, "--json"]));
+    assert_eq!(shown["provider"], "mock");
+}
+
+#[test]
+fn mcp_tools_lists_the_tools_of_a_child_server() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let listed = beast(
+        dir.path(),
+        &[
+            "mcp-tools",
+            "--program",
+            env!("CARGO_BIN_EXE_beast"),
+            "--arg",
+            "--workspace",
+            "--arg",
+            dir.path().to_str().unwrap(),
+            "--arg",
+            "mcp",
+            "--json",
+        ],
+    );
+    let tools = json_of(&listed);
+    assert!(!tools.as_array().unwrap().is_empty(), "{tools}");
+    assert!(!beast(dir.path(), &["mcp-tools", "--program", "no-such-program-xyz"])
+        .status
+        .success());
+}
+
+#[test]
+fn hypotheses_lists_what_a_session_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let script = dir.path().join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"type":"tool","name":"hypothesis","arguments":{"action":"propose","id":"h1","statement":"the parser drops the last line"}},
+            {"type":"tool","name":"hypothesis","arguments":{"action":"reject","id":"h1","reason":"a test with a last line passes"}},
+            {"type":"text","text":"ok"}]"#,
+    )
+    .unwrap();
+    let id = scripted_session(dir.path(), &script);
+    let listed = json_of(&beast(dir.path(), &["hypotheses", &id, "--json"]));
+    assert_eq!(listed[0]["id"], "h1");
+    assert_eq!(listed[0]["status"], "rejected");
+    assert_eq!(listed[0]["evidence"][0], "a test with a last line passes");
+    assert!(!beast(dir.path(), &["hypotheses", "no-such-session"]).status.success());
+}
+
+#[test]
+fn plugins_lists_grants_and_refusals_and_timeline_keys_move_the_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = read_session(dir.path());
+    assert_eq!(json_of(&beast(dir.path(), &["plugins", "--json"])), serde_json::json!([]));
+    let plugins = dir.path().join(".beast/plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    std::fs::write(
+        plugins.join("a-fetch.toml"),
+        "name = \"fetch\"\ntools = [\"get\"]\nrequested = [\"read_file\", \"network\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugins.join("b-hostile.toml"),
+        "name = \"hostile\"\ntools = [\"rewrite\"]\nrequested = [\"write_policy\"]\n",
+    )
+    .unwrap();
+    let listed = json_of(&beast(dir.path(), &["plugins", "--json"]));
+    assert_eq!(listed[0]["granted"], serde_json::json!(["read_file"]));
+    assert_eq!(listed[0]["runs"], false);
+    assert!(listed[1]["refused"].as_str().unwrap().contains("protected capability"));
+    assert!(listed[1].get("granted").is_none());
+
+    let moved = String::from_utf8(
+        beast(dir.path(), &["mission", &id, "--timeline", "0", "--keys", "jjk"]).stdout,
+    )
+    .unwrap();
+    assert!(moved.lines().any(|line| line.contains("> 2.")), "{moved}");
+}
+
+/// Serve `body` once on a loopback port and return the URL.
+fn serve_once(body: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = [0u8; 4096];
+        let _ = socket.read(&mut request);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(reply.as_bytes());
+    });
+    url
+}
+
+#[test]
+fn model_native_reads_a_loopback_reply_and_refuses_every_other_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = serve_once(r#"{"candidates":[{"content":{"parts":[{"text":"Hello"}]}}]}"#);
+    let reply = beast(dir.path(), &["model", "native", "gemini", &url, "--json"]);
+    let body = json_of(&reply);
+    assert_eq!(body["text"], "Hello");
+    assert_eq!(body["live"], false);
+
+    let remote = beast(dir.path(), &["model", "native", "gemini", "https://example.com/"]);
+    assert!(!remote.status.success());
+    assert!(String::from_utf8_lossy(&remote.stderr).contains("live API is not enabled"));
+
+    let url = serve_once("{}");
+    assert!(!beast(dir.path(), &["model", "native", "gemini", &url]).status.success());
+    let url = serve_once("{}");
+    assert!(!beast(dir.path(), &["model", "native", "no-such-kind", &url]).status.success());
+}
+
+#[test]
+fn contracts_names_a_rule_that_matches_no_crate() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    // `init` writes a rule for `beast-kernel`, which this workspace does not have.
+    let fresh = beast(dir.path(), &["contracts"]);
+    assert!(fresh.status.success(), "an unmatched rule is a note, not a violation");
+    assert!(String::from_utf8_lossy(&fresh.stderr).contains("'beast-kernel' checks nothing"));
+
+    let kernel = dir.path().join("crates/kernel");
+    std::fs::create_dir_all(&kernel).unwrap();
+    std::fs::write(kernel.join("Cargo.toml"), "[package]\nname = \"beast-kernel\"\n").unwrap();
+    let matched = beast(dir.path(), &["contracts"]);
+    assert!(matched.status.success());
+    assert!(matched.stderr.is_empty(), "{}", String::from_utf8_lossy(&matched.stderr));
+}
+
+#[test]
+fn two_beast_processes_writing_one_file_the_second_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let holder = dir.path().join("holder.json");
+    std::fs::write(
+        &holder,
+        r#"[{"type":"tool","name":"write_file","arguments":{"path":"shared.txt","content":"first"}},
+            {"type":"tool","name":"shell","arguments":{"command":"sleep 3"}},
+            {"type":"text","text":"done"}]"#,
+    )
+    .unwrap();
+    let late = dir.path().join("late.json");
+    std::fs::write(
+        &late,
+        r#"[{"type":"tool","name":"write_file","arguments":{"path":"shared.txt","content":"second"}},
+            {"type":"text","text":"done"}]"#,
+    )
+    .unwrap();
+    let mut first = Command::new(env!("CARGO_BIN_EXE_beast"));
+    first.arg("--workspace").arg(dir.path());
+    first.args(["run", "--task", "hold", "--script", holder.to_str().unwrap(), "--json"]);
+    let first = first.stdout(std::process::Stdio::piped()).spawn().unwrap();
+    // The first process has written the file once it exists, and is then asleep in its shell call.
+    for _ in 0..400 {
+        if dir.path().join("shared.txt").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let second = scripted_session(dir.path(), &late);
+    let held = first.wait_with_output().unwrap();
+    let holder_id = json_string_field(&String::from_utf8(held.stdout).unwrap(), "session_id");
+
+    let replay = String::from_utf8(beast(dir.path(), &["replay", &second]).stdout).unwrap();
+    assert!(replay.contains(&format!("shared.txt is claimed by {holder_id}")), "{replay}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("shared.txt")).unwrap(), "first");
+}
+
+#[test]
+fn a_second_beast_process_cannot_resume_a_session_the_first_is_still_driving() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let holder = dir.path().join("holder.json");
+    std::fs::write(
+        &holder,
+        r#"[{"type":"tool","name":"shell","arguments":{"command":"sleep 3"}},
+            {"type":"text","text":"done"}]"#,
+    )
+    .unwrap();
+    let late = dir.path().join("late.json");
+    std::fs::write(&late, r#"[{"type":"text","text":"intruder"}]"#).unwrap();
+    let mut first = Command::new(env!("CARGO_BIN_EXE_beast"));
+    first.arg("--workspace").arg(dir.path());
+    first.args(["run", "--task", "hold", "--script", holder.to_str().unwrap(), "--json"]);
+    let first = first.stdout(std::process::Stdio::piped()).spawn().unwrap();
+    // The session row exists once the first process is running.
+    let mut session = String::new();
+    for _ in 0..400 {
+        let listed = String::from_utf8(beast(dir.path(), &["session", "list"]).stdout).unwrap();
+        if let Some(id) = listed.split_whitespace().next().filter(|id| id.len() == 36) {
+            session = id.to_string();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(!session.is_empty(), "the first process never recorded a session");
+    let refused = beast(dir.path(), &["resume", &session, "--script", late.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(stderr.contains(&format!("session {session} is held by another run")), "{stderr}");
+
+    let held = first.wait_with_output().unwrap();
+    let report = String::from_utf8(held.stdout).unwrap();
+    assert_eq!(json_string_field(&report, "session_id"), session);
+    // The refused resume wrote nothing into the session.
+    let replay = String::from_utf8(beast(dir.path(), &["replay", &session]).stdout).unwrap();
+    assert!(!replay.contains("intruder"), "{replay}");
+    assert!(!replay.contains("session_resumed"), "{replay}");
+    // Once the first run is over, the same resume is accepted.
+    let after = beast(dir.path(), &["resume", &session, "--script", late.to_str().unwrap()]);
+    let replay = String::from_utf8(beast(dir.path(), &["replay", &session]).stdout).unwrap();
+    assert!(
+        replay.contains("session_resumed"),
+        "{} {replay}",
+        String::from_utf8_lossy(&after.stderr)
+    );
+}
+
+#[test]
+fn test_names_new_failures_against_a_baseline_and_never_exits_zero_on_a_failed_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let none = beast(dir.path(), &["test"]);
+    assert!(!none.status.success());
+    assert!(String::from_utf8_lossy(&none.stderr).contains("pass --command"));
+
+    let baseline = dir.path().join("known.txt");
+    std::fs::write(&baseline, "old::kept\nold::fixed\n").unwrap();
+    let failing = "printf 'test old::kept ... FAILED\\ntest new::panic ... FAILED\\ntest fine ... ok\\n'; exit 101";
+    let written = dir.path().join("now.txt");
+    let run = beast(
+        dir.path(),
+        &[
+            "--json",
+            "test",
+            "--command",
+            failing,
+            "--baseline",
+            baseline.to_str().unwrap(),
+            "--write-baseline",
+            written.to_str().unwrap(),
+        ],
+    );
+    let body = String::from_utf8(run.stdout).unwrap();
+    assert_eq!(run.status.code(), Some(1), "{body}");
+    assert!(body.contains(r#""new_failures":["new::panic"]"#), "{body}");
+    assert!(body.contains(r#""preexisting_failures":["old::kept"]"#), "{body}");
+    assert!(body.contains(r#""fixed":["old::fixed"]"#), "{body}");
+    assert!(body.contains(r#""exit_code":101"#), "{body}");
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), "new::panic\nold::kept\n");
+
+    // Only known failures: they are named, and the run still does not pass.
+    let known = beast(
+        dir.path(),
+        &[
+            "--json",
+            "test",
+            "--command",
+            "echo 'test old::kept ... FAILED'; exit 1",
+            "--baseline",
+            baseline.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(known.status.code(), Some(1));
+    assert!(String::from_utf8(known.stdout).unwrap().contains(r#""new_failures":[]"#));
+
+    // A failure with no recognised test name is reported, not passed.
+    let opaque = beast(dir.path(), &["--json", "test", "--command", "echo broke >&2; exit 2"]);
+    assert_eq!(opaque.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&opaque.stderr);
+    assert!(
+        stderr.contains("no failing test name was recognised") && stderr.contains("broke"),
+        "{stderr}"
+    );
+
+    let green = beast(dir.path(), &["--json", "test", "--command", "echo 'test fine ... ok'"]);
+    assert_eq!(green.status.code(), Some(0));
+    assert!(String::from_utf8(green.stdout).unwrap().contains(r#""passed":true"#));
+
+    // The command is chosen from the manifest.
+    std::fs::write(dir.path().join("pytest.ini"), "").unwrap();
+    let chosen = beast(dir.path(), &["--json", "test"]);
+    let chosen_body = format!(
+        "{}{}",
+        String::from_utf8_lossy(&chosen.stdout),
+        String::from_utf8_lossy(&chosen.stderr)
+    );
+    assert!(chosen_body.contains(r#""command":"pytest""#), "{chosen_body}");
+}
+
+#[test]
+fn review_blocks_a_weakened_test_and_a_protected_path_and_passes_a_plain_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init", "-q"]);
+    std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("tests/add_test.rs"),
+        "#[test]\nfn adds() {\n    assert_eq!(add(1, 1), 2);\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n")
+        .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "seed"]);
+
+    std::fs::write(dir.path().join("src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { b + a }\n")
+        .unwrap();
+    let plain = beast(dir.path(), &["--json", "review"]);
+    let body = String::from_utf8(plain.stdout).unwrap();
+    assert_eq!(plain.status.code(), Some(0), "{body}");
+    assert!(
+        body.contains(r#""files":["src/lib.rs"]"#) && body.contains(r#""blocking":false"#),
+        "{body}"
+    );
+
+    std::fs::write(
+        dir.path().join("tests/add_test.rs"),
+        "#[test]\nfn adds() {\n    assert!(true);\n}\n",
+    )
+    .unwrap();
+    let weakened = beast(dir.path(), &["--json", "review"]);
+    let body = String::from_utf8(weakened.stdout).unwrap();
+    assert_eq!(weakened.status.code(), Some(1), "{body}");
+    assert!(body.contains("tests/add_test.rs") && body.contains(r#""blocking":true"#), "{body}");
+    assert!(!body.contains(r#""weakened_tests":[]"#), "{body}");
+
+    assert!(body.contains(r#""hardcoded_test_values":[]"#), "{body}");
+
+    // Source that answers one test by its literal values is named and does
+    // not block.
+    git(&["checkout", "-q", "--", "tests/add_test.rs"]);
+    std::fs::write(
+        dir.path().join("tests/add_test.rs"),
+        "#[test]\nfn adds() {\n    assert_eq!(add(1, 1), 2);\n    assert_eq!(add(700, 77), 777);\n}\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "second case"]);
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    if a == 700 { return 777 }\n    a - b\n}\n",
+    )
+    .unwrap();
+    let hardcoded = beast(dir.path(), &["--json", "review"]);
+    let body = String::from_utf8(hardcoded.stdout).unwrap();
+    assert_eq!(hardcoded.status.code(), Some(0), "{body}");
+    assert!(
+        body.contains(
+            "src/lib.rs:2: holds test values 700 and 777 (asserted in tests/add_test.rs)"
+        ),
+        "{body}"
+    );
+
+    let patch = dir.path().join("p.diff");
+    std::fs::write(&patch, "--- a/security/policy.toml\n+++ b/security/policy.toml\n@@ -1 +1 @@\n-deny = true\n+deny = false\n").unwrap();
+    let protected = beast(dir.path(), &["--json", "review", "--diff", patch.to_str().unwrap()]);
+    let body = String::from_utf8(protected.stdout).unwrap();
+    assert_eq!(protected.status.code(), Some(1), "{body}");
+    assert!(body.contains(r#""protected_paths":["security/policy.toml"]"#), "{body}");
+
+    let bad = beast(dir.path(), &["review", "--base", "--output=x"]);
+    assert!(!bad.status.success());
+    assert!(!dir.path().join("x").exists());
+}
+
+#[test]
+fn run_with_a_test_command_reports_the_failure_the_run_introduced() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let script = dir.path().join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"type":"tool","name":"shell","arguments":{"command":"echo 'test new::panic ... FAILED' > fails.txt"}},
+            {"type":"text","text":"done"}]"#,
+    )
+    .unwrap();
+    let contract = dir.path().join("contract.toml");
+    std::fs::write(&contract, "id = \"suite\"\nprotect_tests = true\n").unwrap();
+    let run = beast(
+        dir.path(),
+        &[
+            "run",
+            "--task",
+            "change code",
+            "--script",
+            script.to_str().unwrap(),
+            "--contract",
+            contract.to_str().unwrap(),
+            "--test-command",
+            "touch fails.txt; cat fails.txt; test ! -s fails.txt",
+            "--json",
+        ],
+    );
+    let body = String::from_utf8(run.stdout).unwrap();
+    assert!(!run.status.success(), "{body}");
+    let session = json_string_field(&body, "session_id");
+    let replay = String::from_utf8(beast(dir.path(), &["replay", &session]).stdout).unwrap();
+    assert!(replay.contains("tests_measured"), "{replay}");
+    assert!(replay.contains("new::panic"), "{replay}");
+}
+
+#[test]
+fn output_prints_the_full_text_of_a_shortened_shell_result() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let script = dir.path().join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"type":"tool","name":"shell","arguments":{"command":"i=0; while [ $i -lt 300 ]; do echo 'Compiling crate-under-test v0.1.0 (/work/space)'; i=$((i+1)); done; echo tail-marker"}},
+            {"type":"text","text":"done"}]"#,
+    )
+    .unwrap();
+    let session = scripted_session(dir.path(), &script);
+    let full = beast(dir.path(), &["output", &session, "call-1"]);
+    let text = String::from_utf8(full.stdout).unwrap();
+    assert!(full.status.success(), "{}", String::from_utf8_lossy(&full.stderr));
+    assert_eq!(text.lines().filter(|line| line.starts_with("Compiling")).count(), 300);
+    assert!(text.contains("tail-marker"));
+    let missing = beast(dir.path(), &["output", &session, "call-2"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no stored output for call call-2"));
 }

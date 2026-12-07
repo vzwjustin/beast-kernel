@@ -54,6 +54,9 @@ pub struct GenerateRequest {
     pub api_key: String,
     pub timeout: Duration,
     pub on_delta: Option<DeltaHandler>,
+    /// The most tokens the model may write in one reply. Sent as `max_tokens`
+    /// on the Messages API. The OpenAI-compatible request does not carry it.
+    pub max_output_tokens: u32,
 }
 
 impl std::fmt::Debug for GenerateRequest {
@@ -83,12 +86,38 @@ pub struct GenerateResponse {
     pub events: Vec<String>,
 }
 
+/// The event a parser records when the provider stopped a reply at its
+/// output limit. A tool call in such a reply may be incomplete.
+pub const TRUNCATED: &str = "truncated";
+
+impl GenerateResponse {
+    /// Whether the provider cut this reply at the output limit.
+    #[must_use]
+    pub fn truncated(&self) -> bool {
+        self.events.iter().any(|event| event == TRUNCATED)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ScriptStep {
-    Text { text: String },
-    Tool { name: String, arguments: serde_json::Value },
-    Fail { message: String },
+    Text {
+        text: String,
+    },
+    Tool {
+        name: String,
+        arguments: serde_json::Value,
+    },
+    Fail {
+        message: String,
+    },
+    /// A reply the provider cut at the output limit. An empty `name` means
+    /// the reply had text only.
+    Cut {
+        text: String,
+        name: String,
+        arguments: serde_json::Value,
+    },
 }
 
 pub struct ScriptedProvider {
@@ -142,6 +171,23 @@ impl ModelProvider for ScriptedProvider {
                         cached_tokens: Some(0),
                     },
                     events: vec!["text_delta".into(), "message_stop".into()],
+                })
+            }
+            ScriptStep::Cut { text, name, arguments } => {
+                let id = format!("call-{}", self.calls());
+                Ok(GenerateResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        blocks: std::iter::once(ContentBlock::Text { text })
+                            .chain((!name.is_empty()).then_some(ContentBlock::ToolCall {
+                                id,
+                                name,
+                                arguments,
+                            }))
+                            .collect(),
+                    },
+                    usage: TokenUsage::default(),
+                    events: vec!["tool_call".into(), TRUNCATED.into()],
                 })
             }
             ScriptStep::Tool { name, arguments } => {
@@ -321,6 +367,41 @@ fn openai_message(message: &Message) -> serde_json::Value {
     value
 }
 
+/// Messages API turns for a transcript.
+///
+/// A tool call is a `tool_use` block and a tool result is a `tool_result`
+/// block in a user turn. Consecutive turns of one role are merged, so every
+/// result of one assistant turn lands in the single user turn that follows it.
+/// Empty text is left out, because the API rejects an empty text block.
+fn anthropic_messages(messages: &[Message]) -> Vec<serde_json::Value> {
+    let mut turns: Vec<(&'static str, Vec<serde_json::Value>)> = Vec::new();
+    for message in messages.iter().filter(|message| message.role != Role::System) {
+        let role = if message.role == Role::Assistant { "assistant" } else { "user" };
+        let blocks = message.blocks.iter().filter_map(|block| match block {
+            ContentBlock::Text { text } if text.is_empty() => None,
+            ContentBlock::Text { text } => Some(serde_json::json!({"type": "text", "text": text})),
+            // The API rejects an input that is not an object. Arguments that
+            // did not parse, as in a reply cut mid-call, are sent as empty.
+            ContentBlock::ToolCall { id, name, arguments } => Some(serde_json::json!({
+                "type": "tool_use", "id": id, "name": name,
+                "input": if arguments.is_object() { arguments.clone() } else { serde_json::json!({}) },
+            })),
+            ContentBlock::ToolResult { id, output, is_error, .. } => Some(serde_json::json!({
+                "type": "tool_result", "tool_use_id": id, "content": output, "is_error": is_error,
+            })),
+        });
+        match turns.last_mut() {
+            Some((last, content)) if *last == role => content.extend(blocks),
+            _ => turns.push((role, blocks.collect())),
+        }
+    }
+    turns
+        .into_iter()
+        .filter(|(_, content)| !content.is_empty())
+        .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
+        .collect()
+}
+
 fn anthropic_body(request: &GenerateRequest) -> serde_json::Value {
     let system = request
         .messages
@@ -329,18 +410,10 @@ fn anthropic_body(request: &GenerateRequest) -> serde_json::Value {
         .map(Message::plain_text)
         .collect::<Vec<_>>()
         .join("\n\n");
-    let messages: Vec<_> = request
-        .messages
-        .iter()
-        .filter(|message| message.role != Role::System)
-        .map(|message| {
-            let role = if message.role == Role::Assistant { "assistant" } else { "user" };
-            serde_json::json!({"role": role, "content": message.plain_text()})
-        })
-        .collect();
+    let messages = anthropic_messages(&request.messages);
     serde_json::json!({
         "model": request.model,
-        "max_tokens": 1024,
+        "max_tokens": request.max_output_tokens,
         "stream": true,
         "system": system,
         "messages": messages,
@@ -362,6 +435,48 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    #[test]
+    fn anthropic_history_carries_tool_use_and_groups_results_in_one_user_turn() {
+        let call = |id: &str| ContentBlock::ToolCall {
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "a.txt"}),
+        };
+        let result = |id: &str, is_error: bool| Message {
+            role: Role::Tool,
+            blocks: vec![ContentBlock::ToolResult {
+                id: id.into(),
+                name: "read_file".into(),
+                output: format!("out-{id}"),
+                is_error,
+            }],
+        };
+        let messages = super::anthropic_messages(&[
+            Message::text(Role::System, "policy"),
+            Message::text(Role::User, "read both"),
+            Message { role: Role::Assistant, blocks: vec![call("t1"), call("t2")] },
+            result("t1", false),
+            result("t2", true),
+            Message::text(Role::User, "Continue the task."),
+            Message::text(Role::Assistant, ""),
+        ]);
+        assert_eq!(
+            serde_json::Value::Array(messages),
+            serde_json::json!([
+                {"role": "user", "content": [{"type": "text", "text": "read both"}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": "a.txt"}},
+                    {"type": "tool_use", "id": "t2", "name": "read_file", "input": {"path": "a.txt"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "out-t1", "is_error": false},
+                    {"type": "tool_result", "tool_use_id": "t2", "content": "out-t2", "is_error": true},
+                    {"type": "text", "text": "Continue the task."},
+                ]},
+            ])
+        );
+    }
+
     fn request(api_key: &str) -> GenerateRequest {
         GenerateRequest {
             model: "test-model".into(),
@@ -374,6 +489,7 @@ mod tests {
             api_key: api_key.into(),
             timeout: Duration::from_secs(2),
             on_delta: None,
+            max_output_tokens: 4096,
         }
     }
 
@@ -478,5 +594,22 @@ mod tests {
             }
         });
         format!("http://{addr}/v1")
+    }
+
+    #[test]
+    fn the_messages_request_carries_the_output_cap_and_never_a_non_object_tool_input() {
+        let mut req = request("k");
+        req.max_output_tokens = 6000;
+        req.messages.push(Message {
+            role: Role::Assistant,
+            blocks: vec![beast_kernel::ContentBlock::ToolCall {
+                id: "t1".into(),
+                name: "write_file".into(),
+                arguments: serde_json::json!("{\"path\": \"a.txt\", \"cont"),
+            }],
+        });
+        let body = super::anthropic_body(&req);
+        assert_eq!(body["max_tokens"], 6000);
+        assert_eq!(body["messages"][1]["content"][0]["input"], serde_json::json!({}));
     }
 }

@@ -2,6 +2,68 @@
 
 ## Unreleased
 
+- Fixed before release: a second test measurement that could not run ended the whole run. It is now recorded in the `recheck` event with its error, and the verdict keeps the first measurement.
+- When `--test-command` shows a failure the baseline did not have, the command runs a second time. A `tests_measured` event with phase `recheck` lists the new failures that did not fail again as `not_reproduced`. They still count as new failures and the verdict does not change.
+- A daily cost limit for the workspace. `budget.max_cost_micros_per_day`, 25 dollars by default, is compared with the estimated cost of every session in the workspace's database over the last 24 hours. A run over it stops with `budget_exhausted` before it asks the model again. Zero sets no limit.
+- `verify` and `beast review` list source that branches on a test's own values: an added source line that holds two values one test assertion also holds, within three added lines and next to a comparison. A tested lookup table looks the same, so the finding is recorded as the `hardcoded_scan` check and `hardcoded_test_values`, and never changes a verdict or an exit code.
+- One session keeps at most `raw_output_bytes` of shortened shell output in full, 2 MiB by default. Past that a shortened result says its full text was not kept instead of naming an id. Zero keeps none.
+- Starting an SSH worker retries a "text file busy" error for up to a second.
+- A contract `command` requirement accepts `max_seconds`. A command still running at the limit is killed with its children and the requirement is unmet. A contract without the field serializes as before, so stored contract hashes do not change.
+- Fixed: contract commands ran on the async thread with no lease heartbeat, so a check longer than 60 seconds let the session lease lapse while the run was still verifying. Verification now runs on a blocking thread with the heartbeat.
+- A shell result that a filter shortened is stored in full, redacted, in a `tool_output_raw` event. The shortened result names its call id, and the model can read the full text, or only the lines containing a string, with the new `tool_output` tool. `beast output <session> <call>` prints it.
+- Fixed: a contract with no requirements could be verified when a failure-set or integrity check was satisfied. It is now incomplete, as an empty contract always should be.
+- `verify` scans the diff for stub markers added to source (`todo!(` and `unimplemented!(` calls). Under `protect_tests` the run is rejected; otherwise the finding is recorded. `beast review` lists them as `added_stubs`.
+- A second stagnation signal: when one tool returns the same error three times in a row, whatever the arguments, the third result carries a note telling the model to change approach, and a `stagnation_warning` event is written. At six the run stops as blocked.
+- The diff a run takes from git includes files the run created. The tree must have no untracked file at the start for the diff to be taken.
+- `beast run --test-command C` runs the tests before and after the run. The failing tests become the baseline and current failure sets the contract is verified with, and a `tests_measured` event records each run. In a git tree that was clean at the start, `git diff HEAD` at the end is the diff for the test-weakening check. A resume measures again with the stored command.
+- New command: `beast test [--command C] [--baseline F] [--write-baseline F]` runs the tests and names new, known, and fixed failures. Its output feeds `verify --baseline-failure` and `--current-failure`.
+- New command: `beast review [--base REV | --diff F]` checks a change for protected paths, weakened tests, and broken crate boundaries without a model. It exits 1 when one is found.
+- Fixed: a new run created its session row before it took the session lease, so a second process could resume the session in between and the first run then failed. The lease is now taken first. Found by a new test that races two `beast` processes on one session.
+- The failure sets and the diff a run is verified with are stored in a `verification_inputs` event. A resume that passes none uses the stored ones. Before this change a resume verified without them.
+- Fixed: the Anthropic request capped every reply at 1024 tokens, and a reply cut at the limit was treated as complete, so a half-written tool call could run. `max_output_tokens` in the config, 8192 by default, is now sent as `max_tokens`. A cut reply writes an `output_truncated` event, its tool calls are answered with an error instead of running, and a cut text reply is continued.
+- Fixed: a tool call whose arguments did not parse was sent back to the Messages API with a string as its input. It is sent as an empty object.
+- The request time limit grows with the output cap: 30 seconds plus one second per 40 tokens.
+- With `filesystem_sandbox = true`, files another session holds are mounted read-only for a shell call. `run_sandboxed` takes the list of such files.
+- The model request and its failover moved out of `drive_leased` into `ask_model`. `drive_leased` is 238 lines. No behaviour change.
+- Each tool is sent to the model with a JSON schema of its arguments. Before this change every tool had the same open schema. A call with a missing required argument or an argument of the wrong type is refused before the tool runs, with the argument named.
+- In a git workspace a `shell` call reports the files it created, changed, or deleted, and they are claimed for the session like a `write_file` target. The `tool_result` event lists them under `files`.
+- `apply_patch` claims every file it names before it runs. If another session holds one, the patch is refused whole and the claims it took are given back.
+- Fixed: a multi-file patch whose later file was refused or did not match left the earlier files written. Every file is now checked before the first write.
+- The run loop is split: `run_tool_call` runs one tool call and `finish_run` verifies and writes the certificate. `drive_leased` went from about 560 lines to 272. No behaviour change.
+- The two-run claim test also runs with two `beast` processes.
+- Fixed: `pre_tool` and `post_tool` hooks did not run for the `hypothesis` tool. They now run around it as for any other tool.
+- Hooks see `BEAST_TOOL_PATH` and a redacted `BEAST_TOOL_COMMAND`. File contents and patch bodies are still withheld.
+- The run loop reads `.beast/models.toml` for its cost estimate and compacts to three quarters of the model card's window when that is under `transcript_token_budget`. `context_budget` events record both numbers. `beast plan` and `beast compact` report the same budget.
+- `write_file` claims its target before writing. `claim_file` is one SQL statement, so two connections cannot both take a free path. Before this change two live runs could both pass the claim check and both write.
+- A tool call refused for lack of a capability writes a `capability_denied` event.
+- `beast inspect` reports recorded, active, and invalidated memory, and whether the session row and the task row agree on the status.
+- `beast model limits` shows `router_window`, the window the router keeps using whatever the catalog says. `beast verify --diff` prints the counterfactual class. `beast gaps` notes on stderr how many assertions it found. `beast contracts` notes a boundary rule that names no crate.
+- New command: `beast model native <kind> <url>` parses a Gemini, Bedrock, or Hugging Face shaped reply served on loopback. Other hosts are refused.
+- Fixed: `Store::task_status` returned the status with its JSON quotes.
+- No public function is left without a caller.
+- The model has a `hypothesis` tool. Proposals, support, and rejections are events in the session's hash chain. A hypothesis can cite a file, and a later change to that file rejects it. Live hypotheses are in the compiled context. `beast hypotheses <session>` lists them.
+- `beast plugins` lists the capabilities each manifest in `.beast/plugins` would be granted. `beast mission --timeline N --keys jk` moves the selection.
+- Wired into the run loop: file claims, per-model request statistics, workspace filter packs from `.beast/filters/`, `pre_tool` and `post_tool` hooks from `.beast/hooks.toml`, file observations with invalidation when the file changes, and the counterfactual gate when a diff is supplied. Each was library code with no caller before.
+- `filesystem_sandbox = true` in the config runs shell calls in bubblewrap. `.beast/` is read-only inside it.
+- `write_file` and `apply_patch` refuse paths under `.beast/` without `WritePolicy`. Before this change a model could rewrite the config.
+- Hooks run under the shell's network isolation and deny-list and are killed after 20 seconds. They see `BEAST_HOOK`, `BEAST_TOOL`, and `BEAST_TOOL_EXIT`. `run_hook` takes `isolate_net` and `env` arguments.
+- Fixed: `beast tasks` skipped a session whose task row could not be read and still exited 0. Only a session with no task row is skipped now.
+- New commands: `acp`, `mcp-call`, `mcp-tools`, `eval`, `lessons`, `contradict`. New flags: `graph --impact --cycles --definitions`, `model route --max-input-price`, `model limits`, `session import`, `session set-model`, `mission --find --timeline`, `verify --diff --baseline-failure --current-failure`, `init --contract`, `run --isolated`. `rewind` without a checkpoint id uses the latest one.
+- `beast context` prints why each component was selected and the lint, duplicate, and topic-conflict diagnostics.
+- `.beast/models.toml` overlays the model registry for routing and reports.
+- Fixed: `import_cycles` compared file paths with import text and never found a cycle. It now resolves an import to an indexed file.
+- Fixed: `mcp_list_tools` waited for the server to exit while holding its stdin open, and hung on a server that reads until EOF. It now uses the session helper with read timeouts.
+- Removed `tool_result_body`, a stub nothing called, and the duplicate `status_label`.
+- The run loop compacts the transcript when it is over `transcript_token_budget` (default 60000 estimated tokens). Before this change `compact` was called only by its own test.
+- `beast resume --message` and `beast chat` send a follow-up message into a session. It is stored as a mandatory instruction.
+- New read-only commands: `plan`, `tasks`, `memory`, `compact`, `tokens`, `inspect`, `compare`, `skills`.
+- Fixed: memories shared one topic per class, so a second user instruction displaced the first in compiled context.
+- `beast resume <session>` continues a stored session. Before this change it printed the session row and did not call the model. `beast session show <id>` still prints the row.
+- `model_response` events now store the redacted assistant message and the cumulative usage. `tool_result` events store the call id. Sessions recorded before this change cannot be resumed and are refused with a message that says so.
+- Fixed: Anthropic requests sent a tool call as an empty text turn and a tool result as plain user text. They now send `tool_use` and `tool_result` blocks, with the results of one assistant turn in one user turn.
+- A run or resume holds a session lease with a heartbeat. A resume of a session that another run holds is refused and writes nothing.
+- The contract is bound to the session in a `contract_bound` event with its SHA-256. `beast resume` reuses it without `--contract` and refuses a contract with a different hash.
+- A tool call that has no recorded result is answered on resume with an error that says the outcome is unknown. The runtime does not run it a second time.
 - Subscription spend through the official CLIs, under the contract in `docs/adr/0005-official-subscription-clis.md`. Commands: `beast subscriptions` and `beast connect <id>` for `claude`, `codex`, `gemini`, and `cursor`.
 - Child-only removal of the API-key variables that move Claude, Codex, and Gemini onto API billing: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `GEMINI_API_KEY`, and `GOOGLE_API_KEY`.
 - SwiftUI source for a native macOS app at `apps/macos`, built on a Mac with `apps/macos/build-app.sh`. It has not been compiled or launched in this environment. Linux cannot compile it. No `.app` is claimed.

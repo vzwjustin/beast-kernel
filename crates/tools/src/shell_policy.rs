@@ -157,6 +157,7 @@ mod tests {
             session_id: "shell-refuse".into(),
             claims: HashMap::new(),
             network_isolation: false,
+            filesystem_sandbox: false,
         }
     }
 

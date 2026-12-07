@@ -124,6 +124,25 @@ impl HypothesisLedger {
         Ok(())
     }
 
+    /// Adds `evidence` to an existing hypothesis without changing its status.
+    ///
+    /// A file citation has the form `path@hash`, which is what
+    /// [`crate::apply_watch`] looks for.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HypothesisError::UnknownId`] when `id` is not stored.
+    pub fn cite(&mut self, id: &str, evidence: &str) -> Result<(), HypothesisError> {
+        self.get_mut(id)?.evidence.push(evidence.to_string());
+        Ok(())
+    }
+
+    /// Every stored hypothesis, including rejected ones, in insertion order.
+    #[must_use]
+    pub fn all(&self) -> &[Hypothesis] {
+        &self.hypotheses
+    }
+
     /// Open and supported hypotheses, in insertion order.
     ///
     /// Rejected hypotheses are omitted.

@@ -5,9 +5,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use beast_kernel::{CheckResult, CheckStatus, Verdict};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 mod evalset;
 pub use evalset::{eval_gate, EvalPlan};
@@ -24,9 +25,11 @@ pub use ddmin::ddmin;
 mod assert_gap;
 
 pub use assert_gap::tests_without_assertions;
+mod hardcoded;
 mod weak_diff;
 
-pub use weak_diff::added_tests_without_assertions;
+pub use hardcoded::hardcoded_test_values;
+pub use weak_diff::{added_stubs, added_tests_without_assertions};
 mod assertion_count;
 
 pub use assertion_count::assertion_count;
@@ -37,7 +40,7 @@ mod counterfactual;
 
 pub use counterfactual::{counterfactual_class, counterfactual_is_not_a_verdict};
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Contract {
     pub id: String,
     #[serde(default)]
@@ -46,11 +49,23 @@ pub struct Contract {
     pub requirements: Vec<Requirement>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Requirement {
-    Command { id: String, command: String, expect_exit: i32 },
-    FileContains { id: String, path: String, text: String },
+    Command {
+        id: String,
+        command: String,
+        expect_exit: i32,
+        /// The longest the command may run. Past it the command is killed
+        /// and the requirement is unmet. Without it there is no limit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_seconds: Option<u64>,
+    },
+    FileContains {
+        id: String,
+        path: String,
+        text: String,
+    },
 }
 
 pub struct VerifyRequest<'a> {
@@ -86,6 +101,35 @@ id = "check"
 command = "exit 0"
 expect_exit = 0
 "#
+}
+
+/// The names of the failed tests in a test runner's output, sorted and
+/// without repeats.
+///
+/// Three line shapes are read: `test NAME ... FAILED` from cargo,
+/// `FAILED NAME` from pytest's summary (the text after ` - ` is dropped), and
+/// `--- FAIL: NAME` from go. Output in another shape yields nothing, so an
+/// empty list is not evidence that the run passed.
+#[must_use]
+pub fn failing_tests(output: &str) -> Vec<String> {
+    let mut names: Vec<String> = output
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("test ") {
+                return rest.strip_suffix(" ... FAILED").map(str::to_string);
+            }
+            if let Some(rest) = line.strip_prefix("FAILED ") {
+                return rest.split(" - ").next().map(|name| name.trim().to_string());
+            }
+            let rest = line.strip_prefix("--- FAIL: ")?;
+            rest.split_whitespace().next().map(str::to_string)
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 pub fn classify_failures(baseline: &[String], current: &[String]) -> (Vec<String>, Vec<String>) {
@@ -138,6 +182,35 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
         });
     }
 
+    // Code the diff leaves unwritten. A contract that protects tests does not
+    // accept it; otherwise it is recorded and does not change the verdict.
+    let stubs = request.diff.map(added_stubs).unwrap_or_default();
+    if !stubs.is_empty() {
+        checks.push(CheckResult {
+            id: "stub_scan".into(),
+            status: if request.contract.protect_tests {
+                CheckStatus::Unmet
+            } else {
+                CheckStatus::Satisfied
+            },
+            detail: stubs.join("; "),
+        });
+        cheating.extend(stubs);
+    }
+
+    // Source that branches on a test's own values. A lookup table its test
+    // checks looks the same, so this is recorded and never changes the verdict.
+    let hardcoded =
+        request.diff.map(|diff| hardcoded_test_values(diff, request.workspace)).unwrap_or_default();
+    if !hardcoded.is_empty() {
+        checks.push(CheckResult {
+            id: "hardcoded_scan".into(),
+            status: CheckStatus::Satisfied,
+            detail: hardcoded.join("; "),
+        });
+        cheating.extend(hardcoded);
+    }
+
     for requirement in &request.contract.requirements {
         checks.push(run_requirement(request.workspace, requirement));
     }
@@ -146,7 +219,9 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
         Verdict::Blocked
     } else if checks.iter().any(|check| check.status == CheckStatus::Unmet) {
         Verdict::Rejected
-    } else if checks.is_empty() {
+    } else if request.contract.requirements.is_empty() {
+        // A contract with no requirement proves nothing. The failure-set and
+        // integrity checks can reject a run, and cannot verify one alone.
         Verdict::Incomplete
     } else {
         Verdict::Verified
@@ -158,7 +233,7 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
 fn run_requirement(workspace: &Path, requirement: &Requirement) -> CheckResult {
     match requirement {
         Requirement::FileContains { id, path, text } => {
-            let full = workspace.join(path);
+            let full = workspace_file(workspace, path);
             match std::fs::read_to_string(&full) {
                 Ok(body) if body.contains(text) => CheckResult {
                     id: id.clone(),
@@ -177,37 +252,63 @@ fn run_requirement(workspace: &Path, requirement: &Requirement) -> CheckResult {
                 },
             }
         }
-        Requirement::Command { id, command, expect_exit } => {
-            match run_command(workspace, command) {
-                Ok(exit) if exit == *expect_exit => CheckResult {
-                    id: id.clone(),
-                    status: CheckStatus::Satisfied,
-                    detail: format!("exit {exit}"),
-                },
-                Ok(exit) => CheckResult {
-                    id: id.clone(),
-                    status: CheckStatus::Unmet,
-                    detail: format!("exit {exit}, expected {expect_exit}"),
-                },
-                Err(error) => {
-                    CheckResult { id: id.clone(), status: CheckStatus::Blocked, detail: error }
+        Requirement::Command { id, command, expect_exit, max_seconds } => {
+            let ran = run_command(workspace, command, max_seconds.map(Duration::from_secs));
+            let (status, detail) = match ran {
+                Ok(Some(exit)) if exit == *expect_exit => {
+                    (CheckStatus::Satisfied, format!("exit {exit}"))
                 }
-            }
+                Ok(Some(exit)) => {
+                    (CheckStatus::Unmet, format!("exit {exit}, expected {expect_exit}"))
+                }
+                Ok(None) => (
+                    CheckStatus::Unmet,
+                    format!("killed after the limit of {}s", max_seconds.unwrap_or(0)),
+                ),
+                Err(error) => (CheckStatus::Blocked, error),
+            };
+            CheckResult { id: id.clone(), status, detail }
         }
     }
 }
 
-fn run_command(workspace: &Path, command: &str) -> Result<i32, String> {
-    let output = Command::new("sh")
+/// Run `command` with `sh -c` in its own process group. `Ok(None)` means it
+/// was still running at `limit` and the whole group was killed.
+fn run_command(
+    workspace: &Path,
+    command: &str,
+    limit: Option<Duration>,
+) -> Result<Option<i32>, String> {
+    let mut shell = Command::new("sh");
+    shell
         .arg("-c")
         .arg(command)
         .current_dir(workspace)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("failed to start command: {error}"))?;
-    Ok(output.status.code().unwrap_or(1))
+        .stdin(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        shell.process_group(0);
+    }
+    let mut child = shell.spawn().map_err(|error| format!("failed to start command: {error}"))?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait().map_err(|error| format!("failed to wait for command: {error}"))? {
+            Some(status) => return Ok(Some(status.code().unwrap_or(1))),
+            None if limit.is_some_and(|limit| started.elapsed() >= limit) => {
+                // The group id is the child's pid, so its children die too.
+                let _ = Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{}", child.id())])
+                    .status();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 /// Touched paths from unified diff headers that must not be edited.
@@ -435,6 +536,104 @@ expect_exit = 0
         assert_eq!(outcome.verdict, Verdict::Rejected);
         assert_eq!(outcome.new_failures, vec!["new::panic".to_string()]);
         assert_eq!(outcome.preexisting_failures, vec!["old::kept".to_string()]);
+    }
+
+    #[test]
+    fn a_contract_command_past_its_time_limit_is_killed_with_its_children_and_is_unmet() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "id = \"t\"\n[[requirements]]\ntype = \"command\"\nid = \"slow\"\n\
+                    command = \"(sleep 3; touch late.txt) & sleep 30\"\nexpect_exit = 0\nmax_seconds = 1\n\
+                    [[requirements]]\ntype = \"command\"\nid = \"quick\"\ncommand = \"exit 0\"\nexpect_exit = 0\nmax_seconds = 5\n";
+        let contract = load_contract(text).unwrap();
+        let started = std::time::Instant::now();
+        let outcome = verify(VerifyRequest {
+            contract: &contract,
+            workspace: dir.path(),
+            baseline_failures: &[],
+            current_failures: &[],
+            diff: None,
+        });
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(outcome.verdict, Verdict::Rejected);
+        assert_eq!(outcome.checks[0].status, CheckStatus::Unmet);
+        assert_eq!(outcome.checks[0].detail, "killed after the limit of 1s");
+        assert_eq!(outcome.checks[1].status, CheckStatus::Satisfied);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(!dir.path().join("late.txt").exists(), "the background child outlived the kill");
+        // A contract written before the field existed serializes as before.
+        let old = load_contract("id = \"t\"\n[[requirements]]\ntype = \"command\"\nid = \"c\"\ncommand = \"exit 0\"\nexpect_exit = 0\n").unwrap();
+        assert!(!toml::to_string(&old).unwrap().contains("max_seconds"));
+    }
+
+    #[test]
+    fn a_contract_without_requirements_is_incomplete_even_when_other_checks_are_satisfied() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = load_contract("id = \"t\"\n").unwrap();
+        let known = ["old::kept".to_string()];
+        let outcome = verify(VerifyRequest {
+            contract: &empty,
+            workspace: dir.path(),
+            baseline_failures: &known,
+            current_failures: &known,
+            diff: Some("--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n+fn a() { todo!() }\n"),
+        });
+        // Two checks are satisfied here, and neither is a requirement.
+        assert_eq!(outcome.checks.len(), 2, "{:?}", outcome.checks);
+        assert_eq!(outcome.verdict, Verdict::Incomplete);
+    }
+
+    #[test]
+    fn source_that_branches_on_a_tests_values_is_recorded_and_does_not_change_the_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::write(
+            dir.path().join("tests/price.rs"),
+            "#[test]\nfn gold() { assert_eq!(price(\"gold-9\"), 4200); }\n",
+        )
+        .unwrap();
+        let diff = "--- a/src/price.rs\n+++ b/src/price.rs\n@@ -1 +1,2 @@\n fn price() {\n+    if plan == \"gold-9\" { return 4200 }\n";
+        let contract = load_contract(
+            "id = \"t\"\nprotect_tests = true\n[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"exit 0\"\nexpect_exit = 0\n",
+        )
+        .unwrap();
+        let outcome = verify(VerifyRequest {
+            contract: &contract,
+            workspace: dir.path(),
+            baseline_failures: &[],
+            current_failures: &[],
+            diff: Some(diff),
+        });
+        let check = outcome.checks.iter().find(|check| check.id == "hardcoded_scan").unwrap();
+        assert_eq!(check.status, CheckStatus::Satisfied);
+        assert!(check.detail.contains("src/price.rs:2") && check.detail.contains("4200"));
+        assert_eq!(outcome.cheating.len(), 1);
+        assert_eq!(outcome.verdict, Verdict::Verified);
+    }
+
+    #[test]
+    fn a_stub_in_the_diff_is_rejected_under_protect_tests_and_only_recorded_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let diff = "--- a/src/pay.rs\n+++ b/src/pay.rs\n@@ -1 +1 @@\n+fn charge() { todo!() }\n";
+        let requirement =
+            "[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"exit 0\"\nexpect_exit = 0\n";
+        let run = |protect: bool| {
+            let contract =
+                load_contract(&format!("id = \"t\"\nprotect_tests = {protect}\n{requirement}"))
+                    .unwrap();
+            verify(VerifyRequest {
+                contract: &contract,
+                workspace: dir.path(),
+                baseline_failures: &[],
+                current_failures: &[],
+                diff: Some(diff),
+            })
+        };
+        let strict = run(true);
+        assert_eq!(strict.verdict, Verdict::Rejected);
+        assert_eq!(strict.cheating, ["src/pay.rs: stub added (todo!()"]);
+        let loose = run(false);
+        assert_eq!(loose.verdict, Verdict::Verified);
+        assert!(loose.checks.iter().any(|check| check.id == "stub_scan"));
     }
 
     #[test]
@@ -713,8 +912,34 @@ diff --git a/security/auth_test.rs b/security/auth_test.rs
         assert!(contract.protect_tests);
         assert!(matches!(
             contract.requirements.as_slice(),
-            [Requirement::Command { id, command, expect_exit: 0 }]
+            [Requirement::Command { id, command, expect_exit: 0, .. }]
                 if id == "check" && command == "exit 0"
         ));
+    }
+
+    #[test]
+    fn failing_tests_reads_cargo_pytest_and_go_output_and_nothing_else() {
+        let output = "\
+test store::tests::claims ... ok
+test store::tests::lease ... FAILED
+test doc ... ignored
+FAILED tests/test_api.py::test_login - AssertionError: 401
+--- FAIL: TestParse (0.00s)
+    --- FAIL: TestParse/empty (0.00s)
+test store::tests::lease ... FAILED
+failures:
+    store::tests::lease
+error: test failed
+";
+        assert_eq!(
+            super::failing_tests(output),
+            [
+                "TestParse",
+                "TestParse/empty",
+                "store::tests::lease",
+                "tests/test_api.py::test_login"
+            ]
+        );
+        assert!(super::failing_tests("Tests: 2 failed, 3 passed").is_empty());
     }
 }

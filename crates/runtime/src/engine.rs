@@ -1,10 +1,10 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use beast_context::{compile, component_from_text, Trust};
-use beast_filters::{apply, FilterMode};
+use beast_filters::{apply, FilterMode, FilterPack};
 use beast_kernel::{
     delegation_ceiling, estimate_tokens, infer_profile, now_ms, now_rfc3339, redact, sha256_hex,
     BeastError, Budget, CheckResult, ContentBlock, EvidenceCertificate, ExecutionProfile,
@@ -13,14 +13,20 @@ use beast_kernel::{
 };
 use beast_provider::{
     builtin_registry, estimate_cost_micros, subscription_spec, GenerateRequest, GenerateResponse,
-    HttpProvider, ModelProvider, Protocol, ScriptStep, ScriptedProvider, SubscriptionProvider,
-    ToolSpec,
+    HttpProvider, ModelCard, ModelProvider, Protocol, ScriptStep, ScriptedProvider,
+    SubscriptionProvider, ToolSpec,
 };
 use beast_store::Store;
 use beast_tools::{execute_tool, network_isolation_available, tool_specs, ToolContext};
-use beast_verify::{verify, VerifyRequest};
+use beast_verify::{
+    network_denied_is_not_success, verify, verify_with_counterfactual, VerifyRequest,
+};
 use uuid::Uuid;
 
+use crate::extensions::{
+    claim_before_write, hook_detail, load_extensions, record_file_effects, run_post_hooks,
+    run_pre_hooks, run_with_hooks, PreClaim,
+};
 use crate::BeastConfig;
 
 #[derive(Clone, Debug)]
@@ -36,6 +42,86 @@ pub struct RunRequest {
     pub budget: Option<Budget>,
     pub policy_override: Option<Policy>,
     pub workspace_override: Option<PathBuf>,
+    /// A new user message for a resumed session. `execute` ignores it.
+    pub follow_up: Option<String>,
+    /// A test command the run measures itself with. It runs before the model
+    /// loop to fill `baseline_failures` and after it to fill
+    /// `current_failures`, with `sh -c` in the workspace and the caller's own
+    /// permissions. It comes from the caller, never from model text.
+    pub test_command: Option<String>,
+    /// Take the diff from `git diff HEAD` at the end of the run. `execute`
+    /// sets it when a test command is given and the tree was clean at the start.
+    pub diff_from_git: bool,
+}
+
+/// One run of a test command.
+#[derive(Clone, Debug)]
+pub struct TestRun {
+    pub exit_code: Option<i32>,
+    pub passed: bool,
+    /// Failing test names read from the output. Empty for an unknown format.
+    pub failures: Vec<String>,
+    pub output: String,
+}
+
+/// The name recorded as a failure when a test command failed and no failing
+/// test name was recognised in its output.
+const UNNAMED_TEST_FAILURE: &str = "<test command failed>";
+
+impl TestRun {
+    /// The failure set of this run. A failed run with no recognised name
+    /// still counts as one failure, so it is never read as a pass.
+    #[must_use]
+    pub fn failure_set(&self) -> Vec<String> {
+        if !self.passed && self.failures.is_empty() {
+            return vec![UNNAMED_TEST_FAILURE.to_string()];
+        }
+        self.failures.clone()
+    }
+}
+
+/// Run `command` with `sh -c` in `workspace` and read the failing test names.
+pub fn run_test_command(workspace: &std::path::Path, command: &str) -> Result<TestRun> {
+    let output =
+        std::process::Command::new("sh").arg("-c").arg(command).current_dir(workspace).output()?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(TestRun {
+        exit_code: output.status.code(),
+        passed: output.status.success(),
+        failures: beast_verify::failing_tests(&text),
+        output: text,
+    })
+}
+
+/// The change in the workspace against `HEAD` as a unified diff: tracked
+/// files from `git diff HEAD`, then each untracked file that git does not
+/// ignore as an added file. `None` outside a git repository.
+pub(crate) fn workspace_diff(workspace: &std::path::Path) -> Option<String> {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git").arg("-C").arg(workspace).args(args).output().ok()
+    };
+    let tracked = git(&["diff", "--no-ext-diff", "HEAD", "--"])?;
+    if !tracked.status.success() {
+        return None;
+    }
+    let mut diff = String::from_utf8_lossy(&tracked.stdout).into_owned();
+    let listed = git(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+    for name in listed.stdout.split(|byte| *byte == 0).filter(|name| !name.is_empty()) {
+        let name = String::from_utf8_lossy(name);
+        if name.starts_with(".beast/") {
+            continue;
+        }
+        // `--no-index` exits 1 when the files differ, which is every time here.
+        if let Some(added) = git(&["diff", "--no-ext-diff", "--no-index", "--", "/dev/null", &name])
+        {
+            diff.push_str(&String::from_utf8_lossy(&added.stdout));
+        }
+    }
+    Some(diff)
 }
 
 impl RunRequest {
@@ -53,6 +139,9 @@ impl RunRequest {
             budget: None,
             policy_override: None,
             workspace_override: None,
+            follow_up: None,
+            test_command: None,
+            diff_from_git: false,
         }
     }
 }
@@ -69,6 +158,53 @@ pub struct RunReport {
     pub delegations: u32,
     pub provider_error: Option<String>,
     pub limitations: Vec<String>,
+}
+
+/// What a run of identical tool errors calls for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ErrorSignal {
+    Fine,
+    /// The same error came back `ERROR_WARN_AT` times. The model is told once.
+    Warn,
+    /// It came back `ERROR_STOP_AT` times. The run stops as blocked.
+    Stop,
+}
+
+const ERROR_WARN_AT: u32 = 3;
+const ERROR_STOP_AT: u32 = 6;
+
+/// The note added to the tool result that triggers [`ErrorSignal::Warn`].
+const ERROR_STREAK_NOTE: &str = "\n[harness] This tool has now failed 3 times in a row with the same error. Repeating it with small changes is not working. Read the error, check your assumption about the cause, and try a different approach.";
+
+/// Counts consecutive tool results that are the same error from the same
+/// tool, whatever the arguments were. Any other result resets the count.
+#[derive(Debug, Default)]
+pub(crate) struct ErrorStreak {
+    key: String,
+    count: u32,
+}
+
+impl ErrorStreak {
+    pub(crate) fn observe(&mut self, tool: &str, output: &str, is_error: bool) -> ErrorSignal {
+        if !is_error {
+            self.count = 0;
+            self.key.clear();
+            return ErrorSignal::Fine;
+        }
+        let head: String = output.chars().take(200).collect();
+        let key = format!("{tool}\n{head}");
+        if key == self.key {
+            self.count += 1;
+        } else {
+            self.key = key;
+            self.count = 1;
+        }
+        match self.count {
+            ERROR_WARN_AT => ErrorSignal::Warn,
+            count if count >= ERROR_STOP_AT => ErrorSignal::Stop,
+            _ => ErrorSignal::Fine,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -98,7 +234,15 @@ impl StagnationDetector {
 #[must_use]
 pub fn visible_tool_names(profile: &ExecutionProfile) -> Vec<&'static str> {
     if matches!(profile, ExecutionProfile::Lightweight) {
-        vec!["read_file", "write_file", "list_dir", "search", "shell", "git"]
+        vec![
+            "read_file",
+            "write_file",
+            "list_dir",
+            "search",
+            "shell",
+            "git",
+            crate::raw_output::TOOL_OUTPUT,
+        ]
     } else {
         vec![
             "read_file",
@@ -111,6 +255,8 @@ pub fn visible_tool_names(profile: &ExecutionProfile) -> Vec<&'static str> {
             "http_request",
             "compose",
             "spawn_agent",
+            crate::hypotheses::HYPOTHESIS,
+            crate::raw_output::TOOL_OUTPUT,
         ]
     }
 }
@@ -118,31 +264,78 @@ pub fn visible_tool_names(profile: &ExecutionProfile) -> Vec<&'static str> {
 pub async fn execute(
     store: &Store,
     config: &BeastConfig,
-    request: RunRequest,
+    mut request: RunRequest,
 ) -> Result<RunReport> {
     let workspace =
         request.workspace_override.clone().unwrap_or_else(|| PathBuf::from(&config.workspace));
+    // The baseline is measured before anything is recorded, so the stored
+    // verification inputs carry it.
+    let baseline_run = match request.test_command.clone() {
+        Some(command) => {
+            let dir = workspace.clone();
+            let run = tokio::task::spawn_blocking(move || run_test_command(&dir, &command))
+                .await
+                .map_err(|error| BeastError::Invalid(format!("test command: {error}")))??;
+            request.baseline_failures = run.failure_set();
+            request.diff_from_git = request.diff.is_none()
+                && workspace_diff(&workspace).is_some_and(|diff| diff.trim().is_empty());
+            Some(run)
+        }
+        None => None,
+    };
     let profile = infer_profile(&request.task, request.profile.clone().or(config.profile.clone()));
     let mut budget = request.budget.clone().unwrap_or_else(|| config.budget.clone());
     budget.max_delegations = delegation_ceiling(&profile, &budget);
     let policy = request.policy_override.clone().unwrap_or_else(|| config.policy_for(&workspace));
-    let granted_before = policy.allow.clone();
-    let session_id = Uuid::new_v4().to_string();
+    let row = crate::new_session_row(&workspace, &config.provider, &config.model);
+    let session_id = row.id.clone();
     let task_id = Uuid::new_v4().to_string();
-    let now = now_rfc3339();
-    store.create_session(&beast_store::SessionRow {
-        id: session_id.clone(),
-        created_at: now.clone(),
-        updated_at: now.clone(),
-        provider: config.provider.clone(),
-        model: config.model.clone(),
-        status: "running".into(),
-        workspace: workspace.display().to_string(),
-        parent_id: None,
-    })?;
+    let now = row.created_at.clone();
+    // The lease is taken before the session row exists, so another process
+    // that sees the new session cannot resume it ahead of this run.
+    let lease_owner = Uuid::new_v4().to_string();
+    store.acquire_session_lease(&session_id, &lease_owner, now_ms(), LEASE_TTL_MS)?;
+    let recorded =
+        record_new_session(store, &request, &row, &task_id, &profile, &now).and_then(|()| {
+            match (&baseline_run, &request.test_command) {
+                (Some(run), Some(command)) => {
+                    record_test_run(store, &session_id, "baseline", command, run)
+                }
+                _ => Ok(()),
+            }
+        });
+    if let Err(error) = recorded {
+        return Err(release_after(store, &session_id, &lease_owner, error));
+    }
+    let prepared = Prepared {
+        workspace,
+        profile,
+        budget,
+        policy,
+        session_id,
+        task_id,
+        transcript: Vec::new(),
+        usage: Usage { started_ms: now_ms(), ..Usage::default() },
+        lease_owner,
+    };
+    drive(store, config, &request, prepared).await
+}
+
+/// Write the session row, the task, the instruction, the contract, and the
+/// verification inputs of a new run.
+fn record_new_session(
+    store: &Store,
+    request: &RunRequest,
+    row: &beast_store::SessionRow,
+    task_id: &str,
+    profile: &ExecutionProfile,
+    now: &str,
+) -> Result<()> {
+    let session_id = row.id.as_str();
+    store.create_session(row)?;
     store.put_task(&Task {
-        id: task_id.clone(),
-        session_id: session_id.clone(),
+        id: task_id.to_string(),
+        session_id: session_id.to_string(),
         objective: request.task.clone(),
         profile: profile.clone(),
         status: TaskStatus::Running,
@@ -153,49 +346,646 @@ pub async fn execute(
             .unwrap_or_default(),
     })?;
     store.append_event(
-        &session_id,
+        session_id,
         "user_instruction",
         serde_json::json!({"text": redact(&request.task), "mandatory": true}),
     )?;
     store.put_memory(&memory(
-        &session_id,
+        session_id,
         MemoryClass::UserInstruction,
         &request.task,
         true,
-        &now,
+        now,
     ))?;
     if let Some(contract) = &request.contract {
+        bind_contract(store, session_id, contract, now)?;
+    }
+    record_verification_inputs(store, session_id, request)
+}
+
+/// Give the lease back after `error` stopped a run before its loop, and
+/// return `error`. A release that fails too is added to the message, so the
+/// first failure is never replaced by the second. The lease then lapses at
+/// its deadline.
+fn release_after(store: &Store, session_id: &str, owner: &str, error: BeastError) -> BeastError {
+    match store.release_session_lease(session_id, owner) {
+        Ok(()) => error,
+        Err(release) => BeastError::Invalid(format!(
+            "{error}; the session lease could not be released either ({release}) and lapses on its own"
+        )),
+    }
+}
+
+/// Continue a stored session from its recorded events.
+///
+/// The transcript is rebuilt from `model_response`, `tool_result`, and
+/// `session_resumed` events. The model is called again from that point. A
+/// tool call that has no recorded result is answered with an error that says
+/// the outcome is unknown. It is not run a second time by the runtime.
+///
+/// Request, tool-call, token, and cost counts continue from the recorded
+/// usage. The wall clock and the loop-turn count start again for this call.
+///
+/// `request.follow_up` adds a user message and a mandatory instruction. With
+/// it, a verified session can be continued and is verified again at the end.
+///
+/// `request.task` is replaced with the stored objective. The contract the
+/// session was started with is used again. A different contract is refused.
+///
+/// The session lease is held for the whole call. A session that another run
+/// holds is refused before anything is written.
+pub async fn resume(
+    store: &Store,
+    config: &BeastConfig,
+    session_id: &str,
+    mut request: RunRequest,
+) -> Result<RunReport> {
+    let session = store.session(session_id)?;
+    let workspace =
+        request.workspace_override.clone().unwrap_or_else(|| PathBuf::from(&config.workspace));
+    if session.workspace != workspace.display().to_string() {
+        return Err(BeastError::Invalid(format!(
+            "session {session_id} was recorded in {}; refusing to resume it in {}",
+            session.workspace,
+            workspace.display()
+        )));
+    }
+    let lease_owner = Uuid::new_v4().to_string();
+    store.acquire_session_lease(session_id, &lease_owner, now_ms(), LEASE_TTL_MS)?;
+    let prepared = match prepare_resume(store, config, &session, workspace, &request, &lease_owner)
+    {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return Err(release_after(store, session_id, &lease_owner, error));
+        }
+    };
+    request.task = prepared.objective;
+    request.contract = prepared.contract;
+    let kept = if has_verification_inputs(&request) {
+        // New inputs replace the stored ones and are recorded in their turn.
+        record_verification_inputs(store, session_id, &request)
+    } else {
+        restore_verification_inputs(store, session_id, &mut request)
+    };
+    if let Err(error) = kept {
+        return Err(release_after(store, session_id, &lease_owner, error));
+    }
+    drive(store, config, &request, prepared.state).await
+}
+
+struct PreparedResume {
+    state: Prepared,
+    objective: String,
+    contract: Option<beast_verify::Contract>,
+}
+
+fn contract_hash(contract: &beast_verify::Contract) -> String {
+    sha256_hex(&serde_json::to_vec(contract).unwrap_or_default())
+}
+
+fn record_test_run(
+    store: &Store,
+    session_id: &str,
+    phase: &str,
+    command: &str,
+    run: &TestRun,
+) -> Result<()> {
+    store.append_event(
+        session_id,
+        "tests_measured",
+        serde_json::json!({
+            "phase": phase,
+            "command": redact(command),
+            "exit_code": run.exit_code,
+            "passed": run.passed,
+            "failures": run.failure_set(),
+        }),
+    )?;
+    Ok(())
+}
+
+fn has_verification_inputs(request: &RunRequest) -> bool {
+    request.diff.is_some()
+        || request.test_command.is_some()
+        || !request.baseline_failures.is_empty()
+        || !request.current_failures.is_empty()
+}
+
+/// Record the failure sets and the diff a run is verified with, so a resume
+/// verifies with the same ones. Nothing is written when none was supplied.
+fn record_verification_inputs(store: &Store, session_id: &str, request: &RunRequest) -> Result<()> {
+    if !has_verification_inputs(request) {
+        return Ok(());
+    }
+    store.append_event(
+        session_id,
+        "verification_inputs",
+        serde_json::json!({
+            "baseline_failures": request.baseline_failures,
+            "current_failures": request.current_failures,
+            "diff": request.diff.as_deref().map(redact),
+            "test_command": request.test_command.as_deref().map(redact),
+            "diff_from_git": request.diff_from_git,
+        }),
+    )?;
+    Ok(())
+}
+
+/// Fill `request` from the last `verification_inputs` event of the session.
+fn restore_verification_inputs(
+    store: &Store,
+    session_id: &str,
+    request: &mut RunRequest,
+) -> Result<()> {
+    let events = store.events(session_id)?;
+    let Some(stored) = events.iter().rev().find(|event| event.kind == "verification_inputs") else {
+        return Ok(());
+    };
+    let names = |key: &str| -> Vec<String> {
+        stored
+            .payload
+            .get(key)
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    };
+    request.baseline_failures = names("baseline_failures");
+    request.current_failures = names("current_failures");
+    let text =
+        |key: &str| stored.payload.get(key).and_then(|value| value.as_str()).map(String::from);
+    request.diff = text("diff");
+    request.test_command = text("test_command");
+    request.diff_from_git =
+        stored.payload.get("diff_from_git").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    Ok(())
+}
+
+/// Record the contract a session must satisfy, with a hash of its content.
+fn bind_contract(
+    store: &Store,
+    session_id: &str,
+    contract: &beast_verify::Contract,
+    now: &str,
+) -> Result<()> {
+    store.append_event(
+        session_id,
+        "contract_bound",
+        serde_json::json!({
+            "id": contract.id,
+            "sha256": contract_hash(contract),
+            "contract": contract,
+        }),
+    )?;
+    store.put_memory(&memory(
+        session_id,
+        MemoryClass::Obligation,
+        &format!("acceptance contract {}", contract.id),
+        true,
+        now,
+    ))
+}
+
+/// The contract a resumed session is verified against.
+///
+/// A session that was bound to a contract keeps it. A supplied contract must
+/// have the same content hash, so a resume cannot swap in a weaker one. A
+/// session with no bound contract is bound to the supplied one.
+fn resolve_contract(
+    store: &Store,
+    session_id: &str,
+    events: &[beast_kernel::Event],
+    supplied: Option<&beast_verify::Contract>,
+) -> Result<Option<beast_verify::Contract>> {
+    let Some(bound) = events.iter().rev().find(|event| event.kind == "contract_bound") else {
+        if let Some(contract) = supplied {
+            bind_contract(store, session_id, contract, &now_rfc3339())?;
+        }
+        return Ok(supplied.cloned());
+    };
+    let hash = bound.payload.get("sha256").and_then(|value| value.as_str()).unwrap_or("");
+    if let Some(contract) = supplied {
+        if contract_hash(contract) != hash {
+            return Err(BeastError::Invalid(format!(
+                "the supplied contract differs from the contract session {session_id} was started with"
+            )));
+        }
+        return Ok(Some(contract.clone()));
+    }
+    let stored = bound
+        .payload
+        .get("contract")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<beast_verify::Contract>(value).ok())
+        .filter(|contract| contract_hash(contract) == hash);
+    stored.map(Some).ok_or_else(|| {
+        BeastError::Invalid(format!(
+            "the contract stored for session {session_id} no longer matches its hash, which happens when redaction changed its text; pass the original contract again"
+        ))
+    })
+}
+
+/// Read the recorded session and write the `session_resumed` event.
+/// The caller holds the session lease.
+fn prepare_resume(
+    store: &Store,
+    config: &BeastConfig,
+    session: &beast_store::SessionRow,
+    workspace: PathBuf,
+    request: &RunRequest,
+    lease_owner: &str,
+) -> Result<PreparedResume> {
+    let session_id = session.id.as_str();
+    // Read the status under the lease. The row the caller read may be older.
+    let status = store.session(session_id)?.status;
+    let follow_up = request.follow_up.as_deref().map(redact).filter(|text| !text.trim().is_empty());
+    if request.follow_up.is_some() && follow_up.is_none() {
+        return Err(BeastError::Invalid("the follow-up message is empty".into()));
+    }
+    if status == "verified" && follow_up.is_none() {
+        return Err(BeastError::Invalid(format!(
+            "session {session_id} is verified; there is nothing to resume without a new message"
+        )));
+    }
+    store.verify_chain(session_id)?;
+    let task = store.task_for_session(session_id)?;
+    let events = store.events(session_id)?;
+    let recorded = rebuild_transcript(&events)?;
+    let contract = resolve_contract(store, session_id, &events, request.contract.as_ref())?;
+    let mut budget = request.budget.clone().unwrap_or_else(|| config.budget.clone());
+    budget.max_delegations = delegation_ceiling(&task.profile, &budget);
+    let policy = request.policy_override.clone().unwrap_or_else(|| config.policy_for(&workspace));
+
+    let ends_with_assistant =
+        recorded.messages.last().is_none_or(|message| message.role == Role::Assistant);
+    let continuation = follow_up.clone().or_else(|| {
+        ends_with_assistant
+            .then(|| format!("Continue the task. The previous run ended with status {status}."))
+    });
+    if let Some(text) = &follow_up {
+        // The new message is a requirement of the session from here on.
+        store.append_event(
+            session_id,
+            "user_instruction",
+            serde_json::json!({"text": text, "mandatory": true, "amends": true}),
+        )?;
         store.put_memory(&memory(
-            &session_id,
-            MemoryClass::Obligation,
-            &format!("acceptance contract {}", contract.id),
+            session_id,
+            MemoryClass::UserInstruction,
+            text,
             true,
-            &now,
+            &now_rfc3339(),
         ))?;
     }
+    let mut transcript = vec![
+        Message::text(Role::System, String::new()),
+        Message::text(Role::User, redact(&task.objective)),
+    ];
+    transcript.extend(recorded.messages);
+    if let Some(text) = &continuation {
+        transcript.push(Message::text(Role::User, text.clone()));
+    }
+    store.update_session(session_id, "running", &config.model, &config.provider)?;
+    store.put_task(&Task { status: TaskStatus::Running, ..task.clone() })?;
+    store.append_event(
+        session_id,
+        "session_resumed",
+        serde_json::json!({
+            "from_status": status,
+            "interrupted_tool_calls": recorded.interrupted,
+            "continuation": continuation,
+            "model": config.model,
+            "provider": config.provider,
+        }),
+    )?;
+    let objective = task.objective.clone();
+    let state = Prepared {
+        workspace,
+        profile: task.profile,
+        budget,
+        policy,
+        session_id: session_id.to_string(),
+        task_id: task.id,
+        transcript,
+        usage: Usage { started_ms: now_ms(), ..recorded.usage },
+        lease_owner: lease_owner.to_string(),
+    };
+    Ok(PreparedResume { state, objective, contract })
+}
 
+/// What a session's events say happened, in the shape the run loop needs.
+#[derive(Debug)]
+pub(crate) struct RecordedRun {
+    /// Assistant, tool, and continuation messages after the first user message.
+    pub(crate) messages: Vec<Message>,
+    pub(crate) usage: Usage,
+    /// Ids of tool calls at the end of the record that have no result.
+    interrupted: Vec<String>,
+}
+
+const INTERRUPTED_RESULT: &str = "interrupted before a result was recorded. Whether the call ran is unknown. Inspect the workspace before repeating it.";
+
+/// Rebuild the transcript and usage from recorded events.
+///
+/// The same events always give the same messages, so a session can be resumed
+/// more than once. A `model_response` without a recorded message is an error:
+/// the tool calls of that turn cannot be recovered from its text.
+/// The result given for a tool call that arrived in a reply cut at the output limit.
+const TRUNCATED_CALL: &str = "not run: the reply was cut off at the output limit, so this call may be incomplete. Send it again, and write a large file in smaller pieces";
+
+/// The user turn that follows a text reply cut at the output limit.
+const TRUNCATED_TEXT: &str =
+    "Your last reply was cut off at the output limit. Continue from where it stopped.";
+
+pub(crate) fn rebuild_transcript(events: &[beast_kernel::Event]) -> Result<RecordedRun> {
+    fn flush(pending: &mut Vec<(String, String)>, messages: &mut Vec<Message>) -> Vec<String> {
+        let mut ids = Vec::new();
+        for (id, name) in pending.drain(..) {
+            ids.push(id.clone());
+            messages.push(Message {
+                role: Role::Tool,
+                blocks: vec![ContentBlock::ToolResult {
+                    id,
+                    name,
+                    output: INTERRUPTED_RESULT.into(),
+                    is_error: true,
+                }],
+            });
+        }
+        ids
+    }
+
+    let mut messages = Vec::new();
+    let mut pending: Vec<(String, String)> = Vec::new();
+    let mut usage = Usage::default();
+    let (mut requests, mut tool_calls, mut delegations) = (0u32, 0u32, 0u32);
+    for event in events {
+        let text = |key: &str| event.payload.get(key).and_then(|value| value.as_str());
+        match event.kind.as_str() {
+            "model_request" => requests += 1,
+            "delegation_denied" => delegations += 1,
+            "model_response" => {
+                flush(&mut pending, &mut messages);
+                let message = event.payload.get("message").cloned().ok_or_else(|| {
+                    BeastError::Invalid(
+                        "this session was recorded without its transcript and cannot be resumed"
+                            .into(),
+                    )
+                })?;
+                let message: Message = serde_json::from_value(message)
+                    .map_err(|error| BeastError::Invalid(format!("recorded message: {error}")))?;
+                pending = message
+                    .tool_calls()
+                    .into_iter()
+                    .map(|call| (call.id.to_string(), call.name.to_string()))
+                    .collect();
+                if let Some(recorded) = event.payload.get("usage") {
+                    usage = serde_json::from_value(recorded.clone())
+                        .map_err(|error| BeastError::Invalid(format!("recorded usage: {error}")))?;
+                }
+                messages.push(message);
+            }
+            "tool_result" => {
+                tool_calls += 1;
+                let name = text("name").unwrap_or("").to_string();
+                if name == "spawn_agent" {
+                    delegations += 1;
+                }
+                let Some(id) = text("id") else { continue };
+                pending.retain(|(open, _)| open != id);
+                messages.push(Message {
+                    role: Role::Tool,
+                    blocks: vec![ContentBlock::ToolResult {
+                        id: id.to_string(),
+                        name,
+                        output: text("output").unwrap_or("").to_string(),
+                        is_error: event
+                            .payload
+                            .get("is_error")
+                            .and_then(|value| value.as_bool())
+                            .unwrap_or(false),
+                    }],
+                });
+            }
+            "stagnation_warning" => {
+                // The note the model saw is put back on the same tool result.
+                let target = messages.iter_mut().rev().find_map(|message| {
+                    match message.blocks.first_mut() {
+                        Some(ContentBlock::ToolResult { id, output, .. })
+                            if Some(id.as_str()) == text("id") =>
+                        {
+                            Some(output)
+                        }
+                        _ => None,
+                    }
+                });
+                if let (Some(output), Some(note)) = (target, text("note")) {
+                    output.push_str(note);
+                }
+            }
+            "output_truncated" => {
+                if let Some(continuation) = text("continuation") {
+                    messages.push(Message::text(Role::User, continuation));
+                }
+            }
+            "session_resumed" => {
+                flush(&mut pending, &mut messages);
+                if let Some(continuation) = text("continuation") {
+                    messages.push(Message::text(Role::User, continuation));
+                }
+            }
+            _ => {}
+        }
+    }
+    let interrupted = flush(&mut pending, &mut messages);
+    usage.requests = requests;
+    usage.tool_calls = tool_calls;
+    usage.delegations = delegations;
+    Ok(RecordedRun { messages, usage, interrupted })
+}
+
+/// Redact every string in a message before it is stored in an event.
+fn redact_message(message: &Message) -> Message {
+    fn redact_value(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::String(text) => serde_json::Value::String(redact(text)),
+            serde_json::Value::Array(items) => items.iter().map(redact_value).collect(),
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.iter().map(|(key, item)| (key.clone(), redact_value(item))).collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    Message {
+        role: message.role.clone(),
+        blocks: message
+            .blocks
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text { text } => ContentBlock::Text { text: redact(text) },
+                ContentBlock::ToolCall { id, name, arguments } => ContentBlock::ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    arguments: redact_value(arguments),
+                },
+                ContentBlock::ToolResult { id, name, output, is_error } => {
+                    ContentBlock::ToolResult {
+                        id: id.clone(),
+                        name: name.clone(),
+                        output: redact(output),
+                        is_error: *is_error,
+                    }
+                }
+            })
+            .collect(),
+    }
+}
+
+/// State a run loop starts from. A new session starts empty. A resumed
+/// session starts from the transcript and usage its events recorded.
+struct Prepared {
+    workspace: PathBuf,
+    profile: ExecutionProfile,
+    budget: Budget,
+    policy: Policy,
+    session_id: String,
+    task_id: String,
+    transcript: Vec<Message>,
+    usage: Usage,
+    /// Holder of the session lease. `drive` releases it.
+    lease_owner: String,
+}
+
+/// How long a lease outlives its last heartbeat. A crashed run blocks a
+/// resume for at most this long.
+const LEASE_TTL_MS: u64 = 60_000;
+
+/// Await `future` and extend the session lease every third of its lifetime.
+///
+/// If the lease cannot be extended, another run took the session after this
+/// one stalled past the deadline. The future is dropped and the error is
+/// returned, so this run stops writing to the session.
+async fn keep_lease<T>(
+    store: &Store,
+    session_id: &str,
+    owner: &str,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    tokio::pin!(future);
+    let mut tick = tokio::time::interval(Duration::from_millis(LEASE_TTL_MS / 3));
+    loop {
+        tokio::select! {
+            output = &mut future => return Ok(output),
+            _ = tick.tick() => {
+                store.acquire_session_lease(session_id, owner, now_ms(), LEASE_TTL_MS)?;
+            }
+        }
+    }
+}
+
+/// Run the loop under the lease in `prepared`, then release the lease.
+async fn drive(
+    store: &Store,
+    config: &BeastConfig,
+    request: &RunRequest,
+    prepared: Prepared,
+) -> Result<RunReport> {
+    let session_id = prepared.session_id.clone();
+    let owner = prepared.lease_owner.clone();
+    let result = drive_leased(store, config, request, prepared).await;
+    // Claims guard files against a second run in the same workspace while
+    // this one is live. They end with the run, like the lease.
+    let unclaimed = store.release_claims(&session_id);
+    let released = store.release_session_lease(&session_id, &owner);
+    let report = result?;
+    unclaimed?;
+    released?;
+    Ok(report)
+}
+
+async fn drive_leased(
+    store: &Store,
+    config: &BeastConfig,
+    request: &RunRequest,
+    prepared: Prepared,
+) -> Result<RunReport> {
+    let Prepared {
+        workspace,
+        profile,
+        budget,
+        policy,
+        session_id,
+        task_id,
+        mut transcript,
+        mut usage,
+        lease_owner,
+    } = prepared;
+    let granted_before = policy.allow.clone();
     let api_key = read_api_key(config);
     let provider = build_provider(config, request.script.clone());
     let mut failover_pending = request.failover_script.clone();
-    let mut usage = Usage { started_ms: now_ms(), ..Usage::default() };
     let mut status = TaskStatus::Running;
     let mut provider_error = None;
     let mut assistant = String::new();
     let mut stagnation = StagnationDetector::default();
-    let mut transcript = Vec::new();
+    let mut error_streak = ErrorStreak::default();
     let isolation = network_isolation_available();
     let mut turns = 0u32;
+    // What the whole workspace spent over the last day, and this session's
+    // share of it so far. Another run that is live now is not seen until it
+    // has written its replies, so two runs can pass the limit together by at
+    // most what each spends in one reply.
+    let day_cost_before = store.cost_since(&beast_kernel::rfc3339_hours_ago(24))?;
+    let session_cost_before = usage.estimated_cost_micros;
     let names = visible_tool_names(&profile);
     let tools = tool_definitions(&names);
+    let extensions = std::sync::Arc::new(load_extensions(&workspace));
+    if !extensions.is_empty() {
+        store.append_event(
+            &session_id,
+            "extensions_loaded",
+            serde_json::json!({
+                "filter_packs": extensions.packs.iter().map(|pack| &pack.id).collect::<Vec<_>>(),
+                "pre_tool_hooks": extensions.pre_tool.iter().map(|hook| &hook.program).collect::<Vec<_>>(),
+                "post_tool_hooks": extensions.post_tool.iter().map(|hook| &hook.program).collect::<Vec<_>>(),
+                "skipped": extensions.problems,
+            }),
+        )?;
+    }
+    let card = match model_card(config) {
+        Ok(card) => card,
+        Err(error) => {
+            // A broken overlay must not stop a run. The built-in cards are used.
+            store.append_event(
+                &session_id,
+                "model_registry_skipped",
+                serde_json::json!({"error": error.to_string()}),
+            )?;
+            builtin_registry().into_iter().find(|card| card.id == config.model)
+        }
+    };
+    let transcript_budget = transcript_budget(config.transcript_token_budget, card.as_ref());
     let compiled = compile_context(store, &session_id, &request.task, &request.contract)?;
     let report = redact(&beast_context::budget_report(&compiled, 8_000));
-    store.append_event(&session_id, "context_budget", serde_json::json!({ "text": report }))?;
+    store.append_event(
+        &session_id,
+        "context_budget",
+        serde_json::json!({
+            "text": report,
+            "transcript_token_budget": transcript_budget,
+            "model_window": card.as_ref().map(|card| card.context_window),
+        }),
+    )?;
 
     loop {
         let exhaustion = if turns >= budget.max_loop_turns {
             Some(String::from("loop turn limit"))
         } else {
-            usage.check(&budget, now_ms()).err()
+            let day_cost = day_cost_before
+                .saturating_add(usage.estimated_cost_micros.saturating_sub(session_cost_before));
+            usage.check(&budget, now_ms()).err().or_else(|| {
+                (budget.max_cost_micros_per_day > 0 && day_cost > budget.max_cost_micros_per_day)
+                    .then(|| daily_cost_reason(day_cost, budget.max_cost_micros_per_day))
+            })
         };
         if let Some(reason) = exhaustion {
             status = TaskStatus::BudgetExhausted;
@@ -223,6 +1013,22 @@ pub async fn execute(
         } else {
             transcript[0] = Message::text(Role::System, compiled.system.clone());
         }
+        let mandatory = mandatory_lines(store, &session_id)?;
+        if let Some(compaction) =
+            beast_context::compact_transcript(&transcript, &mandatory, transcript_budget)
+        {
+            store.append_event(
+                &session_id,
+                "context_compacted",
+                serde_json::json!({
+                    "dropped_messages": compaction.dropped_messages,
+                    "estimated_tokens_before": compaction.tokens_before,
+                    "estimated_tokens_after": compaction.tokens_after,
+                    "mandatory_kept": mandatory.len(),
+                }),
+            )?;
+            transcript = compaction.messages;
+        }
         turns += 1;
         usage.requests += 1;
         store.append_event(
@@ -235,52 +1041,24 @@ pub async fn execute(
                 "tools": names,
             }),
         )?;
-        let generated = match provider
-            .generate(generate_request(config, &transcript, &tools, &api_key))
-            .await
-        {
+        let asking = ModelAsk {
+            store,
+            config,
+            session_id: &session_id,
+            lease_owner: &lease_owner,
+            transcript: &transcript,
+            tools: &tools,
+            api_key: &api_key,
+        };
+        let generated = match ask_model(asking, provider.as_ref(), &mut failover_pending).await? {
             Ok(response) => response,
             Err(error) => {
-                match take_failover(&mut failover_pending, config, &transcript, &tools, &api_key)
-                    .await
-                {
-                    Some(Ok(response)) => {
-                        store.append_event(
-                            &session_id,
-                            "provider_failure",
-                            serde_json::json!({"error": redact(&error.to_string())}),
-                        )?;
-                        store.append_event(
-                            &session_id,
-                            "provider_failover",
-                            serde_json::json!({"to": "mock"}),
-                        )?;
-                        response
-                    }
-                    Some(Err(fallback_error)) => {
-                        store.append_event(
-                            &session_id,
-                            "provider_failure",
-                            serde_json::json!({"error": redact(&fallback_error.to_string())}),
-                        )?;
-                        provider_error = Some(fallback_error.to_string());
-                        status = TaskStatus::Failed;
-                        break;
-                    }
-                    None => {
-                        store.append_event(
-                            &session_id,
-                            "provider_failure",
-                            serde_json::json!({"error": redact(&error.to_string())}),
-                        )?;
-                        provider_error = Some(error.to_string());
-                        status = TaskStatus::Failed;
-                        break;
-                    }
-                }
+                provider_error = Some(error);
+                status = TaskStatus::Failed;
+                break;
             }
         };
-        account_usage(&mut usage, &generated, config, compiled.estimated_tokens);
+        account_usage(&mut usage, &generated, card.as_ref(), compiled.estimated_tokens);
         assistant = redact(&generated.message.plain_text());
         let calls: Vec<(String, String, serde_json::Value)> = generated
             .message
@@ -291,9 +1069,57 @@ pub async fn execute(
         store.append_event(
             &session_id,
             "model_response",
-            serde_json::json!({"text": assistant, "tool_calls": calls.len()}),
+            serde_json::json!({
+                "text": assistant,
+                "tool_calls": calls.len(),
+                "message": redact_message(&generated.message),
+                "usage": usage,
+            }),
         )?;
+        let truncated = generated.truncated();
         transcript.push(generated.message);
+        if truncated {
+            // A call in a cut reply may be missing part of its arguments, so
+            // none of them runs. Each is answered with an error instead.
+            let continuation = calls.is_empty().then_some(TRUNCATED_TEXT);
+            store.append_event(
+                &session_id,
+                "output_truncated",
+                serde_json::json!({
+                    "max_output_tokens": config.max_output_tokens,
+                    "tool_calls_not_run": calls.len(),
+                    "continuation": continuation,
+                }),
+            )?;
+            for (id, name, _) in calls {
+                usage.tool_calls += 1;
+                store.append_event(
+                    &session_id,
+                    "tool_result",
+                    serde_json::json!({
+                        "id": id,
+                        "name": name,
+                        "is_error": true,
+                        "exit_code": 1,
+                        "output": TRUNCATED_CALL,
+                        "files": [],
+                    }),
+                )?;
+                transcript.push(Message {
+                    role: Role::Tool,
+                    blocks: vec![ContentBlock::ToolResult {
+                        id,
+                        name,
+                        output: TRUNCATED_CALL.into(),
+                        is_error: true,
+                    }],
+                });
+            }
+            if let Some(text) = continuation {
+                transcript.push(Message::text(Role::User, text));
+            }
+            continue;
+        }
         if calls.is_empty() {
             break;
         }
@@ -333,47 +1159,46 @@ pub async fn execute(
                     break;
                 }
             }
-            let command =
-                arguments.get("command").and_then(|value| value.as_str()).unwrap_or("").to_string();
-            let context = ToolContext {
-                policy: policy.clone(),
-                session_id: session_id.clone(),
-                claims: HashMap::new(),
-                network_isolation: isolation,
+            let tools_for_call = ToolCallEnv {
+                store,
+                config,
+                policy: &policy,
+                session_id: &session_id,
+                workspace: &workspace,
+                lease_owner: &lease_owner,
+                extensions: &extensions,
+                isolation,
             };
-            let tool_name = name.clone();
-            let tool_args = arguments.clone();
-            let output =
-                tokio::task::spawn_blocking(move || execute_tool(&context, &tool_name, &tool_args))
-                    .await
-                    .map_err(|error| BeastError::Tool(error.to_string()))?;
-            let redacted = redact(&output.content);
-            let (stored, exit_code) = if name == "shell" {
-                filter_shell(&command, &redacted, output.exit_code.unwrap_or(1), &mut usage)
-            } else {
-                (redacted, output.exit_code.unwrap_or(0))
+            let mut result = run_tool_call(tools_for_call, &mut usage, id, name, arguments).await?;
+            let signal = match result.blocks.first_mut() {
+                Some(ContentBlock::ToolResult { id, name, output, is_error }) => {
+                    let signal = error_streak.observe(name, output, *is_error);
+                    if signal != ErrorSignal::Fine {
+                        let stopping = signal == ErrorSignal::Stop;
+                        store.append_event(
+                            &session_id,
+                            if stopping { "stagnation" } else { "stagnation_warning" },
+                            serde_json::json!({
+                                "id": id,
+                                "tool": name,
+                                "repeated_error": output.chars().take(200).collect::<String>(),
+                                "note": (!stopping).then_some(ERROR_STREAK_NOTE),
+                            }),
+                        )?;
+                    }
+                    if signal == ErrorSignal::Warn {
+                        output.push_str(ERROR_STREAK_NOTE);
+                    }
+                    signal
+                }
+                _ => ErrorSignal::Fine,
             };
-            usage.tool_calls += 1;
-            store.append_event(
-                &session_id,
-                "tool_result",
-                serde_json::json!({
-                    "name": name,
-                    "is_error": output.is_error,
-                    "exit_code": exit_code,
-                    "output": stored,
-                    "files": output.files_touched,
-                }),
-            )?;
-            transcript.push(Message {
-                role: Role::Tool,
-                blocks: vec![ContentBlock::ToolResult {
-                    id,
-                    name,
-                    output: stored,
-                    is_error: output.is_error,
-                }],
-            });
+            transcript.push(result);
+            if signal == ErrorSignal::Stop {
+                status = TaskStatus::Blocked;
+                stop = true;
+                break;
+            }
         }
         if stop {
             break;
@@ -381,21 +1206,219 @@ pub async fn execute(
     }
 
     debug_assert_eq!(policy.allow, granted_before);
-    let outcome = if let Some(contract) = &request.contract {
-        if matches!(status, TaskStatus::Failed | TaskStatus::BudgetExhausted | TaskStatus::Blocked)
-        {
-            None
-        } else {
-            Some(verify(VerifyRequest {
-                contract,
-                workspace: &workspace,
-                baseline_failures: &request.baseline_failures,
-                current_failures: &request.current_failures,
-                diff: request.diff.as_deref(),
-            }))
+    let mut measured = None;
+    if let Some(command) = &request.test_command {
+        let (dir, shell_command) = (workspace.clone(), command.clone());
+        let run = keep_lease(
+            store,
+            &session_id,
+            &lease_owner,
+            tokio::task::spawn_blocking(move || run_test_command(&dir, &shell_command)),
+        )
+        .await?
+        .map_err(|error| BeastError::Invalid(format!("test command: {error}")))??;
+        record_test_run(store, &session_id, "current", command, &run)?;
+        // A failure the run seems to have added is measured a second time. One
+        // that does not fail again is named, and still counts: a test that
+        // fails some of the time after a change can be that change's doing.
+        let added: Vec<String> = run
+            .failure_set()
+            .into_iter()
+            .filter(|name| !request.baseline_failures.contains(name))
+            .collect();
+        if !added.is_empty() {
+            let (dir, shell_command) = (workspace.clone(), command.clone());
+            // The verdict already has its failure set. A second run that
+            // cannot start is recorded and does not end the run.
+            let again = keep_lease(
+                store,
+                &session_id,
+                &lease_owner,
+                tokio::task::spawn_blocking(move || run_test_command(&dir, &shell_command)),
+            )
+            .await?
+            .map_err(|error| error.to_string())
+            .and_then(|run| run.map_err(|error| error.to_string()));
+            store.append_event(
+                &session_id,
+                "tests_measured",
+                recheck_payload(&redact(command), &added, again),
+            )?;
         }
-    } else {
-        None
+        let diff = if request.diff_from_git { workspace_diff(&workspace) } else { None };
+        measured = Some((run.failure_set(), diff));
+    }
+    let stopped =
+        matches!(status, TaskStatus::Failed | TaskStatus::BudgetExhausted | TaskStatus::Blocked);
+    let outcome = match &request.contract {
+        Some(contract) if !stopped => {
+            // Contract commands can run for minutes, so they run off the
+            // async thread while the lease is kept alive.
+            let contract = contract.clone();
+            let dir = workspace.clone();
+            let baseline = request.baseline_failures.clone();
+            let (current, diff) = match &measured {
+                Some((failures, diff)) => (failures.clone(), diff.clone().or(request.diff.clone())),
+                None => (request.current_failures.clone(), request.diff.clone()),
+            };
+            let checking = tokio::task::spawn_blocking(move || {
+                let verify_request = VerifyRequest {
+                    contract: &contract,
+                    workspace: &dir,
+                    baseline_failures: &baseline,
+                    current_failures: &current,
+                    diff: diff.as_deref(),
+                };
+                // With a diff, a baseline failure that disappears through a
+                // test-only change is rejected as not a fix.
+                match diff.as_deref() {
+                    Some(diff) => {
+                        verify_with_counterfactual(verify_request, &baseline, &current, diff)
+                    }
+                    None => verify(verify_request),
+                }
+            });
+            Some(
+                keep_lease(store, &session_id, &lease_owner, checking)
+                    .await?
+                    .map_err(|error| BeastError::Invalid(format!("verification: {error}")))?,
+            )
+        }
+        _ => None,
+    };
+    finish_run(
+        store,
+        config,
+        request,
+        RunEnd {
+            outcome,
+            measured,
+            workspace,
+            profile,
+            policy,
+            session_id,
+            task_id,
+            status,
+            usage,
+            assistant,
+            provider_error,
+            isolation,
+        },
+    )
+}
+
+/// What one model request needs from the run.
+struct ModelAsk<'a> {
+    store: &'a Store,
+    config: &'a BeastConfig,
+    session_id: &'a str,
+    lease_owner: &'a str,
+    transcript: &'a [Message],
+    tools: &'a [ToolSpec],
+    api_key: &'a str,
+}
+
+/// Send one request, keeping the lease alive while it is out, and record the
+/// model's latency and outcome. When the provider fails, the failover script
+/// is tried once. The inner error is the provider's message after every
+/// option failed; the outer error is a store or lease failure.
+async fn ask_model(
+    ask: ModelAsk<'_>,
+    provider: &dyn ModelProvider,
+    failover_pending: &mut Option<Vec<ScriptStep>>,
+) -> Result<std::result::Result<GenerateResponse, String>> {
+    let ModelAsk { store, config, session_id, lease_owner, transcript, tools, api_key } = ask;
+    let failure = |error: &dyn std::fmt::Display| {
+        store.append_event(
+            session_id,
+            "provider_failure",
+            serde_json::json!({"error": redact(&error.to_string())}),
+        )
+    };
+    let asked = Instant::now();
+    let answer = keep_lease(
+        store,
+        session_id,
+        lease_owner,
+        provider.generate(generate_request(config, transcript, tools, api_key)),
+    )
+    .await?;
+    let latency = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
+    store.record_model_stat(&config.model, answer.is_ok(), latency)?;
+    let error = match answer {
+        Ok(response) => return Ok(Ok(response)),
+        Err(error) => error,
+    };
+    match take_failover(failover_pending, config, transcript, tools, api_key).await {
+        Some(Ok(response)) => {
+            failure(&error)?;
+            store.append_event(
+                session_id,
+                "provider_failover",
+                serde_json::json!({"to": "mock"}),
+            )?;
+            Ok(Ok(response))
+        }
+        Some(Err(fallback_error)) => {
+            failure(&fallback_error)?;
+            Ok(Err(fallback_error.to_string()))
+        }
+        None => {
+            failure(&error)?;
+            Ok(Err(error.to_string()))
+        }
+    }
+}
+
+/// How the model loop left a run, handed to [`finish_run`].
+struct RunEnd {
+    /// The contract's verdict, or `None` when there is no contract or the
+    /// loop ended in a state that is not verified.
+    outcome: Option<beast_verify::VerifyOutcome>,
+    /// The failure set and the git diff the run measured at its end, when it
+    /// has a test command. They replace the ones in the request.
+    measured: Option<(Vec<String>, Option<String>)>,
+    workspace: PathBuf,
+    profile: ExecutionProfile,
+    policy: Policy,
+    session_id: String,
+    task_id: String,
+    status: TaskStatus,
+    usage: Usage,
+    assistant: String,
+    provider_error: Option<String>,
+    isolation: bool,
+}
+
+/// Verify the run against its contract, write the certificate, and store the
+/// final task and session rows.
+///
+/// A run that failed, ran out of budget, or was blocked is not verified: its
+/// status stands. Otherwise the contract check decides, and a run with no
+/// contract is `interrupted`, never `verified`.
+fn finish_run(
+    store: &Store,
+    config: &BeastConfig,
+    request: &RunRequest,
+    end: RunEnd,
+) -> Result<RunReport> {
+    let RunEnd {
+        outcome,
+        measured,
+        workspace,
+        profile,
+        policy,
+        session_id,
+        task_id,
+        mut status,
+        usage,
+        assistant,
+        provider_error,
+        isolation,
+    } = end;
+    let current_failures = match &measured {
+        Some((failures, _)) => failures,
+        None => &request.current_failures,
     };
     let (verdict, checks, new_failures, preexisting) = if let Some(outcome) = outcome {
         (outcome.verdict, outcome.checks, outcome.new_failures, outcome.preexisting_failures)
@@ -406,7 +1429,7 @@ pub async fn execute(
             TaskStatus::Failed => Verdict::Incomplete,
             _ => Verdict::Incomplete,
         };
-        (verdict, Vec::new(), request.current_failures.clone(), Vec::new())
+        (verdict, Vec::new(), current_failures.clone(), Vec::new())
     };
     status = match (&status, &verdict) {
         (TaskStatus::Failed, _) => TaskStatus::Failed,
@@ -504,13 +1527,18 @@ pub async fn execute(
     store.save_certificate(&certificate)?;
     store.put_task(&Task {
         id: task_id.clone(),
-        session_id: session_id.clone(),
+        session_id: session_id.to_string(),
         objective: request.task.clone(),
         profile,
         status: status.clone(),
         acceptance: certificate.acceptance.clone(),
     })?;
-    store.update_session(&session_id, status_label(&status), &config.model, &config.provider)?;
+    store.update_session(
+        &session_id,
+        crate::status_name(&status),
+        &config.model,
+        &config.provider,
+    )?;
     Ok(RunReport {
         session_id,
         task_id,
@@ -527,19 +1555,6 @@ pub async fn execute(
 
 fn tool_call_limit_reason(max: u32) -> String {
     format!("tool call limit {max} reached")
-}
-
-fn status_label(status: &TaskStatus) -> &'static str {
-    match status {
-        TaskStatus::Pending => "pending",
-        TaskStatus::Running => "running",
-        TaskStatus::Blocked => "blocked",
-        TaskStatus::Verified => "verified",
-        TaskStatus::Rejected => "rejected",
-        TaskStatus::Failed => "failed",
-        TaskStatus::BudgetExhausted => "budget_exhausted",
-        TaskStatus::Interrupted => "interrupted",
-    }
 }
 
 fn build_provider(config: &BeastConfig, script: Option<Vec<ScriptStep>>) -> Box<dyn ModelProvider> {
@@ -578,8 +1593,11 @@ fn generate_request(
         messages: transcript.to_vec(),
         tools: tools.to_vec(),
         api_key: api_key.to_string(),
-        timeout: Duration::from_secs(30),
+        // The limit covers the whole reply, so it grows with the output cap:
+        // 30 seconds plus one second per 40 tokens the model may write.
+        timeout: Duration::from_secs(30 + u64::from(config.max_output_tokens) / 40),
         on_delta: None,
+        max_output_tokens: config.max_output_tokens,
     }
 }
 
@@ -598,7 +1616,7 @@ async fn take_failover(
 fn account_usage(
     usage: &mut Usage,
     generated: &GenerateResponse,
-    config: &BeastConfig,
+    card: Option<&ModelCard>,
     input_estimate: u32,
 ) {
     if let Some(tokens) = generated.usage.input_tokens {
@@ -612,15 +1630,269 @@ fn account_usage(
     }
     let output_estimate = u64::from(estimate_tokens(&generated.message.plain_text()));
     usage.output_tokens_estimate = usage.output_tokens_estimate.saturating_add(output_estimate);
-    if let Some(card) = builtin_registry().into_iter().find(|card| card.id == config.model) {
-        usage.estimated_cost_micros = usage.estimated_cost_micros.saturating_add(
-            estimate_cost_micros(&card, u64::from(input_estimate), output_estimate),
-        );
+    if let Some(card) = card {
+        usage.estimated_cost_micros = usage
+            .estimated_cost_micros
+            .saturating_add(estimate_cost_micros(card, u64::from(input_estimate), output_estimate));
     }
 }
 
-fn filter_shell(command: &str, text: &str, exit_code: i32, usage: &mut Usage) -> (String, i32) {
-    let filtered = apply(command, text, exit_code, FilterMode::Adaptive, &[]);
+/// What one tool call needs from the run that issued it.
+#[derive(Clone, Copy)]
+struct ToolCallEnv<'a> {
+    store: &'a Store,
+    config: &'a BeastConfig,
+    policy: &'a Policy,
+    session_id: &'a str,
+    workspace: &'a std::path::Path,
+    lease_owner: &'a str,
+    extensions: &'a std::sync::Arc<crate::extensions::Extensions>,
+    isolation: bool,
+}
+
+/// The `recheck` event for a second measurement of the failures in `added`.
+/// A failure that did not fail again is listed in `not_reproduced`. When the
+/// second run could not be made, the event carries the error and lists none,
+/// because nothing was learned about them.
+fn recheck_payload(
+    command: &str,
+    added: &[String],
+    again: std::result::Result<TestRun, String>,
+) -> serde_json::Value {
+    match again {
+        Ok(run) => {
+            let repeated = run.failure_set();
+            let not_reproduced: Vec<&String> =
+                added.iter().filter(|name| !repeated.contains(name)).collect();
+            serde_json::json!({
+                "phase": "recheck",
+                "command": command,
+                "exit_code": run.exit_code,
+                "passed": run.passed,
+                "failures": repeated,
+                "not_reproduced": not_reproduced,
+            })
+        }
+        Err(error) => serde_json::json!({
+            "phase": "recheck",
+            "command": command,
+            "error": redact(&error),
+            "not_reproduced": [],
+        }),
+    }
+}
+
+/// Why a run stopped at the workspace's daily cost limit.
+fn daily_cost_reason(spent_micros: u64, limit_micros: u64) -> String {
+    format!(
+        "daily cost limit: this workspace's sessions spent an estimated {spent_micros} of {limit_micros} millionths of a dollar in the last 24 hours"
+    )
+}
+
+/// Run one tool call and return the message that answers it.
+///
+/// In order: claim the files it names, run it between the hooks, record
+/// denials, claims, and invalidated memory, filter shell output, and append
+/// the `tool_result` event. A refused call is an error result, not an `Err`.
+async fn run_tool_call(
+    env: ToolCallEnv<'_>,
+    usage: &mut Usage,
+    id: String,
+    name: String,
+    arguments: serde_json::Value,
+) -> Result<Message> {
+    let ToolCallEnv {
+        store,
+        config,
+        policy,
+        session_id,
+        workspace,
+        lease_owner,
+        extensions,
+        isolation,
+    } = env;
+    let command =
+        arguments.get("command").and_then(|value| value.as_str()).unwrap_or("").to_string();
+    let context = ToolContext {
+        policy: policy.clone(),
+        session_id: session_id.to_string(),
+        claims: store.claims()?,
+        network_isolation: isolation,
+        filesystem_sandbox: config.filesystem_sandbox,
+    };
+    let tool_name = name.clone();
+    let tool_args = arguments.clone();
+    let hooks = extensions.clone();
+    let detail = hook_detail(&arguments);
+    let pre_claim =
+        claim_before_write(store, session_id, workspace, &name, &arguments, &context.claims)?;
+    let (output, hook_outcomes) = if let PreClaim::Refused(message) = &pre_claim {
+        (beast_tools::ToolOutput::error(message.clone()), vec![])
+    } else if name == crate::hypotheses::HYPOTHESIS || name == crate::raw_output::TOOL_OUTPUT {
+        // Both tools read and write session state only, so the run loop
+        // answers them itself. They touch no file and run no process. Hooks
+        // still run around it, off the async thread, as for any tool.
+        let (before, policy) = (extensions.clone(), context.policy.clone());
+        let (hook_tool, hook_env) = (tool_name.clone(), detail.clone());
+        let pre = tokio::task::spawn_blocking(move || {
+            run_pre_hooks(&policy, &before, isolation, &hook_tool, &hook_env)
+        });
+        let (refusal, mut outcomes) = keep_lease(store, session_id, lease_owner, pre)
+            .await?
+            .map_err(|error| BeastError::Tool(error.to_string()))?;
+        match refusal {
+            Some(refusal) => (refusal, outcomes),
+            None => {
+                let answer = if name == crate::hypotheses::HYPOTHESIS {
+                    crate::hypotheses::handle(store, session_id, workspace, &arguments)?
+                } else {
+                    crate::raw_output::handle(store, session_id, &arguments)?
+                };
+                let (after, policy) = (extensions.clone(), context.policy.clone());
+                let (hook_tool, answered) = (tool_name.clone(), answer.clone());
+                let post = tokio::task::spawn_blocking(move || {
+                    run_post_hooks(&policy, &after, isolation, &hook_tool, &detail, &answered)
+                });
+                outcomes.extend(
+                    keep_lease(store, session_id, lease_owner, post)
+                        .await?
+                        .map_err(|error| BeastError::Tool(error.to_string()))?,
+                );
+                (answer, outcomes)
+            }
+        }
+    } else {
+        keep_lease(
+            store,
+            session_id,
+            lease_owner,
+            tokio::task::spawn_blocking(move || {
+                run_with_hooks(&context.policy, &hooks, isolation, &tool_name, &detail, || {
+                    execute_tool(&context, &tool_name, &tool_args)
+                })
+            }),
+        )
+        .await?
+        .map_err(|error| BeastError::Tool(error.to_string()))?
+    };
+    for (hook, outcome) in hook_outcomes {
+        store.append_event(
+            session_id,
+            "hook",
+            serde_json::json!({"hook": hook, "tool": name, "outcome": outcome}),
+        )?;
+    }
+    if let (PreClaim::Taken(keys), true) = (&pre_claim, output.is_error) {
+        for key in keys {
+            store.release_claim(session_id, key)?;
+        }
+    }
+    if output.is_error && network_denied_is_not_success(&output.content) {
+        // The model is told as well. The event lets a reader count
+        // refusals without parsing tool output.
+        store.append_event(
+            session_id,
+            "capability_denied",
+            serde_json::json!({"tool": name, "reason": redact(&output.content)}),
+        )?;
+    }
+    let effects = record_file_effects(store, session_id, workspace, &name, &arguments, &output)?;
+    if !effects.claim_conflicts.is_empty() {
+        store.append_event(
+            session_id,
+            "claim_conflict",
+            serde_json::json!({"paths": effects.claim_conflicts}),
+        )?;
+    }
+    if !effects.invalidated.is_empty() {
+        store.append_event(
+            session_id,
+            "memory_invalidated",
+            serde_json::json!({"memories": effects.invalidated, "after": name}),
+        )?;
+    }
+    crate::hypotheses::apply_watches(store, session_id, workspace)?;
+    let redacted = redact(&output.content);
+    let (stored, exit_code) = if name == "shell" {
+        let (mut kept, exit) = filter_shell(
+            &command,
+            &redacted,
+            output.exit_code.unwrap_or(1),
+            usage,
+            &extensions.packs,
+        );
+        // What the filter dropped stays reachable without a second run. A
+        // saving smaller than the pointer line itself is not worth one.
+        if kept.len() + 200 < redacted.len() {
+            let note = if crate::raw_output::record(
+                store,
+                session_id,
+                &id,
+                &redacted,
+                config.raw_output_bytes,
+            )? {
+                crate::raw_output::pointer(&id, redacted.len(), kept.len())
+            } else {
+                crate::raw_output::not_kept(redacted.len(), kept.len())
+            };
+            kept.push_str(&note);
+        }
+        (kept, exit)
+    } else {
+        (redacted, output.exit_code.unwrap_or(0))
+    };
+    usage.tool_calls += 1;
+    store.append_event(
+        session_id,
+        "tool_result",
+        serde_json::json!({
+            "id": id,
+            "name": name,
+            "is_error": output.is_error,
+            "exit_code": exit_code,
+            "output": stored,
+            "files": output.files_touched,
+        }),
+    )?;
+    Ok(Message {
+        role: Role::Tool,
+        blocks: vec![ContentBlock::ToolResult {
+            id,
+            name,
+            output: stored,
+            is_error: output.is_error,
+        }],
+    })
+}
+
+/// The configured model's card: the built-in list with `.beast/models.toml`
+/// laid over it. `None` when no card has that id.
+pub(crate) fn model_card(config: &BeastConfig) -> Result<Option<ModelCard>> {
+    let cards = crate::report::workspace_registry(std::path::Path::new(&config.workspace))?;
+    Ok(cards.into_iter().find(|card| card.id == config.model))
+}
+
+/// The transcript budget a run compacts to.
+///
+/// The configured budget, lowered to three quarters of the model's window when
+/// the card states one. The last quarter is left for the reply and the tool
+/// definitions. A card with a window of 0 states nothing and changes nothing.
+#[must_use]
+pub(crate) fn transcript_budget(configured: u32, card: Option<&ModelCard>) -> u32 {
+    match card.map(|card| card.context_window) {
+        Some(window) if window > 0 => configured.min(window - window / 4),
+        _ => configured,
+    }
+}
+
+fn filter_shell(
+    command: &str,
+    text: &str,
+    exit_code: i32,
+    usage: &mut Usage,
+    packs: &[FilterPack],
+) -> (String, i32) {
+    let filtered = apply(command, text, exit_code, FilterMode::Adaptive, packs);
     usage.filter_bytes_in = usage.filter_bytes_in.saturating_add(filtered.bytes_in as u64);
     usage.filter_bytes_out = usage.filter_bytes_out.saturating_add(filtered.bytes_out as u64);
     (filtered.text, filtered.exit_code)
@@ -632,6 +1904,16 @@ fn compile_context(
     task: &str,
     contract: &Option<beast_verify::Contract>,
 ) -> Result<beast_context::CompiledContext> {
+    Ok(compile(&context_components(store, session_id, task, contract)?, 8_000))
+}
+
+/// The components a request for `session_id` is compiled from, before selection.
+pub(crate) fn context_components(
+    store: &Store,
+    session_id: &str,
+    task: &str,
+    contract: &Option<beast_verify::Contract>,
+) -> Result<Vec<beast_context::Component>> {
     let mut components = vec![component_from_text(
         "policy",
         "policy",
@@ -659,13 +1941,11 @@ fn compile_context(
             MemoryClass::Fact | MemoryClass::Observation => Trust::Repository,
             MemoryClass::Hypothesis | MemoryClass::Assumption => Trust::Model,
         };
-        let mut component = component_from_text(
-            &record.id,
-            &format!("{:?}", record.class),
-            trust,
-            record.mandatory,
-            &record.body,
-        );
+        // The topic is the record itself. Two memories of one class are not
+        // rivals, so a second user instruction must not displace the first.
+        let mut component =
+            component_from_text(&record.id, &record.id, trust, record.mandatory, &record.body);
+        component.kind = format!("{:?}", record.class);
         component.provenance = record.source.clone();
         components.push(component);
     }
@@ -675,7 +1955,18 @@ fn compile_context(
         .map(|lesson| (lesson.signature.as_str(), lesson.invariant_text.as_str()))
         .collect::<Vec<_>>();
     components.extend(beast_context::lesson_components(&lesson_pairs));
-    Ok(compile(&components, 8_000))
+    components.extend(crate::hypotheses::components(&store.events(session_id)?));
+    Ok(components)
+}
+
+/// Bodies of the session's mandatory memories that are still in force.
+pub(crate) fn mandatory_lines(store: &Store, session_id: &str) -> Result<Vec<String>> {
+    Ok(store
+        .memories(session_id, false)?
+        .into_iter()
+        .filter(|record| record.mandatory && record.verification != VerificationState::Contradicted)
+        .map(|record| record.body)
+        .collect())
 }
 
 /// Exact `lessons_by_signature` hits for whitespace-separated task tokens.
@@ -781,8 +2072,20 @@ pub fn explain_session(store: &Store, session_id: &str) -> Result<String> {
 }
 
 fn tool_definitions(names: &[&str]) -> Vec<ToolSpec> {
+    // The hypothesis tool is answered by the run loop, which owns the store.
+    let ledger_tool = serde_json::json!({
+        "name": crate::hypotheses::HYPOTHESIS,
+        "description": crate::hypotheses::DESCRIPTION,
+        "parameters": crate::hypotheses::schema(),
+    });
+    let output_tool = serde_json::json!({
+        "name": crate::raw_output::TOOL_OUTPUT,
+        "description": crate::raw_output::DESCRIPTION,
+        "parameters": crate::raw_output::schema(),
+    });
     tool_specs(true)
         .into_iter()
+        .chain([ledger_tool, output_tool])
         .filter_map(|spec| {
             let name = spec.get("name")?.as_str()?.to_string();
             if !names.iter().any(|candidate| *candidate == name) {
@@ -795,7 +2098,7 @@ fn tool_definitions(names: &[&str]) -> Vec<ToolSpec> {
                     .and_then(|value| value.as_str())
                     .unwrap_or("")
                     .to_string(),
-                parameters: serde_json::json!({"type": "object", "additionalProperties": true}),
+                parameters: spec.get("parameters")?.clone(),
             })
         })
         .collect()
@@ -878,16 +2181,35 @@ mod tests {
         assert!(budget_at < request_at);
     }
 
+    #[test]
+    fn a_recheck_that_could_not_run_is_an_event_with_the_error_and_no_cleared_failure() {
+        let added = ["a::one".to_string(), "b::two".to_string()];
+        let failed = super::recheck_payload("cargo test", &added, Err("spawn failed".into()));
+        assert_eq!(failed["phase"], "recheck");
+        assert_eq!(failed["error"], "spawn failed");
+        assert_eq!(failed["not_reproduced"], serde_json::json!([]));
+        assert!(failed.get("passed").is_none());
+
+        let run = super::TestRun {
+            exit_code: Some(1),
+            passed: false,
+            failures: vec!["b::two".into()],
+            output: String::new(),
+        };
+        let ran = super::recheck_payload("cargo test", &added, Ok(run));
+        assert_eq!(ran["not_reproduced"], serde_json::json!(["a::one"]));
+        assert_eq!(ran["failures"], serde_json::json!(["b::two"]));
+        assert!(ran.get("error").is_none());
+    }
+
     #[tokio::test]
     async fn budget_exhausted_reason_is_loop_turn_limit_when_max_loop_turns_is_zero() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&db_path(dir.path())).unwrap();
         let config = crate::BeastConfig::for_workspace(dir.path());
         let mut request = super::RunRequest::task("fix the overflow");
-        request.budget = Some(beast_kernel::Budget {
-            max_loop_turns: 0,
-            ..beast_kernel::Budget::default()
-        });
+        request.budget =
+            Some(beast_kernel::Budget { max_loop_turns: 0, ..beast_kernel::Budget::default() });
         request.script = Some(vec![beast_provider::ScriptStep::Text { text: "done".into() }]);
 
         let report = super::execute(&store, &config, request).await.unwrap();
@@ -927,5 +2249,28 @@ mod tests {
         assert!(!reason.contains('%'));
         assert!(events.iter().any(|event| event.kind == "model_response"));
         assert!(!events.iter().any(|event| event.kind == "tool_result"));
+    }
+
+    #[test]
+    fn each_offered_tool_carries_its_own_argument_schema() {
+        let tools = super::tool_definitions(&["write_file", "shell", "hypothesis"]);
+        assert_eq!(tools.len(), 3);
+        for tool in &tools {
+            let required: Vec<&str> = tool.parameters["required"]
+                .as_array()
+                .expect("required")
+                .iter()
+                .filter_map(|value| value.as_str())
+                .collect();
+            let expected: &[&str] = match tool.name.as_str() {
+                "write_file" => &["path", "content"],
+                "shell" => &["command"],
+                _ => &["action", "id"],
+            };
+            assert_eq!(required, expected, "{}", tool.name);
+            for key in required {
+                assert_eq!(tool.parameters["properties"][key]["type"], "string");
+            }
+        }
     }
 }

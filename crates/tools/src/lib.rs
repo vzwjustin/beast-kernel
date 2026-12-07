@@ -43,7 +43,21 @@ pub struct ToolContext {
     pub session_id: String,
     pub claims: HashMap<String, String>,
     pub network_isolation: bool,
+    /// Run shell commands inside the bubblewrap filesystem sandbox. The call
+    /// is refused when the sandbox cannot start.
+    pub filesystem_sandbox: bool,
 }
+
+/// True for a workspace-relative path under `.beast/`.
+///
+/// The directory holds the session database, configuration, hooks, and
+/// filter packs. A file tool may write there only with `WritePolicy`.
+#[must_use]
+pub fn harness_state_path(relative: &str) -> bool {
+    relative == ".beast" || relative.starts_with(".beast/")
+}
+
+const STATE_REFUSED: &str = "harness state under .beast/ is not writable without WritePolicy";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolOutput {
@@ -54,7 +68,7 @@ pub struct ToolOutput {
 }
 
 impl ToolOutput {
-    fn error(content: impl Into<String>) -> Self {
+    pub fn error(content: impl Into<String>) -> Self {
         Self { content: content.into(), is_error: true, exit_code: Some(1), files_touched: vec![] }
     }
 }
@@ -89,6 +103,9 @@ fn execute_inner(
 ) -> ToolOutput {
     if depth > 2 {
         return ToolOutput::error("tool composition depth exceeded");
+    }
+    if let Some(problem) = argument_error(name, arguments) {
+        return ToolOutput::error(problem);
     }
     match name {
         "read_file" => read_file(context, arguments),
@@ -166,6 +183,9 @@ fn write_file(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutpu
     let relative = relative_key(&context.policy.workspace, &full);
     if secret_path(&relative) {
         return ToolOutput::error("secret path refused");
+    }
+    if harness_state_path(&relative) && !context.policy.allows(&Capability::WritePolicy) {
+        return ToolOutput::error(STATE_REFUSED);
     }
     if let Some(holder) = context.claims.get(&relative) {
         if holder != &context.session_id {
@@ -302,20 +322,95 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
     let timeout = Duration::from_secs(
         arguments.get("timeout_secs").and_then(|value| value.as_u64()).unwrap_or(20).min(60),
     );
-    match run_shell(
-        command,
-        &context.policy.workspace,
-        timeout,
-        isolate && context.network_isolation,
-    ) {
+    let before = dirty_files(&context.policy.workspace);
+    let ran = if context.filesystem_sandbox {
+        // `timeout` runs inside the sandbox, so the limit holds without a
+        // host-side supervisor. The sandbox always unshares the network.
+        let quoted = command.replace('\'', "'\\''");
+        let wrapped = format!("timeout -k 2 {} sh -c '{quoted}'", timeout.as_secs());
+        // Files another session holds are mounted read-only, so the command
+        // cannot change them.
+        let held: Vec<String> = context
+            .claims
+            .iter()
+            .filter(|(_, holder)| **holder != context.session_id)
+            .map(|(path, _)| path.clone())
+            .collect();
+        run_sandboxed("bwrap", &context.policy.workspace, &held, &wrapped)
+    } else {
+        run_shell(command, &context.policy.workspace, timeout, isolate && context.network_isolation)
+    };
+    match ran {
         Ok((exit, output)) => ToolOutput {
             content: redact(&output),
             is_error: exit != 0,
             exit_code: Some(exit),
-            files_touched: vec![],
+            files_touched: changed_files(before, dirty_files(&context.policy.workspace)),
         },
         Err(error) => ToolOutput::error(error),
     }
+}
+
+/// More changed paths than this and a shell call reports none of them.
+const DIRTY_FILE_LIMIT: usize = 2000;
+
+/// The workspace files git reports as modified, added, deleted, or untracked,
+/// each with its status, length, and modification time. Paths are relative to
+/// the workspace. `None` when the workspace is not in a git repository, git is
+/// missing, or more than `DIRTY_FILE_LIMIT` paths are listed.
+fn dirty_files(workspace: &Path) -> Option<HashMap<String, String>> {
+    let git = |args: &[&str]| {
+        let output = Command::new("git").arg("-C").arg(workspace).args(args).output().ok()?;
+        output.status.success().then_some(output.stdout)
+    };
+    let prefix = String::from_utf8(git(&["rev-parse", "--show-prefix"])?).ok()?;
+    let prefix = prefix.trim_end_matches('\n');
+    let listing = git(&["status", "--porcelain", "-z", "--untracked-files=all", "--", "."])?;
+    let mut files = HashMap::new();
+    let mut entries = listing.split(|byte| *byte == 0).filter(|entry| !entry.is_empty());
+    while let Some(entry) = entries.next() {
+        let entry = String::from_utf8_lossy(entry);
+        let (Some(status), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+            continue;
+        };
+        if status.contains('R') || status.contains('C') {
+            // A rename or copy is followed by the path it came from.
+            entries.next();
+        }
+        let Some(relative) = path.strip_prefix(prefix) else {
+            continue;
+        };
+        if relative.starts_with(".beast/") {
+            continue;
+        }
+        if files.len() >= DIRTY_FILE_LIMIT {
+            return None;
+        }
+        let stamp = fs::metadata(workspace.join(relative))
+            .map(|meta| format!("{}:{:?}", meta.len(), meta.modified().ok()))
+            .unwrap_or_else(|_| "missing".into());
+        files.insert(relative.to_string(), format!("{status}:{stamp}"));
+    }
+    Some(files)
+}
+
+/// The paths whose entry differs between two `dirty_files` listings, sorted.
+/// Empty when either listing is unavailable.
+fn changed_files(
+    before: Option<HashMap<String, String>>,
+    after: Option<HashMap<String, String>>,
+) -> Vec<String> {
+    let (Some(before), Some(after)) = (before, after) else {
+        return Vec::new();
+    };
+    let mut changed: Vec<String> = after
+        .iter()
+        .filter(|(path, state)| before.get(*path) != Some(state))
+        .map(|(path, _)| path.clone())
+        .chain(before.keys().filter(|path| !after.contains_key(*path)).cloned())
+        .collect();
+    changed.sort();
+    changed
 }
 
 fn run_shell(
@@ -324,7 +419,7 @@ fn run_shell(
     timeout: Duration,
     isolate_net: bool,
 ) -> Result<(i32, String), String> {
-    let mut cmd = if isolate_net {
+    let cmd = if isolate_net {
         let mut wrapped = Command::new("unshare");
         wrapped.args(["--net", "--map-root-user", "--", "sh", "-c", command]);
         wrapped
@@ -333,6 +428,13 @@ fn run_shell(
         wrapped.arg("-c").arg(command);
         wrapped
     };
+    run_command(cmd, cwd, timeout)
+}
+
+/// Run `cmd` in `cwd` in its own process group, killing the group at `timeout`.
+///
+/// Exit code 124 means the limit was reached.
+fn run_command(mut cmd: Command, cwd: &Path, timeout: Duration) -> Result<(i32, String), String> {
     cmd.current_dir(cwd).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
     #[cfg(unix)]
     {
@@ -432,6 +534,24 @@ pub fn apply_unified_diff(
     apply_diff_files(policy, session_id, claims, diff)
 }
 
+/// The file a `+++` header names, or `Some(None)` for `/dev/null`. `None`
+/// when the line is not a `+++` header.
+fn patch_header_target(line: &str) -> Option<Option<String>> {
+    let path = line.strip_prefix("+++ ")?.split_whitespace().next().unwrap_or("");
+    let path = path.trim_start_matches("b/");
+    Some(if path == "/dev/null" { None } else { Some(path.to_string()) })
+}
+
+/// The files a unified diff would write, as the patch names them. This reads
+/// the same `+++` headers [`apply_unified_diff`] does and touches no file.
+#[must_use]
+pub fn patch_target_paths(diff: &str) -> Vec<String> {
+    let mut paths: Vec<String> =
+        diff.split('\n').filter_map(patch_header_target).flatten().collect();
+    paths.dedup();
+    paths
+}
+
 struct PatchHunk {
     old_lines: Vec<String>,
     new_lines: Vec<String>,
@@ -474,11 +594,9 @@ fn apply_diff_files(
         }
     };
     for line in diff.split('\n') {
-        if line.starts_with("+++ ") {
+        if let Some(target) = patch_header_target(line) {
             push_hunk(&current, &mut files, &mut old_lines, &mut new_lines);
-            let path = line.trim_start_matches("+++ ").split_whitespace().next().unwrap_or("");
-            let path = path.trim_start_matches("b/");
-            current = if path == "/dev/null" { None } else { Some(path.to_string()) };
+            current = target;
             in_hunk = false;
             continue;
         }
@@ -501,7 +619,7 @@ fn apply_diff_files(
     }
     push_hunk(&current, &mut files, &mut old_lines, &mut new_lines);
 
-    let mut touched = Vec::new();
+    let mut planned = Vec::new();
     for file in files {
         let relative = file.path;
         let full = authorize_path(
@@ -510,6 +628,7 @@ fn apply_diff_files(
                 session_id: session_id.to_string(),
                 claims: claims.clone(),
                 network_isolation: false,
+                filesystem_sandbox: false,
             },
             Capability::WriteFile,
             Path::new(&relative),
@@ -517,6 +636,9 @@ fn apply_diff_files(
         )
         .map_err(|output| output.content)?;
         let key = relative_key(&policy.workspace, &full);
+        if harness_state_path(&key) && !policy.allows(&Capability::WritePolicy) {
+            return Err(STATE_REFUSED.to_string());
+        }
         if let Some(holder) = claims.get(&key) {
             if holder != session_id {
                 return Err(format!("{key} is claimed by {holder}"));
@@ -532,18 +654,24 @@ fn apply_diff_files(
             lines = replace_sequence(&lines, &hunk.old_lines, &hunk.new_lines)
                 .ok_or_else(|| format!("hunk context did not match {relative}"))?;
         }
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
         let mut body = lines.join("\n");
         if !body.is_empty() {
             body.push('\n');
         }
+        planned.push((full, body, key));
+    }
+    if planned.is_empty() {
+        return Err("diff contained no applicable files".into());
+    }
+    // Every file was authorized and every hunk matched before the first write,
+    // so a patch that is refused leaves no file changed.
+    let mut touched = Vec::new();
+    for (full, body, key) in planned {
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
         fs::write(&full, body).map_err(|error| error.to_string())?;
         touched.push(key);
-    }
-    if touched.is_empty() {
-        return Err("diff contained no applicable files".into());
     }
     Ok(touched)
 }
@@ -733,39 +861,161 @@ fn relative_key(workspace: &Path, full: &Path) -> String {
     full.strip_prefix(&workspace).unwrap_or(full).to_string_lossy().replace('\\', "/")
 }
 
+fn object_schema(properties: serde_json::Value, required: &[&str]) -> serde_json::Value {
+    serde_json::json!({"type": "object", "properties": properties, "required": required})
+}
+
+/// Every tool with the JSON schema of its arguments. The schema is what a
+/// provider is sent and what `argument_error` checks a call against.
 #[must_use]
 pub fn tool_specs(include_extended: bool) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let path = json!({"type": "string", "description": "Path relative to the workspace"});
     let mut specs = vec![
-        spec("read_file", "Read a file inside the workspace", r#"{"path":"string"}"#),
+        spec(
+            "read_file",
+            "Read a file inside the workspace",
+            object_schema(json!({"path": path}), &["path"]),
+        ),
         spec(
             "write_file",
             "Write a file inside the workspace",
-            r#"{"path":"string","content":"string","expected_hash":"optional"}"#,
+            object_schema(
+                json!({
+                    "path": path,
+                    "content": {"type": "string", "description": "The whole new file"},
+                    "expected_hash": {
+                        "type": "string",
+                        "description": "SHA-256 of the file as last read; the write is refused if it differs",
+                    },
+                }),
+                &["path", "content"],
+            ),
         ),
-        spec("list_dir", "List one directory", r#"{"path":"string"}"#),
-        spec("search", "Substring search", r#"{"query":"string"}"#),
-        spec("shell", "Run a shell command in the workspace", r#"{"command":"string"}"#),
-        spec("git", "Read-only git inspection", r#"{"subcommand":"status|diff|log"}"#),
+        spec("list_dir", "List one directory", object_schema(json!({"path": path}), &[])),
+        spec(
+            "search",
+            "Substring search",
+            object_schema(json!({"query": {"type": "string"}}), &["query"]),
+        ),
+        spec(
+            "shell",
+            "Run a shell command in the workspace",
+            object_schema(
+                json!({
+                    "command": {"type": "string"},
+                    "timeout_secs": {
+                        "type": "integer",
+                        "description": "Default 20, at most 60",
+                    },
+                }),
+                &["command"],
+            ),
+        ),
+        spec(
+            "git",
+            "Read-only git inspection",
+            object_schema(
+                json!({"subcommand": {"type": "string", "enum": ["status", "diff", "log"]}}),
+                &[],
+            ),
+        ),
     ];
     if include_extended {
-        specs.push(spec("apply_patch", "Apply a unified diff", r#"{"diff":"string"}"#));
+        specs.push(spec(
+            "apply_patch",
+            "Apply a unified diff",
+            object_schema(json!({"diff": {"type": "string"}}), &["diff"]),
+        ));
         specs.push(spec(
             "http_request",
             "HTTP request when network is granted",
-            r#"{"url":"string"}"#,
+            object_schema(json!({"url": {"type": "string"}}), &["url"]),
         ));
-        specs.push(spec("compose", "Run several tools under the same policy", r#"{"calls":[]}"#));
-        specs.push(spec("spawn_agent", "Ask the scheduler to delegate", "{}"));
+        specs.push(spec(
+            "compose",
+            "Run several tools under the same policy",
+            object_schema(
+                json!({
+                    "calls": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "arguments": {"type": "object"},
+                            },
+                            "required": ["name"],
+                        },
+                    },
+                }),
+                &["calls"],
+            ),
+        ));
+        specs.push(spec(
+            "spawn_agent",
+            "Ask the scheduler to delegate",
+            object_schema(json!({}), &[]),
+        ));
     }
     specs
 }
 
-fn spec(name: &str, description: &str, parameters: &str) -> serde_json::Value {
+fn spec(name: &str, description: &str, parameters: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "name": name,
         "description": description,
         "parameters": parameters,
     })
+}
+
+fn has_type(value: &serde_json::Value, expected: &str) -> bool {
+    match expected {
+        "string" => value.is_string(),
+        "integer" => value.is_u64() || value.is_i64(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "boolean" => value.is_boolean(),
+        _ => true,
+    }
+}
+
+/// Why `arguments` do not fit `schema`, or `None` when they do. It checks the
+/// required names and the declared type of each argument that is present. An
+/// argument the schema does not name is left alone.
+#[must_use]
+pub fn schema_error(
+    tool: &str,
+    schema: &serde_json::Value,
+    arguments: &serde_json::Value,
+) -> Option<String> {
+    if !arguments.is_object() {
+        return Some(format!("{tool}: arguments must be a JSON object"));
+    }
+    let properties = schema.get("properties").and_then(|value| value.as_object());
+    for (key, declared) in properties.into_iter().flatten() {
+        let Some(value) = arguments.get(key).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let expected = declared.get("type").and_then(|value| value.as_str()).unwrap_or("");
+        if !has_type(value, expected) {
+            return Some(format!("{tool}: {key} must be of type {expected}"));
+        }
+    }
+    let required = schema.get("required").and_then(|value| value.as_array());
+    for key in required.into_iter().flatten().filter_map(|value| value.as_str()) {
+        if arguments.get(key).is_none_or(serde_json::Value::is_null) {
+            return Some(format!("{tool} requires {key}"));
+        }
+    }
+    None
+}
+
+/// Check a call to a built-in tool against that tool's schema.
+fn argument_error(name: &str, arguments: &serde_json::Value) -> Option<String> {
+    let specs = tool_specs(true);
+    let spec = specs.iter().find(|spec| spec["name"] == name)?;
+    schema_error(name, &spec["parameters"], arguments)
 }
 
 #[cfg(test)]
@@ -788,6 +1038,7 @@ mod tests {
             session_id: "s".into(),
             claims: HashMap::new(),
             network_isolation: network_isolation_available(),
+            filesystem_sandbox: false,
         }
     }
 
@@ -1037,5 +1288,118 @@ mod tests {
             &serde_json::json!({"subcommand": "commit"}),
         );
         assert!(output.is_error);
+    }
+
+    #[test]
+    fn a_patch_whose_second_file_does_not_match_changes_no_file() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "one\n").unwrap();
+        std::fs::write(root.path().join("b.txt"), "two\n").unwrap();
+        let diff = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+ONE\n\
+                    --- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-not there\n+TWO\n";
+        assert_eq!(super::patch_target_paths(diff), ["a.txt", "b.txt"]);
+        assert!(super::patch_target_paths("--- a/x\n+++ /dev/null\n").is_empty());
+        let output = execute_tool(
+            &context(root.path(), false),
+            "apply_patch",
+            &serde_json::json!({"diff": diff}),
+        );
+        assert!(output.is_error, "{}", output.content);
+        assert_eq!(std::fs::read_to_string(root.path().join("a.txt")).unwrap(), "one\n");
+        assert!(output.files_touched.is_empty());
+    }
+
+    #[test]
+    fn every_tool_declares_typed_arguments() {
+        for spec in super::tool_specs(true) {
+            let schema = &spec["parameters"];
+            assert_eq!(schema["type"], "object", "{spec}");
+            assert!(schema["properties"].is_object(), "{spec}");
+            for key in schema["required"].as_array().expect("required list") {
+                let key = key.as_str().expect("name");
+                assert!(schema["properties"][key]["type"].is_string(), "{spec}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_that_does_not_fit_the_schema_is_refused_before_it_runs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context = context(dir.path(), false);
+        let wrong_type = execute_tool(
+            &context,
+            "write_file",
+            &serde_json::json!({"path": "a.txt", "content": 7}),
+        );
+        assert!(wrong_type.is_error);
+        assert_eq!(wrong_type.content, "write_file: content must be of type string");
+        assert!(!dir.path().join("a.txt").exists());
+
+        let missing = execute_tool(&context, "shell", &serde_json::json!({"timeout_secs": 5}));
+        assert!(missing.is_error);
+        assert_eq!(missing.content, "shell requires command");
+
+        let not_object = execute_tool(&context, "search", &serde_json::json!("needle"));
+        assert_eq!(not_object.content, "search: arguments must be a JSON object");
+
+        let inner = execute_tool(
+            &context,
+            "compose",
+            &serde_json::json!({"calls": [{"name": "read_file", "arguments": {"path": 3}}]}),
+        );
+        assert!(
+            inner.content.contains("read_file: path must be of type string"),
+            "{}",
+            inner.content
+        );
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+    }
+
+    fn shell(context: &ToolContext, command: &str) -> Vec<String> {
+        let output = execute_tool(context, "shell", &serde_json::json!({"command": command}));
+        assert!(!output.is_error, "{}", output.content);
+        output.files_touched
+    }
+
+    #[test]
+    fn shell_reports_the_files_it_created_changed_and_deleted_in_a_git_workspace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        git(dir.path(), &["init", "-q"]);
+        for name in ["kept.txt", "edited.txt", "gone.txt", "dirty.txt"] {
+            fs::write(dir.path().join(name), "v1\n").expect("seed");
+        }
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "seed"]);
+        // Already modified before the call, and modified again by it.
+        fs::write(dir.path().join("dirty.txt"), "v2\n").expect("dirty");
+        let mut context = context(dir.path(), false);
+        context.policy.require_os_network_isolation = false;
+
+        assert!(shell(&context, "cat kept.txt").is_empty(), "a read changes nothing");
+        let touched = shell(
+            &context,
+            "echo more >> edited.txt; rm gone.txt; echo n > new.txt; echo longer >> dirty.txt; \
+             mkdir -p .beast && echo s > .beast/state",
+        );
+        assert_eq!(touched, ["dirty.txt", "edited.txt", "gone.txt", "new.txt"]);
+    }
+
+    #[test]
+    fn shell_reports_no_files_outside_a_git_repository() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut context = context(dir.path(), false);
+        context.policy.require_os_network_isolation = false;
+        assert!(shell(&context, "echo n > new.txt").is_empty());
+        assert!(dir.path().join("new.txt").exists());
     }
 }

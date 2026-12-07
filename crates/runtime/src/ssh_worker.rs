@@ -60,8 +60,21 @@ pub fn run_ssh_worker(program: &str, plan: &SshPlan) -> Result<i32, String> {
         command.arg("-o").arg("BatchMode=yes");
     }
     command.arg(&plan.host).arg(&plan.remote_command);
-    let status =
-        command.status().map_err(|error| format!("ssh worker failed to start: {error}"))?;
+    // A program written a moment ago can still be open for writing in a
+    // process another thread just forked. The kernel then refuses to run it
+    // with "text file busy" for a few milliseconds, so that one error is
+    // retried for up to a second.
+    let mut tries = 0;
+    let status = loop {
+        match command.status() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            other => break other,
+        }
+    }
+    .map_err(|error| format!("ssh worker failed to start: {error}"))?;
     status.code().ok_or_else(|| "ssh worker exited without a status".to_string())
 }
 

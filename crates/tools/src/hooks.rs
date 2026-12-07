@@ -6,7 +6,8 @@
 //! escape.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 use beast_kernel::{Capability, Policy};
 use serde::Deserialize;
@@ -45,7 +46,18 @@ pub fn load_hooks(text: &str) -> Result<Vec<Hook>, String> {
 /// inserted. When Exec is withheld, this returns an error containing
 /// `Exec is not granted` and does not spawn. `sh`, `bash`, and `bwrap` are
 /// refused even when Exec is granted.
-pub fn run_hook(policy: &Policy, hook: &Hook, marker_dir: &Path) -> Result<i32, String> {
+///
+/// With `isolate_net` the program runs under `unshare --net`, the same
+/// isolation the shell tool uses. The process group is killed after
+/// `HOOK_TIMEOUT`, and the exit code is then 124. `env` is added to the
+/// program's environment.
+pub fn run_hook(
+    policy: &Policy,
+    hook: &Hook,
+    marker_dir: &Path,
+    isolate_net: bool,
+    env: &[(&str, &str)],
+) -> Result<i32, String> {
     if !policy.allows(&Capability::Exec) {
         return Err("Exec is not granted".to_string());
     }
@@ -54,16 +66,23 @@ pub fn run_hook(policy: &Policy, hook: &Hook, marker_dir: &Path) -> Result<i32, 
         let program = hook.program.as_str();
         return Err(format!("hook program '{program}' is refused; hooks are not a shell escape"));
     }
-    let status = Command::new(&hook.program)
-        .args(&hook.args)
-        .current_dir(marker_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|error| format!("spawn failed: {error}"))?;
-    Ok(status.code().unwrap_or(1))
+    let line = format!("{} {}", hook.program, hook.args.join(" "));
+    if let Some(reason) = crate::shell_policy::shell_refused(&line) {
+        return Err(format!("hook '{}': {reason}", hook.name));
+    }
+    let mut command = if isolate_net {
+        let mut wrapped = Command::new("unshare");
+        wrapped.args(["--net", "--map-root-user", "--"]).arg(&hook.program);
+        wrapped
+    } else {
+        Command::new(&hook.program)
+    };
+    command.args(&hook.args).envs(env.iter().copied());
+    crate::run_command(command, marker_dir, HOOK_TIMEOUT).map(|(code, _)| code)
 }
+
+/// Longest a hook may run before its process group is killed.
+pub const HOOK_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn validate_program(name: &str, program: &str) -> Result<(), String> {
     if program.is_empty()
@@ -148,7 +167,7 @@ args = []
 "#,
         )
         .unwrap();
-        let code = run_hook(&policy, &hooks[0], marker_dir.path()).unwrap();
+        let code = run_hook(&policy, &hooks[0], marker_dir.path(), false, &[]).unwrap();
         assert_eq!(code, 0);
     }
 
@@ -157,7 +176,7 @@ args = []
         let marker_dir = tempfile::tempdir().unwrap();
         let policy = allowing_exec(marker_dir.path());
         let hook = Hook { name: "fail".into(), program: "false".into(), args: vec![] };
-        let code = run_hook(&policy, &hook, marker_dir.path()).unwrap();
+        let code = run_hook(&policy, &hook, marker_dir.path(), false, &[]).unwrap();
         assert_eq!(code, 1);
     }
 
@@ -178,7 +197,7 @@ args = []
             program: "touch".into(),
             args: vec![marker.to_string_lossy().into_owned()],
         };
-        let error = run_hook(&policy, &hook, marker_dir.path()).unwrap_err();
+        let error = run_hook(&policy, &hook, marker_dir.path(), false, &[]).unwrap_err();
         assert!(error.contains("Exec is not granted"), "{error}");
         assert!(!marker.exists(), "refused hook created {}", marker.display());
     }
@@ -194,7 +213,7 @@ args = []
                 program: program.into(),
                 args: vec!["-c".into(), format!("touch {}", marker.display())],
             };
-            let error = run_hook(&policy, &hook, marker_dir.path()).unwrap_err();
+            let error = run_hook(&policy, &hook, marker_dir.path(), false, &[]).unwrap_err();
             assert!(error.contains(program), "{error}");
             assert!(error.contains("shell escape"), "{error}");
             assert!(!marker.exists(), "{program} spawned");
@@ -206,7 +225,7 @@ args = []
         let marker_dir = tempfile::tempdir().unwrap();
         let policy = allowing_exec(marker_dir.path());
         let hook = Hook { name: "abs".into(), program: "/bin/true".into(), args: vec![] };
-        let error = run_hook(&policy, &hook, marker_dir.path()).unwrap_err();
+        let error = run_hook(&policy, &hook, marker_dir.path(), false, &[]).unwrap_err();
         assert!(error.contains("single file name"), "{error}");
     }
 }

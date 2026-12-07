@@ -20,6 +20,12 @@ cargo build --release
 
 `beast run` without `--script` calls an OpenAI-compatible or Anthropic Messages endpoint. Set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, or pass `--provider`, `--model`, and `--base-url`. The key is read from the environment and is not written into the session log.
 
+`beast resume <session-id>` continues a stored session in place. It rebuilds the conversation from the event log and calls the model again. The contract the session started with is used again, and a different `--contract` is refused. A session that another run still holds is refused. A tool call that was cut off is reported to the model as unknown and is not run a second time. A verified session is refused. `beast session show <id>` prints a session without running it.
+
+`beast chat` reads one message per line and keeps one session going. `beast resume <id> --message "..."` sends one follow-up. `beast plan --task "..."` shows the profile, tools, budget, and contract a task would run under, without calling a model.
+
+`beast tokens`, `inspect`, `compare`, `memory`, `tasks`, `compact`, and `skills` read stored state and change nothing.
+
 `beast doctor` lists what this build can and cannot do. Unavailable items stay unavailable.
 
 ## Subscriptions
@@ -72,6 +78,25 @@ cargo test --workspace
 ```
 
 A green test run is evidence about this workspace. It is not a formal proof and it is not a claim of parity with another harness.
+
+## Workspace extensions
+
+The run loop reads these files from `.beast/` once at the start of each run. File tools cannot write under `.beast/`.
+
+| File | Effect |
+| --- | --- |
+| `hooks.toml` | `[[hook]]` entries named `pre_tool` run before each tool call and refuse it on a non-zero exit. `post_tool` entries run after it. `program` is one file name on `PATH`, with `args` as a list. The hook sees `BEAST_TOOL`, `BEAST_TOOL_PATH`, and a redacted `BEAST_TOOL_COMMAND`, and never file contents |
+| `filters/*.toml` | Filter packs applied to shell output. They shorten text and never change the exit code |
+| `models.toml` | `[[models]]` cards that replace or add to the built-in registry for `plan`, `model route`, and the run loop's cost estimate and transcript budget |
+| `config.toml` | `filesystem_sandbox = true` runs shell calls in bubblewrap with `.beast/` read-only |
+
+```toml
+# .beast/hooks.toml
+[[hook]]
+name = "pre_tool"
+program = "git"
+args = ["diff", "--quiet", "--", "Cargo.lock"]
+```
 
 ## License
 

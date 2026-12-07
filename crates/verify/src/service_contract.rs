@@ -46,7 +46,7 @@ mod tests {
         assert!(contract.protect_tests);
         assert!(matches!(
             contract.requirements.as_slice(),
-            [Requirement::Command { id, command, expect_exit: 0 }]
+            [Requirement::Command { id, command, expect_exit: 0, .. }]
                 if id == "check" && command == "exit 0"
         ));
     }

@@ -1,7 +1,7 @@
 use beast_kernel::{ContentBlock, Message, Role};
 use std::collections::BTreeMap;
 
-use crate::{GenerateResponse, TokenUsage};
+use crate::{GenerateResponse, TokenUsage, TRUNCATED};
 
 pub fn parse_openai_sse(body: &str) -> Result<GenerateResponse, String> {
     if let Some(response) = parse_openai_json_body(body) {
@@ -27,6 +27,9 @@ pub fn parse_openai_sse(body: &str) -> Result<GenerateResponse, String> {
             let Some(choice) = value.pointer("/choices/0") else {
                 continue;
             };
+            if choice.get("finish_reason").and_then(|item| item.as_str()) == Some("length") {
+                events.push(TRUNCATED.into());
+            }
             let delta = choice.get("delta").or_else(|| choice.get("message"));
             if let Some(delta) = delta {
                 if let Some(chunk) = delta.get("content").and_then(|item| item.as_str()) {
@@ -89,7 +92,11 @@ fn parse_openai_json_body(body: &str) -> Option<Result<GenerateResponse, String>
             );
         }
     }
-    Some(Ok(finish(text, tools, usage, vec!["json_body".into()])))
+    let mut events = vec!["json_body".to_string()];
+    if value.pointer("/choices/0/finish_reason").and_then(|item| item.as_str()) == Some("length") {
+        events.push(TRUNCATED.into());
+    }
+    Some(Ok(finish(text, tools, usage, events)))
 }
 
 fn capture_openai_usage(value: &serde_json::Value, usage: &mut TokenUsage) {
@@ -139,6 +146,11 @@ pub fn parse_anthropic_sse(body: &str) -> Result<GenerateResponse, String> {
                 value.pointer("/usage/output_tokens").and_then(|item| item.as_u64())
             {
                 usage.output_tokens = Some(output);
+            }
+            if value.pointer("/delta/stop_reason").and_then(|item| item.as_str())
+                == Some("max_tokens")
+            {
+                events.push(TRUNCATED.into());
             }
             match value.get("type").and_then(|item| item.as_str()) {
                 Some("content_block_delta") => {
@@ -212,5 +224,21 @@ mod tests {
         assert!(parsed.message.plain_text().contains("plain"));
         assert_eq!(parsed.message.tool_calls()[0].name, "search");
         assert_eq!(parsed.usage.input_tokens, Some(8));
+    }
+
+    #[test]
+    fn a_reply_stopped_at_the_output_limit_is_marked_truncated_by_each_parser() {
+        let anthropic = "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"half\"}}\n\n\
+                         data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":9}}\n\n";
+        assert!(super::parse_anthropic_sse(anthropic).unwrap().truncated());
+        let ended = anthropic.replace("max_tokens", "end_turn");
+        assert!(!super::parse_anthropic_sse(&ended).unwrap().truncated());
+
+        let stream = "data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+        assert!(parse_openai_sse(stream).unwrap().truncated());
+        let body = r#"{"choices":[{"message":{"content":"half"},"finish_reason":"length"}]}"#;
+        assert!(parse_openai_sse(body).unwrap().truncated());
+        let whole = r#"{"choices":[{"message":{"content":"all"},"finish_reason":"stop"}]}"#;
+        assert!(!parse_openai_sse(whole).unwrap().truncated());
     }
 }

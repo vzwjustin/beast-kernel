@@ -1,0 +1,439 @@
+//! Read-only reports over stored sessions. Nothing here calls a model.
+
+use std::path::Path;
+
+use beast_kernel::{
+    delegation_ceiling, infer_profile, sha256_hex, BeastError, ExecutionProfile, Message, Result,
+    Role,
+};
+use beast_provider::{
+    card_ignoring_unverified_snapshot, load_registry, require_provider, require_window,
+    route_named, route_nonzero_window, route_under_ceiling, ModelStat, RouteRequest,
+};
+use serde_json::{json, Value};
+
+use crate::engine::{
+    context_components, mandatory_lines, model_card, rebuild_transcript, transcript_budget,
+    visible_tool_names,
+};
+use crate::App;
+
+/// The built-in model cards with the workspace's `.beast/models.toml` laid over
+/// them. The run loop and the reports read the same list.
+pub(crate) fn workspace_registry(workspace: &Path) -> Result<Vec<beast_provider::ModelCard>> {
+    let path = workspace.join(".beast/models.toml");
+    let overlay = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let invalid = |error: String| BeastError::Invalid(format!(".beast/models.toml: {error}"));
+    let cards = load_registry(overlay.as_deref()).map_err(invalid)?;
+    for card in &cards {
+        require_provider(card).map_err(|error| invalid(format!("model {}: {error}", card.id)))?;
+    }
+    Ok(cards)
+}
+
+impl App {
+    /// Token and cost figures of a session, with each number labeled as an
+    /// estimate or as reported by the provider.
+    pub fn token_report(&self, session_id: &str) -> Result<Value> {
+        self.store.session(session_id)?;
+        let usage = rebuild_transcript(&self.store.events(session_id)?)?.usage;
+        let saved = usage.filter_bytes_in.saturating_sub(usage.filter_bytes_out);
+        Ok(json!({
+            "session_id": session_id,
+            "requests": usage.requests,
+            "tool_calls": usage.tool_calls,
+            "estimated": {
+                "input_tokens": usage.input_tokens_estimate,
+                "output_tokens": usage.output_tokens_estimate,
+                "cost_micros": usage.estimated_cost_micros,
+                "method": "(chars + 3) / 4 and the model card price; not a tokenizer or an invoice",
+            },
+            "provider_reported": {
+                "input_tokens": usage.actual_input_tokens,
+                "output_tokens": usage.actual_output_tokens,
+                "cached_tokens": usage.cached_tokens,
+                "cost_micros": usage.actual_cost_micros,
+            },
+            "shell_filter": {
+                "bytes_in": usage.filter_bytes_in,
+                "bytes_out": usage.filter_bytes_out,
+                "bytes_removed": saved,
+                "note": "bytes of shell output only, as of the last model response; not total inference savings",
+            },
+        }))
+    }
+
+    /// The stored certificate of a session with the checks a reader can repeat:
+    /// the event hash chain, the certificate hash, and whether the certificate
+    /// still points at the last event.
+    pub fn inspect(&self, session_id: &str) -> Result<Value> {
+        let session = self.store.session(session_id)?;
+        let task = self.store.task_for_session(session_id)?;
+        let chain = self.store.verify_chain(session_id);
+        let events = self.store.events(session_id)?;
+        let head = events.last().map(|event| event.hash.clone()).unwrap_or_default();
+        let memories = self.store.memories(session_id, true)?;
+        let active = beast_context::active_memories(&memories).len();
+        // The session row and the task row are written separately.
+        let task_status = self.store.task_status(&task.id)?;
+        let certificate = self.store.certificate(&task.id)?;
+        let certificate_report = certificate.map(|certificate| {
+            let mut unsigned = certificate.clone();
+            unsigned.certificate_hash = String::new();
+            let recomputed = sha256_hex(&serde_json::to_vec(&unsigned).unwrap_or_default());
+            json!({
+                "hash_matches_body": recomputed == certificate.certificate_hash,
+                // False when events were appended after this certificate was written.
+                "covers_last_event": head == certificate.event_head,
+                "body": certificate,
+            })
+        });
+        Ok(json!({
+            "status": {
+                "session": session.status,
+                "task": task_status,
+                "agree": session.status == task_status,
+            },
+            "memory": {
+                "recorded": memories.len(),
+                "active": active,
+                "invalidated": memories.len() - active,
+            },
+            "session": session,
+            "task": task,
+            "event_chain": match chain {
+                Ok(()) => json!({"intact": true, "events": events.len(), "head": head}),
+                Err(error) => json!({"intact": false, "error": error.to_string()}),
+            },
+            "event_counts": self.store.event_kind_counts(session_id)?
+                .into_iter()
+                .map(|(kind, count)| json!({"kind": kind, "count": count}))
+                .collect::<Vec<_>>(),
+            "certificate": certificate_report,
+        }))
+    }
+
+    /// Two sessions side by side, with the fields that differ named.
+    pub fn compare(&self, left: &str, right: &str) -> Result<Value> {
+        let side = |id: &str| -> Result<Value> {
+            let session = self.store.session(id)?;
+            let task = self.store.task_for_session(id)?;
+            let certificate = self.store.certificate(&task.id)?;
+            let usage =
+                rebuild_transcript(&self.store.events(id)?).map(|recorded| recorded.usage).ok();
+            let mut files =
+                certificate.as_ref().map(|item| item.files_modified.clone()).unwrap_or_default();
+            files.sort();
+            files.dedup();
+            Ok(json!({
+                "session_id": id,
+                "objective": task.objective,
+                "status": session.status,
+                "model": session.model,
+                "provider": session.provider,
+                "verdict": certificate.as_ref().map(|item| item.verdict.to_string()),
+                "failed_checks": certificate.as_ref().map(|item| item
+                    .verification
+                    .iter()
+                    .filter(|check| check.status != beast_kernel::CheckStatus::Satisfied)
+                    .map(|check| format!("{}: {:?}", check.id, check.status))
+                    .collect::<Vec<_>>()),
+                "new_failures": certificate.as_ref().map(|item| item.new_failures.clone()),
+                "files_modified": files,
+                "requests": usage.as_ref().map(|item| item.requests),
+                "tool_calls": usage.as_ref().map(|item| item.tool_calls),
+                "estimated_cost_micros": usage.as_ref().map(|item| item.estimated_cost_micros),
+            }))
+        };
+        let (left, right) = (side(left)?, side(right)?);
+        let differing = left
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, value)| *key != "session_id" && right.get(key.as_str()) != Some(value))
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        Ok(json!({"left": left, "right": right, "differing_fields": differing}))
+    }
+
+    /// What the next request of a session would drop under the configured
+    /// transcript budget. Nothing is written.
+    pub fn compaction_preview(&self, session_id: &str) -> Result<Value> {
+        let task = self.store.task_for_session(session_id)?;
+        let mut transcript = vec![
+            Message::text(Role::System, String::new()),
+            Message::text(Role::User, task.objective),
+        ];
+        transcript.extend(rebuild_transcript(&self.store.events(session_id)?)?.messages);
+        let mandatory = mandatory_lines(&self.store, session_id)?;
+        let budget = self.transcript_budget();
+        let tokens: u32 =
+            transcript.iter().map(beast_context::message_tokens).fold(0, u32::saturating_add);
+        let compaction = beast_context::compact_transcript(&transcript, &mandatory, budget);
+        Ok(json!({
+            "session_id": session_id,
+            "transcript_token_budget": budget,
+            "messages": transcript.len(),
+            "estimated_tokens": tokens,
+            "would_compact": compaction.is_some(),
+            "dropped_messages": compaction.as_ref().map_or(0, |item| item.dropped_messages),
+            "estimated_tokens_after": compaction.as_ref().map_or(tokens, |item| item.tokens_after),
+            "mandatory_kept_verbatim": mandatory,
+        }))
+    }
+
+    /// Skills under `.beast/skills` and the capabilities the workspace policy
+    /// would grant each one. A missing directory is an empty list.
+    pub fn skills(&self, workspace: &Path) -> Result<Value> {
+        let dir = workspace.join(".beast/skills");
+        if !dir.is_dir() {
+            return Ok(json!([]));
+        }
+        let policy = self.config.policy_for(workspace);
+        let skills = beast_context::load_skills(&dir).map_err(BeastError::Invalid)?;
+        Ok(skills
+            .iter()
+            .map(|skill| {
+                let granted = beast_context::grant_skill(skill, &policy);
+                json!({
+                    "name": skill.name,
+                    "requested": skill.requested,
+                    "granted": granted,
+                    "denied": skill
+                        .requested
+                        .iter()
+                        .filter(|capability| !granted.contains(capability))
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect())
+    }
+
+    /// The built-in model cards with `.beast/models.toml` laid over them.
+    ///
+    /// A card in the file replaces the built-in card with the same id, and a
+    /// new id is added. No file means the built-in registry.
+    /// The transcript budget a run would compact to: the configured budget,
+    /// lowered to fit the configured model's card. An unreadable overlay
+    /// leaves the built-in card in charge, as it does in a run.
+    #[must_use]
+    pub fn transcript_budget(&self) -> u32 {
+        let card = model_card(&self.config).unwrap_or_else(|_| {
+            beast_provider::builtin_registry().into_iter().find(|card| card.id == self.config.model)
+        });
+        transcript_budget(self.config.transcript_token_budget, card.as_ref())
+    }
+
+    pub fn registry(&self) -> Result<Vec<beast_provider::ModelCard>> {
+        workspace_registry(Path::new(&self.config.workspace))
+    }
+
+    /// Record `model` on a stored session.
+    ///
+    /// The id must be a registry card with a context window, because the
+    /// transcript budget is meaningless without one.
+    pub fn set_session_model(&self, session_id: &str, model: &str) -> Result<()> {
+        let card = route_named(&self.registry()?, model).map_err(BeastError::Invalid)?;
+        require_window(&card)
+            .map_err(|error| BeastError::Invalid(format!("model {model}: {error}")))?;
+        self.switch_model(session_id, model)
+    }
+
+    /// The context window known for every registry model.
+    ///
+    /// `catalog` is a `{"models":[{"id":..,"context_window":..}]}` body. A
+    /// registry model the catalog does not name is listed with a window of
+    /// zero. No row is a live limit.
+    /// Catalog rows beside the window the router goes on using.
+    ///
+    /// `router_window` is the registry card's own window: a catalog row is
+    /// offline, so it never replaces a card's value. It is null for a model
+    /// the registry does not hold.
+    pub fn limit_rows(&self, catalog: &str) -> Result<Vec<Value>> {
+        let mut rows = beast_kernel::parse_limit_snapshot(catalog);
+        if rows.is_empty() {
+            return Err(BeastError::Invalid(
+                "the file is not a catalog of the form {\"models\":[{\"id\":..,\"context_window\":..}]}"
+                    .into(),
+            ));
+        }
+        let cards = self.registry()?;
+        for card in &cards {
+            if !rows.iter().any(|row| row.model_id == card.id) {
+                rows.push(beast_kernel::unprobed_limit(&card.id));
+            }
+        }
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let window = u32::try_from(row.context_window).unwrap_or(u32::MAX);
+                let routed = cards.iter().find(|card| card.id == row.model_id).map(|card| {
+                    card_ignoring_unverified_snapshot(card, window, row.live()).context_window
+                });
+                json!({
+                    "model_id": row.model_id,
+                    "context_window": row.context_window,
+                    "live": row.live(),
+                    "router_window": routed,
+                })
+            })
+            .collect())
+    }
+
+    /// Recorded attempts, successes, and mean latency for each registry model
+    /// this store has seen a request for.
+    pub fn route_stats(&self) -> Result<std::collections::HashMap<String, ModelStat>> {
+        let mut stats = std::collections::HashMap::new();
+        for card in self.registry()? {
+            if let Ok(row) = self.store.model_stat(&card.id) {
+                stats.insert(
+                    card.id,
+                    ModelStat {
+                        attempts: row.attempts,
+                        successes: row.successes,
+                        avg_latency_ms: row.total_latency_ms / u64::from(row.attempts.max(1)),
+                    },
+                );
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Ask the router for a model, using this workspace's registry and the
+    /// request outcomes recorded in its store.
+    ///
+    /// `max_input_micros_per_mtok` drops every card priced above it first.
+    pub fn route_decision(
+        &self,
+        profile: ExecutionProfile,
+        estimated_tokens: u32,
+        max_input_micros_per_mtok: Option<u64>,
+    ) -> Result<beast_provider::RouteDecision> {
+        let registry = self.registry()?;
+        let request = RouteRequest {
+            profile,
+            needs_tools: true,
+            estimated_tokens,
+            stats: self.route_stats()?,
+            allow_parallel_premium: false,
+        };
+        match max_input_micros_per_mtok {
+            Some(ceiling) => route_under_ceiling(&registry, &request, ceiling),
+            // A card with no context window cannot be budgeted, so it is never picked.
+            None => route_nonzero_window(&registry, &request),
+        }
+        .map_err(BeastError::Invalid)
+    }
+
+    /// The capabilities each manifest in `.beast/plugins/*.toml` would get.
+    ///
+    /// Nothing is loaded or run: there is no plugin runtime. A manifest that
+    /// asks for a protected capability is listed as refused.
+    pub fn plugins(&self, workspace: &Path) -> Result<Value> {
+        let mut files: Vec<_> = std::fs::read_dir(workspace.join(".beast/plugins"))
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|extension| extension == "toml"))
+            .collect();
+        files.sort();
+        let mut listed = Vec::new();
+        for path in files {
+            let file = path.file_name().map(|name| name.to_string_lossy().to_string());
+            let manifest: crate::PluginManifest = toml::from_str(&std::fs::read_to_string(&path)?)
+                .map_err(|error| BeastError::Invalid(format!("{}: {error}", path.display())))?;
+            listed.push(match self.load_plugin(&manifest) {
+                Ok(grant) => json!({
+                    "file": file,
+                    "name": grant.name,
+                    "tools": manifest.tools,
+                    "requested": manifest.requested,
+                    "granted": grant.effective,
+                    "runs": false,
+                }),
+                Err(error) => json!({
+                    "file": file,
+                    "name": manifest.name,
+                    "refused": error.to_string(),
+                    "runs": false,
+                }),
+            });
+        }
+        Ok(Value::Array(listed))
+    }
+
+    /// Every hypothesis the session recorded, with its status and evidence.
+    pub fn hypotheses(&self, session_id: &str) -> Result<Value> {
+        self.store.session(session_id)?;
+        Ok(crate::hypotheses::report(&self.store.events(session_id)?))
+    }
+
+    /// The full text of a shell result that a filter shortened in `session_id`.
+    pub fn raw_output(&self, session_id: &str, call_id: &str) -> Result<String> {
+        self.store.session(session_id)?;
+        crate::raw_output::stored(&self.store.events(session_id)?, call_id).ok_or_else(|| {
+            BeastError::Invalid(format!(
+                "no stored output for call {call_id}: only a shell result that was shortened has one"
+            ))
+        })
+    }
+
+    /// The compiled context of a session with the diagnostics a person needs
+    /// to see why a component was kept, dropped, or is suspect.
+    pub fn context_report(&self, session_id: &str) -> Result<Value> {
+        self.store.session(session_id)?;
+        let components = context_components(&self.store, session_id, "continue", &None)?;
+        let compiled = beast_context::compile(&components, 8_000);
+        Ok(json!({
+            "context": crate::explain_session(&self.store, session_id)?,
+            "selection": beast_context::explain(&compiled),
+            "lint": beast_context::lint(&components),
+            "duplicate_bodies": beast_context::duplicate_bodies(&components),
+            "topic_conflicts": beast_context::topic_conflicts(&components),
+        }))
+    }
+
+    /// How a task would be run, decided without calling a model or creating a session.
+    pub fn plan(
+        &self,
+        task: &str,
+        profile: Option<ExecutionProfile>,
+        contract: Option<&beast_verify::Contract>,
+    ) -> Result<Value> {
+        let profile = infer_profile(task, profile.or(self.config.profile.clone()));
+        let mut budget = self.config.budget.clone();
+        budget.max_delegations = delegation_ceiling(&profile, &budget);
+        let decision = self.route_decision(
+            profile.clone(),
+            beast_kernel::estimate_tokens(task).saturating_add(512),
+            None,
+        );
+        Ok(json!({
+            "task": beast_kernel::redact(task),
+            "profile": profile,
+            "tools": visible_tool_names(&profile),
+            "budget": budget,
+            "transcript_token_budget": self.transcript_budget(),
+            "configured_model": {"provider": self.config.provider, "model": self.config.model},
+            "router_suggestion": match decision {
+                Ok(decision) => json!(decision),
+                Err(error) => json!({"error": error.to_string()}),
+            },
+            "verification": match contract {
+                Some(contract) => json!({
+                    "contract": contract.id,
+                    "protect_tests": contract.protect_tests,
+                    "requirements": contract.requirements,
+                }),
+                None => json!({
+                    "contract": null,
+                    "note": "no contract: the task can end Incomplete at best, never Verified",
+                }),
+            },
+        }))
+    }
+}
