@@ -8,7 +8,9 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Path jail and default deny list | Verified | kernel and tools tests |
 | SQLite event hash chain | Verified | `chain_roundtrip_and_tamper_detection` |
 | Checkpoints of file bytes | Verified | store and acceptance tests |
-| Session resume | Verified | `beast resume <id>` and `App::resume` rebuild the transcript from recorded events and call the model again in the same session. A tool call with no recorded result is answered as unknown and is not run again. Request and tool-call counts carry over. A verified session, another workspace, a broken hash chain, and a session recorded without its transcript are refused. Scripted provider only. A running session has no lock, so a session that is still live in another process is not detected |
+| Session resume | Verified | `beast resume <id>` and `App::resume` rebuild the transcript from recorded events and call the model again in the same session. A tool call with no recorded result is answered as unknown and is not run again. Request and tool-call counts carry over. A verified session, another workspace, a broken hash chain, and a session recorded without its transcript are refused. Scripted provider only |
+| Session lease | Verified | A run or resume holds a 60 second lease and extends it every 20 seconds while it waits on the model or a tool. A second SQLite connection is refused while the lease is live and takes over at the deadline. A refused resume writes no event. Tested with two connections in one process, not two processes |
+| Contract bound to a session | Verified | `contract_bound` stores the contract and its SHA-256 in the hash chain. Resume reuses it. A contract with a different hash is refused. A session started without a contract is bound to the first one supplied |
 | Scripted provider | Verified | provider and acceptance tests |
 | OpenAI chat SSE tool calls | Verified | local TCP fixture, not api.openai.com |
 | Anthropic Messages SSE | Verified | local TCP fixture |

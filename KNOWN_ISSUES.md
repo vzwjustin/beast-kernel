@@ -10,10 +10,12 @@
 - MCP is newline-delimited JSON-RPC on stdio, as a client for `tools/list` and `tools/call` and as a server in `beast mcp`. There is no TCP or HTTP transport and no authorization flow. The client was tested against a fake server only.
 - ACP answers `initialize`, `session/new`, `session/prompt`, and `session/cancel`. It is not a full client.
 - Workers are local processes with a SQLite lease. SSH supervision spawns at most four commands. It is not a fleet.
-- `beast resume` cannot tell a crashed session from one that is still running in another process. Both have the status `running`. Resuming a live session would run two loops on one event chain.
+- A crashed run holds its session lease for up to 60 seconds. `beast resume` is refused until then.
+- If a run stalls past its lease and another run takes the session, the first run stops with an error at its next heartbeat. A tool that was already running in a blocking thread is not cancelled.
+- The lease test uses two SQLite connections in one process. Two `beast` processes were not raced against each other.
 - A resumed session gets a new wall-clock budget and a new loop-turn count. Request, tool-call, token-estimate, and cost-estimate counts continue from the last recorded model response. Filter byte counts recorded after that response are not restored.
 - The resumed transcript is the redacted one from the event log. A redacted value in an earlier tool call is not restored for the model.
-- The contract is not stored with the session. `beast resume` verifies only when `--contract` is passed again.
+- The bound contract is stored through the event redactor. If redaction changes its text, the stored copy no longer matches its hash and `beast resume` asks for `--contract` again. Sessions recorded before contracts were bound have no stored contract.
 - Self-improvement is a path denylist, not a trained optimizer.
 - The redactor covers common assignment and token shapes. It will miss a secret that does not match those patterns.
 - HTTPS tool requests are refused with an unavailable result. There is no TLS client in the tool.

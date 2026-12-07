@@ -817,3 +817,111 @@ async fn a_secret_in_a_tool_call_is_not_stored_in_the_recorded_transcript() {
     assert!(!stored.contains("sk-abcdefghij1234"), "{stored}");
     assert!(stored.contains("[REDACTED]"));
 }
+
+/// A session bound to `sum_contract` that stopped after reading the file.
+async fn stopped_sum_session(application: &App, dir: &Path) -> String {
+    fs::write(dir.join("demo.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    let mut first = RunRequest::task("fix add so it returns a sum");
+    first.script = Some(vec![ScriptStep::Tool {
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path": "demo.py"}),
+    }]);
+    first.contract = Some(sum_contract());
+    first.budget = Some(Budget { max_loop_turns: 1, ..Budget::default() });
+    application.run(first).await.unwrap().session_id
+}
+
+fn fix_script() -> Vec<ScriptStep> {
+    vec![
+        ScriptStep::Tool {
+            name: "write_file".into(),
+            arguments: serde_json::json!({
+                "path": "demo.py",
+                "content": "def add(a, b):\n    return a + b\n"
+            }),
+        },
+        ScriptStep::Text { text: "I updated add.".into() },
+    ]
+}
+
+#[tokio::test]
+async fn resume_keeps_the_bound_contract_and_refuses_a_different_one() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let session = stopped_sum_session(&application, dir.path()).await;
+
+    // A contract the unfixed file already satisfies.
+    let mut weaker = RunRequest::task("");
+    weaker.script = Some(vec![ScriptStep::Text { text: "done".into() }]);
+    weaker.contract = Some(
+        load_contract(
+            "id = \"sum\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"body\"\npath = \"demo.py\"\ntext = \"def add\"\n",
+        )
+        .unwrap(),
+    );
+    let error = application.resume(&session, weaker).await.unwrap_err();
+    assert!(error.to_string().contains("differs from the contract"), "{error}");
+    assert!(events_of(&application, &session, "session_resumed").is_empty());
+    assert_eq!(application.store.session(&session).unwrap().status, "budget_exhausted");
+
+    // Without a contract argument, the bound contract still decides. The file is not fixed.
+    let mut lazy = RunRequest::task("");
+    lazy.script = Some(vec![ScriptStep::Text { text: "I claim it is fixed.".into() }]);
+    let rejected = application.resume(&session, lazy).await.unwrap();
+    assert_eq!(rejected.verdict, Verdict::Rejected, "{rejected:?}");
+
+    let mut fixing = RunRequest::task("");
+    fixing.script = Some(fix_script());
+    let verified = application.resume(&session, fixing).await.unwrap();
+    assert_eq!(verified.verdict, Verdict::Verified, "{verified:?}");
+    assert_eq!(events_of(&application, &session, "contract_bound").len(), 1);
+    application.store.verify_chain(&session).unwrap();
+}
+
+#[tokio::test]
+async fn a_session_started_without_a_contract_is_bound_to_the_one_given_on_resume() {
+    let dir = workspace();
+    fs::write(dir.path().join("demo.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    let application = app(dir.path());
+    let mut first = RunRequest::task("look at add");
+    first.script = Some(vec![ScriptStep::Text { text: "looked".into() }]);
+    let session = application.run(first).await.unwrap().session_id;
+    assert!(events_of(&application, &session, "contract_bound").is_empty());
+
+    let mut second = RunRequest::task("");
+    second.script = Some(vec![ScriptStep::Text { text: "still not fixed".into() }]);
+    second.contract = Some(sum_contract());
+    let rejected = application.resume(&session, second).await.unwrap();
+    assert_eq!(rejected.verdict, Verdict::Rejected);
+    assert_eq!(events_of(&application, &session, "contract_bound").len(), 1);
+
+    // The binding from the first resume now applies without an argument.
+    let mut third = RunRequest::task("");
+    third.script = Some(fix_script());
+    let verified = application.resume(&session, third).await.unwrap();
+    assert_eq!(verified.verdict, Verdict::Verified, "{verified:?}");
+}
+
+#[tokio::test]
+async fn resume_refuses_a_session_another_run_holds_and_writes_nothing() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let session = stopped_sum_session(&application, dir.path()).await;
+    let store = &application.store;
+    // A finished run leaves no lease behind, so another holder can take it.
+    store.acquire_session_lease(&session, "other-run", beast_kernel::now_ms(), 60_000).unwrap();
+    let before = store.events(&session).unwrap().len();
+
+    let mut request = RunRequest::task("");
+    request.script = Some(fix_script());
+    let error = application.resume(&session, request.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("held by another run"), "{error}");
+    assert_eq!(store.events(&session).unwrap().len(), before);
+    assert_eq!(store.session(&session).unwrap().status, "budget_exhausted");
+    assert!(fs::read_to_string(dir.path().join("demo.py")).unwrap().contains("a - b"));
+
+    store.release_session_lease(&session, "other-run").unwrap();
+    let verified = application.resume(&session, request).await.unwrap();
+    assert_eq!(verified.verdict, Verdict::Verified, "{verified:?}");
+    store.acquire_session_lease(&session, "after", beast_kernel::now_ms(), 60_000).unwrap();
+}

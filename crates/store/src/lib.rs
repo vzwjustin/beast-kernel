@@ -98,6 +98,11 @@ CREATE TABLE IF NOT EXISTS model_stats (
     successes INTEGER NOT NULL,
     total_latency_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS session_leases (
+    session_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    expires_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS lessons (
     id TEXT PRIMARY KEY,
     root_cause TEXT NOT NULL,
@@ -617,6 +622,57 @@ impl Store {
         Ok(())
     }
 
+    /// Take or extend the lease that marks a session as being driven.
+    ///
+    /// One statement decides it, so two connections cannot both win. The
+    /// lease is granted when no one holds it, when `owner` already holds it,
+    /// or when the holder's lease expired at or before `now_ms`. Otherwise
+    /// the error names the remaining time and nothing is written.
+    pub fn acquire_session_lease(
+        &self,
+        session_id: &str,
+        owner: &str,
+        now_ms: u128,
+        ttl_ms: u64,
+    ) -> Result<()> {
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let expires = now.saturating_add(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "INSERT INTO session_leases (session_id, owner, expires_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id) DO UPDATE SET owner = excluded.owner, expires_ms = excluded.expires_ms
+                 WHERE session_leases.owner = excluded.owner OR session_leases.expires_ms <= ?4",
+                params![session_id, owner, expires, now],
+            )
+            .map_err(storage)?;
+        if changed == 1 {
+            return Ok(());
+        }
+        let held_until: i64 = conn
+            .query_row(
+                "SELECT expires_ms FROM session_leases WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        Err(BeastError::Invalid(format!(
+            "session {session_id} is held by another run for up to {} more ms",
+            held_until.saturating_sub(now)
+        )))
+    }
+
+    /// Drop the lease if `owner` still holds it. Another owner's lease is left alone.
+    pub fn release_session_lease(&self, session_id: &str, owner: &str) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM session_leases WHERE session_id = ?1 AND owner = ?2",
+            params![session_id, owner],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
     /// The most recently written task of a session.
     pub fn task_for_session(&self, session_id: &str) -> Result<Task> {
         let conn = self.lock()?;
@@ -1000,6 +1056,35 @@ mod tests {
     use super::{db_path, Lesson, SessionRow, Store};
     use beast_kernel::{now_rfc3339, MemoryClass, MemoryRecord, VerificationState};
     use std::fs;
+
+    #[test]
+    fn a_live_lease_refuses_a_second_connection_until_it_expires_or_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Store::open(&db_path(dir.path())).unwrap();
+        let second = Store::open(&db_path(dir.path())).unwrap();
+        first.acquire_session_lease("s", "a", 1_000, 60_000).unwrap();
+        // The holder extends its own lease.
+        first.acquire_session_lease("s", "a", 2_000, 60_000).unwrap();
+
+        let error = second.acquire_session_lease("s", "b", 3_000, 60_000).unwrap_err();
+        assert!(error.to_string().contains("held by another run"), "{error}");
+        assert!(error.to_string().contains("59000"), "{error}");
+        // A refused attempt wrote nothing: the first holder can still extend.
+        first.acquire_session_lease("s", "a", 4_000, 60_000).unwrap();
+        // Another session is not affected.
+        second.acquire_session_lease("other", "b", 3_000, 60_000).unwrap();
+
+        // Releasing under the wrong owner leaves the lease in place.
+        second.release_session_lease("s", "b").unwrap();
+        assert!(second.acquire_session_lease("s", "b", 5_000, 60_000).is_err());
+
+        // Expiry at exactly the deadline hands the lease over, and the old holder is then refused.
+        second.acquire_session_lease("s", "b", 64_000, 60_000).unwrap();
+        assert!(first.acquire_session_lease("s", "a", 65_000, 60_000).is_err());
+
+        second.release_session_lease("s", "b").unwrap();
+        first.acquire_session_lease("s", "a", 66_000, 60_000).unwrap();
+    }
 
     #[test]
     fn chain_roundtrip_and_tamper_detection() {

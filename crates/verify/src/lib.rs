@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use beast_kernel::{CheckResult, CheckStatus, Verdict};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 mod evalset;
 pub use evalset::{eval_gate, EvalPlan};
@@ -37,7 +37,7 @@ mod counterfactual;
 
 pub use counterfactual::{counterfactual_class, counterfactual_is_not_a_verdict};
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Contract {
     pub id: String,
     #[serde(default)]
@@ -46,7 +46,7 @@ pub struct Contract {
     pub requirements: Vec<Requirement>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Requirement {
     Command { id: String, command: String, expect_exit: i32 },

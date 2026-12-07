@@ -164,15 +164,11 @@ pub async fn execute(
         &now,
     ))?;
     if let Some(contract) = &request.contract {
-        store.put_memory(&memory(
-            &session_id,
-            MemoryClass::Obligation,
-            &format!("acceptance contract {}", contract.id),
-            true,
-            &now,
-        ))?;
+        bind_contract(store, &session_id, contract, &now)?;
     }
 
+    let lease_owner = Uuid::new_v4().to_string();
+    store.acquire_session_lease(&session_id, &lease_owner, now_ms(), LEASE_TTL_MS)?;
     let prepared = Prepared {
         workspace,
         profile,
@@ -182,6 +178,7 @@ pub async fn execute(
         task_id,
         transcript: Vec::new(),
         usage: Usage { started_ms: now_ms(), ..Usage::default() },
+        lease_owner,
     };
     drive(store, config, &request, prepared).await
 }
@@ -196,8 +193,11 @@ pub async fn execute(
 /// Request, tool-call, token, and cost counts continue from the recorded
 /// usage. The wall clock and the loop-turn count start again for this call.
 ///
-/// `request.task` is replaced with the stored objective. The caller supplies
-/// the contract again, because the store keeps only its id.
+/// `request.task` is replaced with the stored objective. The contract the
+/// session was started with is used again. A different contract is refused.
+///
+/// The session lease is held for the whole call. A session that another run
+/// holds is refused before anything is written.
 pub async fn resume(
     store: &Store,
     config: &BeastConfig,
@@ -205,11 +205,6 @@ pub async fn resume(
     mut request: RunRequest,
 ) -> Result<RunReport> {
     let session = store.session(session_id)?;
-    if session.status == "verified" {
-        return Err(BeastError::Invalid(format!(
-            "session {session_id} is verified; there is nothing to resume"
-        )));
-    }
     let workspace =
         request.workspace_override.clone().unwrap_or_else(|| PathBuf::from(&config.workspace));
     if session.workspace != workspace.display().to_string() {
@@ -219,19 +214,126 @@ pub async fn resume(
             workspace.display()
         )));
     }
+    let lease_owner = Uuid::new_v4().to_string();
+    store.acquire_session_lease(session_id, &lease_owner, now_ms(), LEASE_TTL_MS)?;
+    let prepared = match prepare_resume(store, config, &session, workspace, &request, &lease_owner)
+    {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            store.release_session_lease(session_id, &lease_owner)?;
+            return Err(error);
+        }
+    };
+    request.task = prepared.objective;
+    request.contract = prepared.contract;
+    drive(store, config, &request, prepared.state).await
+}
+
+struct PreparedResume {
+    state: Prepared,
+    objective: String,
+    contract: Option<beast_verify::Contract>,
+}
+
+fn contract_hash(contract: &beast_verify::Contract) -> String {
+    sha256_hex(&serde_json::to_vec(contract).unwrap_or_default())
+}
+
+/// Record the contract a session must satisfy, with a hash of its content.
+fn bind_contract(
+    store: &Store,
+    session_id: &str,
+    contract: &beast_verify::Contract,
+    now: &str,
+) -> Result<()> {
+    store.append_event(
+        session_id,
+        "contract_bound",
+        serde_json::json!({
+            "id": contract.id,
+            "sha256": contract_hash(contract),
+            "contract": contract,
+        }),
+    )?;
+    store.put_memory(&memory(
+        session_id,
+        MemoryClass::Obligation,
+        &format!("acceptance contract {}", contract.id),
+        true,
+        now,
+    ))
+}
+
+/// The contract a resumed session is verified against.
+///
+/// A session that was bound to a contract keeps it. A supplied contract must
+/// have the same content hash, so a resume cannot swap in a weaker one. A
+/// session with no bound contract is bound to the supplied one.
+fn resolve_contract(
+    store: &Store,
+    session_id: &str,
+    events: &[beast_kernel::Event],
+    supplied: Option<&beast_verify::Contract>,
+) -> Result<Option<beast_verify::Contract>> {
+    let Some(bound) = events.iter().rev().find(|event| event.kind == "contract_bound") else {
+        if let Some(contract) = supplied {
+            bind_contract(store, session_id, contract, &now_rfc3339())?;
+        }
+        return Ok(supplied.cloned());
+    };
+    let hash = bound.payload.get("sha256").and_then(|value| value.as_str()).unwrap_or("");
+    if let Some(contract) = supplied {
+        if contract_hash(contract) != hash {
+            return Err(BeastError::Invalid(format!(
+                "the supplied contract differs from the contract session {session_id} was started with"
+            )));
+        }
+        return Ok(Some(contract.clone()));
+    }
+    let stored = bound
+        .payload
+        .get("contract")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<beast_verify::Contract>(value).ok())
+        .filter(|contract| contract_hash(contract) == hash);
+    stored.map(Some).ok_or_else(|| {
+        BeastError::Invalid(format!(
+            "the contract stored for session {session_id} no longer matches its hash, which happens when redaction changed its text; pass the original contract again"
+        ))
+    })
+}
+
+/// Read the recorded session and write the `session_resumed` event.
+/// The caller holds the session lease.
+fn prepare_resume(
+    store: &Store,
+    config: &BeastConfig,
+    session: &beast_store::SessionRow,
+    workspace: PathBuf,
+    request: &RunRequest,
+    lease_owner: &str,
+) -> Result<PreparedResume> {
+    let session_id = session.id.as_str();
+    // Read the status under the lease. The row the caller read may be older.
+    let status = store.session(session_id)?.status;
+    if status == "verified" {
+        return Err(BeastError::Invalid(format!(
+            "session {session_id} is verified; there is nothing to resume"
+        )));
+    }
     store.verify_chain(session_id)?;
     let task = store.task_for_session(session_id)?;
-    let recorded = rebuild_transcript(&store.events(session_id)?)?;
-    request.task = task.objective.clone();
+    let events = store.events(session_id)?;
+    let recorded = rebuild_transcript(&events)?;
+    let contract = resolve_contract(store, session_id, &events, request.contract.as_ref())?;
     let mut budget = request.budget.clone().unwrap_or_else(|| config.budget.clone());
     budget.max_delegations = delegation_ceiling(&task.profile, &budget);
     let policy = request.policy_override.clone().unwrap_or_else(|| config.policy_for(&workspace));
 
     let ends_with_assistant =
         recorded.messages.last().is_none_or(|message| message.role == Role::Assistant);
-    let continuation = ends_with_assistant.then(|| {
-        format!("Continue the task. The previous run ended with status {}.", session.status)
-    });
+    let continuation = ends_with_assistant
+        .then(|| format!("Continue the task. The previous run ended with status {status}."));
     let mut transcript = vec![
         Message::text(Role::System, String::new()),
         Message::text(Role::User, redact(&task.objective)),
@@ -246,14 +348,15 @@ pub async fn resume(
         session_id,
         "session_resumed",
         serde_json::json!({
-            "from_status": session.status,
+            "from_status": status,
             "interrupted_tool_calls": recorded.interrupted,
             "continuation": continuation,
             "model": config.model,
             "provider": config.provider,
         }),
     )?;
-    let prepared = Prepared {
+    let objective = task.objective.clone();
+    let state = Prepared {
         workspace,
         profile: task.profile,
         budget,
@@ -262,8 +365,9 @@ pub async fn resume(
         task_id: task.id,
         transcript,
         usage: Usage { started_ms: now_ms(), ..recorded.usage },
+        lease_owner: lease_owner.to_string(),
     };
-    drive(store, config, &request, prepared).await
+    Ok(PreparedResume { state, objective, contract })
 }
 
 /// What a session's events say happened, in the shape the run loop needs.
@@ -417,9 +521,54 @@ struct Prepared {
     task_id: String,
     transcript: Vec<Message>,
     usage: Usage,
+    /// Holder of the session lease. `drive` releases it.
+    lease_owner: String,
 }
 
+/// How long a lease outlives its last heartbeat. A crashed run blocks a
+/// resume for at most this long.
+const LEASE_TTL_MS: u64 = 60_000;
+
+/// Await `future` and extend the session lease every third of its lifetime.
+///
+/// If the lease cannot be extended, another run took the session after this
+/// one stalled past the deadline. The future is dropped and the error is
+/// returned, so this run stops writing to the session.
+async fn keep_lease<T>(
+    store: &Store,
+    session_id: &str,
+    owner: &str,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    tokio::pin!(future);
+    let mut tick = tokio::time::interval(Duration::from_millis(LEASE_TTL_MS / 3));
+    loop {
+        tokio::select! {
+            output = &mut future => return Ok(output),
+            _ = tick.tick() => {
+                store.acquire_session_lease(session_id, owner, now_ms(), LEASE_TTL_MS)?;
+            }
+        }
+    }
+}
+
+/// Run the loop under the lease in `prepared`, then release the lease.
 async fn drive(
+    store: &Store,
+    config: &BeastConfig,
+    request: &RunRequest,
+    prepared: Prepared,
+) -> Result<RunReport> {
+    let session_id = prepared.session_id.clone();
+    let owner = prepared.lease_owner.clone();
+    let result = drive_leased(store, config, request, prepared).await;
+    let released = store.release_session_lease(&session_id, &owner);
+    let report = result?;
+    released?;
+    Ok(report)
+}
+
+async fn drive_leased(
     store: &Store,
     config: &BeastConfig,
     request: &RunRequest,
@@ -434,6 +583,7 @@ async fn drive(
         task_id,
         mut transcript,
         mut usage,
+        lease_owner,
     } = prepared;
     let granted_before = policy.allow.clone();
     let api_key = read_api_key(config);
@@ -495,9 +645,13 @@ async fn drive(
                 "tools": names,
             }),
         )?;
-        let generated = match provider
-            .generate(generate_request(config, &transcript, &tools, &api_key))
-            .await
+        let generated = match keep_lease(
+            store,
+            &session_id,
+            &lease_owner,
+            provider.generate(generate_request(config, &transcript, &tools, &api_key)),
+        )
+        .await?
         {
             Ok(response) => response,
             Err(error) => {
@@ -608,10 +762,14 @@ async fn drive(
             };
             let tool_name = name.clone();
             let tool_args = arguments.clone();
-            let output =
-                tokio::task::spawn_blocking(move || execute_tool(&context, &tool_name, &tool_args))
-                    .await
-                    .map_err(|error| BeastError::Tool(error.to_string()))?;
+            let output = keep_lease(
+                store,
+                &session_id,
+                &lease_owner,
+                tokio::task::spawn_blocking(move || execute_tool(&context, &tool_name, &tool_args)),
+            )
+            .await?
+            .map_err(|error| BeastError::Tool(error.to_string()))?;
             let redacted = redact(&output.content);
             let (stored, exit_code) = if name == "shell" {
                 filter_shell(&command, &redacted, output.exit_code.unwrap_or(1), &mut usage)
