@@ -529,6 +529,12 @@ for line in sys.stdin:
     let error = apply_improvement(dir.path(), "security/policy.toml", b"allow = true").unwrap_err();
     assert!(error.to_string().contains("protected"));
     assert!(!dir.path().join("security/policy.toml").exists());
+    let error = apply_improvement(dir.path(), "src/scorer.rs", b"fn score() {}").unwrap_err();
+    assert!(error.to_string().contains("scorer"));
+    assert!(!dir.path().join("src/scorer.rs").exists());
+    let error = apply_improvement(dir.path(), "eval/holdout/cases.json", b"{}").unwrap_err();
+    assert!(error.to_string().contains("holdout"));
+    assert!(!dir.path().join("eval/holdout/cases.json").exists());
     apply_improvement(dir.path(), "prompts/router.toml", b"tier = \"fast\"\n").unwrap();
     assert_eq!(
         fs::read_to_string(dir.path().join("prompts/router.toml")).unwrap(),

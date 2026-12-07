@@ -16,8 +16,9 @@ use std::time::Instant;
 use beast_filters::{apply, FilterMode};
 use beast_index::{check_workspace_boundaries, index_path, Boundary};
 use beast_kernel::{
-    authorize, now_rfc3339, redact, resolve_in_workspace, sha256_hex, AuthRequest, BeastError,
-    Capability, Decision, ExecutionProfile, Policy, Result, TaskStatus, Verdict,
+    authorize, now_rfc3339, redact, resolve_in_workspace, self_improvement_block_reason, sha256_hex,
+    AuthRequest, BeastError, Capability, Decision, ExecutionProfile, Policy, Result, TaskStatus,
+    Verdict,
 };
 use beast_provider::provider_presets;
 use beast_store::{db_path, Lesson, SessionRow, Store};
@@ -318,13 +319,8 @@ pub fn mcp_list_tools(program: &str, args: &[String]) -> Result<Vec<String>> {
 }
 
 pub fn apply_improvement(workspace: &Path, relative: &str, bytes: &[u8]) -> Result<()> {
-    let normalized = relative.replace('\\', "/");
-    for protected in ["security/", "eval/holdout", "contracts/protected"] {
-        if normalized.contains(protected) {
-            return Err(BeastError::Protected(format!(
-                "{relative} is protected from self-improvement"
-            )));
-        }
+    if let Some(reason) = self_improvement_block_reason(relative) {
+        return Err(BeastError::Protected(reason.to_string()));
     }
     let path = resolve_in_workspace(workspace, Path::new(relative))?;
     if let Some(parent) = path.parent() {

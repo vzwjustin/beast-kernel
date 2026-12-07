@@ -41,16 +41,23 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registry_cards_keep_unverified_limits() {
-        let verified: Vec<String> = builtin_registry()
-            .into_iter()
-            .filter(|card| card.verified_limits)
-            .map(|card| card.id)
-            .collect();
-        assert!(
-            verified.is_empty(),
-            "builtin cards with verified_limits == true: {}",
-            verified.join(", ")
-        );
+    fn remote_builtin_cards_keep_unverified_limits() {
+        let cards = builtin_registry();
+        let mut saw_openai = false;
+        let mut saw_anthropic = false;
+        for card in &cards {
+            if card.provider == "mock" {
+                continue;
+            }
+            assert!(
+                !card.verified_limits,
+                "{} is a registry seed, not a live limit probe",
+                card.id
+            );
+            saw_openai |= card.id == "openai-small";
+            saw_anthropic |= card.id == "anthropic-messages";
+        }
+        assert!(saw_openai);
+        assert!(saw_anthropic);
     }
 }

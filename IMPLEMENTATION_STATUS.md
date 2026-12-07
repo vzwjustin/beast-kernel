@@ -33,19 +33,26 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Concurrent claims | Verified | acceptance test |
 | MCP tools/list without grants | Verified | acceptance test |
 | MCP tools/call | Verified | `mcp.rs` tests. A denied call is not written. Tool text cannot change the policy. Fake server only |
-| Self-improvement path lock | Verified | acceptance test |
+| Self-improvement path lock | Verified | `self_improvement_block_reason` plus acceptance. `security/`, `eval/holdout`, `contracts/protected`, and `scorer` paths are refused |
 | Architecture boundary check | Implemented | `beast contracts` reads `.beast/architecture.toml` |
 | CLI command set in `main.rs` | Implemented | CLI integration test covers doctor, init, run. `subscriptions` and `connect` are the subscription row |
 | Mission-control text and one Ratatui frame | Verified | TUI tests |
 | Interactive TUI key loop | Verified | `handle_key` and `draw_mission` against TestBackend. No live terminal was attached |
+| `beast mission --keys` | Verified | CLI replay through `handle_key` and `draw_mission`. `--interactive` exits when stdin is not a terminal |
+| Event timeline pane | Verified | `draw_timeline` against TestBackend. It renders recorded events only |
 | Experiment git worktrees | Verified | `worktree.rs`. Detached worktree under `.beast/worktrees`. Name jail tested |
-| Docker, journalctl, and go test filters | Verified | filter tests. A drop-all rule cannot erase `panic` or `FAILED` or change the exit code |
+| Experiment base gate | Verified | `accept_experiment` returns `base revision moved` and does not return the summary |
+| Docker, journalctl, go test, terraform, kubectl, and gradle filters | Verified | filter tests. A drop-all rule cannot erase `panic` or `FAILED` or change the exit code |
 | Local status page | Implemented | `beast serve`; no browser test in CI |
-| Full-text and tree-sitter index | Unimplemented | regex index is integrated and labeled inferred for imports |
+| Rust Tree-sitter index | Verified | Rust symbols are `ParserKind::TreeSitter`. Python, TypeScript, and Go stay on the line parser. Imports stay inferred. Full-text search is unimplemented |
 | LSP, DAP, rr, perf, eBPF | Unimplemented | |
 | ACP | Unimplemented | |
-| MCP server | Unimplemented | the client can list and call; BEAST does not serve MCP |
+| MCP server handler | Verified | `handle_mcp_request`. A denied `tools/call` does not run the handler. No TCP listener |
 | Remote workers | Unimplemented | local supervise only |
 | SWE-bench and harness-versus-harness eval | Unimplemented | filter microbenchmark only |
 | Formal verification | Unimplemented | certificates say they are empirical |
-| OS filesystem sandbox | Unimplemented | network namespace only, when `unshare` exists |
+| Filesystem sandbox fail-closed | Verified | `run_sandboxed` returns `filesystem sandbox unavailable` when the named binary is missing and does not run the command. `bwrap` is not installed here, so a real confinement run is not recorded |
+| Hypothesis ledger | Verified | in-memory ledger. Rejected hypotheses are omitted from `for_prompt` |
+| Lessons by signature | Verified | exact `signature` column match. Loose `relevant_lessons` is unchanged |
+| Provider protocol fixtures | Verified | OpenAI and Anthropic SSE fixtures parse `Hello`. Remote builtin cards keep `verified_limits` false |
+| Protected diff gate | Verified | `verify` rejects a diff that touches holdout, protected contracts, security, or scorer paths |
