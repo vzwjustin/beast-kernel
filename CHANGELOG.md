@@ -80,4 +80,15 @@ Also in this tree:
 - Rust identifier calls are inferred symbols, separate from function definitions. A forked session can check that the parent hash chain still verifies.
 - Secret paths such as `.env` are not returned or written without `ReadSecret`, and writes to them are refused. PEM private keys are redacted. An unverified snapshot cannot change a model card. A `not_a_fix` counterfactual keeps the verdict rejected. Make directory noise can be filtered without hiding `error:`.
 
+Also in this tree:
+
+- Mission control accepts `/` to filter recorded events. An empty query still shows every event. `q` quits only when search is closed.
+- `beast search` prints literal workspace hits. An empty query exits with an error and does not read files.
+- `callers_of` lists indexed call symbols. A definition of the same name is not a caller.
+- `ddmin` reduces a line list against a caller-supplied predicate. It does not run a test suite.
+- Checkpoint path diff lists files unique to each saved checkpoint and does not restore them.
+- A run records one `context_budget` event. The text names the token estimate and contains no progress percentage.
+- Shell lines that contain `sudo`, a pipe into `sh`, `chmod 777`, `rm -rf /`, or `mkfs` are refused before a process starts. Slack tokens are redacted. A card with a zero context window is not routed.
+- LSP `workspace/symbol` returns indexed names only. DAP `stepIn` and `stepOut` stay unsupported. MCP `roots/list` is denied and does not echo the workspace path. ACP `session/load` does not read a file. SSH plans that contain `IdentityFile` or `ProxyJump` are refused. Experiment programs named `python`, `node`, `perl`, or `ruby` are refused before a worktree is created. Vitest `PASS` lines can be filtered without hiding `FAIL`.
+
 Not in this version: a live model-limit probe, a signed-in subscription CLI run, a compiled Mac app, a worker fleet, an official benchmark score, and a formal proof.

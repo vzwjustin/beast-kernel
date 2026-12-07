@@ -37,7 +37,7 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Architecture boundary check | Verified | acceptance test: `app` depending on `kernel` is reported; a serde dependency is not |
 | CLI command set in `main.rs` | Implemented | CLI integration test covers doctor, init, run. `subscriptions` and `connect` are the subscription row |
 | Mission-control text and one Ratatui frame | Verified | TUI tests |
-| Interactive TUI key loop | Verified | `handle_key` and `draw_mission` against TestBackend. No live terminal was attached |
+| Interactive TUI key loop | Verified | `handle_key` and `draw_mission` against TestBackend. `/` filters recorded events. No live terminal was attached |
 | `beast mission --keys` | Verified | CLI replay through `handle_key` and `draw_mission`. `--interactive` exits when stdin is not a terminal |
 | Mission event loop | Verified | Injected events, and a pseudoterminal session where `q` made `beast mission --interactive` exit 0. A person has not used that session |
 | Event timeline pane | Verified | `draw_timeline` against TestBackend. It renders recorded events only |
@@ -47,8 +47,8 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Local status page | Verified | `status_body` for `/api/doctor` contains `sqlite`. No browser was opened and the test does not bind a port |
 | Tree-sitter index | Verified | Rust, Python, TypeScript, TSX, and Go symbols are `ParserKind::TreeSitter` when a tree is returned. A missing tree stays `ParserKind::Line`. Imports stay inferred |
 | Content search | Verified | `search_content` finds a comment line the symbol index does not. Symlinked directories outside the root are not read. Not Tantivy |
-| LSP document symbols | Verified | `handle_lsp_request` and `beast lsp` return indexed symbols and a definition location. A path outside the workspace is rejected. Hover, completion, and diagnostics are refused. No editor was attached |
-| DAP | Verified | `beast dap` and `handle_dap_request`. Breakpoints, launch, attach, threads, stack, scopes, next, and continue are unsupported and do not spawn |
+| LSP document symbols | Verified | `handle_lsp_request` and `beast lsp` return indexed symbols, a definition location, file-level inferred references, and `workspace/symbol` hits from the index. A path outside the workspace is rejected. Hover, completion, and diagnostics are refused. No editor was attached |
+| DAP | Verified | `beast dap` and `handle_dap_request`. Breakpoints, launch, attach, threads, stack, scopes, next, continue, evaluate, variables, stepIn, and stepOut are unsupported and do not spawn |
 | perf and rr | Unimplemented | `optional_tool_available` is false here. No profile or recording was captured |
 | eBPF | Unimplemented | no probe is wired |
 | ACP session handler | Verified | initialize, session/new, session/prompt, and session/cancel. `authenticate` does not echo a secret. `fs/readTextFile` does not read the file. Network permission is denied. This is not a full ACP client |
