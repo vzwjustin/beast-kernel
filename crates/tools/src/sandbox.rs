@@ -511,6 +511,34 @@ mod tests {
     }
 
     #[test]
+    fn bwrap_run_creates_cwd_file_and_leaves_host_parent_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("project");
+        fs::create_dir(&cwd).unwrap();
+        let cwd = cwd.canonicalize().unwrap();
+        assert_ne!(cwd, Path::new("/"));
+        let parent = cwd.parent().expect("temp cwd has a parent");
+        let sibling = parent.join("host-sibling.txt");
+        let inside = cwd.join("inside.txt");
+        assert!(sibling.is_absolute());
+        assert!(!inside.exists());
+        assert!(fs::symlink_metadata(&sibling).is_err());
+        let sibling_text = sibling.to_str().expect("utf-8 sibling path");
+        assert!(!sibling_text.contains('\''), "{sibling_text}");
+
+        let command =
+            format!("/usr/bin/touch inside.txt || exit 1; /usr/bin/touch '{sibling_text}' || true");
+        let (code, output) = run_sandboxed("bwrap", &cwd, &command).expect("bwrap confinement run");
+        assert_eq!(code, 0, "exit {code}, output: {output}");
+        assert!(inside.is_file(), "inside.txt missing after sandbox run; output: {output}");
+        assert!(
+            fs::symlink_metadata(&sibling).is_err(),
+            "host sibling {} was created; output: {output}",
+            sibling.display()
+        );
+    }
+
+    #[test]
     fn root_and_missing_cwd_are_unavailable() {
         let root_error = bwrap_arguments(Path::new("/"), "true").unwrap_err();
         assert!(root_error.contains("filesystem sandbox unavailable"), "{root_error}");
