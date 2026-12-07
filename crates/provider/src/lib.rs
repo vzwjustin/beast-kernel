@@ -28,8 +28,8 @@ pub use native::{
 };
 pub use parse::{parse_anthropic_sse, parse_openai_sse};
 pub use route::{
-    builtin_registry, estimate_cost_micros, load_registry, provider_presets, route, ModelCard,
-    ModelStat, ProviderPreset, RouteDecision, RouteRequest,
+    builtin_registry, estimate_cost_micros, load_registry, provider_presets, route,
+    route_under_ceiling, ModelCard, ModelStat, ProviderPreset, RouteDecision, RouteRequest,
 };
 pub use subscription::{
     parse_subscription_output, probe_subscriptions, subscription_spec, SubscriptionProvider,
