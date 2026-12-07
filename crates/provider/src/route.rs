@@ -254,6 +254,21 @@ pub fn route_nonzero_window(
     route(&nonzero, request)
 }
 
+/// Return a clone of the registry card whose id is `id`.
+///
+/// An empty id, or an id that is not in `registry`, is an error. The clone
+/// keeps the card's `context_window` and `verified_limits`.
+pub fn route_named(registry: &[ModelCard], id: &str) -> Result<ModelCard, String> {
+    if id.is_empty() {
+        return Err("unknown model id".into());
+    }
+    registry
+        .iter()
+        .find(|card| card.id == id)
+        .cloned()
+        .ok_or_else(|| format!("unknown model id {id}"))
+}
+
 pub fn route(registry: &[ModelCard], request: &RouteRequest) -> Result<RouteDecision, String> {
     let mut eligible: Vec<&ModelCard> = registry
         .iter()
@@ -339,7 +354,8 @@ fn score(card: &ModelCard, stats: &HashMap<String, ModelStat>) -> f64 {
 mod tests {
     use super::{
         builtin_registry, card_ignoring_unverified_snapshot, estimate_cost_micros, load_registry,
-        route, route_nonzero_window, route_under_ceiling, ModelCard, ModelStat, RouteRequest,
+        route, route_named, route_nonzero_window, route_under_ceiling, ModelCard, ModelStat,
+        RouteRequest,
     };
     use beast_kernel::ExecutionProfile;
     use std::collections::HashMap;
@@ -579,6 +595,43 @@ verified_limits = true
             }
             saw_remote = true;
             assert!(!card.verified_limits, "{}", card.id);
+        }
+        assert!(saw_remote);
+    }
+
+    #[test]
+    fn route_named_rejects_empty_and_missing_ids() {
+        let registry = vec![card_with_window("local", 1_000)];
+        let empty = route_named(&registry, "").unwrap_err();
+        assert!(empty.contains("unknown"), "{empty}");
+        let missing = route_named(&registry, "missing-model").unwrap_err();
+        assert!(missing.contains("unknown"), "{missing}");
+    }
+
+    #[test]
+    fn route_named_returns_local_card_with_window_1000() {
+        let registry = vec![card_with_window("local", 1_000)];
+        let card = route_named(&registry, "local").unwrap();
+        assert_eq!(card.id, "local");
+        assert_eq!(card.context_window, 1_000);
+        assert!(!card.verified_limits);
+        assert!(!registry[0].verified_limits);
+    }
+
+    #[test]
+    fn route_named_keeps_builtin_remote_cards_unverified() {
+        let registry = builtin_registry();
+        let mut saw_remote = false;
+        for seed in &registry {
+            if seed.local {
+                continue;
+            }
+            saw_remote = true;
+            let card = route_named(&registry, &seed.id).unwrap();
+            assert_eq!(card.id, seed.id);
+            assert_eq!(card.context_window, seed.context_window);
+            assert!(!card.verified_limits, "{}", seed.id);
+            assert!(!seed.verified_limits, "{}", seed.id);
         }
         assert!(saw_remote);
     }
