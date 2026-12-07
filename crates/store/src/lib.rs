@@ -150,6 +150,14 @@ pub struct Store {
     conn: Mutex<Connection>,
 }
 
+/// `export_session` writes `session`, `events`, and `memories`.
+/// This store round-trips the session row and its event chain.
+#[derive(Deserialize)]
+struct SessionExport {
+    session: SessionRow,
+    events: Vec<Event>,
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -298,25 +306,56 @@ impl Store {
     }
 
     pub fn verify_chain(&self, session_id: &str) -> Result<()> {
-        let events = self.events(session_id)?;
-        let mut prev = "genesis".to_string();
-        for event in events {
-            if event.prev_hash != prev {
-                return Err(BeastError::Storage(format!(
-                    "event {} breaks the hash chain",
-                    event.id
-                )));
-            }
-            let expected = chain_hash(&prev, &event.payload);
-            if expected != event.hash {
-                return Err(BeastError::Storage(format!(
-                    "event {} payload hash mismatch",
-                    event.id
-                )));
-            }
-            prev = event.hash;
+        ensure_chain(&self.events(session_id)?)
+    }
+
+    /// Replay an exported session under a new id.
+    ///
+    /// Accepts the `session` and `events` object `export_session` writes.
+    /// Extra keys such as `memories` are ignored. The inserted id is
+    /// `imported:` plus the exported id, so an existing id is not replaced.
+    /// Events are written only after every `prev_hash` and `hash` matches
+    /// `chain_hash` recomputed from the exported payloads, starting at
+    /// `genesis`. A mismatch leaves the destination without that session.
+    pub fn import_session_export(&self, value: &serde_json::Value) -> Result<String> {
+        let export: SessionExport = serde::Deserialize::deserialize(value)
+            .map_err(|error| BeastError::Storage(error.to_string()))?;
+        ensure_chain(&export.events)?;
+        let id = format!("imported:{}", export.session.id);
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(storage)?;
+        tx.execute(
+            "INSERT INTO sessions (id, created_at, updated_at, provider, model, status, workspace, parent_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                export.session.created_at,
+                export.session.updated_at,
+                export.session.provider,
+                export.session.model,
+                export.session.status,
+                export.session.workspace,
+                export.session.parent_id
+            ],
+        )
+        .map_err(storage)?;
+        for event in &export.events {
+            tx.execute(
+                "INSERT INTO events (session_id, ts, kind, payload, prev_hash, hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    id,
+                    event.ts,
+                    event.kind,
+                    event.payload.to_string(),
+                    event.prev_hash,
+                    event.hash
+                ],
+            )
+            .map_err(storage)?;
         }
-        Ok(())
+        tx.commit().map_err(storage)?;
+        Ok(id)
     }
 
     pub fn put_memory(&self, memory: &MemoryRecord) -> Result<()> {
@@ -813,6 +852,21 @@ fn storage(error: rusqlite::Error) -> BeastError {
     BeastError::Storage(error.to_string())
 }
 
+fn ensure_chain(events: &[Event]) -> Result<()> {
+    let mut prev = "genesis".to_string();
+    for event in events {
+        if event.prev_hash != prev {
+            return Err(BeastError::Storage(format!("event {} breaks the hash chain", event.id)));
+        }
+        let expected = chain_hash(&prev, &event.payload);
+        if expected != event.hash {
+            return Err(BeastError::Storage(format!("event {} payload hash mismatch", event.id)));
+        }
+        prev = event.hash.clone();
+    }
+    Ok(())
+}
+
 #[must_use]
 pub fn db_path(workspace: &Path) -> PathBuf {
     workspace.join(".beast").join("beast.db")
@@ -1047,5 +1101,129 @@ mod tests {
         assert_eq!(again, 0);
         assert_eq!(dest.lessons_by_signature("overflow addition").unwrap(), found);
         assert_eq!(dest.session("s").unwrap().status, "running");
+    }
+
+    #[test]
+    fn import_session_export_round_trips_through_store_reads() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let dest_dir = tempfile::tempdir().unwrap();
+        let source = Store::open(&db_path(source_dir.path())).unwrap();
+        let dest = Store::open(&db_path(dest_dir.path())).unwrap();
+        let now = now_rfc3339();
+        source
+            .create_session(&SessionRow {
+                id: "s".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                provider: "mock".into(),
+                model: "mock-fast".into(),
+                status: "running".into(),
+                workspace: source_dir.path().display().to_string(),
+                parent_id: Some("parent".into()),
+            })
+            .unwrap();
+        source.append_event("s", "user_instruction", serde_json::json!({"text": "fix"})).unwrap();
+        source.append_event("s", "note", serde_json::json!({"text": "next", "n": 2})).unwrap();
+
+        let kept_at = now_rfc3339();
+        let kept = SessionRow {
+            id: "s".into(),
+            created_at: kept_at.clone(),
+            updated_at: kept_at,
+            provider: "other".into(),
+            model: "other-model".into(),
+            status: "idle".into(),
+            workspace: dest_dir.path().display().to_string(),
+            parent_id: None,
+        };
+        dest.create_session(&kept).unwrap();
+
+        let exported = serde_json::json!({
+            "session": source.session("s").unwrap(),
+            "events": source.events("s").unwrap(),
+            "memories": source.memories("s", true).unwrap(),
+        });
+        let imported_id = dest.import_session_export(&exported).unwrap();
+        assert_eq!(imported_id, "imported:s");
+
+        let source_session = source.session("s").unwrap();
+        let loaded = dest.session(&imported_id).unwrap();
+        assert_eq!(loaded.id, imported_id);
+        assert_eq!(loaded.created_at, source_session.created_at);
+        assert_eq!(loaded.updated_at, source_session.updated_at);
+        assert_eq!(loaded.provider, source_session.provider);
+        assert_eq!(loaded.model, source_session.model);
+        assert_eq!(loaded.status, source_session.status);
+        assert_eq!(loaded.workspace, source_session.workspace);
+        assert_eq!(loaded.parent_id, source_session.parent_id);
+        assert_eq!(dest.session("s").unwrap(), kept);
+
+        let source_events = source.events("s").unwrap();
+        let imported_events = dest.events(&imported_id).unwrap();
+        assert_eq!(imported_events.len(), source_events.len());
+        for (source_event, imported_event) in source_events.iter().zip(&imported_events) {
+            assert_eq!(imported_event.session_id, imported_id);
+            assert_eq!(imported_event.ts, source_event.ts);
+            assert_eq!(imported_event.kind, source_event.kind);
+            assert_eq!(imported_event.payload, source_event.payload);
+            assert_eq!(imported_event.prev_hash, source_event.prev_hash);
+            assert_eq!(imported_event.hash, source_event.hash);
+        }
+        dest.verify_chain(&imported_id).unwrap();
+        source.verify_chain("s").unwrap();
+    }
+
+    #[test]
+    fn import_session_export_rejects_a_flipped_payload_byte() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let dest_dir = tempfile::tempdir().unwrap();
+        let source = Store::open(&db_path(source_dir.path())).unwrap();
+        let dest = Store::open(&db_path(dest_dir.path())).unwrap();
+        let now = now_rfc3339();
+        source
+            .create_session(&SessionRow {
+                id: "s".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                provider: "mock".into(),
+                model: "mock-fast".into(),
+                status: "running".into(),
+                workspace: source_dir.path().display().to_string(),
+                parent_id: None,
+            })
+            .unwrap();
+        source.append_event("s", "user_instruction", serde_json::json!({"text": "fix"})).unwrap();
+        source.append_event("s", "note", serde_json::json!({"text": "next"})).unwrap();
+
+        let local_at = now_rfc3339();
+        let local = SessionRow {
+            id: "local".into(),
+            created_at: local_at.clone(),
+            updated_at: local_at,
+            provider: "mock".into(),
+            model: "mock".into(),
+            status: "running".into(),
+            workspace: dest_dir.path().display().to_string(),
+            parent_id: None,
+        };
+        dest.create_session(&local).unwrap();
+
+        let mut exported = serde_json::json!({
+            "session": source.session("s").unwrap(),
+            "events": source.events("s").unwrap(),
+            "memories": source.memories("s", true).unwrap(),
+        });
+        let original = exported["events"][0]["payload"]["text"].as_str().unwrap().to_string();
+        let mut payload_bytes = original.into_bytes();
+        payload_bytes[0] ^= 1;
+        let flipped = String::from_utf8(payload_bytes).unwrap();
+        exported["events"][0]["payload"]["text"] = serde_json::Value::String(flipped);
+
+        let error = dest.import_session_export(&exported).unwrap_err();
+        assert!(error.to_string().contains("hash mismatch"), "{error}");
+        assert!(dest.session("imported:s").is_err());
+        assert!(dest.session("s").is_err());
+        assert!(dest.events("imported:s").unwrap().is_empty());
+        assert_eq!(dest.list_sessions().unwrap(), vec![local]);
     }
 }
