@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+Bug hunt, run loop and store:
+
+- Fixed: a run that weakened a test and committed the change was verified. The diff was taken with `git diff HEAD` at the end, which a commit empties. It is taken against the revision the run started at.
+- Fixed: without `--test-command` a run took no diff at all, so a contract with `protect_tests = true` verified a run without checking any test file. In a clean git tree every run takes a diff now.
+- Changed: a contract with `protect_tests = true` and no diff ends `incomplete` with a skipped `test_integrity` check. It was `verified`. This is the case outside git, in a tree with uncommitted changes at the start, and for `beast verify` without `--diff`.
+- Fixed: two runs in one workspace could fail with `database is locked`, leaving a session marked running. An event append read first and took the write lock second. It takes the write lock first.
+- Fixed: a read error while appending an event started a second hash chain at `genesis`. It is returned as an error.
+- Fixed: a file claimed by a run that crashed stayed claimed for good, and every later write to it was refused. A claim whose session holds no live lease is dropped.
+- Fixed: a run that lost its session lease released the claims of the run that took the session over. Claims are released only by the lease holder, with the lease, in one transaction.
+- Fixed: `max_requests = N` allowed N + 1 requests.
+- Fixed: the input-token estimate counted only the system text of each request, and the output estimate ignored tool-call arguments, so a run that wrote large files stayed far under its token and cost limits. Both count the whole message.
+- Fixed: a run with no contract listed every failing test as a new failure, including those the baseline had.
+
 Bug hunt, verification, filters, and provider streams:
 
 - Fixed: the protected-path and test-weakening checks read only `+++ b/` lines. A deleted test file, a rename, a mode change, a quoted file name, and a diff made with `--no-prefix` were not seen. They are read now, and a deleted test file is a finding.

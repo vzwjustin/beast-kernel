@@ -414,7 +414,8 @@ mod tests {
             record_file_effects(&store, "two", dir.path(), "write_file", &none, &written("a.txt"))
                 .unwrap();
         assert_eq!(second.claim_conflicts, ["a.txt (held by one)"]);
-        assert_eq!(store.release_claims("one").unwrap(), 1);
+        // "one" holds no lease, so its claim is one a crashed run left.
+        assert_eq!(store.release_stale_claims(0).unwrap(), 1);
         assert_eq!(store.claim_holder("a.txt").unwrap(), None);
     }
 

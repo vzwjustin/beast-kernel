@@ -270,14 +270,22 @@ impl Store {
     ) -> Result<Event> {
         let payload = redacted_event_payload(&payload)?;
         let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(storage)?;
-        let prev: String = tx
-            .query_row(
-                "SELECT hash FROM events WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
-                params![session_id],
-                |row| row.get(0),
-            )
-            .unwrap_or_else(|_| "genesis".into());
+        // The write lock is taken before the read. A transaction that reads
+        // first and writes later fails with "database is locked" as soon as
+        // another process commits in between, and no wait can save it.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let prev = match tx.query_row(
+            "SELECT hash FROM events WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![session_id],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(hash) => hash,
+            Err(rusqlite::Error::QueryReturnedNoRows) => "genesis".into(),
+            // Any other failure must not start a second chain at `genesis`.
+            Err(error) => return Err(storage(error)),
+        };
         let hash = chain_hash(&prev, &payload);
         let ts = now_rfc3339();
         tx.execute(
@@ -826,11 +834,45 @@ impl Store {
         rows.collect::<std::result::Result<_, _>>().map_err(storage)
     }
 
-    /// Drop every claim `session_id` holds. Returns how many were dropped.
-    pub fn release_claims(&self, session_id: &str) -> Result<usize> {
+    /// End a run: drop the session lease if `owner` still holds it, and with
+    /// it every claim the session holds. Returns whether `owner` held it.
+    ///
+    /// A run whose lease lapsed may have been replaced by another run of the
+    /// same session. The claims are that run's now, so they are left alone.
+    pub fn release_run(&self, session_id: &str, owner: &str) -> Result<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let held = tx
+            .execute(
+                "DELETE FROM session_leases WHERE session_id = ?1 AND owner = ?2",
+                params![session_id, owner],
+            )
+            .map_err(storage)?
+            == 1;
+        if held {
+            tx.execute("DELETE FROM claims WHERE session_id = ?1", params![session_id])
+                .map_err(storage)?;
+        }
+        tx.commit().map_err(storage)?;
+        Ok(held)
+    }
+
+    /// Drop every claim whose session holds no live lease at `now_ms`: a run
+    /// that crashed, or one that lost its lease, never released them. Returns
+    /// how many were dropped.
+    pub fn release_stale_claims(&self, now_ms: u128) -> Result<usize> {
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
         let conn = self.lock()?;
-        conn.execute("DELETE FROM claims WHERE session_id = ?1", params![session_id])
-            .map_err(storage)
+        conn.execute(
+            "DELETE FROM claims WHERE NOT EXISTS (
+                 SELECT 1 FROM session_leases
+                 WHERE session_leases.session_id = claims.session_id
+                   AND session_leases.expires_ms > ?1)",
+            params![now],
+        )
+        .map_err(storage)
     }
 
     pub fn lease_job(&self, session_id: &str, command: &str) -> Result<String> {
@@ -1178,6 +1220,73 @@ mod tests {
     use super::{db_path, Lesson, SessionRow, Store};
     use beast_kernel::{now_rfc3339, MemoryClass, MemoryRecord, VerificationState};
     use std::fs;
+
+    #[test]
+    fn a_run_that_lost_its_lease_does_not_release_its_successors_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        store.acquire_session_lease("s", "first", 0, 1).unwrap();
+        // The first run stalled past its lease and a second took the session.
+        store.acquire_session_lease("s", "second", 10, 1_000).unwrap();
+        store.claim_file("s", "a.txt", "h").unwrap();
+        assert!(!store.release_run("s", "first").unwrap());
+        assert_eq!(store.claim_holder("a.txt").unwrap().as_deref(), Some("s"));
+        // The claim is live while its session's lease is.
+        assert_eq!(store.release_stale_claims(500).unwrap(), 0);
+        assert!(store.release_run("s", "second").unwrap());
+        assert_eq!(store.claim_holder("a.txt").unwrap(), None);
+        // A claim whose session has no lease, or an expired one, is stale.
+        store.claim_file("crashed", "b.txt", "h").unwrap();
+        store.acquire_session_lease("late", "x", 0, 100).unwrap();
+        store.claim_file("late", "c.txt", "h").unwrap();
+        assert_eq!(store.release_stale_claims(50).unwrap(), 1);
+        assert_eq!(store.release_stale_claims(100).unwrap(), 1);
+        assert!(store.claims().unwrap().is_empty());
+    }
+
+    #[test]
+    fn two_processes_appending_at_once_both_keep_a_whole_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(dir.path());
+        let first = Store::open(&path).unwrap();
+        for id in ["a", "b"] {
+            first
+                .create_session(&SessionRow {
+                    id: id.into(),
+                    created_at: now_rfc3339(),
+                    updated_at: now_rfc3339(),
+                    provider: "mock".into(),
+                    model: "mock-fast".into(),
+                    status: "running".into(),
+                    workspace: "/w".into(),
+                    parent_id: None,
+                })
+                .unwrap();
+        }
+        // A second handle on the same file stands for a second `beast run`.
+        let writers: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|session| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let store = Store::open(&path).unwrap();
+                    for step in 0..300 {
+                        store
+                            .append_event(session, "note", serde_json::json!({ "step": step }))
+                            .map_err(|error| format!("{session} step {step}: {error}"))?;
+                    }
+                    Ok::<(), String>(())
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap().unwrap();
+        }
+        for session in ["a", "b"] {
+            assert_eq!(first.events(session).unwrap().len(), 300);
+            first.verify_chain(session).unwrap();
+        }
+    }
 
     #[test]
     fn cost_since_adds_each_replys_share_and_skips_old_replies_and_imports() {

@@ -56,9 +56,11 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// Whether another model request may be sent. It is called before each
+    /// request, so a count already at the limit stops the run.
     pub fn check(&self, budget: &Budget, now: u128) -> Result<(), String> {
-        if self.requests > budget.max_requests {
-            return Err(format!("request limit {} exceeded", budget.max_requests));
+        if self.requests >= budget.max_requests {
+            return Err(format!("request limit {} reached", budget.max_requests));
         }
         if self.tool_calls > budget.max_tool_calls {
             return Err(format!("tool call limit {} exceeded", budget.max_tool_calls));
@@ -93,6 +95,15 @@ pub fn now_ms() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::{Budget, Usage};
+
+    #[test]
+    fn a_request_limit_of_n_allows_n_requests_and_no_more() {
+        // The check runs before each request is sent.
+        let budget = Budget { max_requests: 2, ..Budget::default() };
+        let used = |requests| Usage { requests, started_ms: 0, ..Usage::default() };
+        assert!(used(1).check(&budget, 1).is_ok());
+        assert!(used(2).check(&budget, 1).unwrap_err().contains("request limit 2"));
+    }
 
     #[test]
     fn tool_call_overage_is_exhausted() {

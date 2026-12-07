@@ -340,6 +340,18 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
     let protect_tests =
         request.contract.protect_tests || applied.iter().any(|contract| contract.protect_tests);
 
+    // A contract that protects tests asks for a check that needs the diff.
+    // Without one the check did not happen, and the run cannot be verified.
+    let integrity_unchecked = protect_tests && request.diff.is_none();
+    if integrity_unchecked {
+        checks.push(CheckResult {
+            id: "test_integrity".into(),
+            status: CheckStatus::Skipped,
+            detail: "protect_tests is set and no diff was available, so no test file was checked"
+                .into(),
+        });
+    }
+
     let mut cheating = request.diff.map(scan_test_diff).unwrap_or_default();
     let protected = request.diff.map(protected_diff_paths).unwrap_or_default();
     let edited_protected = !protected.is_empty();
@@ -408,7 +420,7 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
         Verdict::Blocked
     } else if checks.iter().any(|check| check.status == CheckStatus::Unmet) {
         Verdict::Rejected
-    } else if requirements_run == 0 {
+    } else if requirements_run == 0 || integrity_unchecked {
         // A contract with no requirement proves nothing. The failure-set and
         // integrity checks can reject a run, and cannot verify one alone.
         Verdict::Incomplete
@@ -1081,7 +1093,12 @@ expect_exit = 0
         assert_eq!(status(&outcome, "stub_scan"), Some(CheckStatus::Unmet));
         assert_eq!(status(&run(&contract, None), "api/schema"), Some(CheckStatus::Unmet));
         std::fs::write(dir.path().join("schema.ok"), "").unwrap();
-        assert_eq!(run(&contract, None).verdict, Verdict::Verified);
+        // Every requirement is met now, and the scoped contract protects
+        // tests. With no diff that check did not happen.
+        let unchecked = run(&contract, None);
+        assert_eq!(status(&unchecked, "api/schema"), Some(CheckStatus::Satisfied));
+        assert_eq!(status(&unchecked, "test_integrity"), Some(CheckStatus::Skipped));
+        assert_eq!(unchecked.verdict, Verdict::Incomplete);
 
         // With no task contract the standing ones are the contract. When none
         // of them applies, nothing was checked and the run is incomplete.
