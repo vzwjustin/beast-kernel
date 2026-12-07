@@ -63,7 +63,7 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Semantic watchpoints | Verified | A changed `path@hash` drops that hypothesis from `for_prompt`. A different path stays |
 | Lessons by signature | Verified | exact `signature` column match. Loose `relevant_lessons` is unchanged |
 | Imported lessons | Verified | `import_lessons` copies rows and does not change session status |
-| Lessons in the prompt | Verified | `lesson_components` plus `compile` includes the invariant and omits an empty one |
+| Lessons in the prompt | Verified | `compile_context` adds an invariant when a task token matches the lesson signature, and omits it for an unrelated task |
 | Provider protocol fixtures | Verified | OpenAI, Anthropic, Gemini, Bedrock, and Hugging Face fixtures parse `Hello`. Localhost fetch works. Any other host returns `live API is not enabled`. Presets stay `implemented == false`. Remote cards keep `verified_limits` false |
 | Limit snapshots | Verified | `parse_limit_snapshot` and `unprobed_limit` keep `live` false, including when the JSON says true |
 | Protected diff gate | Verified | `verify` rejects a diff that touches holdout, protected contracts, security, or scorer paths |

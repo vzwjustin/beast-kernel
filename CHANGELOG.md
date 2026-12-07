@@ -72,4 +72,12 @@ Also in this tree:
 - `importers_of` lists inferred importers. `redact` covers `ghp_`, `github_pat_`, `AKIA`, and Bearer JWTs. A tampered session export is rejected. The context budget report names a kept mandatory item when the estimate is over budget.
 - Clippy and rustfmt filters keep failures. `git status` is read-only. A cost ceiling cannot select a card above it or mark limits verified. An architecture test catches `app` depending on `kernel`.
 
+Also in this tree:
+
+- A task token that matches a lesson signature adds that invariant to the compiled prompt. An unrelated task does not.
+- `beast experiment run` records a `true` program and refuses `sh`. `beast graph --importers` lists inferred importers.
+- LSP references are file-level and labeled inferred. DAP `evaluate` and `variables` stay unsupported. MCP `logging/setLevel` is denied. ACP prompt text is redacted before it is returned. SSH plans that contain `ProxyCommand` are refused.
+- Rust identifier calls are inferred symbols, separate from function definitions. A forked session can check that the parent hash chain still verifies.
+- Secret paths such as `.env` are not returned or written without `ReadSecret`, and writes to them are refused. PEM private keys are redacted. An unverified snapshot cannot change a model card. A `not_a_fix` counterfactual keeps the verdict rejected. Make directory noise can be filtered without hiding `error:`.
+
 Not in this version: a live model-limit probe, a signed-in subscription CLI run, a compiled Mac app, a worker fleet, an official benchmark score, and a formal proof.
