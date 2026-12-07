@@ -21,6 +21,9 @@ pub use mining::{mine_assertions, mined_assertions_are_not_a_verdict};
 mod ddmin;
 
 pub use ddmin::ddmin;
+mod assert_gap;
+
+pub use assert_gap::tests_without_assertions;
 mod counterfactual_gate;
 
 pub use counterfactual_gate::verify_with_counterfactual;
