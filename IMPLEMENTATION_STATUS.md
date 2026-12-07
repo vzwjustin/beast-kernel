@@ -105,7 +105,7 @@ The brief has 46 sections. This table is the honest state of each build section.
 | 15 Scientific debugging | Partial | Hypothesis ledger with file watchpoints in the run loop, delta reduction as a command | Nothing tests a hypothesis. No experiments tied to one. No bisection |
 | 16 Stagnation | Partial | Repeated identical tool call. The same tool error three times in a row with different arguments adds a note to the result, and six times stops the run | Signals from tokens, diffs, or test results. Interventions beyond one note and stopping |
 | 17 Native debugging | Unimplemented | DAP and perf are refused | All adapters |
-| 18 Contracts | Partial | `command` and `file_contains` requirements, bound to the session | Scopes, precedence, performance budgets |
+| 18 Contracts | Partial | `command` and `file_contains` requirements, bound to the session. A command may set `max_seconds`; past it the command and its children are killed and the requirement is unmet | Scopes, precedence, budgets other than wall time |
 | 19 Verification | Partial | Contract checks, baseline split, test-weakening scan, counterfactual gate when a diff is supplied | Mutation, fuzzing, flaky detection, browser checks |
 | 20 Evidence | Integrated | Hash-chained events and a hashed certificate | Signatures, an evidence graph |
 | 21 Anti-cheating | Partial | Protected paths, weakened-test scan, and a scan for `todo!(` and `unimplemented!(` added to source, rejected under `protect_tests` | Hardcoded-output detection. The stub scan is text only |

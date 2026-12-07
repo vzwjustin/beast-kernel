@@ -1210,11 +1210,50 @@ async fn drive_leased(
         let diff = if request.diff_from_git { workspace_diff(&workspace) } else { None };
         measured = Some((run.failure_set(), diff));
     }
+    let stopped =
+        matches!(status, TaskStatus::Failed | TaskStatus::BudgetExhausted | TaskStatus::Blocked);
+    let outcome = match &request.contract {
+        Some(contract) if !stopped => {
+            // Contract commands can run for minutes, so they run off the
+            // async thread while the lease is kept alive.
+            let contract = contract.clone();
+            let dir = workspace.clone();
+            let baseline = request.baseline_failures.clone();
+            let (current, diff) = match &measured {
+                Some((failures, diff)) => (failures.clone(), diff.clone().or(request.diff.clone())),
+                None => (request.current_failures.clone(), request.diff.clone()),
+            };
+            let checking = tokio::task::spawn_blocking(move || {
+                let verify_request = VerifyRequest {
+                    contract: &contract,
+                    workspace: &dir,
+                    baseline_failures: &baseline,
+                    current_failures: &current,
+                    diff: diff.as_deref(),
+                };
+                // With a diff, a baseline failure that disappears through a
+                // test-only change is rejected as not a fix.
+                match diff.as_deref() {
+                    Some(diff) => {
+                        verify_with_counterfactual(verify_request, &baseline, &current, diff)
+                    }
+                    None => verify(verify_request),
+                }
+            });
+            Some(
+                keep_lease(store, &session_id, &lease_owner, checking)
+                    .await?
+                    .map_err(|error| BeastError::Invalid(format!("verification: {error}")))?,
+            )
+        }
+        _ => None,
+    };
     finish_run(
         store,
         config,
         request,
         RunEnd {
+            outcome,
             measured,
             workspace,
             profile,
@@ -1295,6 +1334,9 @@ async fn ask_model(
 
 /// How the model loop left a run, handed to [`finish_run`].
 struct RunEnd {
+    /// The contract's verdict, or `None` when there is no contract or the
+    /// loop ended in a state that is not verified.
+    outcome: Option<beast_verify::VerifyOutcome>,
     /// The failure set and the git diff the run measured at its end, when it
     /// has a test command. They replace the ones in the request.
     measured: Option<(Vec<String>, Option<String>)>,
@@ -1323,6 +1365,7 @@ fn finish_run(
     end: RunEnd,
 ) -> Result<RunReport> {
     let RunEnd {
+        outcome,
         measured,
         workspace,
         profile,
@@ -1335,36 +1378,9 @@ fn finish_run(
         provider_error,
         isolation,
     } = end;
-    let (current_failures, diff) = match &measured {
-        Some((failures, diff)) => (failures, diff.as_deref().or(request.diff.as_deref())),
-        None => (&request.current_failures, request.diff.as_deref()),
-    };
-    let outcome = if let Some(contract) = &request.contract {
-        if matches!(status, TaskStatus::Failed | TaskStatus::BudgetExhausted | TaskStatus::Blocked)
-        {
-            None
-        } else {
-            let verify_request = VerifyRequest {
-                contract,
-                workspace: &workspace,
-                baseline_failures: &request.baseline_failures,
-                current_failures,
-                diff,
-            };
-            // With a diff, a baseline failure that disappears through a
-            // test-only change is rejected as not a fix.
-            Some(match diff {
-                Some(diff) => verify_with_counterfactual(
-                    verify_request,
-                    &request.baseline_failures,
-                    current_failures,
-                    diff,
-                ),
-                None => verify(verify_request),
-            })
-        }
-    } else {
-        None
+    let current_failures = match &measured {
+        Some((failures, _)) => failures,
+        None => &request.current_failures,
     };
     let (verdict, checks, new_failures, preexisting) = if let Some(outcome) = outcome {
         (outcome.verdict, outcome.checks, outcome.new_failures, outcome.preexisting_failures)
