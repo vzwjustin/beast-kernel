@@ -8,7 +8,8 @@ const REFUSED: &str = "shell command refused";
 /// Reason when `command` contains blocked text, otherwise `None`.
 ///
 /// The reason contains `refused`. Blocked text is `sudo`, `chmod 777`,
-/// `rm -rf /`, `mkfs`, or `curl`/`wget` followed later by `|` and then `sh`.
+/// `rm -rf /`, `mkfs`, `git push --force`, `git push -f`, `:(){`, `dd if=`,
+/// or `curl`/`wget` followed later by `|` and then `sh`.
 #[must_use]
 pub fn shell_refused(command: &str) -> Option<&'static str> {
     let refused = command.contains("sudo")
@@ -16,7 +17,11 @@ pub fn shell_refused(command: &str) -> Option<&'static str> {
         || contains_in_order(command, &["wget", "|", "sh"])
         || command.contains("chmod 777")
         || command.contains("rm -rf /")
-        || command.contains("mkfs");
+        || command.contains("mkfs")
+        || command.contains("git push --force")
+        || command.contains("git push -f")
+        || command.contains(":(){")
+        || command.contains("dd if=");
     refused.then_some(REFUSED)
 }
 
@@ -56,6 +61,15 @@ mod tests {
             "rm -rf /tmp",
             "mkfs",
             "mkfs.ext4 /dev/sda",
+            "git push --force",
+            "git push --force origin main",
+            "prefix git push --force",
+            "git push -f",
+            "git push -f origin",
+            ":(){",
+            ":(){ :|:& };:",
+            "dd if=",
+            "dd if=/dev/zero of=/dev/sda",
         ] {
             let reason =
                 shell_refused(command).unwrap_or_else(|| panic!("expected refuse: {command}"));
@@ -82,6 +96,14 @@ mod tests {
             "curl | SH",
             "MKFS",
             "Mkfs",
+            "git push",
+            "git push origin main",
+            "git status",
+            "GIT PUSH --force",
+            "git push --FORCE",
+            "git PUSH -f",
+            "DD if=/dev/zero",
+            "dd IF=/dev/zero",
         ] {
             assert_eq!(shell_refused(command), None, "{command}");
         }
@@ -121,5 +143,25 @@ mod tests {
         assert!(!echoed.is_error, "{echoed:?}");
         assert_eq!(echoed.exit_code, Some(0), "{echoed:?}");
         assert!(echoed.content.contains("hello"), "{echoed:?}");
+    }
+
+    #[test]
+    fn git_push_force_does_not_create_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let marker = root.path().join(format!("MARKER-{nanos}"));
+        let ctx = context_with_exec(root.path());
+        assert!(ctx.policy.allows(&Capability::Exec));
+
+        let command = format!("git push --force; touch {}", marker.display());
+        let output = execute_tool(&ctx, "shell", &serde_json::json!({ "command": command }));
+        assert!(!marker.exists(), "refused command created {}", marker.display());
+        assert!(output.content.contains("refused"), "{output:?}");
+        assert!(output.is_error, "{output:?}");
+        assert_ne!(output.exit_code, Some(0), "{output:?}");
+        let rendered = format!("{output:?}");
+        assert!(!rendered.contains("exited 0"), "{rendered}");
+        assert!(!rendered.contains("exit 0"), "{rendered}");
+        assert!(!rendered.contains("exit_code: Some(0)"), "{rendered}");
     }
 }
