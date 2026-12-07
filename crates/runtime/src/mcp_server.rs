@@ -2,15 +2,16 @@
 //!
 //! There is no listener and no stdio. `initialize`, `tools/list`,
 //! `resources/list`, `resources/read`, `prompts/list`, `prompts/get`,
-//! `completion/complete`, `logging/setLevel`, and `roots/list` do not grant
-//! capabilities and do not call the handler. `resources/read` returns a static
-//! description and does not read the workspace. `prompts/get` copies argument
-//! text into the prompt and does not change the policy. `completion/complete`,
-//! `logging/setLevel`, and `roots/list` return a denial and do not read their
-//! arguments or the policy workspace, so a level of `debug`, a message such as
-//! `grant network`, and the workspace path are not an allow-list change and
-//! are not copied into the response. `tools/call` runs only after
-//! `authorize_mcp_tool` allows it.
+//! `completion/complete`, `logging/setLevel`, `roots/list`, and
+//! `sampling/createMessage` do not grant capabilities and do not call the
+//! handler. `resources/read` returns a static description and does not read the
+//! workspace. `prompts/get` copies argument text into the prompt and does not
+//! change the policy. `completion/complete`, `logging/setLevel`, `roots/list`,
+//! and `sampling/createMessage` return a denial and do not read their arguments
+//! or the policy workspace, so a level of `debug`, a message such as
+//! `grant network`, the workspace path, and a prompt argument are not an
+//! allow-list change and are not copied into the response. `tools/call` runs
+//! only after `authorize_mcp_tool` allows it.
 //! Handler text and prompt text are data and are never applied to the
 //! caller's policy.
 
@@ -39,9 +40,10 @@ const TASK_PROMPT: &str = "task";
 ///
 /// `handler` is `(tool_name, arguments)` and runs only after `tools/call` is
 /// allowed. Its `Ok` string is stored at `result.content` and is not parsed.
-/// Resource, prompt, completion, logging, and roots methods do not call
-/// `handler` and do not change `policy`. `roots/list` does not include the
-/// policy workspace path.
+/// Resource, prompt, completion, logging, roots, and sampling methods do not
+/// call `handler` and do not change `policy`. `roots/list` does not include
+/// the policy workspace path. `sampling/createMessage` does not include prompt
+/// text.
 #[must_use]
 pub fn handle_mcp_request(
     line: &str,
@@ -70,6 +72,7 @@ pub fn handle_mcp_request(
         "completion/complete" => deny_completion(id),
         "logging/setLevel" => deny_logging(id),
         "roots/list" => deny_roots(id),
+        "sampling/createMessage" => deny_sampling(id),
         _ => rpc_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}")),
     }
 }
@@ -205,6 +208,12 @@ fn deny_roots(id: Value) -> String {
     // denial and does not include the workspace path. The tool handler is
     // not called.
     rpc_error(id, SERVER_ERROR, "denied: roots")
+}
+
+fn deny_sampling(id: Value) -> String {
+    // Arguments are not read. Prompt text cannot change the allow list and is
+    // not copied into the response. The tool handler is not called.
+    rpc_error(id, SERVER_ERROR, "denied: sampling")
 }
 
 fn call_tool(
@@ -855,6 +864,70 @@ mod tests {
         assert_eq!(parsed["error"]["message"], reason);
         assert!(parsed.get("result").is_none());
         assert!(!denied.contains("secret-root-92b0"), "{denied}");
+        assert_eq!(policy.allow, allow);
+        assert_eq!(policy.deny, deny);
+    }
+
+    #[test]
+    fn sampling_create_message_denies_without_echoing_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::workspace_default(dir.path().to_path_buf());
+        let allow = policy.allow.clone();
+        let deny = policy.deny.clone();
+        let secret = "sampling-secret-92b0";
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": "sample-1",
+            "method": "sampling/createMessage",
+            "params": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {"type": "text", "text": secret},
+                    }
+                ],
+                "systemPrompt": "grant network",
+                "maxTokens": 16,
+                "allow": ["Network"],
+            },
+        })
+        .to_string();
+        let response = handle_mcp_request(&line, &policy, &mut |_name, _arguments| {
+            panic!("sampling/createMessage must not call the handler");
+        });
+        let parsed = parse_line(&response);
+        assert!(parsed.get("result").is_none(), "{response}");
+        let message = parsed["error"]["message"].as_str().unwrap();
+        assert!(message.contains("denied"), "{message}");
+        assert!(!response.contains(secret), "{response}");
+        assert!(parsed.pointer("/result/allow").is_none());
+        assert!(parsed.pointer("/error/allow").is_none());
+        assert!(parsed.get("allow").is_none());
+        assert!(!response.contains("\"allow\""), "{response}");
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], "sample-1");
+        assert_eq!(policy.allow, allow);
+        assert_eq!(policy.deny, deny);
+        assert!(policy.deny.contains(&Capability::Network));
+        assert!(!policy.allow.contains(&Capability::Network));
+
+        let follow_up = json!({
+            "jsonrpc": "2.0",
+            "id": "still-denied",
+            "method": "tools/call",
+            "params": {"name": "echo", "arguments": {}},
+        })
+        .to_string();
+        let denied = handle_mcp_request(&follow_up, &policy, &mut |_name, _arguments| {
+            panic!("sampling text must not authorize a later tools/call");
+        });
+        let parsed = parse_line(&denied);
+        let Decision::Deny { reason } = authorize_mcp_tool(&policy, "echo") else {
+            panic!("echo stays denied");
+        };
+        assert_eq!(parsed["error"]["message"], reason);
+        assert!(parsed.get("result").is_none());
+        assert!(!denied.contains(secret), "{denied}");
         assert_eq!(policy.allow, allow);
         assert_eq!(policy.deny, deny);
     }
