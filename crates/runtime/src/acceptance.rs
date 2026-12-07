@@ -2126,3 +2126,40 @@ async fn output_a_filter_shortened_is_stored_and_the_model_can_read_it_back() {
     assert_eq!(events_of(&application, &report.session_id, "tool_output_raw").len(), 1);
     assert!(application.raw_output(&report.session_id, "call-4").is_err());
 }
+
+#[tokio::test]
+async fn a_session_stops_keeping_full_output_once_its_allowance_is_spent() {
+    let dir = workspace();
+    let mut application = app(dir.path());
+    // Each command prints about 20 KiB. The allowance holds one of them.
+    application.config.raw_output_bytes = 30_000;
+    let noisy = "i=0; while [ $i -lt 400 ]; do echo 'Compiling crate-under-test v0.1.0 (/work/space)'; i=$((i+1)); done";
+    let mut request = RunRequest::task("build twice");
+    request.script = Some(vec![
+        tool("shell", serde_json::json!({"command": noisy})),
+        tool("shell", serde_json::json!({"command": noisy})),
+        tool("tool_output", serde_json::json!({"id": "call-2"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    let first = results[0]["output"].as_str().unwrap();
+    let second = results[1]["output"].as_str().unwrap();
+    assert!(first.contains("call tool_output with id \"call-1\""), "{first}");
+    assert!(second.contains("The full text was not kept"), "{second}");
+    assert!(!second.contains("call tool_output"), "{second}");
+    assert_eq!(results[2]["is_error"], true);
+    assert_eq!(events_of(&application, &report.session_id, "tool_output_raw").len(), 1);
+    assert!(application.raw_output(&report.session_id, "call-1").is_ok());
+
+    // Zero keeps nothing, and the result still says what was dropped.
+    let other = workspace();
+    let mut none = app(other.path());
+    none.config.raw_output_bytes = 0;
+    let mut request = RunRequest::task("build once");
+    request.script = Some(vec![tool("shell", serde_json::json!({"command": noisy})), done()]);
+    let report = none.run(request).await.unwrap();
+    assert!(events_of(&none, &report.session_id, "tool_output_raw").is_empty());
+    let results = events_of(&none, &report.session_id, "tool_result");
+    assert!(results[0]["output"].as_str().unwrap().contains("The full text was not kept"));
+}

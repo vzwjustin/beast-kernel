@@ -1464,6 +1464,9 @@ fn review(
             // Source lines that mark unwritten code. Also informational here;
             // `verify` rejects them under a contract with `protect_tests`.
             "added_stubs": beast_verify::added_stubs(&diff),
+            // Source that branches on values a test asserts. A tested lookup
+            // table is listed too, so this never blocks.
+            "hardcoded_test_values": beast_verify::hardcoded_test_values(&diff, workspace),
             "boundary_rules_checked": has_rules,
             "boundary_violations": boundaries,
             "blocking": blocking,

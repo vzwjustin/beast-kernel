@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `verify` and `beast review` list source that branches on a test's own values: an added source line that holds two values one test assertion also holds, within three added lines and next to a comparison. A tested lookup table looks the same, so the finding is recorded as the `hardcoded_scan` check and `hardcoded_test_values`, and never changes a verdict or an exit code.
+- One session keeps at most `raw_output_bytes` of shortened shell output in full, 2 MiB by default. Past that a shortened result says its full text was not kept instead of naming an id. Zero keeps none.
 - Starting an SSH worker retries a "text file busy" error for up to a second.
 - A contract `command` requirement accepts `max_seconds`. A command still running at the limit is killed with its children and the requirement is unmet. A contract without the field serializes as before, so stored contract hashes do not change.
 - Fixed: contract commands ran on the async thread with no lease heartbeat, so a check longer than 60 seconds let the session lease lapse while the run was still verifying. Verification now runs on a blocking thread with the heartbeat.

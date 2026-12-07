@@ -1890,6 +1890,33 @@ fn review_blocks_a_weakened_test_and_a_protected_path_and_passes_a_plain_change(
     assert!(body.contains("tests/add_test.rs") && body.contains(r#""blocking":true"#), "{body}");
     assert!(!body.contains(r#""weakened_tests":[]"#), "{body}");
 
+    assert!(body.contains(r#""hardcoded_test_values":[]"#), "{body}");
+
+    // Source that answers one test by its literal values is named and does
+    // not block.
+    git(&["checkout", "-q", "--", "tests/add_test.rs"]);
+    std::fs::write(
+        dir.path().join("tests/add_test.rs"),
+        "#[test]\nfn adds() {\n    assert_eq!(add(1, 1), 2);\n    assert_eq!(add(700, 77), 777);\n}\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "second case"]);
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    if a == 700 { return 777 }\n    a - b\n}\n",
+    )
+    .unwrap();
+    let hardcoded = beast(dir.path(), &["--json", "review"]);
+    let body = String::from_utf8(hardcoded.stdout).unwrap();
+    assert_eq!(hardcoded.status.code(), Some(0), "{body}");
+    assert!(
+        body.contains(
+            "src/lib.rs:2: holds test values 700 and 777 (asserted in tests/add_test.rs)"
+        ),
+        "{body}"
+    );
+
     let patch = dir.path().join("p.diff");
     std::fs::write(&patch, "--- a/security/policy.toml\n+++ b/security/policy.toml\n@@ -1 +1 @@\n-deny = true\n+deny = false\n").unwrap();
     let protected = beast(dir.path(), &["--json", "review", "--diff", patch.to_str().unwrap()]);

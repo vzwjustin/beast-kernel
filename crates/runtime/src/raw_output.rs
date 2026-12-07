@@ -38,10 +38,37 @@ pub(crate) fn pointer(id: &str, full: usize, kept: usize) -> String {
     )
 }
 
-/// Store the text a filter shortened. `raw` is already redacted.
-pub(crate) fn record(store: &Store, session_id: &str, id: &str, raw: &str) -> Result<()> {
+/// The line added instead when the session's allowance is spent.
+pub(crate) fn not_kept(full: usize, kept: usize) -> String {
+    format!(
+        "\n[harness] output shortened from {full} to {kept} bytes. The full text was not kept: this session's stored-output allowance is spent. Run the command again with a narrower filter to see more"
+    )
+}
+
+/// Bytes of full output the session already holds.
+fn held(events: &[Event]) -> u64 {
+    events
+        .iter()
+        .filter(|event| event.kind == EVENT)
+        .filter_map(|event| event.payload.get("output").and_then(Value::as_str))
+        .map(|text| text.len() as u64)
+        .sum()
+}
+
+/// Store the text a filter shortened, unless that would take the session past
+/// `allowance` bytes. `raw` is already redacted. Returns whether it was stored.
+pub(crate) fn record(
+    store: &Store,
+    session_id: &str,
+    id: &str,
+    raw: &str,
+    allowance: u64,
+) -> Result<bool> {
+    if held(&store.events(session_id)?) + raw.len() as u64 > allowance {
+        return Ok(false);
+    }
     store.append_event(session_id, EVENT, json!({"id": id, "output": raw}))?;
-    Ok(())
+    Ok(true)
 }
 
 /// The stored full output of call `id`, if a filter shortened it.

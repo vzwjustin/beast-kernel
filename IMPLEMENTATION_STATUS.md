@@ -97,7 +97,7 @@ The brief has 46 sections. This table is the honest state of each build section.
 | 7 Router | Partial | Profile and record based choice of one model, fed by recorded request outcomes, a registry overlay, and a price ceiling | Escalation in the run loop, cross-provider review, Pareto optimizer |
 | 8 Virtual memory | Partial | Typed memories, compaction, file observations invalidated by the run loop when the file changes | Paging levels, prefetch, symbol-level retrieval |
 | 9 Context compiler | Integrated | Trust order, budget, provenance, lint | Cacheable prefix tracking |
-| 10 Token filters | Partial | Filter packs for about fifteen tools, workspace packs loaded by the run loop, exit code kept. A shortened shell result is stored in full and read back with the `tool_output` tool or `beast output` | Tokenizer-measured savings, a retention limit for stored output |
+| 10 Token filters | Partial | Filter packs for about fifteen tools, workspace packs loaded by the run loop, exit code kept. A shortened shell result is stored in full and read back with the `tool_output` tool or `beast output` | Tokenizer-measured savings. Stored output has a per-session byte allowance and is never deleted |
 | 11 Code intelligence | Partial | Tree-sitter symbols for five languages, content search, callers, import-based impact and cycles | Call graph, data flow, LSP client, incremental index |
 | 12 Architecture genome | Partial | Declared crate boundary check | Drift detection, inferred rules, archaeology |
 | 13 Agents | Unimplemented | One agent. `spawn_agent` is denied | Scheduler, roles, lifecycle, queues |
@@ -108,7 +108,7 @@ The brief has 46 sections. This table is the honest state of each build section.
 | 18 Contracts | Partial | `command` and `file_contains` requirements, bound to the session. A command may set `max_seconds`; past it the command and its children are killed and the requirement is unmet | Scopes, precedence, budgets other than wall time |
 | 19 Verification | Partial | Contract checks, baseline split, test-weakening scan, counterfactual gate when a diff is supplied | Mutation, fuzzing, flaky detection, browser checks |
 | 20 Evidence | Integrated | Hash-chained events and a hashed certificate | Signatures, an evidence graph |
-| 21 Anti-cheating | Partial | Protected paths, weakened-test scan, and a scan for `todo!(` and `unimplemented!(` added to source, rejected under `protect_tests` | Hardcoded-output detection. The stub scan is text only |
+| 21 Anti-cheating | Partial | Protected paths, weakened-test scan, and a scan for `todo!(` and `unimplemented!(` added to source, rejected under `protect_tests`. A scan for source that branches on a test's own values, recorded and never rejecting | Every scan is text only. The hardcoded-value scan cannot tell a cheat from a tested lookup table |
 | 22 Digital twin | Partial | Git worktree experiments with a base check | Containers, VMs, competing patches |
 | 23 Time travel | Partial | Replay, fork, checkpoint, resume, compare | Bisect, re-execution |
 | 24 Failure immunity | Partial | Lessons by signature in the prompt, `beast lessons` to add, find, and import them | Similarity warnings, regression test selection |

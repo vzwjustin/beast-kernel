@@ -38,7 +38,7 @@ const STUB_MARKERS: [&str; 2] = ["todo!(", "unimplemented!("];
 /// Whether `path` names a test file: a `test`, `tests`, or `__tests__`
 /// directory, a file name that starts with `test_`, or a stem that ends in
 /// `_test`, `_tests`, `.test`, or `.spec`. `src/latest.rs` is not one.
-fn is_test_file(path: &str) -> bool {
+pub(crate) fn is_test_file(path: &str) -> bool {
     let lower = path.to_lowercase();
     let mut parts: Vec<&str> = lower.split('/').collect();
     let file = parts.pop().unwrap_or("");

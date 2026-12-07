@@ -25,8 +25,10 @@ pub use ddmin::ddmin;
 mod assert_gap;
 
 pub use assert_gap::tests_without_assertions;
+mod hardcoded;
 mod weak_diff;
 
+pub use hardcoded::hardcoded_test_values;
 pub use weak_diff::{added_stubs, added_tests_without_assertions};
 mod assertion_count;
 
@@ -194,6 +196,19 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
             detail: stubs.join("; "),
         });
         cheating.extend(stubs);
+    }
+
+    // Source that branches on a test's own values. A lookup table its test
+    // checks looks the same, so this is recorded and never changes the verdict.
+    let hardcoded =
+        request.diff.map(|diff| hardcoded_test_values(diff, request.workspace)).unwrap_or_default();
+    if !hardcoded.is_empty() {
+        checks.push(CheckResult {
+            id: "hardcoded_scan".into(),
+            status: CheckStatus::Satisfied,
+            detail: hardcoded.join("; "),
+        });
+        cheating.extend(hardcoded);
     }
 
     for requirement in &request.contract.requirements {
@@ -565,6 +580,34 @@ expect_exit = 0
         // Two checks are satisfied here, and neither is a requirement.
         assert_eq!(outcome.checks.len(), 2, "{:?}", outcome.checks);
         assert_eq!(outcome.verdict, Verdict::Incomplete);
+    }
+
+    #[test]
+    fn source_that_branches_on_a_tests_values_is_recorded_and_does_not_change_the_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::write(
+            dir.path().join("tests/price.rs"),
+            "#[test]\nfn gold() { assert_eq!(price(\"gold-9\"), 4200); }\n",
+        )
+        .unwrap();
+        let diff = "--- a/src/price.rs\n+++ b/src/price.rs\n@@ -1 +1,2 @@\n fn price() {\n+    if plan == \"gold-9\" { return 4200 }\n";
+        let contract = load_contract(
+            "id = \"t\"\nprotect_tests = true\n[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"exit 0\"\nexpect_exit = 0\n",
+        )
+        .unwrap();
+        let outcome = verify(VerifyRequest {
+            contract: &contract,
+            workspace: dir.path(),
+            baseline_failures: &[],
+            current_failures: &[],
+            diff: Some(diff),
+        });
+        let check = outcome.checks.iter().find(|check| check.id == "hardcoded_scan").unwrap();
+        assert_eq!(check.status, CheckStatus::Satisfied);
+        assert!(check.detail.contains("src/price.rs:2") && check.detail.contains("4200"));
+        assert_eq!(outcome.cheating.len(), 1);
+        assert_eq!(outcome.verdict, Verdict::Verified);
     }
 
     #[test]

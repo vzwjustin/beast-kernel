@@ -1747,8 +1747,18 @@ async fn run_tool_call(
         // What the filter dropped stays reachable without a second run. A
         // saving smaller than the pointer line itself is not worth one.
         if kept.len() + 200 < redacted.len() {
-            crate::raw_output::record(store, session_id, &id, &redacted)?;
-            kept.push_str(&crate::raw_output::pointer(&id, redacted.len(), kept.len()));
+            let note = if crate::raw_output::record(
+                store,
+                session_id,
+                &id,
+                &redacted,
+                config.raw_output_bytes,
+            )? {
+                crate::raw_output::pointer(&id, redacted.len(), kept.len())
+            } else {
+                crate::raw_output::not_kept(redacted.len(), kept.len())
+            };
+            kept.push_str(&note);
         }
         (kept, exit)
     } else {
