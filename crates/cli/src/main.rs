@@ -135,6 +135,17 @@ enum Commands {
         /// Literal text to find. An empty string is rejected.
         query: String,
     },
+    /// Print recorded call sites for a name.
+    Callers {
+        /// Symbol name. An empty string is rejected.
+        name: String,
+    },
+    /// Reduce stdin lines to a subsequence that still contains the needle.
+    Reduce {
+        /// Text the remaining lines must contain. An empty string is rejected.
+        #[arg(long)]
+        needle: String,
+    },
     /// Check declared crate boundaries.
     Contracts,
     /// Propose a file outside protected policy paths.
@@ -488,6 +499,8 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             Ok(0)
         }
         Commands::Search { query } => search_workspace(&workspace, &query),
+        Commands::Callers { name } => callers_command(&workspace, &name),
+        Commands::Reduce { needle } => reduce_command(&needle),
         Commands::Contracts => {
             let violations = beast_runtime::check_architecture(&workspace)?;
             print_value(cli.json, &violations);
@@ -548,6 +561,43 @@ fn search_workspace(workspace: &Path, query: &str) -> beast_kernel::Result<u8> {
         let line = hit.line;
         let text = hit.text;
         println!("{path}:{line}:{text}");
+    }
+    Ok(0)
+}
+
+/// Print `callers_of` hits, one per line.
+///
+/// An empty name is rejected before the workspace is indexed.
+/// A name with no recorded call site prints `(none)`.
+fn callers_command(workspace: &Path, name: &str) -> beast_kernel::Result<u8> {
+    if name.is_empty() {
+        return Err(beast_kernel::BeastError::Invalid("callers name must not be empty".into()));
+    }
+    let index = beast_index::index_path(workspace).map_err(beast_kernel::BeastError::Invalid)?;
+    let hits = beast_index::callers_of(&index, name);
+    if hits.is_empty() {
+        println!("(none)");
+        return Ok(0);
+    }
+    for hit in hits {
+        println!("{hit}");
+    }
+    Ok(0)
+}
+
+/// Print a minimal subsequence of stdin lines that still contains `needle`.
+///
+/// An empty needle is rejected before stdin is read. The predicate passed to
+/// `ddmin` is true when the joined lines contain `needle`.
+fn reduce_command(needle: &str) -> beast_kernel::Result<u8> {
+    if needle.is_empty() {
+        return Err(beast_kernel::BeastError::Invalid("reduce needle must not be empty".into()));
+    }
+    let stdin = io::stdin();
+    let lines = stdin.lock().lines().collect::<io::Result<Vec<_>>>()?;
+    let kept = beast_verify::ddmin(&lines, |subset| subset.join("\n").contains(needle));
+    for line in kept {
+        println!("{line}");
     }
     Ok(0)
 }
