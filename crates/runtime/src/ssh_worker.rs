@@ -1,9 +1,10 @@
-//! One SSH command with a base-revision lease.
+//! SSH commands with a base-revision lease.
 //!
-//! This plans and runs a single remote command. It is not a worker fleet and
-//! it is not Kubernetes. A plan is produced only when the host is safe to pass
-//! as one argument and `revision_matches` is still true. `run_ssh_worker`
-//! starts `program` with [`std::process::Command`] and never invokes `sh -c`.
+//! This plans and runs remote commands one at a time, at most four in a call.
+//! It is not a worker fleet and it is not Kubernetes. A plan is produced only
+//! when the host is safe to pass as one argument and `revision_matches` is
+//! still true. `run_ssh_worker` starts `program` with [`std::process::Command`]
+//! and never invokes `sh -c`.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -70,6 +71,89 @@ pub fn classify_ssh_result(exit_code: i32, revision_still_matches: bool) -> &'st
     }
 }
 
+/// Upper bound for one `supervise_ssh_workers` call.
+///
+/// Four sequential commands are the whole capacity. This is not a fleet.
+#[allow(dead_code, reason = "named by supervise_ssh_workers, which lib.rs does not re-export")]
+const MAX_SSH_JOBS: usize = 4;
+
+/// One remote command submitted for supervision.
+///
+/// `revision_matches` is the base-revision lease. A false lease is refused
+/// before `program` starts.
+#[allow(
+    dead_code,
+    reason = "constructed by supervise_ssh_workers, which lib.rs does not re-export"
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshJob {
+    pub host: String,
+    pub remote_command: String,
+    pub revision_matches: bool,
+}
+
+/// One supervised job, or a refusal of the whole call.
+///
+/// `status` is `succeeded`, `failed`, `rejected`, or `error`. `detail` is the
+/// lease or plan error, or the process result. `host` is empty when more than
+/// four jobs are refused together.
+#[allow(dead_code, reason = "returned by supervise_ssh_workers, which lib.rs does not re-export")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshOutcome {
+    pub host: String,
+    pub status: String,
+    pub detail: String,
+}
+
+/// Supervise at most four SSH jobs.
+///
+/// A job whose revision still matches is planned with [`plan_ssh_worker`] and
+/// run with [`run_ssh_worker`]. Its exit code is classified with
+/// [`classify_ssh_result`]. A job whose revision does not match is `rejected`
+/// with a detail containing `base revision moved`, and `program` is not
+/// started. A host [`plan_ssh_worker`] rejects is not started. More than four
+/// jobs returns one `error` outcome and starts nothing. This is not a worker
+/// fleet and it is not Kubernetes.
+#[allow(dead_code, reason = "library root does not re-export this; tests cover it")]
+#[must_use]
+pub fn supervise_ssh_workers(program: &str, jobs: &[SshJob]) -> Vec<SshOutcome> {
+    if jobs.len() > MAX_SSH_JOBS {
+        let count = jobs.len();
+        return vec![SshOutcome {
+            host: String::new(),
+            status: "error".to_string(),
+            detail: format!(
+                "{count} ssh jobs were submitted; at most {MAX_SSH_JOBS} are supervised"
+            ),
+        }];
+    }
+    jobs.iter().map(|job| supervise_one(program, job)).collect()
+}
+
+#[allow(dead_code, reason = "called by supervise_ssh_workers, which lib.rs does not re-export")]
+fn supervise_one(program: &str, job: &SshJob) -> SshOutcome {
+    let plan = match plan_ssh_worker(&job.host, &job.remote_command, job.revision_matches) {
+        Ok(plan) => plan,
+        Err(error) => {
+            return SshOutcome {
+                host: job.host.clone(),
+                status: "rejected".to_string(),
+                detail: error,
+            };
+        }
+    };
+    match run_ssh_worker(program, &plan) {
+        Ok(code) => SshOutcome {
+            host: job.host.clone(),
+            status: classify_ssh_result(code, job.revision_matches).to_string(),
+            detail: format!("exit {code}"),
+        },
+        Err(error) => {
+            SshOutcome { host: job.host.clone(), status: "error".to_string(), detail: error }
+        }
+    }
+}
+
 fn validate_host(host: &str) -> Result<(), String> {
     if host.is_empty() {
         return Err("host is empty".to_string());
@@ -98,7 +182,9 @@ mod tests {
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
 
-    use super::{classify_ssh_result, plan_ssh_worker, run_ssh_worker};
+    use super::{
+        classify_ssh_result, plan_ssh_worker, run_ssh_worker, supervise_ssh_workers, SshJob,
+    };
 
     fn shell_quote(path: &Path) -> String {
         let text = path.to_str().unwrap();
@@ -117,6 +203,41 @@ mod tests {
 
     fn recorded_args(log: &Path) -> Vec<String> {
         std::fs::read_to_string(log).unwrap().lines().map(str::to_string).collect()
+    }
+
+    fn install_marker_ssh(dir: &Path, exit_code: i32) -> PathBuf {
+        let program = dir.join("ssh");
+        let script = format!(
+            r#"#!/bin/sh
+found=0
+prev=
+marker=
+for arg in "$@"; do
+if [ "$prev" = "-o" ] && [ "$arg" = "BatchMode=yes" ]; then
+found=1
+fi
+prev=$arg
+marker=$arg
+done
+if [ "$found" -ne 1 ]; then
+exit 2
+fi
+: > "$marker"
+exit {exit_code}
+"#
+        );
+        let mut file =
+            OpenOptions::new().write(true).create_new(true).mode(0o755).open(&program).unwrap();
+        file.write_all(script.as_bytes()).unwrap();
+        program
+    }
+
+    fn marker_job(host: &str, marker: &Path, revision_matches: bool) -> SshJob {
+        SshJob {
+            host: host.to_string(),
+            remote_command: marker.to_str().unwrap().to_string(),
+            revision_matches,
+        }
     }
 
     #[test]
@@ -203,5 +324,169 @@ mod tests {
         assert_eq!(classify_ssh_result(1, true), "failed");
         assert_eq!(classify_ssh_result(255, true), "failed");
         assert_eq!(classify_ssh_result(1, false), "rejected");
+    }
+
+    #[test]
+    fn moved_revision_is_rejected_without_creating_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = install_marker_ssh(dir.path(), 0);
+        let marker = dir.path().join("rejected.marker");
+        let remote_command = marker.to_str().unwrap();
+        let expected = plan_ssh_worker("build.example", remote_command, false).unwrap_err();
+        let outcomes = supervise_ssh_workers(
+            program.to_str().unwrap(),
+            &[marker_job("build.example", &marker, false)],
+        );
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].host, "build.example");
+        assert_eq!(outcomes[0].status, "rejected");
+        assert_eq!(outcomes[0].detail, expected);
+        assert!(outcomes[0].detail.contains("base revision moved"), "{}", outcomes[0].detail);
+        assert!(!outcomes[0].detail.contains(remote_command));
+        assert!(!marker.exists(), "rejected job must not run ssh");
+    }
+
+    #[test]
+    fn matching_revision_runs_ssh_and_classifies_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = install_marker_ssh(dir.path(), 0);
+        let marker = dir.path().join("ran.marker");
+        let outcomes = supervise_ssh_workers(
+            program.to_str().unwrap(),
+            &[marker_job("build.example", &marker, true)],
+        );
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].host, "build.example");
+        assert_eq!(outcomes[0].status, classify_ssh_result(0, true));
+        assert_eq!(outcomes[0].detail, "exit 0");
+        assert!(marker.exists(), "matching job must run ssh");
+    }
+
+    #[test]
+    fn nonzero_exit_is_classified_failed_after_the_marker_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = install_marker_ssh(dir.path(), 9);
+        let marker = dir.path().join("failed.marker");
+        let outcomes = supervise_ssh_workers(
+            program.to_str().unwrap(),
+            &[marker_job("build.example", &marker, true)],
+        );
+        assert_eq!(outcomes[0].status, classify_ssh_result(9, true));
+        assert_eq!(outcomes[0].detail, "exit 9");
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn two_jobs_run_only_the_revision_that_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = install_marker_ssh(dir.path(), 0);
+        let kept = dir.path().join("kept.marker");
+        let dropped = dir.path().join("dropped.marker");
+        let outcomes = supervise_ssh_workers(
+            program.to_str().unwrap(),
+            &[
+                marker_job("build.example", &kept, true),
+                marker_job("other.example", &dropped, false),
+            ],
+        );
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].status, classify_ssh_result(0, true));
+        assert_eq!(outcomes[0].detail, "exit 0");
+        assert_eq!(outcomes[1].status, "rejected");
+        assert!(outcomes[1].detail.contains("base revision moved"), "{}", outcomes[1].detail);
+        assert!(kept.exists(), "the matching job must run ssh");
+        assert!(!dropped.exists(), "the moved revision must not create a marker");
+    }
+
+    #[test]
+    fn a_later_match_still_runs_when_the_first_revision_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = install_marker_ssh(dir.path(), 0);
+        let dropped = dir.path().join("first-dropped.marker");
+        let kept = dir.path().join("second-kept.marker");
+        let outcomes = supervise_ssh_workers(
+            program.to_str().unwrap(),
+            &[
+                marker_job("first.example", &dropped, false),
+                marker_job("second.example", &kept, true),
+            ],
+        );
+        assert_eq!(outcomes[0].status, "rejected");
+        assert!(outcomes[0].detail.contains("base revision moved"));
+        assert_eq!(outcomes[1].status, classify_ssh_result(0, true));
+        assert!(!dropped.exists());
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn hosts_plan_rejects_are_not_spawned() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = install_marker_ssh(dir.path(), 0);
+        for (index, host) in ["", "worker host", "-worker", "wo\"rker"].into_iter().enumerate() {
+            let marker = dir.path().join(format!("host-{index}.marker"));
+            let remote_command = marker.to_str().unwrap();
+            let expected = plan_ssh_worker(host, remote_command, true).unwrap_err();
+            let outcomes = supervise_ssh_workers(
+                program.to_str().unwrap(),
+                &[marker_job(host, &marker, true)],
+            );
+            assert_eq!(outcomes.len(), 1, "{host}");
+            assert_eq!(outcomes[0].status, "rejected", "{host}");
+            assert_eq!(outcomes[0].detail, expected, "{host}");
+            assert!(!marker.exists(), "rejected host {host} must not run ssh");
+        }
+    }
+
+    #[test]
+    fn four_jobs_all_run_and_a_fifth_submission_spawns_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = install_marker_ssh(dir.path(), 0);
+        let markers: Vec<PathBuf> =
+            (0..4).map(|index| dir.path().join(format!("within-{index}.marker"))).collect();
+        let jobs: Vec<SshJob> = markers
+            .iter()
+            .enumerate()
+            .map(|(index, marker)| marker_job(&format!("worker-{index}.example"), marker, true))
+            .collect();
+        let outcomes = supervise_ssh_workers(program.to_str().unwrap(), &jobs);
+        assert_eq!(outcomes.len(), 4);
+        for (outcome, marker) in outcomes.iter().zip(&markers) {
+            assert_eq!(outcome.status, classify_ssh_result(0, true));
+            assert!(marker.exists(), "{}", marker.display());
+        }
+
+        let extra: Vec<PathBuf> =
+            (0..5).map(|index| dir.path().join(format!("extra-{index}.marker"))).collect();
+        let extra_jobs: Vec<SshJob> = extra
+            .iter()
+            .enumerate()
+            .map(|(index, marker)| marker_job(&format!("extra-{index}.example"), marker, true))
+            .collect();
+        let refused = supervise_ssh_workers(program.to_str().unwrap(), &extra_jobs);
+        assert_eq!(refused.len(), 1);
+        assert!(refused[0].host.is_empty());
+        assert_eq!(refused[0].status, "error");
+        assert!(refused[0].detail.contains("at most 4"), "{}", refused[0].detail);
+        for marker in &extra {
+            assert!(!marker.exists(), "{}", marker.display());
+        }
+    }
+
+    #[test]
+    fn a_missing_program_is_an_error_outcome_for_that_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("missing-program.marker");
+        let outcomes = supervise_ssh_workers(
+            dir.path().join("missing-ssh").to_str().unwrap(),
+            &[marker_job("build.example", &marker, true)],
+        );
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].status, "error");
+        assert!(
+            outcomes[0].detail.contains("ssh worker failed to start"),
+            "{}",
+            outcomes[0].detail
+        );
+        assert!(!marker.exists());
     }
 }
