@@ -589,7 +589,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "code_index_tool",
         true,
-        "the model can ask code_index for definitions, callers, and impact during a run. Each call indexes the whole workspace again. Callers are bare-name calls only: method calls, path calls such as math::add(), and calls inside macros are not recorded",
+        "the model can ask code_index for definitions, callers, and impact during a run. Each call reads every source file and parses only those whose text changed since the last call in this process. Callers are bare-name calls only: method calls, path calls such as math::add(), and calls inside macros are not recorded",
     ));
     reports.push(report(
         "policy_from_config",

@@ -94,6 +94,86 @@ pub fn index_path(root: &Path) -> Result<CodeIndex, String> {
     Ok(index)
 }
 
+/// What one file contributed to an index, kept with a hash of the text it was
+/// parsed from.
+#[derive(Debug)]
+struct CachedFile {
+    hash: u64,
+    symbols: Vec<Symbol>,
+    imports: Vec<ImportEdge>,
+}
+
+/// Parsed files kept between calls of [`index_path_cached`], so a file whose
+/// text has not changed is not parsed again. A cache belongs to one root.
+#[derive(Debug, Default)]
+pub struct IndexCache {
+    files: std::collections::HashMap<String, CachedFile>,
+}
+
+/// An index and how much of it came from the cache.
+#[derive(Debug)]
+pub struct CachedIndex {
+    pub index: CodeIndex,
+    /// Files parsed in this call.
+    pub parsed: usize,
+    /// Files taken from the cache because their text hashed the same.
+    pub reused: usize,
+}
+
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// [`index_path`] that reuses `cache`.
+///
+/// Every source file is read, and its text is hashed. A file is parsed only
+/// when it is new or its hash differs from the cached one, so a change is never
+/// missed because of a timestamp or a length. A file that is gone leaves the
+/// cache. The result equals what [`index_path`] returns for the same tree.
+/// The hash is not a cryptographic one: a collision would keep a stale entry.
+pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIndex, String> {
+    let mut index = CodeIndex::default();
+    let (mut parsed, mut reused) = (0usize, 0usize);
+    let mut seen = std::collections::HashSet::new();
+    for entry in WalkDir::new(root).follow_links(false) {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if skipped(path) {
+            continue;
+        }
+        let Some(kind) = language(path) else {
+            continue;
+        };
+        let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+        let hash = text_hash(&text);
+        if cache.files.get(&relative).is_none_or(|cached| cached.hash != hash) {
+            let mut fresh = CodeIndex::default();
+            parse_file(&relative, kind, &text, &mut fresh);
+            cache.files.insert(
+                relative.clone(),
+                CachedFile { hash, symbols: fresh.symbols, imports: fresh.imports },
+            );
+            parsed += 1;
+        } else {
+            reused += 1;
+        }
+        if let Some(file) = cache.files.get(&relative) {
+            index.symbols.extend(file.symbols.iter().cloned());
+            index.imports.extend(file.imports.iter().cloned());
+        }
+        seen.insert(relative);
+    }
+    cache.files.retain(|path, _| seen.contains(path));
+    Ok(CachedIndex { index, parsed, reused })
+}
+
 /// One source line that contains a literal query.
 ///
 /// This is a text scan of a line. It is not a parsed symbol.
@@ -861,9 +941,9 @@ pub fn unmatched_boundaries(workspace: &Path, rules: &[Boundary]) -> Vec<String>
 mod tests {
     use super::{
         callers_of, check_workspace_boundaries, definitions_named, impact, importers_of,
-        index_path, parse_go_lines, parse_python_lines, parse_rust_lines, parse_typescript_lines,
-        search_content, Boundary, CodeIndex, ContentHit, ImportEdge, ParserKind, Relationship,
-        Symbol,
+        index_path, index_path_cached, parse_go_lines, parse_python_lines, parse_rust_lines,
+        parse_typescript_lines, search_content, Boundary, CodeIndex, ContentHit, ImportEdge,
+        IndexCache, ParserKind, Relationship, Symbol,
     };
     use std::fs;
     #[cfg(unix)]
@@ -887,6 +967,53 @@ mod tests {
         assert!(index.imports.iter().all(|edge| edge.relationship == Relationship::Inferred));
         let hits = impact(&index, "src/lib.rs");
         assert!(hits.iter().any(|path| path.ends_with("main.rs")), "{hits:?}");
+    }
+
+    #[test]
+    fn a_cached_index_parses_only_what_changed_and_equals_a_fresh_one() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        let (lib, main, gone) = (
+            dir.path().join("src/lib.rs"),
+            dir.path().join("src/main.rs"),
+            dir.path().join("x.py"),
+        );
+        fs::write(&lib, "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+        fs::write(&main, "use crate::lib;\nfn main() { add(1, 2); }\n").unwrap();
+        fs::write(&gone, "def old_name():\n    pass\n").unwrap();
+        let same = |left: &CodeIndex, right: &CodeIndex| {
+            assert_eq!(left.symbols, right.symbols);
+            assert_eq!(left.imports, right.imports);
+        };
+
+        let mut cache = IndexCache::default();
+        let first = index_path_cached(dir.path(), &mut cache).unwrap();
+        assert_eq!((first.parsed, first.reused), (3, 0));
+        same(&first.index, &index_path(dir.path()).unwrap());
+
+        // Nothing changed: nothing is parsed again, and the answer is the same.
+        let second = index_path_cached(dir.path(), &mut cache).unwrap();
+        assert_eq!((second.parsed, second.reused), (0, 3));
+        same(&second.index, &first.index);
+
+        // A change of the same length is still seen, because the text is hashed.
+        fs::write(&lib, "pub fn sub(a: i32, b: i32) -> i32 { a - b }\n").unwrap();
+        let third = index_path_cached(dir.path(), &mut cache).unwrap();
+        assert_eq!((third.parsed, third.reused), (1, 2));
+        assert!(third.index.symbols.iter().any(|symbol| symbol.name == "sub"));
+        assert!(!third
+            .index
+            .symbols
+            .iter()
+            .any(|symbol| symbol.name == "add" && symbol.kind == "fn"));
+        same(&third.index, &index_path(dir.path()).unwrap());
+
+        // A deleted file leaves the index and the cache.
+        fs::remove_file(&gone).unwrap();
+        let fourth = index_path_cached(dir.path(), &mut cache).unwrap();
+        assert_eq!((fourth.parsed, fourth.reused), (0, 2));
+        assert!(!fourth.index.symbols.iter().any(|symbol| symbol.name == "old_name"));
+        same(&fourth.index, &index_path(dir.path()).unwrap());
     }
 
     #[test]

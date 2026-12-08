@@ -4,7 +4,9 @@
 //! TypeScript, and Go files. A model can ask it where a name is defined or
 //! called, or which files import a file, without reading those files.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use beast_tools::ToolOutput;
 use serde_json::{json, Value};
@@ -33,15 +35,32 @@ pub(crate) fn schema() -> Value {
     })
 }
 
-/// Answer one question from a fresh index of `workspace`. It reads source
-/// files and runs no process, so it is safe to call off the async thread.
+/// Parsed files kept for the life of the process, one cache per workspace, so
+/// the next question parses only the files that changed since the last one.
+fn caches() -> &'static Mutex<HashMap<PathBuf, beast_index::IndexCache>> {
+    static CACHES: OnceLock<Mutex<HashMap<PathBuf, beast_index::IndexCache>>> = OnceLock::new();
+    CACHES.get_or_init(Mutex::default)
+}
+
+/// The index of `workspace`, parsing only what changed since the last call
+/// for that workspace. Every file is still read and hashed, so an edit made
+/// between two calls is always seen.
+fn current_index(workspace: &Path) -> Result<beast_index::CodeIndex, String> {
+    let mut caches = caches().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cache = caches.entry(workspace.to_path_buf()).or_default();
+    beast_index::index_path_cached(workspace, cache).map(|cached| cached.index)
+}
+
+/// Answer one question from an index of `workspace` that is current when the
+/// call starts. It reads source files and runs no process, so it is safe to
+/// call off the async thread.
 pub(crate) fn handle(workspace: &Path, arguments: &Value) -> ToolOutput {
     if let Some(problem) = beast_tools::schema_error(CODE_INDEX, &schema(), arguments) {
         return ToolOutput::error(problem);
     }
     let text = |key: &str| arguments.get(key).and_then(Value::as_str).unwrap_or("");
     let (query, name) = (text("query"), text("name"));
-    let index = match beast_index::index_path(workspace) {
+    let index = match current_index(workspace) {
         Ok(index) => index,
         Err(error) => {
             return ToolOutput::error(format!("the workspace could not be indexed: {error}"))
