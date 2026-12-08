@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Sub-agents, lease and clock:
+
+- Fixed: a parent that lost its session lease while a child ran took the loss for a git failure, settled that child into the session another run now held, and went on with a new model turn. The loss now ends the parent run at once and writes nothing more. Found by a new test that takes the lease while a child runs.
+- Tested: a wave that would start after the parent's wall clock ran out is not run; its agent is recorded as failed with "wall clock" and nothing is applied.
+
 Sub-agents:
 
 - Added: `spawn_agent(role, task)` runs a child session. It is offered to the model only when `[policy] allow = ["spawn_agent"]` is set and `budget.max_delegations` is above 0. The default is one agent, as before.
