@@ -326,6 +326,36 @@ pub fn route(registry: &[ModelCard], request: &RouteRequest) -> Result<RouteDeci
     })
 }
 
+/// Where a card sits from cheapest to strongest: its tier, then its prices.
+/// A tier this registry does not know ranks as `standard`.
+fn strength(card: &ModelCard) -> (u8, u64, u64) {
+    let tier = match card.tier.as_str() {
+        "fast" => 0,
+        "premium" => 2,
+        _ => 1,
+    };
+    (tier, card.input_cost_per_mtok_micros, card.output_cost_per_mtok_micros)
+}
+
+/// The next card up from `current_id`: the weakest one that is stronger than
+/// it, among those that can call tools and have a context window. Stronger is
+/// a higher tier, or the same tier at a higher price. `None` when `current_id`
+/// is not in the registry or nothing is above it.
+///
+/// This is the choice of a model after a run's work was rejected. It never
+/// goes down and never picks a card the caller did not pass in, so the caller
+/// decides which provider's cards are candidates.
+#[must_use]
+pub fn next_stronger(registry: &[ModelCard], current_id: &str) -> Option<ModelCard> {
+    let current = strength(registry.iter().find(|card| card.id == current_id)?);
+    registry
+        .iter()
+        .filter(|card| card.supports_tools && card.context_window != 0)
+        .filter(|card| strength(card) > current)
+        .min_by_key(|card| strength(card))
+        .cloned()
+}
+
 fn pick_lightweight<'a>(
     eligible: &[&'a ModelCard],
     stats: &HashMap<String, ModelStat>,
@@ -377,7 +407,7 @@ fn score(card: &ModelCard, stats: &HashMap<String, ModelStat>) -> f64 {
 mod tests {
     use super::{
         builtin_registry, card_ignoring_unverified_snapshot, estimate_cost_micros, load_registry,
-        require_provider, require_window, route, route_named, route_nonzero_window,
+        next_stronger, require_provider, require_window, route, route_named, route_nonzero_window,
         route_under_ceiling, ModelCard, ModelStat, RouteRequest,
     };
     use beast_kernel::ExecutionProfile;
@@ -391,6 +421,37 @@ mod tests {
             stats,
             allow_parallel_premium: true,
         }
+    }
+
+    #[test]
+    fn next_stronger_goes_up_one_step_and_never_down() {
+        let registry: Vec<ModelCard> =
+            builtin_registry().into_iter().filter(|card| card.provider == "mock").collect();
+        assert_eq!(next_stronger(&registry, "mock-fast").unwrap().id, "mock-standard");
+        assert_eq!(next_stronger(&registry, "mock-standard").unwrap().id, "mock-premium");
+        // Nothing is above the strongest, and an unknown id has no place.
+        assert!(next_stronger(&registry, "mock-premium").is_none());
+        assert!(next_stronger(&registry, "no-such-model").is_none());
+    }
+
+    #[test]
+    fn next_stronger_skips_cards_that_cannot_call_tools_and_breaks_ties_by_price() {
+        let mut registry: Vec<ModelCard> =
+            builtin_registry().into_iter().filter(|card| card.provider == "mock").collect();
+        for card in &mut registry {
+            if card.id == "mock-standard" {
+                card.supports_tools = false;
+            }
+        }
+        // The standard card cannot be used, so fast goes straight to premium.
+        assert_eq!(next_stronger(&registry, "mock-fast").unwrap().id, "mock-premium");
+        // Two cards of one tier: the cheaper one above the current is chosen.
+        let mut same = registry.iter().find(|card| card.id == "mock-premium").unwrap().clone();
+        same.id = "mock-premium-plus".into();
+        same.input_cost_per_mtok_micros += 1;
+        registry.push(same);
+        assert_eq!(next_stronger(&registry, "mock-fast").unwrap().id, "mock-premium");
+        assert_eq!(next_stronger(&registry, "mock-premium").unwrap().id, "mock-premium-plus");
     }
 
     #[test]

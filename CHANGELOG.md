@@ -24,9 +24,15 @@ Sub-agents:
 - Changed: the test `perf_and_rr_are_not_available` asserted that this machine has no `perf` or `rr`, which failed on a CI runner that ships `perf`. It is replaced by a test that `doctor` reports `perf` and `rr` exactly as the probe finds them; the probe itself is still tested with `true`, `false`, and a missing name.
 - Added: `.github/workflows/test.yml` runs `cargo fmt --check`, clippy with warnings denied, and the workspace tests on Ubuntu for each pull request and push to `main`. Its first run failed because the runner blocks unprivileged user namespaces, so the shell tool refused to run (as designed, it fails closed); the workflow now lifts that restriction on the runner and probes `unshare` and `bwrap` before the tests. There is no macOS job: the macOS-only tests and the SwiftUI app have not been run on a Mac.
 - Changed: `beast evolve` and `beast dap` say what they do in `--help`. `evolve` writes at once with no evaluation gate (it said "propose"); `dap` refuses every debugging request. `doctor` lists `debug_adapter` as unavailable, the `IMPLEMENTATION_STATUS.md` DAP row says that what is verified is the refusal, and `ROADMAP.md` and `TESTING.md` match the tree.
+- Tested: a sub-agent with `filesystem_sandbox = true` sees only its own worktree. A shell command that writes `../../../a.txt` and plants a git config and hook leaves the parent untouched and the wave reports no breach; the same command with the sandbox off fails the child. Git cannot run inside the sandboxed child, because the worktree's git dir is not mounted.
 - Changed: the file list a dependency passes to its dependents is cut to 20 names of 120 characters and redacted.
 - Fixed: the CLI's `println!` override rejected a bare `println!()`. It now prints an empty line, as `std::println!` does.
 - Fixed: the shell guard removed an empty guarded directory that existed before the command, and a guarded file past the 2,000-file watch limit.
+
+Routing:
+
+- Added: `max_escalations` in `.beast/config.toml` (default 0). With `model = "auto"`, a run whose contract check rejected its work is continued on the next stronger model of the same provider, up to that many times. It resumes the same session with the checker's findings as a message (not a mandatory instruction), records `model_escalated` and, when no stronger card is left, `escalation_stopped`, and keeps counting against the run's original budget: an escalation buys no new one. A named model is never replaced.
+- Added: `beast_provider::next_stronger`.
 
 Wiring existing parts into the run:
 
