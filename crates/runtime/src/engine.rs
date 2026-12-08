@@ -272,6 +272,27 @@ const ERROR_STOP_AT: u32 = 6;
 /// The note added to the tool result that triggers [`ErrorSignal::Warn`].
 const ERROR_STREAK_NOTE: &str = "\n[harness] This tool has now failed 3 times in a row with the same error. Repeating it with small changes is not working. Read the error, check your assumption about the cause, and try a different approach.";
 
+/// The first 200 characters of an error with every run of digits replaced by
+/// `#`, so errors that differ only in a line number, a retry count, a pid, or
+/// a timing compare equal. Letters, paths and punctuation are kept, so two
+/// different files or messages stay different errors.
+fn error_head(output: &str) -> String {
+    let mut head = String::new();
+    let mut in_digits = false;
+    for ch in output.chars().take(200) {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                head.push('#');
+            }
+            in_digits = true;
+        } else {
+            head.push(ch);
+            in_digits = false;
+        }
+    }
+    head
+}
+
 /// Counts consecutive tool results that are the same error from the same
 /// tool, whatever the arguments were. Any other result resets the count.
 #[derive(Debug, Default)]
@@ -287,8 +308,7 @@ impl ErrorStreak {
             self.key.clear();
             return ErrorSignal::Fine;
         }
-        let head: String = output.chars().take(200).collect();
-        let key = format!("{tool}\n{head}");
+        let key = format!("{tool}\n{}", error_head(output));
         if key == self.key {
             self.count += 1;
         } else {

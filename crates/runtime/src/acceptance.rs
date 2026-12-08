@@ -2690,6 +2690,32 @@ fn an_error_streak_resets_on_a_success_and_on_a_different_error() {
     assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Stop);
 }
 
+#[test]
+fn errors_that_differ_only_in_numbers_count_as_the_same_error_but_other_text_does_not() {
+    use crate::engine::{ErrorSignal, ErrorStreak};
+    let mut streak = ErrorStreak::default();
+    assert_eq!(
+        streak.observe("shell", "src/main.rs:12:5: error[E0308]: mismatched types", true),
+        ErrorSignal::Fine
+    );
+    assert_eq!(
+        streak.observe("shell", "src/main.rs:48:9: error[E0308]: mismatched types", true),
+        ErrorSignal::Fine
+    );
+    assert_eq!(
+        streak.observe("shell", "src/main.rs:301:1: error[E0308]: mismatched types", true),
+        ErrorSignal::Warn
+    );
+    // A different file is a different error and restarts the count.
+    let mut streak = ErrorStreak::default();
+    for file in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+        assert_eq!(
+            streak.observe("read_file", &format!("no such file: {file}"), true),
+            ErrorSignal::Fine
+        );
+    }
+}
+
 #[tokio::test]
 async fn output_a_filter_shortened_is_stored_and_the_model_can_read_it_back() {
     let dir = workspace();

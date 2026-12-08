@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Stagnation:
+
+- The repeated-error signal reads each run of digits in the first 200 characters of an error as `#`, so `main.rs:12: error` and `main.rs:48: error` count as the same error. Different file names or messages still do not match. Unit-tested on the streak; the run-loop acceptance test is unchanged and passes.
+
 Code intelligence:
 
 - `beast_index::index_path_cached` keeps each file's symbols and imports with a hash of its text and parses only files whose hash changed; a deleted file leaves the cache. The `code_index` tool uses one cache per workspace for the life of the process. Every file is still read and hashed on each call, so an edit between two calls is always seen, including one of the same length. Tested: the cached result equals a fresh index after no change, a same-length edit and a delete, and a run that asks the index, writes a file, and asks again sees the change. Not measured for speed; the saving is the tree-sitter parse of unchanged files.
