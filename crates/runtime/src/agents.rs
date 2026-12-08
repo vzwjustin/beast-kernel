@@ -974,8 +974,10 @@ async fn run_one(parent: Parent<'_>, child: &Child) -> Result<Ended> {
     let taking = tokio::task::spawn_blocking(move || {
         workspace_diff_with(&dir, &base, &["--no-renames", "--src-prefix=a/", "--dst-prefix=b/"])
     });
-    let diff = match keep_lease(store, session_id, parent.lease_owner, taking).await {
-        Ok(Ok(Some(diff))) => Ok(diff),
+    // A lost lease ends the parent run: it must not be taken for a git failure
+    // and settled into a session that another run now holds.
+    let diff = match keep_lease(store, session_id, parent.lease_owner, taking).await? {
+        Ok(Some(diff)) => Ok(diff),
         _ => Err("git could not read the change in the sub-agent's worktree".to_string()),
     };
     Ok(Ended::Ran { report: Box::new(report), diff })

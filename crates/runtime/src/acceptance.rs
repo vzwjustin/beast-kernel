@@ -4728,3 +4728,94 @@ async fn a_write_inside_a_compose_to_a_file_another_session_holds_is_refused_alo
     assert_eq!(claims.get("held.txt").map(String::as_str), Some("another-session"));
     assert!(!claims.contains_key("free.txt"), "the run's own claim ended with it: {claims:?}");
 }
+
+// ---- spawn_agent: the clock and the lease while a graph runs ----
+
+#[tokio::test]
+async fn a_wave_that_would_start_after_the_parents_wall_clock_ran_out_is_not_run() {
+    let dir = git_workspace();
+    let mut application = parallel_app(dir.path(), 3, 2);
+    application.config.budget.max_wall_ms = 1_500;
+    let request = parent_request(
+        vec![
+            graph_turn(vec![
+                gcall("implementer", "create notes.txt", Some("first"), &[]),
+                gcall("implementer", "take a long time", Some("slow"), &[]),
+                gcall("implementer", "append to notes.txt", None, &["first"]),
+            ]),
+            done(),
+        ],
+        vec![
+            vec![write_step("notes.txt", "one\n"), done()],
+            // The slow sibling keeps the first wave open past the parent's
+            // allowance. Its own limit is the parent's, so it cannot run on.
+            vec![shell_step("sleep 2"), done()],
+            vec![shell_step("echo two >> notes.txt"), done()],
+        ],
+    );
+    let report = application.run(request).await.unwrap();
+
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    assert_eq!(agents.len(), 3, "{agents:?}");
+    assert_eq!(agents[0].state, "done", "{agents:?}");
+    // The dependent's dependency finished, so only the clock stopped it.
+    assert_eq!(agents[2].state, "failed", "{agents:?}");
+    assert!(agents[2].detail.contains("wall clock"), "{}", agents[2].detail);
+    assert!(agents[2].session_id.is_none(), "no run was started for it");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+        "one\n",
+        "the dependent never ran, so it appended nothing"
+    );
+    let result = &events_of(&application, &report.session_id, "tool_result")[2];
+    assert_eq!(result["is_error"], true, "{result}");
+    assert!(result["output"].as_str().unwrap().contains("wall clock"), "{result}");
+    assert!(worktree_dir_is_empty(dir.path()));
+    assert_eq!(worktrees_listed(dir.path()), 1);
+}
+
+#[tokio::test]
+async fn a_parent_that_lost_its_lease_while_a_child_ran_writes_nothing_more_to_its_session() {
+    let dir = git_workspace();
+    let application = parallel_app(dir.path(), 2, 1);
+    let request = parent_request(
+        vec![spawn("implementer", "write hello.txt slowly"), done()],
+        vec![vec![shell_step("sleep 1; echo hi > hello.txt"), done()]],
+    );
+    let workspace = dir.path().display().to_string();
+    // Another run takes the session over once the child is running, as one
+    // does when the first stalled past its lease.
+    let thief = async {
+        let (session, before) = loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let sessions = application.store.sessions_in_workspace(&workspace).unwrap();
+            let Some(parent) = sessions.first() else { continue };
+            let running = application
+                .store
+                .agents_of(&parent.id)
+                .unwrap()
+                .iter()
+                .any(|agent| agent.state == "running");
+            if running {
+                break (parent.id.clone(), application.store.events(&parent.id).unwrap().len());
+            }
+        };
+        application
+            .store
+            .acquire_session_lease(&session, "thief", beast_kernel::now_ms() + 120_000, 60_000)
+            .unwrap();
+        (session, before)
+    };
+    let (outcome, (session, before)) = tokio::join!(application.run(request), thief);
+
+    let error = outcome.expect_err("a run that lost its lease must not report success");
+    assert!(error.to_string().contains("held by another run"), "{error}");
+    let events = application.store.events(&session).unwrap();
+    let after: Vec<String> = events.iter().skip(before).map(|event| event.kind.clone()).collect();
+    assert!(after.is_empty(), "the old run wrote to the session after losing it: {after:?}");
+    assert!(
+        !dir.path().join("hello.txt").exists(),
+        "the child's change must not be applied by a run that lost the session"
+    );
+    assert!(worktree_dir_is_empty(dir.path()));
+}
