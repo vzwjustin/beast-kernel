@@ -1956,6 +1956,49 @@ async fn an_overlay_card_with_an_output_limit_sets_the_cap_a_run_records() {
     assert_eq!(cut["max_output_tokens"], 1_000, "{cut}");
 }
 
+#[tokio::test]
+async fn a_failover_to_another_model_takes_that_models_output_limit() {
+    let dir = workspace();
+    let mut application = app(dir.path());
+    application.config.model = "auto".into();
+    let card = |id: &str, limit: u32| {
+        format!(
+            "[[models]]\nid = \"{id}\"\nprovider = \"mock\"\ncontext_window = 8192\n\
+             input_cost_per_mtok_micros = 0\noutput_cost_per_mtok_micros = 0\n\
+             supports_tools = true\nsupports_streaming = true\nlocal = true\n\
+             tier = \"fast\"\nverified_limits = false\nmax_output_tokens = {limit}\n"
+        )
+    };
+    fs::write(
+        dir.path().join(".beast/models.toml"),
+        [card("mock-fast", 1_000), card("mock-standard", 2_000), card("mock-premium", 3_000)]
+            .concat(),
+    )
+    .unwrap();
+    let mut request = RunRequest::task("write a big file");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        ScriptStep::Fail { message: "overloaded".into() },
+        ScriptStep::Cut {
+            text: "writing".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path": "big.txt", "content": "half"}),
+        },
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let moved = &events_of(&application, &report.session_id, "provider_failover")[0];
+    let to = moved["to"].as_str().unwrap();
+    let limit = match to {
+        "mock-fast" => 1_000,
+        "mock-standard" => 2_000,
+        "mock-premium" => 3_000,
+        other => panic!("unexpected fallback {other}"),
+    };
+    let cut = &events_of(&application, &report.session_id, "output_truncated")[0];
+    assert_eq!(cut["max_output_tokens"], limit, "{cut} after moving to {to}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn of_two_live_runs_writing_one_file_the_second_is_refused_and_the_first_write_stands() {
     let dir = workspace();

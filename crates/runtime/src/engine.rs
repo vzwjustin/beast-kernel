@@ -1920,7 +1920,9 @@ async fn ask_model(
         Ok(response) => return Ok(Ok(response)),
         Err(error) => error,
     };
-    match take_failover(failover_pending, config, transcript, tools, api_key).await {
+    match take_failover(failover_pending, config, transcript, tools, api_key, max_output_tokens)
+        .await
+    {
         Some(Ok(response)) => {
             failure(&error)?;
             store.append_event(
@@ -2215,19 +2217,13 @@ async fn take_failover(
     transcript: &[Message],
     tools: &[ToolSpec],
     api_key: &str,
+    max_output_tokens: u32,
 ) -> Option<Result<GenerateResponse>> {
     let script = pending.take()?;
     let provider = ScriptedProvider::new(script);
     Some(
         provider
-            .generate(generate_request(
-                config,
-                transcript,
-                tools,
-                api_key,
-                None,
-                config.max_output_tokens,
-            ))
+            .generate(generate_request(config, transcript, tools, api_key, None, max_output_tokens))
             .await,
     )
 }
