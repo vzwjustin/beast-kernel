@@ -18,6 +18,7 @@ Sub-agents:
 - Changed: a child in its private worktree takes and honours no file claims. Its change still reaches the parent only as a patch applied under the parent's claims.
 - Added: the scripted provider takes a `tools` step that returns several tool calls in one reply.
 - Changed: `beast agents` lists whether sub-agents are enabled, the roles, and the agents recorded in the workspace. It printed a fixed note.
+- Fixed: a command whose output was piped to a reader that left early (`beast agents | head`) panicked. It now stops quietly with status 141.
 - Fixed: the shell guard removed an empty guarded directory that existed before the command, and a guarded file past the 2,000-file watch limit.
 
 Wiring existing parts into the run:

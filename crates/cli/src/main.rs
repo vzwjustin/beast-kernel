@@ -2,6 +2,26 @@
 //!
 //! Commands here call the runtime. A command that is not implemented is not advertised.
 
+/// Print a line to stdout. When the reader has gone away (`beast agents |
+/// head`), stop quietly with the status a shell gives a process ended by
+/// SIGPIPE, instead of the panic `std::println!` raises.
+macro_rules! println {
+    ($($arg:tt)*) => {
+        $crate::emit(format_args!($($arg)*))
+    };
+}
+
+fn emit(line: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    if let Err(error) = writeln!(out, "{line}") {
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(141);
+        }
+        panic!("failed printing to stdout: {error}");
+    }
+}
+
 mod chat_tui;
 mod mcp_serve;
 mod mission;
