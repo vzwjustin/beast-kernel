@@ -21,6 +21,15 @@ jobs:
       # The filesystem-sandbox tests need bubblewrap on PATH.
       - name: Install bubblewrap
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      # Ubuntu 24.04 runners block unprivileged user namespaces with AppArmor, so
+      # `unshare --net --map-root-user` fails and the shell tool refuses to run
+      # (it fails closed). The tests expect the isolation to work, so allow it
+      # on the runner and show that it does before the tests start.
+      - name: Allow user namespaces
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          unshare --net --map-root-user true
+          bwrap --ro-bind / / --unshare-net true
       - name: Toolchain
         run: rustup show && rustup component add clippy rustfmt
       - name: Format
