@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -149,11 +148,8 @@ pub(crate) fn workspace_diff(workspace: &std::path::Path) -> Option<String> {
 /// The commit `HEAD` names. `None` outside a git repository and in one with
 /// no commit yet.
 fn head_revision(workspace: &std::path::Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(workspace)
+    let output = beast_tools::git_in(workspace)
         .args(["rev-parse", "--verify", "--quiet", "HEAD"])
-        .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
     let revision = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -174,16 +170,11 @@ pub(crate) fn workspace_diff_with(
     base: &str,
     options: &[&str],
 ) -> Option<String> {
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(workspace)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-    };
-    let tracked = git(&[&["diff", "--no-ext-diff"][..], options, &[base, "--"][..]].concat())?;
+    let git = |args: &[&str]| beast_tools::git_in(workspace).args(args).output().ok();
+    let tracked =
+        git(
+            &[&["diff", "--no-ext-diff", "--no-textconv"][..], options, &[base, "--"][..]].concat()
+        )?;
     if !tracked.status.success() {
         return None;
     }
@@ -195,9 +186,12 @@ pub(crate) fn workspace_diff_with(
             continue;
         }
         // `--no-index` exits 1 when the files differ, which is every time here.
-        let args =
-            [&["diff", "--no-ext-diff", "--no-index"][..], options, &["--", "/dev/null", &name]]
-                .concat();
+        let args = [
+            &["diff", "--no-ext-diff", "--no-textconv", "--no-index"][..],
+            options,
+            &["--", "/dev/null", &name],
+        ]
+        .concat();
         if let Some(added) = git(&args) {
             diff.push_str(&String::from_utf8_lossy(&added.stdout));
         }
@@ -2166,18 +2160,23 @@ async fn plan_spawns(
     // The call's place, its arguments, what its hooks reported, and whether it counts.
     type Admitted<'a> = (usize, &'a serde_json::Value, Vec<(String, String)>, bool);
     let mut admitted: Vec<Admitted<'_>> = Vec::new();
+    // The spawn calls of the turn that are not part of the batch, which a call
+    // of the batch may still name in its `after`.
+    let mut unrun: Vec<crate::agents::Unrun<'_>> = Vec::new();
     let mut earlier = Vec::new();
-    for &(at, arguments) in asked {
+    for (position, &(at, arguments)) in asked.iter().enumerate() {
         let ahead = u32::try_from(at - first).unwrap_or(u32::MAX);
         if usage.since(spawn.allowance).tool_calls.saturating_add(ahead)
             >= spawn.budget.max_tool_calls
         {
             plans.insert(at, SpawnPlan::Stop(SpawnStop::ToolCalls));
+            unrun.extend(cut_off(&asked[position..]));
             break;
         }
         let signature = format!("{}:{arguments}", crate::agents::SPAWN_AGENT);
         if stagnation.observe(&signature).is_some() {
             plans.insert(at, SpawnPlan::Stop(SpawnStop::Stagnation(signature)));
+            unrun.extend(cut_off(&asked[position..]));
             break;
         }
         // A call while the tool is not offered is answered with an error that
@@ -2196,6 +2195,7 @@ async fn plan_spawns(
                 usage.delegations += 1;
                 if usage.delegations > spawn.budget.max_delegations {
                     plans.insert(at, SpawnPlan::Stop(SpawnStop::Delegation));
+                    unrun.extend(cut_off(&asked[position..]));
                     break;
                 }
             }
@@ -2211,6 +2211,10 @@ async fn plan_spawns(
             .map_err(|error| BeastError::Tool(error.to_string()))?;
         match refusal {
             Some(refusal) => {
+                unrun.push(crate::agents::Unrun {
+                    arguments,
+                    reason: "a pre-tool hook refused it".into(),
+                });
                 plans.insert(
                     at,
                     SpawnPlan::Answered(PreparedSpawn {
@@ -2242,7 +2246,7 @@ async fn plan_spawns(
         env: spawn,
     };
     let arguments: Vec<&serde_json::Value> = admitted.iter().map(|call| call.1).collect();
-    let answers = crate::agents::run_batch(parent, usage, &arguments).await?;
+    let answers = crate::agents::run_batch(parent, usage, &arguments, &unrun).await?;
     for ((at, _, outcomes, counted), answer) in admitted.into_iter().zip(answers) {
         plans.insert(
             at,
@@ -2250,6 +2254,17 @@ async fn plan_spawns(
         );
     }
     Ok(plans)
+}
+
+/// The spawn calls from the one that stopped the run on: none of them is
+/// started, but a call before them may still name their ids.
+fn cut_off<'a>(
+    rest: &'a [(usize, &'a serde_json::Value)],
+) -> impl Iterator<Item = crate::agents::Unrun<'a>> {
+    rest.iter().map(|(_, arguments)| crate::agents::Unrun {
+        arguments,
+        reason: "the run stopped before it".into(),
+    })
 }
 
 /// The `recheck` event for a second measurement of the failures in `added`.
@@ -2370,7 +2385,7 @@ async fn run_tool_call(
         extensions,
         isolation,
         private,
-        spawn: _,
+        spawn,
     } = env;
     let command =
         arguments.get("command").and_then(|value| value.as_str()).unwrap_or("").to_string();
@@ -2462,6 +2477,39 @@ async fn run_tool_call(
                 (answer, outcomes)
             }
         }
+    } else if name == "compose" {
+        // The hooks and the tool-call budget hold each call a compose makes,
+        // as they would a call the model made directly. The compose is one
+        // call and each nested call is one more.
+        let room = spawn
+            .budget
+            .max_tool_calls
+            .saturating_sub(usage.since(spawn.allowance).tool_calls)
+            .saturating_sub(1);
+        let (output, outcomes, nested) = keep_lease(
+            store,
+            session_id,
+            lease_owner,
+            tokio::task::spawn_blocking(move || {
+                let gate = crate::extensions::ComposeGate::new(
+                    context.policy.clone(),
+                    hooks.clone(),
+                    isolation,
+                    room,
+                );
+                let (output, mut outcomes) =
+                    run_with_hooks(&context.policy, &hooks, isolation, &tool_name, &detail, || {
+                        beast_tools::execute_tool_gated(&context, &tool_name, &tool_args, &gate)
+                    });
+                let (nested_outcomes, nested) = gate.finish();
+                outcomes.extend(nested_outcomes);
+                (output, outcomes, nested)
+            }),
+        )
+        .await?
+        .map_err(|error| BeastError::Tool(error.to_string()))?;
+        usage.tool_calls += nested;
+        (output, outcomes)
     } else {
         keep_lease(
             store,
@@ -2718,12 +2766,8 @@ fn read_api_key(config: &BeastConfig) -> String {
 }
 
 fn git_revision(workspace: &std::path::Path) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .ok()?;
+    let output =
+        beast_tools::git_in(workspace).args(["rev-parse", "--verify", "HEAD"]).output().ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 

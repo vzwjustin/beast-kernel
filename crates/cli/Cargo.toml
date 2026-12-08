@@ -16,6 +16,7 @@ beast-index.workspace = true
 beast-kernel.workspace = true
 beast-provider.workspace = true
 beast-runtime.workspace = true
+beast-tools.workspace = true
 beast-tui.workspace = true
 beast-verify.workspace = true
 clap.workspace = true

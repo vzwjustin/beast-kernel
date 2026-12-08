@@ -68,6 +68,24 @@ impl Guard {
         if !policy.allows(&Capability::WriteEvalCriteria) {
             roots.extend(CRITERIA_DIRS.iter().map(|name| workspace.join(name)));
         }
+        Self::watching(workspace, roots)
+    }
+
+    /// Copy the parts of the repository's `.git` that make git run a program:
+    /// its config, its hooks, and `info/` (which holds attributes). Linked
+    /// worktrees share all three with the checkout they were made from.
+    ///
+    /// It is separate from [`Guard::before`] because an agent that may write
+    /// to git is allowed to run `git config` itself. It is meant for a child
+    /// whose copy of the repository is not its own.
+    #[must_use]
+    pub fn for_git(workspace: &Path) -> Self {
+        let git = workspace.join(".git");
+        let roots = ["config", "hooks", "info"].iter().map(|name| git.join(name)).collect();
+        Self::watching(workspace.to_path_buf(), roots)
+    }
+
+    fn watching(workspace: PathBuf, roots: Vec<PathBuf>) -> Self {
         let mut guard = Self { workspace, roots, files: BTreeMap::new(), existed: BTreeSet::new() };
         guard.existed = guard.present();
         let mut held = 0usize;

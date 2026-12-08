@@ -17,7 +17,7 @@ use std::future::Future;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -510,10 +510,8 @@ fn preview(name: &str, arguments: &Value) -> Option<String> {
 
 /// Lines a git command prints in the workspace, or none when it fails.
 fn git_lines(workspace: &Path, args: &[&str]) -> Vec<String> {
-    Command::new("git")
+    beast_tools::git_in(workspace)
         .args(args)
-        .current_dir(workspace)
-        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()

@@ -166,6 +166,7 @@ dependencies = [
  "beast-kernel",
  "beast-provider",
  "beast-runtime",
+ "beast-tools",
  "beast-tui",
  "beast-verify",
  "clap",

@@ -2112,3 +2112,23 @@ fn agents_text_says_how_many_run_at_a_time_and_the_json_carries_the_limit() {
     let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(value["max_parallel"], 0);
 }
+
+#[test]
+fn output_to_a_reader_that_left_ends_quietly_without_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    // The read end is closed before the command starts, so its first line
+    // of output meets a broken pipe.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_beast"))
+        .arg("--workspace")
+        .arg(dir.path())
+        .arg("doctor")
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("beast binary");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(output.status.code(), Some(141), "{stderr}");
+}

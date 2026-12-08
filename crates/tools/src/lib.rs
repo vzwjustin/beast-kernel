@@ -20,7 +20,7 @@ pub use landlock::{landlock_probe, optional_tool_available, LandlockProbe, LANDL
 
 mod git_status;
 mod guard;
-pub use git_status::{git_mutation_refused, git_status};
+pub use git_status::{git_in, git_mutation_refused, git_status};
 pub use guard::Guard;
 
 mod secret_paths;
@@ -162,7 +162,33 @@ pub fn execute_tool(
     name: &str,
     arguments: &serde_json::Value,
 ) -> ToolOutput {
-    execute_inner(context, name, arguments, 0)
+    execute_inner(context, name, arguments, 0, None)
+}
+
+/// What the host runs around each call a `compose` makes, so that a nested
+/// call is held to the same rules as a call the model makes directly (hooks,
+/// the tool-call budget). Policy and path checks are not left to the host:
+/// each nested call goes through the same tool code and the same `authorize`
+/// as any other.
+pub trait NestedGate {
+    /// Called before a nested call. `Err` refuses the call, and the output is
+    /// that call's result.
+    ///
+    /// # Errors
+    /// The refusal to return in place of the call.
+    fn before(&self, name: &str, arguments: &serde_json::Value) -> Result<(), ToolOutput>;
+    /// Called after a nested call that was not refused, with its output.
+    fn after(&self, name: &str, arguments: &serde_json::Value, output: &ToolOutput);
+}
+
+/// [`execute_tool`], with `gate` run around every call a `compose` makes.
+pub fn execute_tool_gated(
+    context: &ToolContext,
+    name: &str,
+    arguments: &serde_json::Value,
+    gate: &dyn NestedGate,
+) -> ToolOutput {
+    execute_inner(context, name, arguments, 0, Some(gate))
 }
 
 fn execute_inner(
@@ -170,6 +196,7 @@ fn execute_inner(
     name: &str,
     arguments: &serde_json::Value,
     depth: u8,
+    gate: Option<&dyn NestedGate>,
 ) -> ToolOutput {
     if depth > 2 {
         return ToolOutput::error("tool composition depth exceeded");
@@ -186,7 +213,7 @@ fn execute_inner(
         "apply_patch" => apply_patch(context, arguments),
         "git" => git(context, arguments),
         "http_request" => http_request(context, arguments),
-        "compose" => compose(context, arguments, depth),
+        "compose" => compose(context, arguments, depth, gate),
         other => ToolOutput::error(format!("unknown tool {other}")),
     }
 }
@@ -467,7 +494,7 @@ const DIRTY_FILE_LIMIT: usize = 2000;
 /// missing, or more than `DIRTY_FILE_LIMIT` paths are listed.
 fn dirty_files(workspace: &Path) -> Option<HashMap<String, String>> {
     let git = |args: &[&str]| {
-        let output = git_status::git_command().arg("-C").arg(workspace).args(args).output().ok()?;
+        let output = git_status::git_in(workspace).args(args).output().ok()?;
         output.status.success().then_some(output.stdout)
     };
     let prefix = String::from_utf8(git(&["rev-parse", "--show-prefix"])?).ok()?;
@@ -950,8 +977,7 @@ fn git(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
             Err(error) => ToolOutput::error(redact(&error)),
         };
     }
-    let output =
-        git_status::git_command().arg("-C").arg(&context.policy.workspace).args(args).output();
+    let output = git_status::git_in(&context.policy.workspace).args(args).output();
     match output {
         Ok(output) => {
             let text = format!(
@@ -1024,23 +1050,40 @@ fn http_get(url: &str) -> Result<(u16, String), String> {
     Ok((status, text.to_string()))
 }
 
-fn compose(context: &ToolContext, arguments: &serde_json::Value, depth: u8) -> ToolOutput {
+fn compose(
+    context: &ToolContext,
+    arguments: &serde_json::Value,
+    depth: u8,
+    gate: Option<&dyn NestedGate>,
+) -> ToolOutput {
     let Some(calls) = arguments.get("calls").and_then(|value| value.as_array()) else {
         return ToolOutput::error("compose requires calls");
     };
     if calls.len() > 8 {
         return ToolOutput::error("compose accepts at most 8 calls");
     }
+    // Refused before anything runs. Refusing it midway would drop the output
+    // and the touched files of the calls that had already run.
+    if calls.iter().any(|call| call.get("name").and_then(|value| value.as_str()) == Some("compose"))
+    {
+        return ToolOutput::error("compose cannot call compose; no call was run");
+    }
     let mut sections = Vec::new();
     let mut error = false;
     let mut touched = Vec::new();
     for call in calls {
         let name = call.get("name").and_then(|value| value.as_str()).unwrap_or("");
-        if name == "compose" {
-            return ToolOutput::error("compose cannot call compose");
-        }
         let args = call.get("arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
-        let output = execute_inner(context, name, &args, depth + 1);
+        let output = match gate.map(|gate| gate.before(name, &args)) {
+            Some(Err(refusal)) => refusal,
+            allowed => {
+                let output = execute_inner(context, name, &args, depth + 1, None);
+                if let (Some(gate), Some(Ok(()))) = (gate, allowed) {
+                    gate.after(name, &args, &output);
+                }
+                output
+            }
+        };
         if output.is_error {
             error = true;
         }

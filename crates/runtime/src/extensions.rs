@@ -226,6 +226,85 @@ pub(crate) fn run_post_hooks(
     outcomes
 }
 
+/// Holds each call a `compose` makes to the hooks and the tool-call budget,
+/// as a call the model made itself would be. The hooks see the nested call's
+/// own tool name, path, and command, not just `compose`.
+pub(crate) struct ComposeGate {
+    policy: Policy,
+    extensions: std::sync::Arc<Extensions>,
+    isolation_available: bool,
+    /// How many more nested calls the budget allows.
+    left: std::cell::Cell<u32>,
+    made: std::cell::Cell<u32>,
+    outcomes: std::cell::RefCell<Vec<(String, String)>>,
+}
+
+impl ComposeGate {
+    pub(crate) fn new(
+        policy: Policy,
+        extensions: std::sync::Arc<Extensions>,
+        isolation_available: bool,
+        left: u32,
+    ) -> Self {
+        Self {
+            policy,
+            extensions,
+            isolation_available,
+            left: std::cell::Cell::new(left),
+            made: std::cell::Cell::new(0),
+            outcomes: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// The hook outcomes of the nested calls, and how many nested calls were
+    /// let through to the hooks (each one counts as a tool call).
+    pub(crate) fn finish(self) -> (Vec<(String, String)>, u32) {
+        (self.outcomes.into_inner(), self.made.get())
+    }
+
+    fn note(&self, name: &str, outcomes: Vec<(String, String)>) {
+        self.outcomes.borrow_mut().extend(
+            outcomes
+                .into_iter()
+                .map(|(hook, outcome)| (format!("{hook} for {name} in compose"), outcome)),
+        );
+    }
+}
+
+impl beast_tools::NestedGate for ComposeGate {
+    fn before(
+        &self,
+        name: &str,
+        arguments: &serde_json::Value,
+    ) -> std::result::Result<(), ToolOutput> {
+        if self.left.get() == 0 {
+            return Err(ToolOutput::error(format!(
+                "the tool call limit leaves no room for {name} inside compose; it was not run"
+            )));
+        }
+        self.left.set(self.left.get() - 1);
+        self.made.set(self.made.get() + 1);
+        let detail = hook_detail(arguments);
+        let (refusal, outcomes) =
+            run_pre_hooks(&self.policy, &self.extensions, self.isolation_available, name, &detail);
+        self.note(name, outcomes);
+        refusal.map_or(Ok(()), Err)
+    }
+
+    fn after(&self, name: &str, arguments: &serde_json::Value, output: &ToolOutput) {
+        let detail = hook_detail(arguments);
+        let outcomes = run_post_hooks(
+            &self.policy,
+            &self.extensions,
+            self.isolation_available,
+            name,
+            &detail,
+            output,
+        );
+        self.note(name, outcomes);
+    }
+}
+
 fn file_hash(workspace: &Path, relative: &str) -> Option<String> {
     std::fs::read(workspace.join(relative)).ok().map(|bytes| crate::fingerprint(&bytes))
 }

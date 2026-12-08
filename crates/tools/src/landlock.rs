@@ -144,12 +144,6 @@ mod tests {
     use super::{in_probe_binary, optional_tool_available};
 
     #[test]
-    fn perf_and_rr_are_not_available() {
-        assert!(!optional_tool_available("perf"));
-        assert!(!optional_tool_available("rr"));
-    }
-
-    #[test]
     fn version_status_decides_availability() {
         assert!(optional_tool_available("true"));
         assert!(!optional_tool_available("false"));

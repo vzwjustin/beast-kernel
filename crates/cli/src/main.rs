@@ -2,6 +2,29 @@
 //!
 //! Commands here call the runtime. A command that is not implemented is not advertised.
 
+/// Print a line to stdout. When the reader has gone away (`beast agents |
+/// head`), stop quietly with the status a shell gives a process ended by
+/// SIGPIPE, instead of the panic `std::println!` raises.
+macro_rules! println {
+    () => {
+        $crate::emit(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::emit(format_args!($($arg)*))
+    };
+}
+
+fn emit(line: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    if let Err(error) = writeln!(out, "{line}") {
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(141);
+        }
+        panic!("failed printing to stdout: {error}");
+    }
+}
+
 mod chat_tui;
 mod mcp_serve;
 mod mission;
@@ -316,7 +339,10 @@ enum Commands {
     },
     /// Check declared crate boundaries.
     Contracts,
-    /// Propose a file outside protected policy paths.
+    /// Write a file at once, unless it is under a protected path.
+    ///
+    /// There is no evaluation gate and no review: the only check is that the path is not
+    /// `security/`, `eval/holdout`, `contracts/protected`, `.beast/`, or `.git/`.
     Evolve {
         #[arg(long)]
         path: String,
@@ -365,7 +391,9 @@ enum Commands {
     Lsp,
     /// Read DAP JSON-RPC from stdin and write one response line per request.
     ///
-    /// Stops at EOF. Does not open a socket.
+    /// This is not a debugger: every request that would debug (breakpoints, launch,
+    /// attach, stepping, stack, evaluate) is refused as unsupported and nothing is
+    /// spawned. Stops at EOF. Does not open a socket.
     Dap,
     /// Print shell completions.
     Completions { shell: String },
@@ -1505,10 +1533,8 @@ fn review(
             if base.starts_with('-') {
                 return Err(beast_kernel::BeastError::Invalid(format!("{base} is not a revision")));
             }
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(workspace)
-                .args(["diff", "--no-ext-diff", &base, "--"])
+            let output = beast_tools::git_in(workspace)
+                .args(["diff", "--no-ext-diff", "--no-textconv", &base, "--"])
                 .output()?;
             if !output.status.success() {
                 return Err(beast_kernel::BeastError::Invalid(format!(
@@ -1720,6 +1746,13 @@ mod tests {
             let error = serve(bind, dir.path()).unwrap_err().to_string();
             assert!(error.contains(bind), "{error}");
         }
+    }
+
+    #[test]
+    fn a_bare_println_still_compiles_and_prints_an_empty_line() {
+        // The override above must accept the forms `std::println!` does.
+        println!();
+        println!("{}", "x");
     }
 
     #[test]

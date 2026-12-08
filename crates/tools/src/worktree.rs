@@ -8,7 +8,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
+
+use crate::git_status::git_in;
 
 /// A detached worktree created under `<repo>/.beast/worktrees/<name>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,9 +45,7 @@ pub fn create_experiment_worktree(repo: &Path, name: &str) -> Result<Worktree, S
         return Err(format!("worktree destination already exists: {}", dest.display()));
     }
 
-    let output = git_command()
-        .arg("-C")
-        .arg(&repo)
+    let output = git_in(&repo)
         .arg("worktree")
         .arg("add")
         .arg("--detach")
@@ -101,9 +101,7 @@ pub fn remove_experiment_worktree(repo: &Path, worktree: &Path) -> Result<(), St
 
 /// Run `git rev-parse HEAD` in `path` and return the full revision.
 pub fn worktree_base(path: &Path) -> Result<String, String> {
-    let output = git_command()
-        .arg("-C")
-        .arg(path)
+    let output = git_in(path)
         .args(["rev-parse", "HEAD"])
         .output()
         .map_err(|error| format!("git failed to start: {error}"))?;
@@ -222,14 +220,7 @@ fn remove_worktree(repo: &Path, dest: &Path) -> Result<(), String> {
     if target.parent().is_none() || target == repo {
         return Err("refusing to remove the repository while cleaning up a worktree".into());
     }
-    let _ = git_command()
-        .arg("-C")
-        .arg(repo)
-        .arg("worktree")
-        .arg("remove")
-        .arg("--force")
-        .arg(&target)
-        .output();
+    let _ = git_in(repo).arg("worktree").arg("remove").arg("--force").arg(&target).output();
     if target.exists() {
         fs::remove_dir_all(&target).map_err(|error| format!("remove worktree: {error}"))?;
     }
@@ -240,25 +231,8 @@ fn remove_worktree(repo: &Path, dest: &Path) -> Result<(), String> {
             let _ = fs::remove_dir(parent);
         }
     }
-    let _ = git_command().arg("-C").arg(repo).args(["worktree", "prune"]).output();
+    let _ = git_in(repo).args(["worktree", "prune"]).output();
     Ok(())
-}
-
-fn git_command() -> Command {
-    let mut command = Command::new("git");
-    command.stdin(Stdio::null());
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_NAMESPACE",
-        "GIT_COMMON_DIR",
-        "GIT_PREFIX",
-    ] {
-        command.env_remove(key);
-    }
-    command
 }
 
 fn git_failure(action: &str, output: &Output) -> String {
