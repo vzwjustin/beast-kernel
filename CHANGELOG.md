@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Providers, thinking blocks:
+
+- The Anthropic adapter now keeps thinking. `ContentBlock::Thinking` (text and signature) and `ContentBlock::RedactedThinking` are parsed from the SSE stream in stream order, recorded in `model_response`, rebuilt on resume, and sent back unchanged and in their original position. A block with no signature is not sent, because the API would refuse it. The session's recorded thinking text is not redacted, since changing a block makes the API reject the request. The OpenAI adapter and the subscription CLI renderer leave thinking out. Context estimates count it.
+- When a session resumes on a different model (an escalation), thinking blocks from the earlier model are dropped from the replay unless the turn was cut off in the middle of its tool calls. Tested with fixtures only: the parser, the request body, the redaction exception and the drop rule each have a test. No live API was called, so whether the API accepts the replay is not shown.
+
 Tests:
 
 - Fixed: the wait in `write_exe` gave up after five seconds without saying so. It now panics naming the file that is still held open, and a test covers it.

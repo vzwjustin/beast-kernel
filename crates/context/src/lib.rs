@@ -267,6 +267,11 @@ pub fn message_tokens(message: &Message) -> u32 {
             ContentBlock::ToolCall { name, arguments, .. } => {
                 estimate_tokens(name).saturating_add(estimate_tokens(&arguments.to_string()))
             }
+            // Sent back to the API with the turn, so it counts as input.
+            ContentBlock::Thinking { thinking, signature } => {
+                estimate_tokens(thinking).saturating_add(estimate_tokens(signature))
+            }
+            ContentBlock::RedactedThinking { data } => estimate_tokens(data),
         })
         .fold(0u32, u32::saturating_add)
 }

@@ -155,16 +155,21 @@ fn capture_openai_usage(value: &serde_json::Value, usage: &mut TokenUsage) {
     }
 }
 
+/// One block of an Anthropic reply, in the order the stream sent it.
+enum Segment {
+    Text(String),
+    Tool { id: String, name: String, arguments: String },
+    Thinking { thinking: String, signature: String },
+    Redacted(String),
+}
+
 pub fn parse_anthropic_sse(body: &str) -> Result<GenerateResponse, String> {
     if let Some(error) = body_error(body) {
         return Err(error);
     }
-    let mut text = String::new();
-    let mut tools: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
+    let mut segments: Vec<Segment> = Vec::new();
     let mut usage = TokenUsage::default();
     let mut events = Vec::new();
-    let mut current: Option<u64> = None;
-    let mut index = 0u64;
     for block in body.split("\n\n") {
         for line in block.lines() {
             let Some(data) = line.trim().strip_prefix("data:") else {
@@ -199,44 +204,97 @@ pub fn parse_anthropic_sse(body: &str) -> Result<GenerateResponse, String> {
             {
                 events.push(TRUNCATED.into());
             }
+            let field = |pointer: &str| value.pointer(pointer).and_then(|item| item.as_str());
             match value.get("type").and_then(|item| item.as_str()) {
                 Some("content_block_delta") => {
-                    if let Some(chunk) = value.pointer("/delta/text").and_then(|item| item.as_str())
-                    {
-                        text.push_str(chunk);
+                    if let Some(chunk) = field("/delta/text") {
+                        match segments.last_mut() {
+                            Some(Segment::Text(text)) => text.push_str(chunk),
+                            _ => segments.push(Segment::Text(chunk.to_string())),
+                        }
                         events.push("text_delta".into());
                     }
-                    if let Some(partial) =
-                        value.pointer("/delta/partial_json").and_then(|item| item.as_str())
-                    {
-                        if let Some(slot) = current {
-                            tools.entry(slot).or_default().2.push_str(partial);
+                    if let Some(partial) = field("/delta/partial_json") {
+                        if let Some(Segment::Tool { arguments, .. }) = segments.last_mut() {
+                            arguments.push_str(partial);
                             events.push("tool_call_delta".into());
                         }
                     }
+                    if let Some(chunk) = field("/delta/thinking") {
+                        match segments.last_mut() {
+                            Some(Segment::Thinking { thinking, .. }) => thinking.push_str(chunk),
+                            _ => segments.push(Segment::Thinking {
+                                thinking: chunk.to_string(),
+                                signature: String::new(),
+                            }),
+                        }
+                    }
+                    if let Some(chunk) = field("/delta/signature") {
+                        match segments.last_mut() {
+                            Some(Segment::Thinking { signature, .. }) => signature.push_str(chunk),
+                            _ => segments.push(Segment::Thinking {
+                                thinking: String::new(),
+                                signature: chunk.to_string(),
+                            }),
+                        }
+                    }
                 }
-                Some("content_block_start")
-                    if value.pointer("/content_block/type").and_then(|item| item.as_str())
-                        == Some("tool_use") =>
-                {
-                    let id = value
-                        .pointer("/content_block/id")
-                        .and_then(|item| item.as_str())
-                        .unwrap_or("");
-                    let name = value
-                        .pointer("/content_block/name")
-                        .and_then(|item| item.as_str())
-                        .unwrap_or("");
-                    tools.insert(index, (id.to_string(), name.to_string(), String::new()));
-                    current = Some(index);
-                    index += 1;
-                    events.push("tool_use".into());
-                }
+                Some("content_block_start") => match field("/content_block/type") {
+                    Some("tool_use") => {
+                        segments.push(Segment::Tool {
+                            id: field("/content_block/id").unwrap_or("").to_string(),
+                            name: field("/content_block/name").unwrap_or("").to_string(),
+                            arguments: String::new(),
+                        });
+                        events.push("tool_use".into());
+                    }
+                    Some("thinking") => segments.push(Segment::Thinking {
+                        thinking: field("/content_block/thinking").unwrap_or("").to_string(),
+                        signature: field("/content_block/signature").unwrap_or("").to_string(),
+                    }),
+                    Some("redacted_thinking") => segments.push(Segment::Redacted(
+                        field("/content_block/data").unwrap_or("").to_string(),
+                    )),
+                    _ => {}
+                },
                 _ => {}
             }
         }
     }
-    Ok(finish(text, tools, usage, events))
+    Ok(finish_segments(segments, usage, events))
+}
+
+/// The blocks of an Anthropic reply, in the order sent. Thinking blocks stay
+/// where they were: the API wants them back in their original order.
+fn finish_segments(
+    segments: Vec<Segment>,
+    usage: TokenUsage,
+    events: Vec<String>,
+) -> GenerateResponse {
+    let mut blocks = Vec::new();
+    for segment in segments {
+        match segment {
+            Segment::Text(text) if text.is_empty() => {}
+            Segment::Text(text) => blocks.push(ContentBlock::Text { text }),
+            Segment::Tool { id, name, arguments } => {
+                // A tool that takes no input sends no argument text; that is `{}`.
+                let parsed = if arguments.trim().is_empty() {
+                    serde_json::json!({})
+                } else {
+                    serde_json::from_str(&arguments).unwrap_or(serde_json::Value::String(arguments))
+                };
+                blocks.push(ContentBlock::ToolCall { id, name, arguments: parsed });
+            }
+            Segment::Thinking { thinking, signature } => {
+                blocks.push(ContentBlock::Thinking { thinking, signature });
+            }
+            Segment::Redacted(data) => blocks.push(ContentBlock::RedactedThinking { data }),
+        }
+    }
+    if blocks.is_empty() {
+        blocks.push(ContentBlock::Text { text: String::new() });
+    }
+    GenerateResponse { message: Message { role: Role::Assistant, blocks }, usage, events }
 }
 
 fn finish(
@@ -267,6 +325,7 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::parse_openai_sse;
+    use beast_kernel::ContentBlock;
 
     #[test]
     fn an_error_from_the_provider_is_an_error_and_not_a_short_reply() {
@@ -331,5 +390,68 @@ data: {\"type\":\"content_block_delta\",\"delta\":{\"partial_json\":\"\"}}\n\n";
         assert!(parse_openai_sse(body).unwrap().truncated());
         let whole = r#"{"choices":[{"message":{"content":"all"},"finish_reason":"stop"}]}"#;
         assert!(!parse_openai_sse(whole).unwrap().truncated());
+    }
+
+    fn sse(events: &[&str]) -> String {
+        events.iter().map(|data| format!("data: {data}\n\n")).collect()
+    }
+
+    #[test]
+    fn anthropic_thinking_blocks_are_kept_whole_and_in_stream_order() {
+        let body = sse(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me "}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"look."}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EosnCkYICxIM"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Reading it."}}"#,
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t1","name":"read_file"}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.rs\"}"}}"#,
+            r#"{"type":"content_block_start","index":3,"content_block":{"type":"redacted_thinking","data":"ENCRYPTED"}}"#,
+            r#"{"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"t2","name":"status"}}"#,
+        ]);
+        let reply = super::parse_anthropic_sse(&body).unwrap();
+        assert_eq!(
+            reply.message.blocks,
+            vec![
+                ContentBlock::Thinking {
+                    thinking: "Let me look.".into(),
+                    signature: "EosnCkYICxIM".into()
+                },
+                ContentBlock::Text { text: "Reading it.".into() },
+                ContentBlock::ToolCall {
+                    id: "t1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "a.rs"}),
+                },
+                ContentBlock::RedactedThinking { data: "ENCRYPTED".into() },
+                ContentBlock::ToolCall {
+                    id: "t2".into(),
+                    name: "status".into(),
+                    arguments: serde_json::json!({}),
+                },
+            ]
+        );
+        // The reply's own text is still only the text.
+        assert_eq!(reply.message.plain_text(), "Reading it.");
+    }
+
+    #[test]
+    fn anthropic_thinking_with_the_text_omitted_still_carries_its_signature() {
+        let body = sse(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"SIG"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Done."}}"#,
+        ]);
+        let reply = super::parse_anthropic_sse(&body).unwrap();
+        assert_eq!(
+            reply.message.blocks[0],
+            ContentBlock::Thinking { thinking: String::new(), signature: "SIG".into() }
+        );
+        assert_eq!(reply.message.blocks.len(), 2);
     }
 }

@@ -320,14 +320,16 @@ fn render_message(message: &Message) -> String {
     message
         .blocks
         .iter()
-        .map(|block| match block {
-            ContentBlock::Text { text } => text.clone(),
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.clone()),
             ContentBlock::ToolCall { name, arguments, .. } => {
-                format!("<tool_call name=\"{name}\">\n{arguments}\n</tool_call>")
+                Some(format!("<tool_call name=\"{name}\">\n{arguments}\n</tool_call>"))
             }
-            ContentBlock::ToolResult { id, name, output, is_error } => format!(
+            ContentBlock::ToolResult { id, name, output, is_error } => Some(format!(
                 "<tool_result id=\"{id}\" name=\"{name}\" error=\"{is_error}\">\n{output}\n</tool_result>"
-            ),
+            )),
+            // A CLI has its own reasoning; another model's is not replayed to it.
+            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => None,
         })
         .collect::<Vec<_>>()
         .join("\n")

@@ -12,9 +12,33 @@ pub enum Role {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
-    Text { text: String },
-    ToolCall { id: String, name: String, arguments: serde_json::Value },
-    ToolResult { id: String, name: String, output: String, is_error: bool },
+    Text {
+        text: String,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: serde_json::Value,
+    },
+    ToolResult {
+        id: String,
+        name: String,
+        output: String,
+        is_error: bool,
+    },
+    /// A reasoning block from a model that thinks before it answers. It is kept
+    /// so a later request can send it back exactly as received: the Messages
+    /// API rejects a tool turn whose thinking block was changed or left out.
+    /// Nothing may edit it, redaction included. `thinking` is empty when the
+    /// API was asked to omit the text.
+    Thinking {
+        thinking: String,
+        signature: String,
+    },
+    /// A thinking block the API returns encrypted. Opaque; pass it back as is.
+    RedactedThinking {
+        data: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -37,7 +61,9 @@ impl Message {
                 ContentBlock::Text { text } | ContentBlock::ToolResult { output: text, .. } => {
                     Some(text.as_str())
                 }
-                ContentBlock::ToolCall { .. } => None,
+                ContentBlock::ToolCall { .. }
+                | ContentBlock::Thinking { .. }
+                | ContentBlock::RedactedThinking { .. } => None,
             })
             .collect::<Vec<_>>()
             .join("\n")
