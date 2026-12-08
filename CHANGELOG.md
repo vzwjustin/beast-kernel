@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Providers, model card output limit:
+
+- A model card may state `max_output_tokens` in `.beast/models.toml`. The run lowers the config's `max_output_tokens` to it for the request (`max_tokens`, the request time limit, and the `output_truncated` event) and again after a failover to another model. The card never raises the cap, and a missing or 0 limit changes nothing. The built-in cards state no limit, because none was probed. Tested with the scripted provider and a unit test of the rule; no live API was called.
+
 Providers, thinking blocks:
 
 - The Anthropic adapter now keeps thinking. `ContentBlock::Thinking` (text and signature) and `ContentBlock::RedactedThinking` are parsed from the SSE stream in stream order, recorded in `model_response`, rebuilt on resume, and sent back unchanged and in their original position. A block with no signature is not sent, because the API would refuse it. The session's recorded thinking text is not redacted, since changing a block makes the API reject the request. The OpenAI adapter and the subscription CLI renderer leave thinking out. Context estimates count it.

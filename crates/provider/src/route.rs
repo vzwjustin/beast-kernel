@@ -16,6 +16,12 @@ pub struct ModelCard {
     pub tier: String,
     /// False when the window and price are a registry seed, not a live probe.
     pub verified_limits: bool,
+    /// The most tokens the model may write in one reply, when the card states
+    /// it. `None` and 0 state nothing, so the configured cap is used as is.
+    /// The built-in cards state none: only an overlay in `.beast/models.toml`
+    /// sets one.
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -182,6 +188,7 @@ fn card(seed: CardSeed<'_>) -> ModelCard {
         local: seed.local,
         tier: seed.tier.into(),
         verified_limits: seed.verified,
+        max_output_tokens: None,
     }
 }
 
@@ -596,6 +603,7 @@ verified_limits = true
             local: false,
             tier: "standard".into(),
             verified_limits: false,
+            max_output_tokens: None,
         };
         for live in [false, true] {
             let next = card_ignoring_unverified_snapshot(&card, 999_999, live);
@@ -631,6 +639,7 @@ verified_limits = true
             local: false,
             tier: "standard".into(),
             verified_limits: false,
+            max_output_tokens: None,
         }
     }
 

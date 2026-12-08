@@ -1345,6 +1345,7 @@ async fn drive_leased(
     };
     let mut transcript_budget =
         self::transcript_budget(config.transcript_token_budget, card.as_ref());
+    let mut output_cap = output_limit(config.max_output_tokens, card.as_ref());
     let compiled = compile_context(store, &session_id, &request.task, &request.contract)?;
     let report = redact(&beast_context::budget_report(&compiled, 8_000));
     store.append_event(
@@ -1437,6 +1438,7 @@ async fn drive_leased(
             tools: &tools,
             api_key: &api_key,
             request,
+            max_output_tokens: output_cap,
         };
         let generated = match ask_model(asking, provider.as_ref(), &mut failover_pending).await? {
             Ok(response) => response,
@@ -1458,6 +1460,7 @@ async fn drive_leased(
                     card = model_card(&moved).ok().flatten();
                     transcript_budget =
                         self::transcript_budget(moved.transcript_token_budget, card.as_ref());
+                    output_cap = output_limit(moved.max_output_tokens, card.as_ref());
                     switched = Some(moved);
                     continue;
                 }
@@ -1494,7 +1497,7 @@ async fn drive_leased(
                 &session_id,
                 "output_truncated",
                 serde_json::json!({
-                    "max_output_tokens": config.max_output_tokens,
+                    "max_output_tokens": output_cap,
                     "tool_calls_not_run": calls.len(),
                     "continuation": continuation,
                 }),
@@ -1859,6 +1862,8 @@ struct ModelAsk<'a> {
     tools: &'a [ToolSpec],
     api_key: &'a str,
     request: &'a RunRequest,
+    /// The reply cap for this model: the configured one, lowered to the card's.
+    max_output_tokens: u32,
 }
 
 /// Send one request, keeping the lease alive while it is out, and record the
@@ -1870,8 +1875,17 @@ async fn ask_model(
     provider: &dyn ModelProvider,
     failover_pending: &mut Option<Vec<ScriptStep>>,
 ) -> Result<std::result::Result<GenerateResponse, String>> {
-    let ModelAsk { store, config, session_id, lease_owner, transcript, tools, api_key, request } =
-        ask;
+    let ModelAsk {
+        store,
+        config,
+        session_id,
+        lease_owner,
+        transcript,
+        tools,
+        api_key,
+        request,
+        max_output_tokens,
+    } = ask;
     let failure = |error: &dyn std::fmt::Display| {
         store.append_event(
             session_id,
@@ -1885,8 +1899,14 @@ async fn ask_model(
         return Ok(Err(BeastError::Interrupted.to_string()));
     }
     let asked = Instant::now();
-    let generate =
-        generate_request(config, transcript, tools, api_key, Some((request, session_id)));
+    let generate = generate_request(
+        config,
+        transcript,
+        tools,
+        api_key,
+        Some((request, session_id)),
+        max_output_tokens,
+    );
     let answer = keep_lease(store, session_id, lease_owner, provider.generate(generate)).await?;
     // The user stopped the run: that says nothing about the model, so it is
     // not a failure in its stats, and a failover script must not answer.
@@ -1900,7 +1920,9 @@ async fn ask_model(
         Ok(response) => return Ok(Ok(response)),
         Err(error) => error,
     };
-    match take_failover(failover_pending, config, transcript, tools, api_key).await {
+    match take_failover(failover_pending, config, transcript, tools, api_key, max_output_tokens)
+        .await
+    {
         Some(Ok(response)) => {
             failure(&error)?;
             store.append_event(
@@ -2166,6 +2188,7 @@ fn generate_request(
     tools: &[ToolSpec],
     api_key: &str,
     run: Option<(&RunRequest, &str)>,
+    max_output_tokens: u32,
 ) -> GenerateRequest {
     let request = run.map(|(request, _)| request);
     let watch = request.and_then(|request| request.watch.as_ref());
@@ -2176,7 +2199,7 @@ fn generate_request(
         api_key: api_key.to_string(),
         // The limit covers the whole reply, so it grows with the output cap:
         // 30 seconds plus one second per 40 tokens the model may write.
-        timeout: Duration::from_secs(30 + u64::from(config.max_output_tokens) / 40),
+        timeout: Duration::from_secs(30 + u64::from(max_output_tokens) / 40),
         on_delta: watch.map(|watch| watch.on_delta.clone()),
         on_activity: watch.map(|watch| watch.on_activity.clone()),
         cancel: request.and_then(|request| request.cancel.clone()),
@@ -2184,7 +2207,7 @@ fn generate_request(
         // A reply already in the transcript means an earlier turn reached the model.
         continues: transcript.iter().any(|message| message.role == Role::Assistant),
         permission_mode: request.and_then(|request| request.permission_mode.clone()),
-        max_output_tokens: config.max_output_tokens,
+        max_output_tokens,
     }
 }
 
@@ -2194,10 +2217,15 @@ async fn take_failover(
     transcript: &[Message],
     tools: &[ToolSpec],
     api_key: &str,
+    max_output_tokens: u32,
 ) -> Option<Result<GenerateResponse>> {
     let script = pending.take()?;
     let provider = ScriptedProvider::new(script);
-    Some(provider.generate(generate_request(config, transcript, tools, api_key, None)).await)
+    Some(
+        provider
+            .generate(generate_request(config, transcript, tools, api_key, None, max_output_tokens))
+            .await,
+    )
 }
 
 fn account_usage(
@@ -2774,6 +2802,19 @@ pub(crate) fn model_card(config: &BeastConfig) -> Result<Option<ModelCard>> {
 pub(crate) fn transcript_budget(configured: u32, card: Option<&ModelCard>) -> u32 {
     match card.map(|card| card.context_window) {
         Some(window) if window > 0 => configured.min(window - window / 4),
+        _ => configured,
+    }
+}
+
+/// The reply cap a request carries.
+///
+/// The configured cap, lowered to the model card's when the card states one.
+/// A card with no limit, or a limit of 0, states nothing and changes nothing.
+/// The card never raises the cap: the config stays the user's ceiling.
+#[must_use]
+pub(crate) fn output_limit(configured: u32, card: Option<&ModelCard>) -> u32 {
+    match card.and_then(|card| card.max_output_tokens) {
+        Some(limit) if limit > 0 => configured.min(limit),
         _ => configured,
     }
 }

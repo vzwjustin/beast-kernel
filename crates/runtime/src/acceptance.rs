@@ -1915,6 +1915,90 @@ fn a_card_with_no_stated_window_leaves_the_configured_budget_alone() {
     assert_eq!(transcript_budget(60_000, Some(&card)), 3_000);
 }
 
+#[test]
+fn a_card_with_an_output_limit_lowers_the_reply_cap_and_never_raises_it() {
+    use crate::engine::output_limit;
+    let mut card = beast_provider::builtin_registry().remove(0);
+    assert_eq!(card.max_output_tokens, None, "built-in cards state no limit");
+    assert_eq!(output_limit(8_192, Some(&card)), 8_192);
+    assert_eq!(output_limit(8_192, None), 8_192);
+    card.max_output_tokens = Some(0);
+    assert_eq!(output_limit(8_192, Some(&card)), 8_192);
+    card.max_output_tokens = Some(4_096);
+    assert_eq!(output_limit(8_192, Some(&card)), 4_096);
+    card.max_output_tokens = Some(64_000);
+    assert_eq!(output_limit(8_192, Some(&card)), 8_192);
+}
+
+#[tokio::test]
+async fn an_overlay_card_with_an_output_limit_sets_the_cap_a_run_records() {
+    let dir = workspace();
+    let application = app(dir.path());
+    fs::write(
+        dir.path().join(".beast/models.toml"),
+        "[[models]]\nid = \"mock-fast\"\nprovider = \"mock\"\ncontext_window = 8192\n\
+         input_cost_per_mtok_micros = 0\noutput_cost_per_mtok_micros = 0\n\
+         supports_tools = true\nsupports_streaming = true\nlocal = true\ntier = \"fast\"\n\
+         verified_limits = false\nmax_output_tokens = 1000\n",
+    )
+    .unwrap();
+    let mut request = RunRequest::task("write a big file");
+    request.script = Some(vec![
+        ScriptStep::Cut {
+            text: "writing".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path": "big.txt", "content": "half"}),
+        },
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let cut = &events_of(&application, &report.session_id, "output_truncated")[0];
+    assert_eq!(cut["max_output_tokens"], 1_000, "{cut}");
+}
+
+#[tokio::test]
+async fn a_failover_to_another_model_takes_that_models_output_limit() {
+    let dir = workspace();
+    let mut application = app(dir.path());
+    application.config.model = "auto".into();
+    let card = |id: &str, limit: u32| {
+        format!(
+            "[[models]]\nid = \"{id}\"\nprovider = \"mock\"\ncontext_window = 8192\n\
+             input_cost_per_mtok_micros = 0\noutput_cost_per_mtok_micros = 0\n\
+             supports_tools = true\nsupports_streaming = true\nlocal = true\n\
+             tier = \"fast\"\nverified_limits = false\nmax_output_tokens = {limit}\n"
+        )
+    };
+    fs::write(
+        dir.path().join(".beast/models.toml"),
+        [card("mock-fast", 1_000), card("mock-standard", 2_000), card("mock-premium", 3_000)]
+            .concat(),
+    )
+    .unwrap();
+    let mut request = RunRequest::task("write a big file");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        ScriptStep::Fail { message: "overloaded".into() },
+        ScriptStep::Cut {
+            text: "writing".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path": "big.txt", "content": "half"}),
+        },
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let moved = &events_of(&application, &report.session_id, "provider_failover")[0];
+    let to = moved["to"].as_str().unwrap();
+    let limit = match to {
+        "mock-fast" => 1_000,
+        "mock-standard" => 2_000,
+        "mock-premium" => 3_000,
+        other => panic!("unexpected fallback {other}"),
+    };
+    let cut = &events_of(&application, &report.session_id, "output_truncated")[0];
+    assert_eq!(cut["max_output_tokens"], limit, "{cut} after moving to {to}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn of_two_live_runs_writing_one_file_the_second_is_refused_and_the_first_write_stands() {
     let dir = workspace();
