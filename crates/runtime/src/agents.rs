@@ -937,6 +937,8 @@ async fn run_one(parent: Parent<'_>, child: &Child) -> Result<Ended> {
         child.context
     ));
     request.script = parent.env.request.child_scripts.get(child.ordinal).cloned();
+    request.escalation_scripts =
+        parent.env.request.child_escalation_scripts.get(child.ordinal).cloned().unwrap_or_default();
     request.profile = Some(parent.env.profile.clone());
     request.budget = Some(budget);
     request.policy_override = Some(child_policy);

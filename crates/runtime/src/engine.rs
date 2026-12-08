@@ -89,6 +89,9 @@ pub struct RunRequest {
     /// Scripts for the continuations on stronger models, in order. For tests
     /// with the mock provider.
     pub escalation_scripts: Vec<Vec<ScriptStep>>,
+    /// The same for each sub-agent, by place in the run: the scripts of its
+    /// continuations on stronger models. For tests with the mock provider.
+    pub child_escalation_scripts: Vec<Vec<Vec<ScriptStep>>>,
 }
 
 /// A live view of each model request: `on_delta` gets reply text as it
@@ -234,6 +237,7 @@ impl RunRequest {
             extensions_root: None,
             escalation: None,
             escalation_scripts: Vec::new(),
+            child_escalation_scripts: Vec::new(),
         }
     }
 }

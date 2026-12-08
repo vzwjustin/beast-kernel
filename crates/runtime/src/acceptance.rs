@@ -4819,3 +4819,67 @@ async fn a_parent_that_lost_its_lease_while_a_child_ran_writes_nothing_more_to_i
     );
     assert!(worktree_dir_is_empty(dir.path()));
 }
+
+/// A parent on `model = "auto"` with one implementer child whose first leg
+/// fails a standing contract. The role is on "auto" when `opt_in` is set.
+async fn rejected_child_run(opt_in: bool) -> (tempfile::TempDir, App, crate::engine::RunReport) {
+    let dir = git_workspace();
+    fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
+    fs::write(
+        dir.path().join("contracts/protected/sum.toml"),
+        "id = \"sum\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"body\"\npath = \"demo.py\"\n\
+         text = \"return a + b\"\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("demo.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    git_in(dir.path(), &["add", "-f", "."]);
+    git_in(dir.path(), &["commit", "-q", "-m", "demo"]);
+    let mut application = parallel_app(dir.path(), 2, 1);
+    application.config.model = "auto".into();
+    application.config.max_escalations = 1;
+    if opt_in {
+        // A child gets the model the parent was routed to, which is a named
+        // one; a role opts in to routing and escalation with "auto".
+        application.config.agents.roles.insert(
+            beast_kernel::AgentRole::Implementer,
+            crate::RoleConfig { model: Some("auto".into()), ..crate::RoleConfig::default() },
+        );
+    }
+    let write =
+        |text: &str| vec![write_step("demo.py", &format!("def add(a, b):\n    {text}\n")), done()];
+    let mut request = parent_request(
+        vec![spawn("implementer", "fix add so it returns a sum"), done()],
+        vec![write("return a * b")],
+    );
+    request.child_escalation_scripts = vec![vec![write("return a + b")]];
+    let report = application.run(request).await.unwrap();
+    (dir, application, report)
+}
+
+#[tokio::test]
+async fn a_child_rejected_by_a_standing_contract_continues_on_a_stronger_model_within_its_share() {
+    let (dir, application, report) = rejected_child_run(true).await;
+    // The first leg of the child was wrong; the stronger model fixed it, and
+    // only then did the change come back to the parent.
+    let finished = &events_of(&application, &report.session_id, "agent_finished")[0];
+    assert_eq!(finished["state"], "done", "{finished}");
+    assert_eq!(finished["applied"], true, "{finished}");
+    let child = child_session(&application, &report.session_id, 0);
+    let escalated = events_of(&application, &child, "model_escalated");
+    assert_eq!(escalated.len(), 1, "{escalated:?}");
+    assert_eq!(escalated[0]["to"], "mock-premium");
+    assert!(fs::read_to_string(dir.path().join("demo.py")).unwrap().contains("return a + b"));
+    // What the child spent on both legs is the parent's.
+    assert!(report.usage.requests >= 4, "{:?}", report.usage);
+}
+
+#[tokio::test]
+async fn a_child_does_not_escalate_unless_its_role_is_on_auto() {
+    let (dir, application, report) = rejected_child_run(false).await;
+    let finished = &events_of(&application, &report.session_id, "agent_finished")[0];
+    assert_eq!(finished["applied"], false, "{finished}");
+    assert_eq!(finished["verdict"], "rejected", "{finished}");
+    let child = child_session(&application, &report.session_id, 0);
+    assert!(events_of(&application, &child, "model_escalated").is_empty());
+    assert!(fs::read_to_string(dir.path().join("demo.py")).unwrap().contains("return a - b"));
+}
