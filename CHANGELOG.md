@@ -24,6 +24,7 @@ Sub-agents:
 - Added: `.github/workflows/test.yml` runs `cargo fmt --check`, clippy with warnings denied, and the workspace tests on Ubuntu for each pull request and push to `main`. It has not run yet; the first run on a pull request is the evidence. There is no macOS job: the macOS-only tests and the SwiftUI app have not been run on a Mac.
 - Changed: `beast evolve` and `beast dap` say what they do in `--help`. `evolve` writes at once with no evaluation gate (it said "propose"); `dap` refuses every debugging request. `doctor` lists `debug_adapter` as unavailable, the `IMPLEMENTATION_STATUS.md` DAP row says that what is verified is the refusal, and `ROADMAP.md` and `TESTING.md` match the tree.
 - Changed: the file list a dependency passes to its dependents is cut to 20 names of 120 characters and redacted.
+- Fixed: the CLI's `println!` override rejected a bare `println!()`. It now prints an empty line, as `std::println!` does.
 - Fixed: the shell guard removed an empty guarded directory that existed before the command, and a guarded file past the 2,000-file watch limit.
 
 Wiring existing parts into the run:

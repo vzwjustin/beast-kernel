@@ -6,6 +6,9 @@
 /// head`), stop quietly with the status a shell gives a process ended by
 /// SIGPIPE, instead of the panic `std::println!` raises.
 macro_rules! println {
+    () => {
+        $crate::emit(format_args!(""))
+    };
     ($($arg:tt)*) => {
         $crate::emit(format_args!($($arg)*))
     };
@@ -1743,6 +1746,13 @@ mod tests {
             let error = serve(bind, dir.path()).unwrap_err().to_string();
             assert!(error.contains(bind), "{error}");
         }
+    }
+
+    #[test]
+    fn a_bare_println_still_compiles_and_prints_an_empty_line() {
+        // The override above must accept the forms `std::println!` does.
+        println!();
+        println!("{}", "x");
     }
 
     #[test]
