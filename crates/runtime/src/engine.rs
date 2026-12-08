@@ -885,6 +885,34 @@ fn resolve_contract(
     })
 }
 
+/// The recorded messages as they go to `to`. A thinking block is signed by
+/// the model that wrote it, and the API may refuse one from another model.
+/// When the session moves to a different model, as it does on an escalation,
+/// the blocks are left out. The API allows that for turns that are over; a
+/// turn cut off in the middle of its tool calls keeps its blocks, because the
+/// API requires them there.
+fn for_model(messages: Vec<Message>, from: &str, to: &str, mid_tool_turn: bool) -> Vec<Message> {
+    if from == to || mid_tool_turn {
+        return messages;
+    }
+    messages
+        .into_iter()
+        .map(|message| Message {
+            blocks: message
+                .blocks
+                .into_iter()
+                .filter(|block| {
+                    !matches!(
+                        block,
+                        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+                    )
+                })
+                .collect(),
+            ..message
+        })
+        .collect()
+}
+
 /// Read the recorded session and write the `session_resumed` event.
 /// The caller holds the session lease.
 fn prepare_resume(
@@ -942,7 +970,12 @@ fn prepare_resume(
         Message::text(Role::System, String::new()),
         Message::text(Role::User, redact(&task.objective)),
     ];
-    transcript.extend(recorded.messages);
+    transcript.extend(for_model(
+        recorded.messages,
+        &session.model,
+        &config.model,
+        !recorded.interrupted.is_empty(),
+    ));
     if let Some(text) = &continuation {
         transcript.push(Message::text(Role::User, text.clone()));
     }
@@ -1155,6 +1188,13 @@ fn redact_message(message: &Message) -> Message {
                         output: redact(output),
                         is_error: *is_error,
                     }
+                }
+                // The API rejects a thinking block that differs from what it
+                // sent, and a signature can look like a secret to the filter,
+                // so these are stored as received. Nothing prints them: they
+                // are not part of `plain_text`.
+                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
+                    block.clone()
                 }
             })
             .collect(),
@@ -2968,6 +3008,70 @@ mod tests {
     use beast_store::{db_path, Lesson, Store};
 
     use super::compile_context;
+
+    #[test]
+    fn thinking_blocks_follow_a_session_only_while_the_model_stays_the_same() {
+        use beast_kernel::{ContentBlock, Message, Role};
+        let reasoning = ContentBlock::Thinking { thinking: "t".into(), signature: "s".into() };
+        let reply = Message {
+            role: Role::Assistant,
+            blocks: vec![
+                reasoning.clone(),
+                ContentBlock::RedactedThinking { data: "d".into() },
+                ContentBlock::Text { text: "done".into() },
+            ],
+        };
+        let kept = vec![reply.clone()];
+        // Same model: nothing changes.
+        assert_eq!(super::for_model(kept.clone(), "a", "a", false), kept);
+        // Another model after a finished turn: the blocks go, the text stays.
+        let moved = super::for_model(kept.clone(), "a", "b", false);
+        assert_eq!(moved[0].blocks, vec![ContentBlock::Text { text: "done".into() }]);
+        assert_eq!(moved[0].role, Role::Assistant);
+        // Another model in the middle of a tool turn: the API needs them there.
+        assert_eq!(super::for_model(kept.clone(), "a", "b", true), kept);
+    }
+
+    #[test]
+    fn a_recorded_reply_keeps_its_thinking_blocks_exactly_and_redacts_the_rest() {
+        use beast_kernel::{ContentBlock, Event, Message, Role};
+        // Strings the secret filter rewrites when they are in text.
+        let secret = "sk-abcdefgh12345678";
+        let signature = "AKIAIOSFODNN7EXAMPLE";
+        let reply = Message {
+            role: Role::Assistant,
+            blocks: vec![
+                ContentBlock::Thinking {
+                    thinking: format!("key {secret}"),
+                    signature: signature.into(),
+                },
+                ContentBlock::RedactedThinking { data: secret.into() },
+                ContentBlock::Text { text: format!("the key is {secret}") },
+            ],
+        };
+        let stored = super::redact_message(&reply);
+        assert_eq!(
+            stored.blocks[0], reply.blocks[0],
+            "a changed thinking block is refused by the API"
+        );
+        assert_eq!(stored.blocks[1], reply.blocks[1]);
+        assert_ne!(stored.blocks[2], reply.blocks[2], "text is still redacted");
+        assert!(!stored.plain_text().contains(secret));
+
+        // And a resumed session gets the same blocks back, in order.
+        let event = Event {
+            id: 1,
+            session_id: "s".into(),
+            ts: String::new(),
+            kind: "model_response".into(),
+            payload: serde_json::json!({"message": stored}),
+            prev_hash: String::new(),
+            hash: String::new(),
+        };
+        let rebuilt = super::rebuild_transcript(&[event]).unwrap();
+        assert_eq!(rebuilt.messages.len(), 1);
+        assert_eq!(rebuilt.messages[0].blocks[..2], reply.blocks[..2]);
+    }
 
     fn contains_text(compiled: &beast_context::CompiledContext, needle: &str) -> bool {
         compiled.system.contains(needle)

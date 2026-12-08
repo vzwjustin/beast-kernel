@@ -493,6 +493,7 @@ fn openai_message(message: &Message) -> serde_json::Value {
 /// block in a user turn. Consecutive turns of one role are merged, so every
 /// result of one assistant turn lands in the single user turn that follows it.
 /// Empty text is left out, because the API rejects an empty text block.
+/// Thinking blocks go back unchanged and in their recorded order.
 fn anthropic_messages(messages: &[Message]) -> Vec<serde_json::Value> {
     let mut turns: Vec<(&'static str, Vec<serde_json::Value>)> = Vec::new();
     for message in messages.iter().filter(|message| message.role != Role::System) {
@@ -509,6 +510,16 @@ fn anthropic_messages(messages: &[Message]) -> Vec<serde_json::Value> {
             ContentBlock::ToolResult { id, output, is_error, .. } => Some(serde_json::json!({
                 "type": "tool_result", "tool_use_id": id, "content": output, "is_error": is_error,
             })),
+            // Sent back exactly as received: the API rejects a changed block.
+            // One whose signature never arrived, as in a reply cut mid-stream,
+            // cannot be verified and is left out.
+            ContentBlock::Thinking { signature, .. } if signature.is_empty() => None,
+            ContentBlock::Thinking { thinking, signature } => Some(serde_json::json!({
+                "type": "thinking", "thinking": thinking, "signature": signature,
+            })),
+            ContentBlock::RedactedThinking { data } => {
+                Some(serde_json::json!({"type": "redacted_thinking", "data": data}))
+            }
         });
         match turns.last_mut() {
             Some((last, content)) if *last == role => content.extend(blocks),
@@ -596,6 +607,58 @@ mod tests {
                 ]},
             ])
         );
+    }
+
+    #[test]
+    fn anthropic_history_sends_thinking_back_unchanged_and_first_where_it_was() {
+        let signature = "EosnCkYICxIMMb3LzNrMu+/=sk-ant-looks-like-a-key-0000000000";
+        let reasoning = ContentBlock::Thinking {
+            thinking: "check a.txt first".into(),
+            signature: signature.into(),
+        };
+        let messages = super::anthropic_messages(&[
+            Message::text(Role::User, "read it"),
+            Message {
+                role: Role::Assistant,
+                blocks: vec![
+                    reasoning.clone(),
+                    ContentBlock::RedactedThinking { data: "OPAQUE".into() },
+                    ContentBlock::Text { text: "Reading.".into() },
+                    ContentBlock::ToolCall {
+                        id: "t1".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "a.txt"}),
+                    },
+                    // A reply cut before its signature arrived cannot be checked
+                    // by the API, so it is not sent.
+                    ContentBlock::Thinking { thinking: "cut".into(), signature: String::new() },
+                ],
+            },
+            Message {
+                role: Role::Tool,
+                blocks: vec![ContentBlock::ToolResult {
+                    id: "t1".into(),
+                    name: "read_file".into(),
+                    output: "text".into(),
+                    is_error: false,
+                }],
+            },
+        ]);
+        assert_eq!(
+            messages[1],
+            serde_json::json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "check a.txt first", "signature": signature},
+                {"type": "redacted_thinking", "data": "OPAQUE"},
+                {"type": "text", "text": "Reading."},
+                {"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": "a.txt"}},
+            ]})
+        );
+        // Another API's turn carries none of it.
+        let openai = super::openai_message(&Message {
+            role: Role::Assistant,
+            blocks: vec![reasoning, ContentBlock::Text { text: "Reading.".into() }],
+        });
+        assert_eq!(openai, serde_json::json!({"role": "assistant", "content": "Reading."}));
     }
 
     fn request(api_key: &str) -> GenerateRequest {
