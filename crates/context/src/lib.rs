@@ -285,6 +285,84 @@ pub struct Compaction {
     pub tokens_after: u32,
 }
 
+/// The most tool calls a compaction note lists. Older ones are only counted.
+const DIGEST_LINES: usize = 60;
+/// The most characters of a tool call's main argument a digest line shows.
+const DIGEST_ARG_CHARS: usize = 80;
+const DIGEST_HEADER: &str = "Tool calls in the removed messages, oldest first:";
+const DIGEST_OMITTED: &str = " older tool calls are not listed.";
+
+/// What the model did in `dropped`, one line per tool call: its name, its main
+/// argument, and whether it ended in an error. The lines of an earlier
+/// compaction note inside `dropped` are carried over, so a second compaction
+/// keeps what the first listed. Empty when there were no tool calls.
+///
+/// This is a record of what was tried, taken from the transcript as it is. It
+/// does not summarize results. The model can read a result again from the
+/// session log, or repeat the call.
+fn digest_of(dropped: &[Message]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut omitted = 0usize;
+    let ended_in_error = |id: &str| {
+        dropped.iter().flat_map(|message| &message.blocks).find_map(|block| match block {
+            ContentBlock::ToolResult { id: result, is_error, .. } if result == id => {
+                Some(*is_error)
+            }
+            _ => None,
+        })
+    };
+    for message in dropped {
+        if message.role == Role::User {
+            let text = message.plain_text();
+            if text.starts_with("[compacted]") {
+                for line in text.lines() {
+                    if line.starts_with("- ") {
+                        lines.push(line.to_string());
+                    } else if let Some(count) = line.strip_suffix(DIGEST_OMITTED) {
+                        omitted += count.parse::<usize>().unwrap_or(0);
+                    }
+                }
+            }
+        }
+        for call in message.tool_calls() {
+            let argument = ["path", "command", "pattern", "query", "name", "task"]
+                .iter()
+                .find_map(|key| call.arguments.get(*key).and_then(|value| value.as_str()))
+                .map(|text| {
+                    let first = text.lines().next().unwrap_or("");
+                    let mut shown: String = first.chars().take(DIGEST_ARG_CHARS).collect();
+                    if first.chars().count() > DIGEST_ARG_CHARS || text.lines().count() > 1 {
+                        shown.push('…');
+                    }
+                    format!(" {shown}")
+                })
+                .unwrap_or_default();
+            let outcome = match ended_in_error(call.id) {
+                Some(false) => "ok",
+                Some(true) => "error",
+                None => "no result",
+            };
+            lines.push(format!("- {}{argument}: {outcome}", call.name));
+        }
+    }
+    if lines.len() > DIGEST_LINES {
+        omitted += lines.len() - DIGEST_LINES;
+        lines.drain(..lines.len() - DIGEST_LINES);
+    }
+    if lines.is_empty() && omitted == 0 {
+        return String::new();
+    }
+    let mut text = format!("\n{DIGEST_HEADER}");
+    if omitted > 0 {
+        text.push_str(&format!("\n{omitted}{DIGEST_OMITTED}"));
+    }
+    for line in lines {
+        text.push('\n');
+        text.push_str(&line);
+    }
+    text
+}
+
 /// Drop the oldest turns of a running transcript when it is over `token_budget`.
 ///
 /// The first two messages (system and the user's task) are always kept. The
@@ -320,6 +398,7 @@ pub fn compact_transcript(
         "[compacted] {} earlier messages were removed to fit the context budget. Their tool results are in the session event log.",
         cut - HEAD
     );
+    note.push_str(&digest_of(&messages[HEAD..cut]));
     for item in mandatory {
         note.push_str("\nMUST PRESERVE: ");
         note.push_str(item);
@@ -532,6 +611,140 @@ mod tests {
         two.extend(tool_turn("big2", 40_000));
         let kept = super::compact_transcript(&two, &mandatory, 10).unwrap();
         assert_eq!(&kept.messages[3..], &two[4..]);
+    }
+
+    fn call_turn(
+        id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+        is_error: bool,
+    ) -> [Message; 2] {
+        [
+            Message {
+                role: Role::Assistant,
+                blocks: vec![ContentBlock::ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments,
+                }],
+            },
+            Message {
+                role: Role::Tool,
+                blocks: vec![ContentBlock::ToolResult {
+                    id: id.into(),
+                    name: name.into(),
+                    output: "y".repeat(400),
+                    is_error,
+                }],
+            },
+        ]
+    }
+
+    #[test]
+    fn a_compaction_note_lists_the_dropped_tool_calls_and_how_each_ended() {
+        let mut messages =
+            vec![Message::text(Role::System, "policy"), Message::text(Role::User, "the task")];
+        messages.extend(call_turn(
+            "1",
+            "read_file",
+            serde_json::json!({"path": "src/a.rs"}),
+            false,
+        ));
+        messages.extend(call_turn(
+            "2",
+            "shell",
+            serde_json::json!({"command": "cargo test\nsecond line"}),
+            true,
+        ));
+        messages.extend(call_turn(
+            "3",
+            "write_file",
+            serde_json::json!({"content": "no key"}),
+            false,
+        ));
+        messages.extend(call_turn(
+            "4",
+            "read_file",
+            serde_json::json!({"path": "src/kept.rs"}),
+            false,
+        ));
+        let mandatory = vec!["MUST keep the migration".to_string()];
+        let compacted = super::compact_transcript(&messages, &mandatory, 300).unwrap();
+        let note = compacted.messages[2].plain_text();
+        assert!(note.contains("- read_file src/a.rs: ok"), "{note}");
+        assert!(note.contains("- shell cargo test…: error"), "{note}");
+        assert!(note.contains("- write_file: ok"), "{note}");
+        // The newest turn was kept whole, so it is not listed as dropped.
+        assert!(!note.contains("src/kept.rs"), "{note}");
+        assert!(note.contains("MUST PRESERVE: MUST keep the migration"), "{note}");
+    }
+
+    #[test]
+    fn a_long_argument_is_cut_and_a_call_with_no_result_is_named() {
+        let long = "z".repeat(200);
+        let mut messages =
+            vec![Message::text(Role::System, "policy"), Message::text(Role::User, "the task")];
+        messages.push(Message {
+            role: Role::Assistant,
+            blocks: vec![ContentBlock::ToolCall {
+                id: "x".into(),
+                name: "search".into(),
+                arguments: serde_json::json!({"pattern": long}),
+            }],
+        });
+        messages.extend(tool_turn("kept", 4_000));
+        let compacted = super::compact_transcript(&messages, &[], 300).unwrap();
+        let note = compacted.messages[2].plain_text();
+        let line = note.lines().find(|line| line.starts_with("- search")).unwrap();
+        assert!(line.ends_with("…: no result"), "{line}");
+        assert!(line.chars().count() < 120, "{line}");
+    }
+
+    #[test]
+    fn a_second_compaction_keeps_what_the_first_listed_and_counts_what_it_cannot() {
+        let mut messages =
+            vec![Message::text(Role::System, "policy"), Message::text(Role::User, "the task")];
+        for index in 0..70 {
+            let path = format!("f{index}.rs");
+            messages.extend(call_turn(
+                &index.to_string(),
+                "read_file",
+                serde_json::json!({"path": path}),
+                false,
+            ));
+        }
+        let first = super::compact_transcript(&messages, &[], 300).unwrap();
+        let first_note = first.messages[2].plain_text();
+        // 69 older calls were dropped: 60 are listed and 9 are counted.
+        assert!(first_note.contains("9 older tool calls are not listed."), "{first_note}");
+        assert_eq!(first_note.lines().filter(|line| line.starts_with("- ")).count(), 60);
+        assert!(!first_note.contains("f0.rs"), "{first_note}");
+        assert!(first_note.contains("f9.rs"), "{first_note}");
+        // Compact again after more work: the note's lines are carried over.
+        let mut next = first.messages.clone();
+        for index in 70..75 {
+            let path = format!("f{index}.rs");
+            next.extend(call_turn(
+                &index.to_string(),
+                "read_file",
+                serde_json::json!({"path": path}),
+                false,
+            ));
+        }
+        let second = super::compact_transcript(&next, &[], 300).unwrap();
+        let second_note = second.messages[2].plain_text();
+        assert!(second_note.contains("f69.rs"), "{second_note}");
+        assert!(second_note.contains("f73.rs"), "{second_note}");
+        assert!(!second_note.contains("f74.rs"), "the newest turn is kept whole: {second_note}");
+        // 9 counted earlier, plus the lines pushed out of the 60 this time.
+        let counted: usize = second_note
+            .lines()
+            .find_map(|line| line.strip_suffix(" older tool calls are not listed."))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(counted > 9, "{second_note}");
+        assert_eq!(second_note.lines().filter(|line| line.starts_with("- ")).count(), 60);
     }
 
     #[test]
