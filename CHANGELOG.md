@@ -29,6 +29,11 @@ Sub-agents:
 - Fixed: the CLI's `println!` override rejected a bare `println!()`. It now prints an empty line, as `std::println!` does.
 - Fixed: the shell guard removed an empty guarded directory that existed before the command, and a guarded file past the 2,000-file watch limit.
 
+Routing:
+
+- Added: `max_escalations` in `.beast/config.toml` (default 0). With `model = "auto"`, a run whose contract check rejected its work is continued on the next stronger model of the same provider, up to that many times. It resumes the same session with the checker's findings as a message (not a mandatory instruction), records `model_escalated` and, when no stronger card is left, `escalation_stopped`, and keeps counting against the run's original budget: an escalation buys no new one. A named model is never replaced.
+- Added: `beast_provider::next_stronger`.
+
 Wiring existing parts into the run:
 
 - Added: `model = "auto"` in `.beast/config.toml`, or `--model auto`, lets the router choose the model for a run. Candidates are the registry cards of the configured provider, with `.beast/models.toml` applied and recorded request outcomes as statistics. The choice is stored as a `model_routed` event with its reasons and fallbacks.

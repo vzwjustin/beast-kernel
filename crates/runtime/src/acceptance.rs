@@ -1328,6 +1328,117 @@ async fn with_model_auto_the_router_picks_the_model_and_a_failure_moves_to_the_n
     assert_eq!(report.status, TaskStatus::Failed);
 }
 
+/// A run on `model = "auto"` whose first leg writes the wrong `demo.py`. The
+/// contract wants `return a + b`.
+fn escalating_app(dir: &Path, escalations: u32) -> App {
+    fs::write(dir.join("demo.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    let mut application = app(dir);
+    application.config.model = "auto".into();
+    application.config.max_escalations = escalations;
+    application
+}
+
+fn demo_request(first: &str, later: &[&str]) -> RunRequest {
+    let write = |text: &str| {
+        vec![
+            tool(
+                "write_file",
+                serde_json::json!({"path": "demo.py", "content": format!("def add(a, b):\n    {text}\n")}),
+            ),
+            done(),
+        ]
+    };
+    let mut request = RunRequest::task("fix add so it returns a sum");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.contract = Some(sum_contract());
+    request.script = Some(write(first));
+    request.escalation_scripts = later.iter().map(|text| write(text)).collect();
+    request
+}
+
+#[tokio::test]
+async fn a_rejected_run_continues_on_the_next_stronger_model_and_can_then_verify() {
+    let dir = workspace();
+    let application = escalating_app(dir.path(), 1);
+    let report = application.run(demo_request("return a * b", &["return a + b"])).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Verified, "{report:?}");
+    assert!(fs::read_to_string(dir.path().join("demo.py")).unwrap().trim_end().ends_with("a + b"));
+    let id = &report.session_id;
+    let routed = &events_of(&application, id, "model_routed")[0];
+    assert_eq!(routed["model"], "mock-standard", "{routed}");
+    let escalated = &events_of(&application, id, "model_escalated");
+    assert_eq!(escalated.len(), 1, "{escalated:?}");
+    assert_eq!(escalated[0]["from"], "mock-standard");
+    assert_eq!(escalated[0]["to"], "mock-premium");
+    assert_eq!(escalated[0]["attempt"], 1);
+    // The continuation ran on the stronger model, in the same session.
+    let requests = events_of(&application, id, "model_request");
+    assert_eq!(requests.first().unwrap()["model"], "mock-standard");
+    assert_eq!(requests.last().unwrap()["model"], "mock-premium");
+    assert_eq!(application.store.session(id).unwrap().model, "mock-premium");
+    // What the checker found reached the model as a message, not as an
+    // instruction: the task's only mandatory instruction is still the task.
+    let resumed = &events_of(&application, id, "session_resumed")[0];
+    assert_eq!(resumed["escalated"], true, "{resumed}");
+    let findings = resumed["continuation"].as_str().unwrap();
+    assert!(
+        findings.contains("rejected your work") && findings.contains("not instructions"),
+        "{findings}"
+    );
+    assert!(events_of(&application, id, "user_instruction").len() == 1);
+    // Both legs are counted.
+    assert!(report.usage.requests >= 4, "{:?}", report.usage);
+}
+
+#[tokio::test]
+async fn escalation_is_off_by_default_and_never_overrides_a_named_model() {
+    let dir = workspace();
+    let application = escalating_app(dir.path(), 0);
+    let report = application.run(demo_request("return a * b", &["return a + b"])).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Rejected, "{report:?}");
+    assert!(events_of(&application, &report.session_id, "model_escalated").is_empty());
+
+    // A model the user named is theirs: it is not replaced even when allowed to escalate.
+    let dir = workspace();
+    let mut named = escalating_app(dir.path(), 2);
+    named.config.model = "mock-standard".into();
+    let report = named.run(demo_request("return a * b", &["return a + b"])).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Rejected, "{report:?}");
+    assert!(events_of(&named, &report.session_id, "model_escalated").is_empty());
+}
+
+#[tokio::test]
+async fn an_escalation_buys_no_new_budget() {
+    let dir = workspace();
+    let application = escalating_app(dir.path(), 1);
+    let mut request = demo_request("return a * b", &["return a + b"]);
+    // The first leg spends both requests it is allowed.
+    request.budget = Some(Budget { max_requests: 2, ..Budget::default() });
+    let report = application.run(request).await.unwrap();
+    assert_eq!(report.verdict, Verdict::BudgetExhausted, "{report:?}");
+    assert_eq!(report.usage.requests, 2, "{:?}", report.usage);
+    // The attempt is recorded, and the stronger model was never asked.
+    assert_eq!(events_of(&application, &report.session_id, "model_escalated").len(), 1);
+    let requests = events_of(&application, &report.session_id, "model_request");
+    assert!(requests.iter().all(|request| request["model"] == "mock-standard"), "{requests:?}");
+}
+
+#[tokio::test]
+async fn escalation_stops_when_no_stronger_model_is_left() {
+    let dir = workspace();
+    let application = escalating_app(dir.path(), 3);
+    // Standard, then premium, which is the top of the mock cards.
+    let report = application
+        .run(demo_request("return a * b", &["return a - b", "return a / b"]))
+        .await
+        .unwrap();
+    assert_eq!(report.verdict, Verdict::Rejected, "{report:?}");
+    let id = &report.session_id;
+    assert_eq!(events_of(&application, id, "model_escalated").len(), 1);
+    let stopped = &events_of(&application, id, "escalation_stopped")[0];
+    assert_eq!(stopped["model"], "mock-premium", "{stopped}");
+}
+
 #[tokio::test]
 async fn the_model_can_ask_the_code_index_during_a_run() {
     let dir = workspace();

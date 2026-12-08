@@ -91,6 +91,13 @@ pub struct BeastConfig {
     /// Limits and per-role overrides for sub-agents.
     #[serde(default)]
     pub agents: AgentsConfig,
+    /// With `model = "auto"`, how many times a run whose contract check
+    /// rejected its work may be continued on the next stronger model of the
+    /// same provider. 0, the default, never escalates. A stronger model costs
+    /// more, so this is the opt-in. Each continuation counts against the run's
+    /// original budget: it grants no new one.
+    #[serde(default)]
+    pub max_escalations: u32,
 }
 
 /// Capabilities the user grants or takes away in `.beast/config.toml`:
@@ -195,6 +202,7 @@ impl BeastConfig {
             raw_output_bytes: default_raw_output_bytes(),
             policy: PolicyConfig::default(),
             agents: AgentsConfig::default(),
+            max_escalations: 0,
         }
     }
 
@@ -624,6 +632,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "debug_adapter",
         false,
         "beast dap answers DAP-style JSON-RPC lines and refuses every request that would debug (breakpoints, launch, attach, stepping, stack, evaluate) as unsupported, without spawning a process. There is no debugger, no listener, and no perf adapter",
+    ));
+    reports.push(report(
+        "escalate_on_rejection",
+        BeastConfig::load(workspace).is_ok_and(|config| config.max_escalations > 0 && config.model == "auto"),
+        "off unless max_escalations > 0 and model = \"auto\" in .beast/config.toml. A run the contract rejected is then continued on the next stronger card of the provider (higher tier, then price), up to that many times, against the run's original budget. A named model is never replaced and beast resume does not escalate. Only the scripted provider has driven it; card prices and limits are placeholders unless verified",
     ));
     reports.push(report(
         "compose_nested_calls",
