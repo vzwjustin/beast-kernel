@@ -6,7 +6,7 @@
 - A sub-agent's shell is not confined to its worktree. A change it makes to the parent's policy or acceptance files is put back. Any other change to the parent's files is detected, fails the agent, and is reported, but is not undone.
 - A sub-agent's change is not applied when its diff renames or deletes a file, changes a mode, holds binary data, or creates a file the parent already has. Ignored files are not carried back, and an executable bit is lost.
 - Children of a batch each read the day's cost once at their start, so together they can pass `max_cost_micros_per_day` by what their siblings spend. The per-run limits hold.
-- Sub-agents were tested with the scripted provider only. No real model has driven `spawn_agent`, and a child was not run with `filesystem_sandbox` on or under a subscription CLI provider.
+- Sub-agents with a real model were run three times only, on 2026-12-08, through `--provider claude` (the official Claude Code CLI) in a cloud container: two read-only children in one batch, and one implementer whose one-line change was applied. That is a smoke test, not coverage. No HTTP API provider has driven `spawn_agent`, and a child was not run with `filesystem_sandbox` on.
 
 - `model = "auto"` routes among the cards of the configured provider only. It does not move a run to another provider. With no recorded history the router picks the cheapest eligible card, also for the `critical` profile. A resumed session does not fail over.
 - Failover was tested with the scripted provider. No live provider error has driven it.
