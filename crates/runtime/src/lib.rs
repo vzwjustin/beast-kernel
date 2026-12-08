@@ -564,7 +564,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "model_overlay_in_run_loop",
         true,
-        ".beast/models.toml sets the run loop's cost estimate and lowers the transcript budget to three quarters of the card's window. With model = \"auto\" its cards are the candidates the router picks from. It does not select the provider, and nothing probes the numbers in it",
+        ".beast/models.toml sets the run loop's cost estimate, lowers the transcript budget to three quarters of the card's window, and lowers the reply cap to the card's max_output_tokens when it states one. With model = \"auto\" its cards are the candidates the router picks from. It does not select the provider, and nothing probes the numbers in it",
     ));
     reports.push(report(
         "measured_failure_sets",
