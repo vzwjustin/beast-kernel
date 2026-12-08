@@ -1308,11 +1308,33 @@ mod tests {
     /// process holds the file open removes the race without touching the code
     /// under test.
     fn wait_until_nobody_holds_open(path: &Path) {
+        wait_for_close(path, Duration::from_secs(5));
+    }
+
+    /// Wait up to `limit` for nobody to hold `path` open. Panics naming the file
+    /// when something still does, so the failure points at the cause and not at
+    /// a "Text file busy" error later.
+    fn wait_for_close(path: &Path, limit: Duration) {
         let target = fs::canonicalize(path).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + limit;
         while held_open(&target) && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert!(
+            !held_open(&target),
+            "{} is still held open for writing after {limit:?}; a process forked while it was open has not exec'd",
+            target.display()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[should_panic(expected = "is still held open for writing")]
+    fn a_file_that_stays_open_fails_the_wait_by_name() {
+        let dir = temp_dir();
+        let path = dir.join("tool");
+        let _writer = fs::File::create(&path).unwrap();
+        wait_for_close(&path, Duration::from_millis(50));
     }
 
     #[cfg(target_os = "linux")]
