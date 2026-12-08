@@ -633,6 +633,15 @@ fn benchmark_and_doctor_report_measured_and_unavailable_capabilities() {
     assert!(report.duration_us > 0 || report.bytes_out > 0);
     let reports = doctor(Path::new("."));
     assert!(reports.iter().any(|item| item.name == "sqlite" && item.available));
+    // `perf` and `rr` are reported from what this machine has, not from a claim:
+    // a runner that ships `perf` must see it available, one without must not.
+    for name in ["perf", "rr"] {
+        let item = reports
+            .iter()
+            .find(|item| item.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!(item.available, beast_tools::optional_tool_available(name), "{name}");
+    }
     for name in [
         "ebpf",
         "postgresql",
