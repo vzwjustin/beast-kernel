@@ -281,6 +281,8 @@ pub fn message_tokens(message: &Message) -> u32 {
 pub struct Compaction {
     pub messages: Vec<Message>,
     pub dropped_messages: usize,
+    /// Tool calls the note lists, carried-over lines included.
+    pub calls_listed: usize,
     pub tokens_before: u32,
     pub tokens_after: u32,
 }
@@ -303,52 +305,76 @@ const DIGEST_OMITTED: &str = " older tool calls are not listed.";
 fn digest_of(dropped: &[Message]) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut omitted = 0usize;
-    let ended_in_error = |id: &str| {
-        dropped.iter().flat_map(|message| &message.blocks).find_map(|block| match block {
-            ContentBlock::ToolResult { id: result, is_error, .. } if result == id => {
-                Some(*is_error)
-            }
-            _ => None,
-        })
-    };
     for message in dropped {
-        if message.role == Role::User {
-            let text = message.plain_text();
-            if text.starts_with("[compacted]") {
-                for line in text.lines() {
-                    if line.starts_with("- ") {
-                        lines.push(line.to_string());
-                    } else if let Some(count) = line.strip_suffix(DIGEST_OMITTED) {
-                        omitted += count.parse::<usize>().unwrap_or(0);
-                    }
-                }
-            }
-        }
+        let (carried, counted) = carried_digest(message);
+        lines.extend(carried);
+        omitted += counted;
         for call in message.tool_calls() {
-            let argument = ["path", "command", "pattern", "query", "name", "task"]
-                .iter()
-                .find_map(|key| call.arguments.get(*key).and_then(|value| value.as_str()))
-                .map(|text| {
-                    let first = text.lines().next().unwrap_or("");
-                    let mut shown: String = first.chars().take(DIGEST_ARG_CHARS).collect();
-                    if first.chars().count() > DIGEST_ARG_CHARS || text.lines().count() > 1 {
-                        shown.push('…');
-                    }
-                    format!(" {shown}")
-                })
-                .unwrap_or_default();
-            let outcome = match ended_in_error(call.id) {
-                Some(false) => "ok",
-                Some(true) => "error",
-                None => "no result",
-            };
-            lines.push(format!("- {}{argument}: {outcome}", call.name));
+            lines.push(call_line(call.name, call.arguments, ended_in_error(dropped, call.id)));
         }
     }
     if lines.len() > DIGEST_LINES {
         omitted += lines.len() - DIGEST_LINES;
         lines.drain(..lines.len() - DIGEST_LINES);
     }
+    render_digest(&lines, omitted)
+}
+
+/// The digest lines and the count of unlisted calls inside an earlier
+/// compaction note, or nothing for any other message.
+fn carried_digest(message: &Message) -> (Vec<String>, usize) {
+    if message.role != Role::User {
+        return (Vec::new(), 0);
+    }
+    let text = message.plain_text();
+    if !text.starts_with("[compacted]") {
+        return (Vec::new(), 0);
+    }
+    let mut lines = Vec::new();
+    let mut omitted = 0usize;
+    for line in text.lines() {
+        if line.starts_with("- ") {
+            lines.push(line.to_string());
+        } else if let Some(count) = line.strip_suffix(DIGEST_OMITTED) {
+            omitted += count.parse::<usize>().unwrap_or(0);
+        }
+    }
+    (lines, omitted)
+}
+
+/// Whether the result of call `id` in `messages` was an error. `None` when no
+/// result is there.
+fn ended_in_error(messages: &[Message], id: &str) -> Option<bool> {
+    messages.iter().flat_map(|message| &message.blocks).find_map(|block| match block {
+        ContentBlock::ToolResult { id: result, is_error, .. } if result == id => Some(*is_error),
+        _ => None,
+    })
+}
+
+/// The one argument that says what a call was about, cut to one short line.
+fn main_argument(arguments: &serde_json::Value) -> Option<String> {
+    let text = ["path", "command", "pattern", "query", "name", "task"]
+        .iter()
+        .find_map(|key| arguments.get(*key).and_then(|value| value.as_str()))?;
+    let first = text.lines().next().unwrap_or("");
+    let mut shown: String = first.chars().take(DIGEST_ARG_CHARS).collect();
+    if first.chars().count() > DIGEST_ARG_CHARS || text.lines().count() > 1 {
+        shown.push('…');
+    }
+    Some(shown)
+}
+
+fn call_line(name: &str, arguments: &serde_json::Value, error: Option<bool>) -> String {
+    let argument = main_argument(arguments).map(|shown| format!(" {shown}")).unwrap_or_default();
+    let outcome = match error {
+        Some(false) => "ok",
+        Some(true) => "error",
+        None => "no result",
+    };
+    format!("- {name}{argument}: {outcome}")
+}
+
+fn render_digest(lines: &[String], omitted: usize) -> String {
     if lines.is_empty() && omitted == 0 {
         return String::new();
     }
@@ -358,7 +384,7 @@ fn digest_of(dropped: &[Message]) -> String {
     }
     for line in lines {
         text.push('\n');
-        text.push_str(&line);
+        text.push_str(line);
     }
     text
 }
@@ -398,7 +424,9 @@ pub fn compact_transcript(
         "[compacted] {} earlier messages were removed to fit the context budget. Their tool results are in the session event log.",
         cut - HEAD
     );
-    note.push_str(&digest_of(&messages[HEAD..cut]));
+    let digest = digest_of(&messages[HEAD..cut]);
+    let calls_listed = digest.lines().filter(|line| line.starts_with("- ")).count();
+    note.push_str(&digest);
     for item in mandatory {
         note.push_str("\nMUST PRESERVE: ");
         note.push_str(item);
@@ -407,7 +435,13 @@ pub fn compact_transcript(
     next.push(Message::text(Role::User, note));
     next.extend_from_slice(&messages[cut..]);
     let tokens_after = tokens(&next);
-    Some(Compaction { messages: next, dropped_messages: cut - HEAD, tokens_before, tokens_after })
+    Some(Compaction {
+        messages: next,
+        dropped_messages: cut - HEAD,
+        calls_listed,
+        tokens_before,
+        tokens_after,
+    })
 }
 
 pub fn lint(components: &[Component]) -> Vec<String> {

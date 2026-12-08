@@ -1134,6 +1134,9 @@ async fn a_long_run_compacts_old_turns_and_keeps_the_mandatory_instruction() {
         );
         assert!(event["mandatory_kept"].as_u64().unwrap() >= 1);
     }
+    // Each dropped turn is one call and its result, and the note lists the call.
+    let first = &compactions[0];
+    assert_eq!(first["calls_listed"].as_u64().unwrap() * 2, first["dropped_messages"], "{first}");
     // Without compaction the request sizes are 2, 4, 6, 8, 10, 12 messages.
     let sizes: Vec<u64> = events_of(&application, &session, "model_request")
         .iter()

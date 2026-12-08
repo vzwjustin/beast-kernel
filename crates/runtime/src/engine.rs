@@ -1404,6 +1404,7 @@ async fn drive_leased(
                 "context_compacted",
                 serde_json::json!({
                     "dropped_messages": compaction.dropped_messages,
+                    "calls_listed": compaction.calls_listed,
                     "estimated_tokens_before": compaction.tokens_before,
                     "estimated_tokens_after": compaction.tokens_after,
                     "mandatory_kept": mandatory.len(),
