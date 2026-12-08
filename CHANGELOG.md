@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Tests:
+
+- Fixed: the wait in `write_exe` gave up after five seconds without saying so. It now panics naming the file that is still held open, and a test covers it.
+
 Docs:
 
 - Fixed (tests): a fake CLI written by a provider test could fail to run with "Text file busy" when another test thread forked while the file was open for writing. `write_exe` now waits until no process holds the file open, and a test shows the failure and the wait. It failed once in CI on a docs-only change.
