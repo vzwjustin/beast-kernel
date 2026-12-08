@@ -158,7 +158,7 @@ enum Commands {
         #[command(subcommand)]
         action: ModelAction,
     },
-    /// Show the single-agent fast path.
+    /// Show sub-agent settings, roles, and the agents recorded in this workspace.
     Agents,
     /// Show visible tools for a profile.
     Tools {
@@ -752,14 +752,14 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             Ok(0)
         }
         Commands::Agents => {
-            print_value(
-                cli.json,
-                &serde_json::json!({
-                    "fast_path": "single agent",
-                    "delegations_on_lightweight": 0,
-                    "note": "Critical profiles still use one primary model unless a budget explicitly allows delegation.",
-                }),
-            );
+            let application = App::open(&workspace)?;
+            let report =
+                beast_runtime::agents_report(&application.store, &workspace, &application.config)?;
+            if cli.json {
+                print_value(true, &report);
+            } else {
+                print_agents_text(&report);
+            }
             Ok(0)
         }
         Commands::Tools { profile } => {
@@ -1556,6 +1556,38 @@ fn review(
         }),
     );
     Ok(u8::from(blocking))
+}
+
+fn print_agents_text(report: &serde_json::Value) {
+    if report["enabled"] == true {
+        match report["max_parallel"].as_u64().unwrap_or(1) {
+            0 | 1 => println!("sub-agents: enabled, one at a time"),
+            many => println!("sub-agents: enabled, up to {many} at a time"),
+        }
+    } else {
+        println!("sub-agents: disabled; {}", report["how_to_enable"].as_str().unwrap_or(""));
+    }
+    println!("roles:");
+    for role in report["roles"].as_array().into_iter().flatten() {
+        let access = if role["writes"] == true { "writes" } else { "read-only" };
+        let model = role["model"].as_str().map(|m| format!(" model={m}")).unwrap_or_default();
+        println!("  {:<14} {access}{model}", role["name"].as_str().unwrap_or("?"));
+    }
+    let agents = report["agents"].as_array().cloned().unwrap_or_default();
+    if agents.is_empty() {
+        println!("no agents have run in this workspace");
+        return;
+    }
+    println!("agents:");
+    for agent in &agents {
+        let task: String = agent["task"].as_str().unwrap_or("").chars().take(60).collect();
+        println!(
+            "  {} {:<13} {:<8} {task}",
+            agent["id"].as_str().unwrap_or("?"),
+            agent["role"].as_str().unwrap_or("?"),
+            agent["state"].as_str().unwrap_or("?"),
+        );
+    }
 }
 
 fn print_value(json: bool, value: &impl serde::Serialize) {

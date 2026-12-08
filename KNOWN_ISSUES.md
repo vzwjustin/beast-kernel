@@ -1,5 +1,19 @@
 # Known issues
 
+- Sub-agents asked for in one model turn run as a batch, at most `[agents] max_parallel` (default 2) at once. They are futures on the parent's one task, not CPU-parallel. Children of a batch cannot see each other's changes, so tasks that depend on each other must go in separate turns. There is no task graph, priority, preemption, message queue between agents, or deadlock detection. A child cannot delegate.
+- In a batch, a change outside the worktrees cannot be traced to one child, so every child of the batch is recorded as failed and nothing is applied. A non-spawn tool placed between spawn calls of one turn runs after the batch. The lease-loss path in the middle of a batch has no test.
+- A sub-agent starts from the parent's last commit. Uncommitted parent edits are not visible to it, so its diff to a file the parent has edited since may not apply. It needs the workspace to be the top of a git checkout.
+- A sub-agent's shell is not confined to its worktree. A change it makes to the parent's policy or acceptance files is put back. Any other change to the parent's files is detected, fails the agent, and is reported, but is not undone.
+- A sub-agent's change is not applied when its diff renames or deletes a file, changes a mode, holds binary data, or creates a file the parent already has. Ignored files are not carried back, and an executable bit is lost.
+- Children of a batch each read the day's cost once at their start, so together they can pass `max_cost_micros_per_day` by what their siblings spend. The per-run limits hold.
+- Sub-agents were tested with the scripted provider only. No real model has driven `spawn_agent`, and a child was not run with `filesystem_sandbox` on or under a subscription CLI provider.
+
+- `model = "auto"` routes among the cards of the configured provider only. It does not move a run to another provider. With no recorded history the router picks the cheapest eligible card, also for the `critical` profile. A resumed session does not fail over.
+- Failover was tested with the scripted provider. No live provider error has driven it.
+- The `code_index` tool indexes the whole workspace on every call. Its callers are bare-name calls: a method call, a path call such as `math::add()`, and a call inside a macro are not recorded.
+- The shell guard for policy and acceptance files does not cover `.git/`, a `contracts/protected` or `eval/holdout` directory below the top level, a file over 1 MiB, files past 16 MiB or 2,000 files in total, or a background process that writes after the command returns.
+- The `compose` tool runs nested tool calls that hooks and file claims do not see.
+
 - Model context windows in the built-in registry are placeholders. `verified_limits` is true only for the mock cards this repository owns. Live cards must be treated as unverified.
 - Token counts are `(chars + 3) / 4` unless the provider returns usage. Cost is estimated from the card and is separate from a provider invoice. The current estimator uses `div_ceil`.
 - Shell network isolation is `unshare --net --map-root-user` on Linux, the Seatbelt profile under `sandbox-exec` on macOS, or a fail-closed refusal. On macOS it denies loopback too, so a test that serves on `127.0.0.1` fails under the shell tool. The macOS profile allows everything else by default: it denies Apple events and LaunchServices opens, the known ways out, but other mach services stay reachable, so it is weaker than a network namespace. Tests that need bubblewrap run only on Linux, and the `setsid` half of `a_job_left_in_the_background_does_not_hold_the_call_past_its_end` is skipped on macOS, which does not ship `setsid`. The filesystem sandbox is bubblewrap when `bwrap` is installed. Without it the sandboxed run is refused, and on Linux the test `bwrap_run_creates_cwd_file_and_leaves_host_parent_untouched` fails; on macOS the bubblewrap tests do not run. The probe result is whatever `doctor` prints on that machine.

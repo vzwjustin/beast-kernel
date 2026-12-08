@@ -2067,3 +2067,48 @@ fn a_second_init_keeps_the_settings_the_workspace_already_has() {
     assert!(String::from_utf8_lossy(&again.stdout).contains("my-own-model"));
     assert_eq!(std::fs::read_to_string(&config).unwrap(), edited);
 }
+
+#[test]
+fn agents_reports_roles_and_is_disabled_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = beast(dir.path(), &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let out = beast(dir.path(), &["agents", "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["enabled"], false);
+    assert!(value["how_to_enable"].as_str().unwrap().contains("max_delegations"));
+    assert_eq!(value["agents"].as_array().unwrap().len(), 0);
+    let names: Vec<&str> =
+        value["roles"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["implementer", "test_engineer", "investigator", "reviewer", "security"]);
+    let text = beast(dir.path(), &["agents"]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("disabled") && text.contains("no agents have run"), "{text}");
+}
+
+#[test]
+fn agents_text_says_how_many_run_at_a_time_and_the_json_carries_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = beast(dir.path(), &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("max_parallel = 2"), "{text}");
+    let enabled = text
+        .replace("max_delegations = 0", "max_delegations = 1")
+        .replace("allow = []", "allow = [\"spawn_agent\"]");
+    std::fs::write(&config, &enabled).unwrap();
+    let said = |text: &str| {
+        std::fs::write(&config, text).unwrap();
+        String::from_utf8(beast(dir.path(), &["agents"]).stdout).unwrap()
+    };
+    assert!(said(&enabled).contains("sub-agents: enabled, up to 2 at a time"));
+    assert!(said(&enabled.replace("max_parallel = 2", "max_parallel = 5"))
+        .contains("sub-agents: enabled, up to 5 at a time"));
+    assert!(said(&enabled.replace("max_parallel = 2", "max_parallel = 0"))
+        .contains("sub-agents: enabled, one at a time"));
+    let json = beast(dir.path(), &["agents", "--json"]);
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["max_parallel"], 0);
+}

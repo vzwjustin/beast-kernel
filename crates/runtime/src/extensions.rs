@@ -312,7 +312,8 @@ pub(crate) struct FileEffects {
 
 /// Record what a finished tool call means for claims and memory.
 ///
-/// Each written file is claimed for the session. Every live memory derived
+/// Each written file is claimed for the session unless `claim` is false (a
+/// run in a private worktree holds no claims). Every live memory derived
 /// from a file is re-hashed, so a write, a patch, or a shell command that
 /// changed the file invalidates it. A successful `read_file` then records an
 /// observation carrying the file's hash.
@@ -323,9 +324,10 @@ pub(crate) fn record_file_effects(
     tool: &str,
     arguments: &serde_json::Value,
     output: &ToolOutput,
+    claim: bool,
 ) -> Result<FileEffects> {
     let mut effects = FileEffects::default();
-    for path in &output.files_touched {
+    for path in output.files_touched.iter().filter(|_| claim) {
         let hash = file_hash(workspace, path).unwrap_or_default();
         if store.claim_file(session_id, path, &hash).is_err() {
             let holder = store.claim_holder(path)?.unwrap_or_else(|| "unknown".to_string());
@@ -405,14 +407,28 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "x").unwrap();
         let store = Store::open(&dir.path().join("db")).unwrap();
         let none = serde_json::json!({});
-        let first =
-            record_file_effects(&store, "one", dir.path(), "write_file", &none, &written("a.txt"))
-                .unwrap();
+        let first = record_file_effects(
+            &store,
+            "one",
+            dir.path(),
+            "write_file",
+            &none,
+            &written("a.txt"),
+            true,
+        )
+        .unwrap();
         assert!(first.claim_conflicts.is_empty());
         assert_eq!(store.claim_holder("a.txt").unwrap().as_deref(), Some("one"));
-        let second =
-            record_file_effects(&store, "two", dir.path(), "write_file", &none, &written("a.txt"))
-                .unwrap();
+        let second = record_file_effects(
+            &store,
+            "two",
+            dir.path(),
+            "write_file",
+            &none,
+            &written("a.txt"),
+            true,
+        )
+        .unwrap();
         assert_eq!(second.claim_conflicts, ["a.txt (held by one)"]);
         // "one" holds no lease, so its claim is one a crashed run left.
         assert_eq!(store.release_stale_claims(0).unwrap(), 1);

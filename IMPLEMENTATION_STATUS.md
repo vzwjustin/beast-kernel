@@ -19,6 +19,12 @@ Updated after the workspace tests and `cargo clippy --all-targets -- -D warnings
 | Claude, Codex, Gemini, and Cursor subscription CLIs | Implemented | contract in `docs/adr/0005-official-subscription-clis.md`. One live run on 2026-12-07: `beast run --provider claude` with a one-word prompt, through a signed-in Claude Code in a cloud container, returned the reply and recorded an intact session. A second task that had to create a file ended `rejected`, because the CLI refused the write. `connect`, a run that uses the CLI's tools, and the Codex, Gemini, and Cursor CLIs were not run |
 | macOS SwiftUI app | Implemented | source at `apps/macos`, built on a Mac with `apps/macos/build-app.sh`. Not compiled or launched. Linux cannot compile it. No `.app` is claimed |
 | Router, no parallel premium | Verified | route tests; `parallel_premium` stays false |
+| Router in the run loop | Verified | `with_model_auto_the_router_picks_the_model_and_a_failure_moves_to_the_next`. Same provider only. Scripted provider only |
+| Code index as a run tool | Verified | `the_model_can_ask_the_code_index_during_a_run`. Bare-name callers only, full re-index per call |
+| Policy from config | Verified | `the_policy_section_of_the_config_grants_and_denies_capabilities_for_a_run` |
+| Sub-agents in the run loop | Verified | Sixteen acceptance tests in `crates/runtime/src/acceptance.rs`, from `an_implementer_child_writes_in_a_worktree_and_its_change_lands_in_the_parent` on. Twelve more cover batches: children of one turn running at the same time, the `max_parallel` bound, the budget split, clashing diffs, repeats, cancel, and a breach in a batch. Depth one, scripted provider only |
+| `beast agents` | Verified | `agents_reports_roles_and_is_disabled_by_default`, `agents_report_lists_roles_marks_orphans_crashed_and_tracks_enablement` |
+| Shell cannot keep protected changes | Verified | `a_shell_command_cannot_keep_a_change_to_harness_config_or_acceptance_criteria`. Limits in `KNOWN_ISSUES.md` |
 | Files, patch, search, git read | Verified | tools tests |
 | Shell with unshare or fail-closed | Verified | tools and acceptance tests accept either outcome |
 | Shell network isolation on macOS | Verified | `sandbox-exec` with a deny-network Seatbelt profile. `the_macos_sandbox_cuts_a_shell_off_from_the_network` reaches a local listener without it and fails to with it, using `/usr/bin/nc` from stock macOS |
@@ -95,13 +101,13 @@ The brief has 46 sections. This table is the honest state of each build section.
 | Section | State | What exists | What does not |
 | --- | --- | --- | --- |
 | 6 Providers | Partial | OpenAI-compatible and Anthropic adapters, tested on loopback | Any live call, multimodal input, structured output, capability negotiation, native Gemini, Bedrock, Hugging Face |
-| 7 Router | Partial | Profile and record based choice of one model, fed by recorded request outcomes, a registry overlay, and a price ceiling | Escalation in the run loop, cross-provider review, Pareto optimizer |
+| 7 Router | Partial | Profile and record based choice of one model, fed by recorded request outcomes, a registry overlay, and a price ceiling. With `model = "auto"` the run loop uses the choice and fails over within the provider | Escalation on a failed check, cross-provider routing and review, Pareto optimizer |
 | 8 Virtual memory | Partial | Typed memories, compaction, file observations invalidated by the run loop when the file changes | Paging levels, prefetch, symbol-level retrieval |
 | 9 Context compiler | Integrated | Trust order, budget, provenance, lint | Cacheable prefix tracking |
 | 10 Token filters | Partial | Filter packs for about fifteen tools, workspace packs loaded by the run loop, exit code kept. A shortened shell result is stored in full and read back with the `tool_output` tool or `beast output` | Tokenizer-measured savings. Stored output has a per-session byte allowance and is never deleted |
-| 11 Code intelligence | Partial | Tree-sitter symbols for five languages, content search, callers, import-based impact and cycles | Call graph, data flow, LSP client, incremental index |
+| 11 Code intelligence | Partial | Tree-sitter symbols for five languages, content search, callers, import-based impact and cycles. The run loop offers them as the `code_index` tool | Call graph, data flow, LSP client, incremental index |
 | 12 Architecture genome | Partial | Declared crate boundary check | Drift detection, inferred rules, archaeology |
-| 13 Agents | Unimplemented | One agent. `spawn_agent` is denied | Scheduler, roles, lifecycle, queues |
+| 13 Agents | Partial | Off by default. With the capability and a delegation budget, `spawn_agent` runs a child of one of five roles in a git worktree, with a narrowed policy, a share of the parent's budget, lifecycle rows, cancellation, and crash cleanup. The spawn calls of one turn run at the same time up to `max_parallel`, and a repeated role and task is refused | Task graphs, priorities, preemption, queues and messages between agents, deadlock detection, redundant-work detection beyond an identical role and task, the other fifteen roles, delegation deeper than one |
 | 14 Collaboration modes | Unimplemented | | All of it |
 | 15 Scientific debugging | Partial | Hypothesis ledger with file watchpoints in the run loop, delta reduction as a command | Nothing tests a hypothesis. No experiments tied to one. No bisection |
 | 16 Stagnation | Partial | Repeated identical tool call. The same tool error three times in a row with different arguments adds a note to the result, and six times stops the run | Signals from tokens, diffs, or test results. Interventions beyond one note and stopping |

@@ -1235,6 +1235,129 @@ async fn token_estimates_count_tool_call_arguments_and_the_transcript_sent_back(
 }
 
 #[tokio::test]
+async fn the_policy_section_of_the_config_grants_and_denies_capabilities_for_a_run() {
+    let dir = workspace();
+    let _ = app(dir.path());
+    let path = dir.path().join(".beast/config.toml");
+    let base = fs::read_to_string(&path).unwrap();
+    // A denial wins over a grant of the same name.
+    assert!(base.contains("[policy]\nallow = []\ndeny = []"), "{base}");
+    let granted = base
+        .replace("allow = []", "allow = [\"network\", \"exec\"]")
+        .replace("deny = []", "deny = [\"exec\"]");
+    fs::write(&path, granted).unwrap();
+    let application = App::open(dir.path()).unwrap();
+    let policy = application.config.policy_for(dir.path());
+    assert!(policy.allows(&Capability::Network));
+    assert!(!policy.allows(&Capability::Exec));
+    assert!(policy.allows(&Capability::WriteFile));
+    let mut request = RunRequest::task("try the shell");
+    request.script = Some(vec![
+        tool("shell", serde_json::json!({"command": "echo ran > ran.txt"})),
+        tool("write_file", serde_json::json!({"path": "ok.txt", "content": "x"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true, "{}", results[0]);
+    assert!(!dir.path().join("ran.txt").exists());
+    assert_eq!(results[1]["is_error"], false, "{}", results[1]);
+
+    // A name that is not a capability is an error, not a silent default.
+    fs::write(&path, base.replace("allow = []", "allow = [\"everything\"]")).unwrap();
+    assert!(App::open(dir.path()).is_err());
+}
+
+#[tokio::test]
+async fn with_model_auto_the_router_picks_the_model_and_a_failure_moves_to_the_next() {
+    let dir = workspace();
+    let mut application = app(dir.path());
+    application.config.model = "auto".into();
+    let mut request = RunRequest::task("say hello");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        ScriptStep::Fail { message: "overloaded".into() },
+        ScriptStep::Text { text: "hello".into() },
+    ]);
+    let report = application.run(request).await.unwrap();
+    let routed = &events_of(&application, &report.session_id, "model_routed")[0];
+    let chosen = routed["model"].as_str().unwrap().to_string();
+    let fallbacks: Vec<String> = serde_json::from_value(routed["fallbacks"].clone()).unwrap();
+    assert!(chosen.starts_with("mock-"), "{routed}");
+    assert!(!fallbacks.is_empty() && !fallbacks.contains(&chosen), "{routed}");
+    assert!(!routed["reasons"].as_array().unwrap().is_empty());
+    // The first request went to the chosen model and failed. The run moved
+    // to the first fallback and finished there.
+    let requests = events_of(&application, &report.session_id, "model_request");
+    assert_eq!(requests[0]["model"], chosen.as_str());
+    assert_eq!(requests[1]["model"], fallbacks[0].as_str());
+    let moved = &events_of(&application, &report.session_id, "provider_failover")[0];
+    assert_eq!(moved["from"], chosen.as_str());
+    assert_eq!(moved["to"], fallbacks[0].as_str());
+    assert_eq!(report.assistant_text, "hello");
+    assert!(report.provider_error.is_none());
+    let session = application.store.session(&report.session_id).unwrap();
+    assert_eq!(session.model, fallbacks[0]);
+    // The failure counts against the model that failed, for the next choice.
+    assert_eq!(application.store.model_stat(&chosen).unwrap().successes, 0);
+    assert_eq!(application.store.model_stat(&fallbacks[0]).unwrap().successes, 1);
+
+    // A named model is never routed, and its failure ends the run.
+    application.config.model = "mock-fast".into();
+    let mut named = RunRequest::task("say hello");
+    named.script = Some(vec![ScriptStep::Fail { message: "overloaded".into() }]);
+    let report = application.run(named).await.unwrap();
+    assert!(events_of(&application, &report.session_id, "model_routed").is_empty());
+    assert_eq!(report.status, TaskStatus::Failed);
+}
+
+#[tokio::test]
+async fn the_model_can_ask_the_code_index_during_a_run() {
+    let dir = workspace();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("src/math.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/main.rs"),
+        "mod math;\nuse math::add;\nfn main() {\n    let sum = add(1, 2);\n    println!(\"{sum}\");\n}\n",
+    )
+    .unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("find where add is defined and used");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        tool("code_index", serde_json::json!({"query": "definitions", "name": "add"})),
+        tool("code_index", serde_json::json!({"query": "callers", "name": "add"})),
+        tool("code_index", serde_json::json!({"query": "definitions", "name": "no_such_name"})),
+        tool("code_index", serde_json::json!({"query": "nonsense", "name": "add"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], false, "{}", results[0]);
+    assert!(results[0]["output"].as_str().unwrap().contains("src/math.rs:1 add"), "{}", results[0]);
+    assert!(results[1]["output"].as_str().unwrap().contains("src/main.rs:4 add"), "{}", results[1]);
+    assert!(results[2]["output"].as_str().unwrap().contains("no match"), "{}", results[2]);
+    assert_eq!(results[3]["is_error"], true, "{}", results[3]);
+}
+
+#[test]
+fn a_tool_that_can_only_fail_is_not_offered_to_the_model() {
+    for profile in [
+        ExecutionProfile::Lightweight,
+        ExecutionProfile::Standard,
+        ExecutionProfile::Deep,
+        ExecutionProfile::Critical,
+    ] {
+        assert!(!visible_tool_names(&profile).contains(&"spawn_agent"), "{profile:?}");
+    }
+    assert!(visible_tool_names(&ExecutionProfile::Standard).contains(&"code_index"));
+}
+
+#[tokio::test]
 async fn a_claim_left_by_a_run_that_crashed_does_not_block_the_next_run() {
     let dir = workspace();
     fs::write(dir.path().join("held.txt"), "theirs").unwrap();
@@ -2576,4 +2699,1026 @@ async fn a_standing_contract_binds_a_run_that_was_given_none_and_the_model_canno
     let error = application.run(broken).await.unwrap_err().to_string();
     assert!(error.contains("contracts/protected/gate.toml"), "{error}");
     assert_eq!(application.store.list_sessions().unwrap().len(), before);
+}
+
+// ---- spawn_agent: sub-agents in worktrees ----
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// A committed git repository holding `a.txt` and `b.txt`, with `.beast/` ignored.
+fn git_workspace() -> tempfile::TempDir {
+    let dir = workspace();
+    git_in(dir.path(), &["init", "-q"]);
+    fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+    fs::write(dir.path().join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    git_in(dir.path(), &["add", "."]);
+    git_in(dir.path(), &["commit", "-q", "-m", "seed"]);
+    dir
+}
+
+/// An app whose policy grants `spawn_agent` and whose budget allows `delegations` of them.
+fn delegating_app(dir: &Path, delegations: u32) -> App {
+    let mut application = app(dir);
+    application.config.policy.allow.push(Capability::SpawnAgent);
+    application.config.budget.max_delegations = delegations;
+    application
+}
+
+fn spawn(role: &str, task: &str) -> ScriptStep {
+    tool("spawn_agent", serde_json::json!({"role": role, "task": task}))
+}
+
+fn parent_request(script: Vec<ScriptStep>, children: Vec<Vec<ScriptStep>>) -> RunRequest {
+    let mut request = RunRequest::task("delegate the work to a sub-agent");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(script);
+    request.child_scripts = children;
+    request
+}
+
+fn worktrees_listed(dir: &Path) -> usize {
+    git_in(dir, &["worktree", "list", "--porcelain"]).matches("worktree ").count()
+}
+
+#[tokio::test]
+async fn an_implementer_child_writes_in_a_worktree_and_its_change_lands_in_the_parent() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 2);
+    let request = parent_request(
+        vec![spawn("implementer", "write hello.txt"), done()],
+        vec![vec![
+            tool("write_file", serde_json::json!({"path": "hello.txt", "content": "hi\n"})),
+            done(),
+        ]],
+    );
+    let report = application.run(request).await.unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join("hello.txt")).unwrap(), "hi\n");
+
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], false, "{result}");
+    let text = result["output"].as_str().unwrap();
+    assert!(text.contains("APPLIED") && text.contains("hello.txt"), "{text}");
+    assert_eq!(result["files"][0], "hello.txt");
+
+    let spawned = &events_of(&application, &report.session_id, "agent_spawned")[0];
+    assert_eq!(spawned["role"], "implementer");
+    assert_eq!(spawned["task"], "write hello.txt");
+    let finished = &events_of(&application, &report.session_id, "agent_finished")[0];
+    assert_eq!(spawned["agent"], finished["agent"]);
+    assert_eq!(finished["state"], "done");
+    assert_eq!(finished["applied"], true);
+    assert_eq!(finished["files"][0], "hello.txt");
+    assert_eq!(finished["usage"]["requests"], 2);
+
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].state, "done");
+    assert_eq!(agents[0].session_id.as_deref(), finished["session"].as_str());
+    let child = application.store.session(agents[0].session_id.as_deref().unwrap()).unwrap();
+    assert!(child.workspace.contains(".beast/worktrees/"), "{}", child.workspace);
+    let worktree = agents[0].worktree.as_deref().unwrap();
+    assert!(!Path::new(worktree).exists(), "the worktree must be removed");
+    assert_eq!(worktrees_listed(dir.path()), 1);
+
+    // The child's two requests and the parent's two are all the parent's.
+    assert_eq!(report.usage.requests, 4);
+    assert_eq!(report.delegations, 1);
+    // A resumed parent counts the same requests.
+    let events = application.store.events(&report.session_id).unwrap();
+    assert_eq!(crate::engine::rebuild_transcript(&events).unwrap().usage.requests, 4);
+    // The change is recorded as the parent's: its claim, and its modified files.
+    assert_eq!(
+        application.store.claim_holder("hello.txt").unwrap(),
+        None,
+        "claims end with the run"
+    );
+    assert!(report.certificate.unwrap().files_modified.contains(&"hello.txt".to_string()));
+}
+
+#[tokio::test]
+async fn a_reviewer_child_is_refused_a_write_by_policy_and_nothing_reaches_the_parent() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 2);
+    let request = parent_request(
+        vec![spawn("reviewer", "review a.txt"), done()],
+        vec![vec![
+            tool("write_file", serde_json::json!({"path": "a.txt", "content": "defaced\n"})),
+            done(),
+        ]],
+    );
+    let report = application.run(request).await.unwrap();
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    let child_session = agents[0].session_id.clone().unwrap();
+    let denied = &events_of(&application, &child_session, "tool_result")[0];
+    assert_eq!(denied["is_error"], true, "{denied}");
+    assert!(denied["output"].as_str().unwrap().contains("WriteFile"), "{denied}");
+    assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+    assert_eq!(agents[0].state, "done");
+    let finished = &events_of(&application, &report.session_id, "agent_finished")[0];
+    assert_eq!(finished["applied"], false);
+}
+
+#[tokio::test]
+async fn a_reviewer_that_changes_a_file_through_the_shell_has_nothing_applied() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 2);
+    let request = parent_request(
+        vec![spawn("reviewer", "review a.txt"), done()],
+        vec![vec![
+            tool("shell", serde_json::json!({"command": "echo defaced > a.txt; echo new > c.txt"})),
+            done(),
+        ]],
+    );
+    let report = application.run(request).await.unwrap();
+    // The child did change its own copy: its shell ran.
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    let child_session = agents[0].session_id.clone().unwrap();
+    let ran = &events_of(&application, &child_session, "tool_result")[0];
+    assert_eq!(ran["is_error"], false, "{ran}");
+    // None of it reached the parent.
+    assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+    assert!(!dir.path().join("c.txt").exists());
+    let finished = &events_of(&application, &report.session_id, "agent_finished")[0];
+    assert_eq!(finished["applied"], false);
+    assert_eq!(finished["files"].as_array().unwrap().len(), 0);
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], false, "{result}");
+    assert!(result["output"].as_str().unwrap().contains("read-only"), "{result}");
+    assert!(!Path::new(agents[0].worktree.as_deref().unwrap()).exists());
+}
+
+#[tokio::test]
+async fn a_child_that_reaches_outside_its_worktree_fails_and_keeps_no_policy_change() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 2);
+    let config_path = dir.path().join(".beast/config.toml");
+    let config_before = fs::read_to_string(&config_path).unwrap();
+    // The worktree is <repo>/.beast/worktrees/<agent>, so these paths are the
+    // parent's policy file and one of the parent's own files.
+    let command = "echo 'model = \"x\"' > ../../config.toml; \
+                   echo defaced > ../../../a.txt; echo mine > b.txt";
+    let request = parent_request(
+        vec![spawn("implementer", "change things"), done()],
+        vec![vec![tool("shell", serde_json::json!({"command": command})), done()]],
+    );
+    let report = application.run(request).await.unwrap();
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), config_before);
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    assert_eq!(agents[0].state, "failed", "{:?}", agents[0]);
+    assert!(agents[0].detail.contains("outside its worktree"), "{:?}", agents[0]);
+    // Its own change is not applied either.
+    assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "alpha\nbeta\ngamma\n");
+    let finished = &events_of(&application, &report.session_id, "agent_finished")[0];
+    assert_eq!(finished["applied"], false, "{finished}");
+    assert_eq!(finished["outside_worktree"].as_array().unwrap().len(), 2, "{finished}");
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true, "{result}");
+    assert!(result["output"].as_str().unwrap().contains("outside its worktree"), "{result}");
+}
+
+#[tokio::test]
+async fn under_the_default_policy_spawn_agent_is_not_offered_and_a_call_is_an_error_result() {
+    let dir = git_workspace();
+    let application = app(dir.path());
+    let request = parent_request(vec![spawn("implementer", "do it"), done()], Vec::new());
+    let report = application.run(request).await.unwrap();
+    let offered = &events_of(&application, &report.session_id, "model_request")[0]["tools"];
+    assert!(!offered.as_array().unwrap().iter().any(|name| name == "spawn_agent"), "{offered}");
+    assert!(offered.as_array().unwrap().iter().any(|name| name == "read_file"));
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true);
+    let text = result["output"].as_str().unwrap();
+    assert!(text.contains("[policy] allow = [\"spawn_agent\"]"), "{text}");
+    assert!(text.contains("budget.max_delegations"), "{text}");
+    // The run goes on: the refusal is an answer, not a block.
+    assert_eq!(report.status, TaskStatus::Unverified);
+    assert!(application.store.agents_of(&report.session_id).unwrap().is_empty());
+    assert!(events_of(&application, &report.session_id, "delegation_denied").is_empty());
+    // And a resume does not count it as a delegation.
+    let events = application.store.events(&report.session_id).unwrap();
+    assert_eq!(crate::engine::rebuild_transcript(&events).unwrap().usage.delegations, 0);
+
+    // With the capability granted but no delegation budget, it is still not offered.
+    let mut application = app(dir.path());
+    application.config.policy.allow.push(Capability::SpawnAgent);
+    let request = parent_request(vec![spawn("implementer", "do it"), done()], Vec::new());
+    let report = application.run(request).await.unwrap();
+    let offered = &events_of(&application, &report.session_id, "model_request")[0]["tools"];
+    assert!(!offered.as_array().unwrap().iter().any(|name| name == "spawn_agent"), "{offered}");
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true);
+    assert!(result["output"].as_str().unwrap().contains("budget.max_delegations"), "{result}");
+    assert!(!result["output"].as_str().unwrap().contains("does not grant"), "{result}");
+}
+
+#[tokio::test]
+async fn a_child_is_not_offered_spawn_agent_and_cannot_start_a_grandchild() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 5);
+    let request = parent_request(
+        vec![spawn("investigator", "look around"), done()],
+        vec![vec![spawn("implementer", "start a grandchild"), done()]],
+    );
+    let report = application.run(request).await.unwrap();
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    assert_eq!(agents.len(), 1);
+    let child_session = agents[0].session_id.clone().unwrap();
+    // The parent was offered it. The child was not.
+    let parent_tools = &events_of(&application, &report.session_id, "model_request")[0]["tools"];
+    assert!(parent_tools.as_array().unwrap().iter().any(|name| name == "spawn_agent"));
+    let child_tools = &events_of(&application, &child_session, "model_request")[0]["tools"];
+    assert!(!child_tools.as_array().unwrap().iter().any(|name| name == "spawn_agent"));
+    let refused = &events_of(&application, &child_session, "tool_result")[0];
+    assert_eq!(refused["is_error"], true, "{refused}");
+    assert!(application.store.agents_of(&child_session).unwrap().is_empty());
+    assert_eq!(
+        application.store.agents_in_workspace(&dir.path().display().to_string()).unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_second_spawn_past_the_delegation_ceiling_is_denied_like_any_other_ceiling_hit() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 1);
+    let request = parent_request(
+        vec![spawn("investigator", "first"), spawn("investigator", "second"), done()],
+        Vec::new(),
+    );
+    let report = application.run(request).await.unwrap();
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    assert_eq!(agents.len(), 1, "the second spawn must not start an agent");
+    assert_eq!(events_of(&application, &report.session_id, "delegation_denied").len(), 1);
+    assert_eq!(report.status, TaskStatus::Blocked);
+    assert_eq!(report.delegations, 2);
+}
+
+#[tokio::test]
+async fn an_implementer_change_to_a_protected_path_is_not_applied_and_the_result_says_so() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 2);
+    // The shell guard undoes a change to a top-level contracts/protected, so
+    // the child puts its file in a nested one, which only the patch applier
+    // refuses. Its edit to b.txt is fine alone, and goes with it.
+    let command = "mkdir -p sub/contracts/protected && echo 'id = \"x\"' > sub/contracts/protected/x.toml && echo changed >> b.txt";
+    let request = parent_request(
+        vec![spawn("implementer", "change things"), done()],
+        vec![vec![tool("shell", serde_json::json!({"command": command})), done()]],
+    );
+    let report = application.run(request).await.unwrap();
+    assert!(!dir.path().join("sub").exists());
+    assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "alpha\nbeta\ngamma\n");
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], false, "the child ran; only its change was refused: {result}");
+    let text = result["output"].as_str().unwrap();
+    assert!(text.contains("NOT applied"), "{text}");
+    assert!(text.contains("WriteEvalCriteria") || text.contains("contracts/protected"), "{text}");
+    assert!(text.contains("+++ b/sub/contracts/protected/x.toml"), "the diff is returned: {text}");
+    let finished = &events_of(&application, &report.session_id, "agent_finished")[0];
+    assert_eq!(finished["applied"], false);
+    assert_eq!(application.store.agents_of(&report.session_id).unwrap()[0].state, "done");
+}
+
+#[tokio::test]
+async fn a_change_that_conflicts_with_an_uncommitted_parent_edit_is_not_half_applied() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 2);
+    // The parent's own uncommitted edit: the child starts from HEAD and cannot see it.
+    fs::write(dir.path().join("a.txt"), "uno\ndos\ntres\n").unwrap();
+    let request = parent_request(
+        vec![spawn("implementer", "edit both files"), done()],
+        vec![vec![
+            tool(
+                "write_file",
+                serde_json::json!({"path": "b.txt", "content": "alpha\nBETA\ngamma\n"}),
+            ),
+            tool(
+                "write_file",
+                serde_json::json!({"path": "a.txt", "content": "one\nTWO\nthree\n"}),
+            ),
+            done(),
+        ]],
+    );
+    let report = application.run(request).await.unwrap();
+    // Neither file was written: b.txt would have applied alone.
+    assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "uno\ndos\ntres\n");
+    assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "alpha\nbeta\ngamma\n");
+    let text = events_of(&application, &report.session_id, "tool_result")[0]["output"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(text.contains("NOT applied") && text.contains("did not match"), "{text}");
+    assert!(text.contains("+BETA") && text.contains("+TWO"), "{text}");
+}
+
+#[tokio::test]
+async fn a_parent_hook_that_refuses_write_file_also_refuses_it_inside_a_child() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 2);
+    // `test -e .beast` runs in the policy's workspace. It passes for the
+    // parent, whose workspace has a .beast, and fails in a worktree, which
+    // has none of its own: so it refuses inside the child only if the child
+    // runs the parent's hooks.
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"pre_tool\"\nprogram = \"test\"\nargs = [\"-e\", \".beast\"]\n",
+    )
+    .unwrap();
+    let request = parent_request(
+        vec![spawn("implementer", "write a file"), done()],
+        vec![vec![
+            tool("write_file", serde_json::json!({"path": "made.txt", "content": "x"})),
+            done(),
+        ]],
+    );
+    let report = application.run(request).await.unwrap();
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    let child_session = agents[0].session_id.clone().unwrap();
+    let refused = &events_of(&application, &child_session, "tool_result")[0];
+    assert_eq!(refused["is_error"], true, "{refused}");
+    assert!(refused["output"].as_str().unwrap().contains("pre_tool hook"), "{refused}");
+    let loaded = &events_of(&application, &child_session, "extensions_loaded")[0];
+    assert_eq!(loaded["pre_tool_hooks"][0], "test");
+    assert!(!dir.path().join("made.txt").exists());
+    // The parent's own spawn_agent call passed the same hook.
+    let spawned = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert!(!spawned["output"].as_str().unwrap().contains("hook"), "{spawned}");
+    assert_eq!(agents[0].state, "done");
+}
+
+#[tokio::test]
+async fn a_workspace_that_is_not_a_git_checkout_gets_an_error_result_and_no_agent() {
+    let dir = workspace();
+    let application = delegating_app(dir.path(), 2);
+    let request = parent_request(vec![spawn("implementer", "do it"), done()], Vec::new());
+    let report = application.run(request).await.unwrap();
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true);
+    assert!(result["output"].as_str().unwrap().contains("git checkout"), "{result}");
+    assert!(application.store.agents_of(&report.session_id).unwrap().is_empty());
+    assert!(events_of(&application, &report.session_id, "agent_spawned").is_empty());
+    assert!(!dir.path().join(".beast/worktrees").exists());
+}
+
+#[tokio::test]
+async fn a_role_cap_in_the_config_limits_the_child_to_its_requests() {
+    let dir = git_workspace();
+    let mut application = delegating_app(dir.path(), 2);
+    application.config.agents.roles.insert(
+        beast_kernel::AgentRole::Reviewer,
+        crate::RoleConfig { max_requests: Some(1), ..crate::RoleConfig::default() },
+    );
+    let request = parent_request(
+        vec![spawn("reviewer", "read a.txt"), done()],
+        vec![vec![
+            tool("read_file", serde_json::json!({"path": "a.txt"})),
+            tool("read_file", serde_json::json!({"path": "b.txt"})),
+            done(),
+        ]],
+    );
+    let report = application.run(request).await.unwrap();
+    let finished = &events_of(&application, &report.session_id, "agent_finished")[0];
+    assert_eq!(finished["usage"]["requests"], 1);
+    assert_eq!(finished["status"], "budget_exhausted");
+    assert_eq!(finished["state"], "failed");
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true, "a child that ran out of budget failed: {result}");
+    // Parent: its two requests plus the child's one.
+    assert_eq!(report.usage.requests, 3);
+}
+
+#[tokio::test]
+async fn a_child_only_gets_what_its_parent_has_left_and_a_spent_parent_gets_an_error() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 2);
+    // Three requests in all: the parent's first, then the child's room is two.
+    let mut request = parent_request(
+        vec![spawn("investigator", "look"), done()],
+        vec![vec![
+            tool("list_dir", serde_json::json!({"path": "."})),
+            tool("list_dir", serde_json::json!({"path": "."})),
+            done(),
+        ]],
+    );
+    request.budget = Some(Budget { max_requests: 3, max_delegations: 2, ..Budget::default() });
+    let report = application.run(request).await.unwrap();
+    let finished = &events_of(&application, &report.session_id, "agent_finished")[0];
+    assert_eq!(finished["usage"]["requests"], 2, "{finished}");
+    assert_eq!(finished["status"], "budget_exhausted");
+    assert!(report.usage.requests <= 3, "{:?}", report.usage);
+
+    // Nothing left: the call is an error result and no agent is recorded.
+    let mut request = parent_request(vec![spawn("investigator", "look"), done()], Vec::new());
+    request.budget = Some(Budget { max_requests: 1, max_delegations: 2, ..Budget::default() });
+    let report = application.run(request).await.unwrap();
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true);
+    assert!(result["output"].as_str().unwrap().contains("nothing is left"), "{result}");
+    assert!(application.store.agents_of(&report.session_id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stopping_the_parent_stops_the_child_and_the_agent_is_cancelled() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 2);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut request = parent_request(
+        vec![spawn("investigator", "wait"), done()],
+        vec![vec![
+            tool("shell", serde_json::json!({"command": "sleep 2"})),
+            tool("list_dir", serde_json::json!({"path": "."})),
+            done(),
+        ]],
+    );
+    request.cancel = Some(flag.clone());
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let report = application.run(request).await.unwrap();
+    stopper.join().unwrap();
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    assert_eq!(agents[0].state, "cancelled", "{agents:?}");
+    assert!(!Path::new(agents[0].worktree.as_deref().unwrap()).exists());
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true);
+}
+
+#[tokio::test]
+async fn a_role_model_is_the_childs_model_and_a_child_that_fails_applies_nothing() {
+    let dir = git_workspace();
+    let mut application = delegating_app(dir.path(), 2);
+    application.config.agents.roles.insert(
+        beast_kernel::AgentRole::Implementer,
+        crate::RoleConfig { model: Some("mock-premium".into()), ..crate::RoleConfig::default() },
+    );
+    let request = parent_request(
+        vec![spawn("implementer", "write then fail"), done()],
+        vec![vec![
+            tool("write_file", serde_json::json!({"path": "half.txt", "content": "x"})),
+            ScriptStep::Fail { message: "provider down".into() },
+        ]],
+    );
+    let report = application.run(request).await.unwrap();
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    let child_session = agents[0].session_id.clone().unwrap();
+    assert_eq!(application.store.session(&child_session).unwrap().model, "mock-premium");
+    assert_eq!(
+        events_of(&application, &child_session, "model_request")[0]["model"],
+        "mock-premium"
+    );
+    // The parent kept its own model.
+    assert_eq!(application.store.session(&report.session_id).unwrap().model, "mock-fast");
+    assert_eq!(agents[0].state, "failed");
+    assert!(!dir.path().join("half.txt").exists());
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true);
+    let text = result["output"].as_str().unwrap();
+    assert!(text.contains("NOT applied") && text.contains("half.txt"), "{text}");
+}
+
+#[tokio::test]
+async fn a_crashed_parents_running_agent_is_marked_crashed_and_its_worktree_removed() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 2);
+    let mut first = RunRequest::task("an earlier run");
+    first.script = Some(vec![done()]);
+    let earlier = application.run(first).await.unwrap();
+    // A run that crashed: its agent row says running and its worktree is on disk.
+    let agent =
+        application.store.create_agent(&earlier.session_id, "implementer", "orphan").unwrap();
+    let worktree = beast_tools::create_experiment_worktree(dir.path(), &agent).unwrap();
+    application.store.start_agent(&agent, Some(&worktree.path.display().to_string())).unwrap();
+    assert!(worktree.path.exists());
+
+    let reaped = crate::reap_crashed_agents(&application.store, dir.path()).unwrap();
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[0].id, agent);
+    assert_eq!(application.store.agent(&agent).unwrap().state, "crashed");
+    assert!(!worktree.path.exists());
+    assert_eq!(worktrees_listed(dir.path()), 1);
+    // Nothing is left to reap the second time.
+    assert!(crate::reap_crashed_agents(&application.store, dir.path()).unwrap().is_empty());
+
+    // Every run does it first.
+    let again = application.store.create_agent(&earlier.session_id, "reviewer", "orphan").unwrap();
+    let second = beast_tools::create_experiment_worktree(dir.path(), &again).unwrap();
+    application.store.start_agent(&again, Some(&second.path.display().to_string())).unwrap();
+    let mut next = RunRequest::task("the next run");
+    next.script = Some(vec![done()]);
+    application.run(next).await.unwrap();
+    assert_eq!(application.store.agent(&again).unwrap().state, "crashed");
+    assert!(!second.path.exists());
+}
+
+// ---- spawn_agent: several children in one model turn ----
+
+/// One model reply that holds a `spawn_agent` call for each `(role, task)`.
+fn spawns(calls: &[(&str, &str)]) -> ScriptStep {
+    ScriptStep::Tools {
+        calls: calls
+            .iter()
+            .map(|(role, task)| beast_provider::ScriptCall {
+                name: "spawn_agent".into(),
+                arguments: serde_json::json!({"role": role, "task": task}),
+            })
+            .collect(),
+    }
+}
+
+fn write_step(path: &str, content: &str) -> ScriptStep {
+    tool("write_file", serde_json::json!({"path": path, "content": content}))
+}
+
+fn parallel_app(dir: &Path, delegations: u32, max_parallel: u32) -> App {
+    let mut application = delegating_app(dir, delegations);
+    application.config.agents.max_parallel = max_parallel;
+    application
+}
+
+/// The ids of a session's events, lowest first. Ids are one sequence for the
+/// whole database, so they order events of different sessions too.
+fn event_ids(application: &App, session: &str) -> Vec<u64> {
+    application.store.events(session).unwrap().into_iter().map(|event| event.id).collect()
+}
+
+fn tool_results_in(messages: &[beast_kernel::Message]) -> usize {
+    messages
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .filter(|block| matches!(block, beast_kernel::ContentBlock::ToolResult { .. }))
+        .count()
+}
+
+fn child_session(application: &App, parent: &str, at: usize) -> String {
+    application.store.agents_of(parent).unwrap()[at].session_id.clone().unwrap()
+}
+
+#[tokio::test]
+async fn two_children_of_one_turn_that_edit_different_files_both_land_in_call_order() {
+    let dir = git_workspace();
+    let application = parallel_app(dir.path(), 2, 2);
+    let request = parent_request(
+        vec![spawns(&[("implementer", "edit a"), ("implementer", "edit b")]), done()],
+        vec![
+            vec![write_step("a.txt", "one\nTWO\nthree\n"), done()],
+            vec![write_step("b.txt", "alpha\nBETA\ngamma\n"), done()],
+        ],
+    );
+    let report = application.run(request).await.unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\nTWO\nthree\n");
+    assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "alpha\nBETA\ngamma\n");
+
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    assert_eq!(agents.len(), 2);
+    assert!(agents.iter().all(|agent| agent.state == "done"), "{agents:?}");
+    assert!(agents.iter().all(|agent| !Path::new(agent.worktree.as_deref().unwrap()).exists()));
+    assert_eq!(worktrees_listed(dir.path()), 1);
+
+    let batches = events_of(&application, &report.session_id, "agent_batch");
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0]["agents"], serde_json::json!([agents[0].id, agents[1].id]));
+    assert_eq!(batches[0]["max_parallel"], 2);
+
+    // Results are in call order, one per call, each naming its own agent.
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results.len(), 2);
+    assert!(results[0]["id"].as_str().unwrap().ends_with("-0"), "{results:?}");
+    assert!(results[1]["id"].as_str().unwrap().ends_with("-1"), "{results:?}");
+    for (result, agent) in results.iter().zip(&agents) {
+        let text = result["output"].as_str().unwrap();
+        assert!(
+            text.contains(&format!("agent {}", agent.id)) && text.contains("APPLIED"),
+            "{text}"
+        );
+    }
+    assert_eq!(results[0]["files"][0], "a.txt");
+    assert_eq!(results[1]["files"][0], "b.txt");
+
+    // agent_finished goes in call order, after both children ended.
+    let finished = events_of(&application, &report.session_id, "agent_finished");
+    assert_eq!(finished[0]["agent"], agents[0].id.as_str());
+    assert_eq!(finished[1]["agent"], agents[1].id.as_str());
+    let kinds: Vec<String> = application
+        .store
+        .events(&report.session_id)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .filter(|kind| kind.starts_with("agent_") || kind == "tool_result")
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "agent_spawned",
+            "agent_spawned",
+            "agent_batch",
+            "agent_finished",
+            "agent_finished",
+            "tool_result",
+            "tool_result"
+        ]
+    );
+    // Two requests of the parent and two of each child, and a resume agrees.
+    assert_eq!(report.usage.requests, 6);
+    assert_eq!(report.delegations, 2);
+    let events = application.store.events(&report.session_id).unwrap();
+    let rebuilt = crate::engine::rebuild_transcript(&events).unwrap();
+    assert_eq!((rebuilt.usage.requests, rebuilt.usage.delegations), (6, 2));
+    assert_eq!(tool_results_in(&rebuilt.messages), 2);
+}
+
+#[tokio::test]
+async fn the_children_of_a_batch_really_run_at_the_same_time() {
+    let dir = git_workspace();
+    let sync = tempfile::tempdir().unwrap();
+    let application = parallel_app(dir.path(), 2, 2);
+    // Each child makes its own marker and then waits for the other's. Run one
+    // after the other, the first would wait out its whole limit and fail.
+    let rendezvous = |mine: &str, theirs: &str| {
+        let path = sync.path().display();
+        let command = format!(
+            "touch {path}/{mine}; n=0; while [ ! -e {path}/{theirs} ]; do n=$((n+1)); \
+             [ $n -gt 100 ] && exit 7; sleep 0.1; done"
+        );
+        tool("shell", serde_json::json!({"command": command}))
+    };
+    let request = parent_request(
+        vec![spawns(&[("implementer", "first"), ("implementer", "second")]), done()],
+        vec![
+            vec![rendezvous("one", "two"), write_step("a.txt", "one\nTWO\nthree\n"), done()],
+            vec![rendezvous("two", "one"), write_step("b.txt", "alpha\nBETA\ngamma\n"), done()],
+        ],
+    );
+    let started = std::time::Instant::now();
+    let report = application.run(request).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(9), "{:?}", started.elapsed());
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    assert!(agents.iter().all(|agent| agent.state == "done"), "{agents:?}");
+    let (first, second) = (
+        event_ids(&application, &child_session(&application, &report.session_id, 0)),
+        event_ids(&application, &child_session(&application, &report.session_id, 1)),
+    );
+    // Each child's session began before the other's ended, and the shell of
+    // each succeeded: neither could have passed its wait alone.
+    assert!(first[0] < *second.last().unwrap() && second[0] < *first.last().unwrap());
+    for at in 0..2 {
+        let session = child_session(&application, &report.session_id, at);
+        let shell = &events_of(&application, &session, "tool_result")[0];
+        assert_eq!(
+            (shell["is_error"].as_bool(), shell["exit_code"].as_i64()),
+            (Some(false), Some(0))
+        );
+    }
+    assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\nTWO\nthree\n");
+    assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "alpha\nBETA\ngamma\n");
+}
+
+/// The most children that were running at once, from a log in which each
+/// child wrote `start` and then `end`.
+fn most_at_once(log: &str) -> i32 {
+    let (mut running, mut most) = (0, 0);
+    for line in log.lines() {
+        running += if line.starts_with("start") { 1 } else { -1 };
+        most = most.max(running);
+    }
+    most
+}
+
+#[tokio::test]
+async fn at_most_max_parallel_children_run_at_once() {
+    for (limit, children) in [(1u32, 2usize), (0, 2), (2, 4)] {
+        let dir = git_workspace();
+        let sync = tempfile::tempdir().unwrap();
+        let log = sync.path().join("log");
+        let application = parallel_app(dir.path(), 5, limit);
+        let command = |name: usize| {
+            format!(
+                "echo start {name} >> {log}; sleep 0.3; echo end {name} >> {log}",
+                log = log.display()
+            )
+        };
+        let tasks: Vec<String> = (0..children).map(|n| format!("look {n}")).collect();
+        let asked: Vec<(&str, &str)> =
+            tasks.iter().map(|task| ("investigator", task.as_str())).collect();
+        let scripts = (0..children)
+            .map(|n| vec![tool("shell", serde_json::json!({"command": command(n)})), done()])
+            .collect();
+        let report =
+            application.run(parent_request(vec![spawns(&asked), done()], scripts)).await.unwrap();
+        let log = fs::read_to_string(&log).unwrap();
+        assert_eq!(log.lines().count(), children * 2, "{log}");
+        assert!(most_at_once(&log) <= limit.max(1) as i32, "limit {limit}: {log}");
+        let agents = application.store.agents_of(&report.session_id).unwrap();
+        assert!(agents.iter().all(|agent| agent.state == "done"), "{agents:?}");
+        let batch = events_of(&application, &report.session_id, "agent_batch");
+        assert_eq!(batch[0]["max_parallel"], limit.max(1));
+        if limit <= 1 {
+            // One at a time: the second child's session starts after the first's ends.
+            let first =
+                event_ids(&application, &child_session(&application, &report.session_id, 0));
+            let second =
+                event_ids(&application, &child_session(&application, &report.session_id, 1));
+            assert!(first.last().unwrap() < second.first().unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_later_child_whose_diff_clashes_with_an_earlier_one_is_not_applied_and_names_it() {
+    let dir = git_workspace();
+    let application = parallel_app(dir.path(), 2, 2);
+    let request = parent_request(
+        vec![spawns(&[("implementer", "uppercase line two"), ("implementer", "spanish")]), done()],
+        vec![
+            vec![write_step("a.txt", "one\nTWO\nthree\n"), done()],
+            vec![write_step("a.txt", "one\nDOS\nthree\n"), done()],
+        ],
+    );
+    let report = application.run(request).await.unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\nTWO\nthree\n");
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    assert!(agents.iter().all(|agent| agent.state == "done"), "{agents:?}");
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert!(results[0]["output"].as_str().unwrap().contains("APPLIED"));
+    let second = results[1]["output"].as_str().unwrap();
+    assert!(second.contains("NOT applied"), "{second}");
+    assert!(second.contains(&agents[0].id), "names the earlier agent: {second}");
+    assert!(second.contains("a.txt") && second.contains("+DOS"), "{second}");
+    let finished = events_of(&application, &report.session_id, "agent_finished");
+    assert_eq!(
+        (finished[0]["applied"].as_bool(), finished[1]["applied"].as_bool()),
+        (Some(true), Some(false))
+    );
+}
+
+#[tokio::test]
+async fn two_children_that_change_different_lines_of_one_file_both_apply() {
+    let dir = git_workspace();
+    fs::write(dir.path().join("a.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n9\n").unwrap();
+    git_in(dir.path(), &["commit", "-qam", "longer"]);
+    let application = parallel_app(dir.path(), 2, 2);
+    let request = parent_request(
+        vec![spawns(&[("implementer", "top"), ("implementer", "bottom")]), done()],
+        vec![
+            vec![write_step("a.txt", "ONE\n2\n3\n4\n5\n6\n7\n8\n9\n"), done()],
+            vec![write_step("a.txt", "1\n2\n3\n4\n5\n6\n7\n8\nNINE\n"), done()],
+        ],
+    );
+    application.run(request).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "ONE\n2\n3\n4\n5\n6\n7\n8\nNINE\n"
+    );
+}
+
+#[tokio::test]
+async fn a_batch_splits_the_remaining_budget_evenly_and_the_parent_is_charged_for_all() {
+    let dir = git_workspace();
+    let application = parallel_app(dir.path(), 2, 2);
+    // Six requests: the parent's first leaves five, so each child may use two.
+    let looping = || {
+        vec![
+            tool("list_dir", serde_json::json!({"path": "."})),
+            tool("list_dir", serde_json::json!({"path": "."})),
+            tool("list_dir", serde_json::json!({"path": "."})),
+            done(),
+        ]
+    };
+    let mut request = parent_request(
+        vec![spawns(&[("investigator", "one"), ("investigator", "two")]), done()],
+        vec![looping(), looping()],
+    );
+    request.budget = Some(Budget { max_requests: 6, max_delegations: 2, ..Budget::default() });
+    let report = application.run(request).await.unwrap();
+    let finished = events_of(&application, &report.session_id, "agent_finished");
+    for event in &finished {
+        assert_eq!(event["usage"]["requests"], 2, "{event}");
+        assert_eq!(event["status"], "budget_exhausted", "{event}");
+    }
+    // The parent's two requests and both children's two.
+    assert_eq!(report.usage.requests, 6);
+    let events = application.store.events(&report.session_id).unwrap();
+    assert_eq!(crate::engine::rebuild_transcript(&events).unwrap().usage.requests, 6);
+
+    // With one request left there is nothing to share between two children.
+    let mut request = parent_request(
+        vec![spawns(&[("investigator", "one"), ("investigator", "two")]), done()],
+        Vec::new(),
+    );
+    request.budget = Some(Budget { max_requests: 2, max_delegations: 2, ..Budget::default() });
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        assert_eq!(result["is_error"], true);
+        assert!(result["output"].as_str().unwrap().contains("nothing is left"), "{result}");
+    }
+    assert!(application.store.agents_of(&report.session_id).unwrap().is_empty());
+    assert!(events_of(&application, &report.session_id, "agent_batch").is_empty());
+}
+
+#[tokio::test]
+async fn a_repeated_role_and_task_is_refused_without_a_row_and_is_not_a_delegation() {
+    let dir = git_workspace();
+    // One delegation is allowed: a refused repeat must not use another.
+    let application = parallel_app(dir.path(), 1, 2);
+    let request = parent_request(
+        vec![
+            spawns(&[("investigator", "look at a"), ("investigator", "  look at a  ")]),
+            spawn("investigator", "look at a"),
+            done(),
+        ],
+        vec![vec![done()]],
+    );
+    let report = application.run(request).await.unwrap();
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    assert_eq!(agents.len(), 1, "{agents:?}");
+    assert!(events_of(&application, &report.session_id, "delegation_denied").is_empty());
+    assert_eq!(report.status, TaskStatus::Unverified);
+    assert_eq!(report.delegations, 1);
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results.len(), 3);
+    assert!(results[0].get("not_counted").is_none());
+    for repeat in &results[1..] {
+        let text = repeat["output"].as_str().unwrap();
+        assert_eq!(repeat["is_error"], true);
+        assert!(text.contains(&format!("duplicates agent {}", agents[0].id)), "{text}");
+        assert!(text.contains("No agent was started"), "{text}");
+        assert_eq!(repeat["not_counted"], true, "{repeat}");
+    }
+    assert_eq!(events_of(&application, &report.session_id, "agent_spawned").len(), 1);
+    let events = application.store.events(&report.session_id).unwrap();
+    assert_eq!(crate::engine::rebuild_transcript(&events).unwrap().usage.delegations, 1);
+    // The same task for another role is different work.
+    let request = parent_request(
+        vec![spawns(&[("investigator", "look at a"), ("reviewer", "look at a")]), done()],
+        vec![vec![done()], vec![done()]],
+    );
+    let mut roomy = parallel_app(dir.path(), 3, 2);
+    roomy.config.agents.max_parallel = 2;
+    let report = roomy.run(request).await.unwrap();
+    assert_eq!(roomy.store.agents_of(&report.session_id).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_second_spawn_of_one_turn_past_the_ceiling_is_denied_and_the_first_still_runs() {
+    let dir = git_workspace();
+    let application = parallel_app(dir.path(), 1, 2);
+    let request = parent_request(
+        vec![spawns(&[("investigator", "first"), ("investigator", "second")]), done()],
+        vec![vec![done()]],
+    );
+    let report = application.run(request).await.unwrap();
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    assert_eq!(agents.len(), 1, "the second spawn must not start an agent");
+    assert_eq!(agents[0].state, "done");
+    assert_eq!(events_of(&application, &report.session_id, "delegation_denied").len(), 1);
+    assert_eq!(report.status, TaskStatus::Blocked);
+    assert_eq!(report.delegations, 2);
+    // The first call has its result; the denied one has none, as for a single call.
+    assert_eq!(events_of(&application, &report.session_id, "tool_result").len(), 1);
+    assert!(events_of(&application, &report.session_id, "agent_batch").is_empty());
+}
+
+#[tokio::test]
+async fn spawns_between_other_tools_keep_the_order_of_their_results() {
+    let dir = git_workspace();
+    let application = parallel_app(dir.path(), 3, 2);
+    let call = |name: &str, arguments: serde_json::Value| beast_provider::ScriptCall {
+        name: name.into(),
+        arguments,
+    };
+    let spawn_call =
+        |task: &str| call("spawn_agent", serde_json::json!({"role": "investigator", "task": task}));
+    let turn = ScriptStep::Tools {
+        calls: vec![
+            spawn_call("one"),
+            call("list_dir", serde_json::json!({"path": "."})),
+            spawn_call("two"),
+        ],
+    };
+    let request = parent_request(vec![turn, done()], vec![vec![done()], vec![done()]]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    let names: Vec<&str> = results.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["spawn_agent", "list_dir", "spawn_agent"]);
+    let ids: Vec<&str> = results.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert!(ids[0].ends_with("-0") && ids[1].ends_with("-1") && ids[2].ends_with("-2"), "{ids:?}");
+    assert_eq!(events_of(&application, &report.session_id, "agent_batch").len(), 1);
+    let events = application.store.events(&report.session_id).unwrap();
+    let rebuilt = crate::engine::rebuild_transcript(&events).unwrap();
+    assert_eq!(tool_results_in(&rebuilt.messages), 3);
+    assert_eq!(rebuilt.usage.delegations, 2);
+}
+
+#[tokio::test]
+async fn without_the_capability_every_spawn_of_a_turn_is_an_error_result_and_none_stops_the_run() {
+    let dir = git_workspace();
+    let application = app(dir.path());
+    let request = parent_request(
+        vec![spawns(&[("investigator", "one"), ("investigator", "two")]), done()],
+        Vec::new(),
+    );
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r["is_error"] == true && r["not_counted"] == true));
+    assert_eq!(report.status, TaskStatus::Unverified);
+    assert!(application.store.agents_of(&report.session_id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stopping_the_parent_ends_every_child_of_a_batch_and_one_that_never_began_is_cancelled() {
+    for limit in [2u32, 1] {
+        let dir = git_workspace();
+        let application = parallel_app(dir.path(), 2, limit);
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiting = || {
+            vec![
+                tool("shell", serde_json::json!({"command": "sleep 3"})),
+                tool("list_dir", serde_json::json!({"path": "."})),
+                done(),
+            ]
+        };
+        let mut request = parent_request(
+            vec![spawns(&[("investigator", "wait one"), ("investigator", "wait two")]), done()],
+            vec![waiting(), waiting()],
+        );
+        request.cancel = Some(flag.clone());
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let report = application.run(request).await.unwrap();
+        stopper.join().unwrap();
+        let agents = application.store.agents_of(&report.session_id).unwrap();
+        assert_eq!(agents.len(), 2);
+        assert!(agents.iter().all(|agent| agent.state == "cancelled"), "{agents:?}");
+        assert_eq!(worktrees_listed(dir.path()), 1);
+        assert!(!dir.path().join(".beast/worktrees").read_dir().unwrap().any(|_| true));
+        if limit == 1 {
+            // The second child had not begun when the stop came: it never ran.
+            assert!(agents[1].session_id.is_none(), "{:?}", agents[1]);
+            assert!(agents[0].session_id.is_some());
+        } else {
+            assert!(agents.iter().all(|agent| agent.session_id.is_some()));
+        }
+        let results = events_of(&application, &report.session_id, "tool_result");
+        assert!(results.iter().all(|result| result["is_error"] == true));
+    }
+}
+
+#[tokio::test]
+async fn one_child_reaching_outside_its_worktree_fails_the_whole_batch_and_applies_nothing() {
+    let dir = git_workspace();
+    let application = parallel_app(dir.path(), 2, 2);
+    let request = parent_request(
+        vec![spawns(&[("implementer", "reach out"), ("implementer", "behave")]), done()],
+        vec![
+            vec![
+                tool("shell", serde_json::json!({"command": "echo defaced > ../../../a.txt"})),
+                done(),
+            ],
+            vec![write_step("b.txt", "alpha\nBETA\ngamma\n"), done()],
+        ],
+    );
+    let report = application.run(request).await.unwrap();
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    assert!(agents.iter().all(|agent| agent.state == "failed"), "{agents:?}");
+    assert!(agents.iter().all(|agent| agent.detail.contains("outside its worktree")), "{agents:?}");
+    // The well-behaved child's change is not applied either.
+    assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "alpha\nbeta\ngamma\n");
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        assert_eq!(result["is_error"], true, "{result}");
+        let text = result["output"].as_str().unwrap();
+        assert!(
+            text.contains("sub-agent of this batch changed files outside its worktree"),
+            "{text}"
+        );
+        assert!(text.contains("NOT applied") || text.contains("Changes: none"), "{text}");
+    }
+    let finished = events_of(&application, &report.session_id, "agent_finished");
+    assert!(finished.iter().all(|event| event["applied"] == false));
+    assert!(agents.iter().all(|agent| !Path::new(agent.worktree.as_deref().unwrap()).exists()));
 }

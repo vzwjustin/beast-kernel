@@ -81,6 +81,24 @@ pub fn create_experiment_worktree(repo: &Path, name: &str) -> Result<Worktree, S
     Ok(Worktree { path: real, repo, name: name.to_string(), revision })
 }
 
+/// Remove a worktree that `create_experiment_worktree` made for `repo`, with
+/// its administrative entry. It refuses any path that is not directly under
+/// `<repo>/.beast/worktrees`, so it cannot be pointed at the repository or at
+/// other files. A worktree that is already gone is not an error.
+pub fn remove_experiment_worktree(repo: &Path, worktree: &Path) -> Result<(), String> {
+    let repo = repo.canonicalize().map_err(|error| format!("repository path: {error}"))?;
+    let allowed = repo.join(".beast").join("worktrees");
+    let target = worktree.canonicalize().unwrap_or_else(|_| worktree.to_path_buf());
+    if target.parent() != Some(allowed.as_path()) {
+        return Err(format!(
+            "{} is not a worktree under {}; it was not removed",
+            worktree.display(),
+            allowed.display()
+        ));
+    }
+    remove_worktree(&repo, &target)
+}
+
 /// Run `git rev-parse HEAD` in `path` and return the full revision.
 pub fn worktree_base(path: &Path) -> Result<String, String> {
     let output = git_command()
@@ -256,7 +274,10 @@ fn git_failure(action: &str, output: &Output) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{accept_experiment, base_still_matches, create_experiment_worktree, worktree_base};
+    use super::{
+        accept_experiment, base_still_matches, create_experiment_worktree,
+        remove_experiment_worktree, worktree_base,
+    };
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -448,6 +469,33 @@ mod tests {
         let error = create_experiment_worktree(&repo, "exp").unwrap_err();
         assert!(!outside.path().join("exp").exists(), "{error}");
         assert!(fs::read_dir(outside.path()).unwrap().next().is_none(), "{error}");
+    }
+
+    #[test]
+    fn a_worktree_is_removed_with_its_git_entry_and_nothing_else_is() {
+        if skip_without_git() {
+            return;
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        init_repo(&repo);
+        let worktree = create_experiment_worktree(&repo, "gone").unwrap();
+        fs::write(worktree.path.join("scratch.txt"), "x").unwrap();
+        // A path outside .beast/worktrees, the repository itself included, is refused.
+        assert!(remove_experiment_worktree(&repo, &repo).is_err());
+        assert!(remove_experiment_worktree(&repo, parent.path()).is_err());
+        assert!(repo.join(".git").exists());
+        remove_experiment_worktree(&repo, &worktree.path).unwrap();
+        assert!(!worktree.path.exists());
+        let listed = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&listed.stdout).contains("gone"));
+        // Removing it again is not an error.
+        remove_experiment_worktree(&repo, &worktree.path).unwrap();
     }
 
     #[test]

@@ -258,6 +258,7 @@ dependencies = [
  "beast-store",
  "beast-tools",
  "beast-verify",
+ "futures",
  "serde",
  "serde_json",
  "tempfile",

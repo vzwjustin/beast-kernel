@@ -9,6 +9,8 @@ mod dap;
 pub use dap::handle_dap_request;
 mod acp;
 pub use acp::{handle_acp_request, AcpState};
+mod agents;
+mod code_index;
 mod engine;
 mod experiment;
 mod extensions;
@@ -17,10 +19,13 @@ mod mcp;
 mod mcp_server;
 mod raw_output;
 mod report;
+pub use agents::reap_crashed_agents;
 pub use experiment::{commit_experiment_result, run_checked_experiment};
+pub use report::agents_report;
 mod lsp;
 pub use lsp::handle_lsp_request;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -30,8 +35,8 @@ use beast_filters::{apply, FilterMode};
 use beast_index::{check_workspace_boundaries, index_path, unmatched_boundaries, Boundary};
 use beast_kernel::{
     authorize, now_rfc3339, redact, resolve_in_workspace, self_improvement_block_reason,
-    sha256_hex, AuthRequest, BeastError, Capability, Decision, ExecutionProfile, Policy, Result,
-    TaskStatus, Verdict,
+    sha256_hex, AgentRole, AuthRequest, BeastError, Capability, Decision, ExecutionProfile, Policy,
+    Result, TaskStatus, Verdict,
 };
 use beast_provider::provider_presets;
 use beast_store::{db_path, Lesson, SessionRow, Store};
@@ -79,6 +84,79 @@ pub struct BeastConfig {
     /// Zero keeps none.
     #[serde(default = "default_raw_output_bytes")]
     pub raw_output_bytes: u64,
+    /// The user's changes to the default policy.
+    #[serde(default)]
+    pub policy: PolicyConfig,
+    /// Limits and per-role overrides for sub-agents.
+    #[serde(default)]
+    pub agents: AgentsConfig,
+}
+
+/// Capabilities the user grants or takes away in `.beast/config.toml`:
+///
+/// ```toml
+/// [policy]
+/// allow = ["network"]
+/// deny = ["exec", "git_write"]
+/// ```
+///
+/// The names are `read_file`, `write_file`, `exec`, `network`, `git_write`,
+/// `read_secret`, `write_policy`, `write_eval_criteria`, and `spawn_agent`.
+/// A name in both lists is denied. The file is the user's: the agent cannot
+/// write it through a file tool, and a shell change to it is undone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyConfig {
+    #[serde(default)]
+    pub allow: Vec<Capability>,
+    #[serde(default)]
+    pub deny: Vec<Capability>,
+}
+
+/// Sub-agent settings in `.beast/config.toml`:
+///
+/// ```toml
+/// [agents]
+/// max_parallel = 2
+///
+/// [agents.roles.reviewer]
+/// model = "mock-premium"
+/// max_requests = 6
+/// ```
+///
+/// Role names are `implementer`, `test_engineer`, `investigator`, `reviewer`,
+/// and `security`. A role with no entry runs on the parent's model and budget.
+/// `max_parallel` is how many sub-agents started by one model turn run at the
+/// same time; 0 or 1 runs them one at a time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsConfig {
+    #[serde(default)]
+    pub roles: BTreeMap<AgentRole, RoleConfig>,
+    #[serde(default = "default_max_parallel")]
+    pub max_parallel: u32,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self { roles: BTreeMap::new(), max_parallel: default_max_parallel() }
+    }
+}
+
+fn default_max_parallel() -> u32 {
+    2
+}
+
+/// What one role overrides. Unset fields keep the parent's values.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleConfig {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub max_requests: Option<u32>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
 }
 
 fn default_max_output_tokens() -> u32 {
@@ -114,6 +192,8 @@ impl BeastConfig {
             filesystem_sandbox: false,
             max_output_tokens: default_max_output_tokens(),
             raw_output_bytes: default_raw_output_bytes(),
+            policy: PolicyConfig::default(),
+            agents: AgentsConfig::default(),
         }
     }
 
@@ -122,6 +202,19 @@ impl BeastConfig {
         let mut policy = Policy::workspace_default(workspace.to_path_buf());
         policy.require_os_network_isolation = self.require_os_network_isolation;
         policy.fail_closed = self.fail_closed;
+        for capability in &self.policy.allow {
+            policy.deny.retain(|denied| denied != capability);
+            if !policy.allow.contains(capability) {
+                policy.allow.push(capability.clone());
+            }
+        }
+        // A denial is applied last, so it wins over a grant of the same name.
+        for capability in &self.policy.deny {
+            policy.allow.retain(|allowed| allowed != capability);
+            if !policy.deny.contains(capability) {
+                policy.deny.push(capability.clone());
+            }
+        }
         policy
     }
 
@@ -459,7 +552,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "model_overlay_in_run_loop",
         true,
-        ".beast/models.toml sets the run loop's cost estimate and lowers the transcript budget to three quarters of the card's window. It does not select the provider, and nothing probes the numbers in it",
+        ".beast/models.toml sets the run loop's cost estimate and lowers the transcript budget to three quarters of the card's window. With model = \"auto\" its cards are the candidates the router picks from. It does not select the provider, and nothing probes the numbers in it",
     ));
     reports.push(report(
         "measured_failure_sets",
@@ -475,6 +568,26 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "subscription_runs",
         true,
         "beast run --provider claude drives Claude Code as a model only: its built-in tools, MCP servers, slash commands, and the user's CLAUDE.md, hooks, plugins, and skills are off, and it asks for BEAST's tools in <tool_call> blocks that BEAST runs under its own policy, path jail, hooks, and budget. Claude ran real BEAST-driven tasks on 2026-12-07. Codex, Gemini, and Cursor still run their own agents with their own permissions, outside BEAST's path jail, and were run only as fakes. Runs are recorded under the name <id>-cli; the CLI's own token count and cost are shown live but not recorded",
+    ));
+    reports.push(report(
+        "model_routing_in_run_loop",
+        true,
+        "model = \"auto\" (or --model auto) lets the router pick the model for a run from the registry cards of the configured provider, and a provider error moves the run to the next card in the route. It does not cross providers, a resumed session has no fallbacks, and with no recorded history the cheapest eligible card is chosen",
+    ));
+    reports.push(report(
+        "code_index_tool",
+        true,
+        "the model can ask code_index for definitions, callers, and impact during a run. Each call indexes the whole workspace again. Callers are bare-name calls only: method calls, path calls such as math::add(), and calls inside macros are not recorded",
+    ));
+    reports.push(report(
+        "policy_from_config",
+        true,
+        "[policy] allow and deny in .beast/config.toml add to or remove from the default capabilities for a run. A name in both is denied",
+    ));
+    reports.push(report(
+        "shell_cannot_keep_protected_changes",
+        true,
+        "a shell command that changes .beast/*.toml, .beast/filters, skills, plugins, or contracts, or top-level contracts/protected or eval/holdout, has the change undone and the call marked failed, unless the policy grants the matching write. Not covered: .git/, nested copies of those directories, files over 1 MiB or past 16 MiB in total, and a background process that writes after the command returns",
     ));
     reports.push(report(
         "lessons_on_failures",
@@ -500,6 +613,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "claim_before_write",
         true,
         "write_file and apply_patch claim the files they name before writing, one SQL statement per file, so two live runs cannot both write one. A shell call cannot be claimed ahead: in a git workspace the files it changed are claimed after it ran, and a conflict is recorded but the write already happened. Outside git, shell writes are not claimed. With filesystem_sandbox = true, files another session holds are mounted read-only for the shell call",
+    ));
+    reports.push(report(
+        "spawn_agent_in_run_loop",
+        true,
+        "with [policy] allow = [\"spawn_agent\"] and budget.max_delegations above 0 (never on a lightweight task) the model is offered spawn_agent(role, task). It runs a child session in a detached git worktree of the workspace's HEAD (uncommitted edits are not visible to it), under the role's narrowed policy and the parent's remaining budget, with a child that cannot spawn. The parent's hooks, filter packs, and standing contracts apply to it. The worktree is always removed. An implementer or test_engineer change comes back as a diff applied to the parent under the parent's policy and claims, all files or none; a diff that renames, deletes, changes a mode, holds binary data, creates a file that already exists, or no longer matches is not applied and is returned as text, and a child that did not finish normally has nothing applied. Read-only roles never have anything applied. Files git ignores are not carried back, an executable bit is not kept, and a file is rewritten with a final newline. max_tokens of a role caps input and output tokens each. Several spawn_agent calls in one model turn are one batch: their children run at the same time on one task, at most [agents] max_parallel (default 2; 0 or 1 means one at a time) at once, each with an equal share of what the parent has left (requests, tokens, cost, and tool calls less one per spawn call; the share is the same when they run one at a time). Wall time is not split: a child that waited for a place gets what is left of the parent's wall time when it starts, or does not start. A batch's diffs are applied in call order after every child has ended; a diff that no longer applies because an earlier child of the batch changed the same file is not applied and is returned as text, naming that agent. A call with the same role and task as an agent already recorded for the session or as an earlier call of its batch is refused and starts nothing. Limits: children of a batch cannot see each other's changes, so tasks that depend on each other must go in separate turns; a change one child makes outside its worktree cannot be attributed, so every child of that batch is recorded as failed and nothing from it is applied; the children run as futures of the parent's one task and share its store connection, so their run loops interleave at awaits (shell commands and git run on blocking threads) and are not CPU-parallel; spawn calls of a turn run together at the position of the first one, so a non-spawn tool placed between them runs after the batch though its result keeps its place; checks on the tool-call budget for the later calls of a batch use the counts from before the batch; each child reads the day's cost once when it starts, so children of a batch can together pass max_cost_micros_per_day by what its siblings spend. A shell command in a child is not confined to the worktree: a change it makes to the parent's policy or acceptance files is put back, and any other change to the parent's files fails the agent and is reported, not undone. A child under a subscription CLI provider runs that CLI's own agent. A run that crashes leaves its agent rows running until the next run marks them crashed and removes their worktrees. Not exercised: a real model driving spawn_agent, and a child with filesystem_sandbox on",
     ));
     reports.push(report(
         "hypothesis_ledger_in_run_loop",
@@ -754,3 +872,41 @@ pub fn fingerprint(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod acceptance;
+
+#[cfg(test)]
+mod agents_config_tests {
+    use super::*;
+
+    fn parse(extra: &str) -> std::result::Result<BeastConfig, toml::de::Error> {
+        let base = BeastConfig::for_workspace(Path::new("/w"));
+        let mut text = toml::to_string_pretty(&base).unwrap();
+        // The serialized default carries its own [agents]; drop it so `extra` is the only one.
+        if let Some(at) = text.find("[agents]") {
+            text.truncate(at);
+        }
+        text.push_str(extra);
+        toml::from_str(&text)
+    }
+
+    #[test]
+    fn agents_table_parses_and_a_config_without_it_gets_defaults() {
+        let config =
+            parse("[agents.roles.reviewer]\nmodel = \"mock-premium\"\nmax_requests = 6\n").unwrap();
+        let reviewer = &config.agents.roles[&AgentRole::Reviewer];
+        assert_eq!(reviewer.model.as_deref(), Some("mock-premium"));
+        assert_eq!((reviewer.max_requests, reviewer.max_tokens), (Some(6), None));
+
+        let plain = parse("").unwrap();
+        assert_eq!(plain.agents, AgentsConfig::default());
+        assert!(plain.agents.roles.is_empty());
+        assert_eq!(plain.agents.max_parallel, 2);
+        assert_eq!(config.agents.max_parallel, 2, "a table without it keeps the default");
+        assert_eq!(parse("[agents]\nmax_parallel = 4\n").unwrap().agents.max_parallel, 4);
+        assert_eq!(parse("[agents]\nmax_parallel = 0\n").unwrap().agents.max_parallel, 0);
+        assert!(parse("[agents]\nmax_parallel = -1\n").is_err());
+
+        assert!(parse("[agents.roles.boss]\nmodel = \"x\"\n").is_err());
+        assert!(parse("[agents]\nbogus = 1\n").is_err());
+        assert!(parse("[agents.roles.reviewer]\nbogus = 1\n").is_err());
+    }
+}

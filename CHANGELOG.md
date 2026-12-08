@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+Sub-agents:
+
+- Added: `spawn_agent(role, task)` runs a child session. It is offered to the model only when `[policy] allow = ["spawn_agent"]` is set and `budget.max_delegations` is above 0. The default is one agent, as before.
+- Added: five roles. `implementer` and `test_engineer` may write. `investigator`, `reviewer`, and `security` are read-only. A child can never spawn, write policy or evaluation criteria, or read secrets, whatever the parent holds.
+- Added: a child runs in a detached git worktree of the parent's `HEAD`, under the parent's hooks, filter packs, and standing contracts, with the budget the parent has left. What it spends counts against the parent. The worktree is removed when it ends.
+- Added: a writing role's change comes back as a diff applied to the parent under the parent's policy, file claims, and hooks, all files or none. A diff that cannot be applied is returned to the parent as text.
+- Added: a child that changes files outside its worktree is recorded as failed and nothing it made is applied. A change to the parent's policy or acceptance files is put back.
+- Added: `[agents.roles.<role>]` in `.beast/config.toml` sets a role's `model`, `max_requests`, and `max_tokens`.
+- Added: agent rows with a lifecycle (`queued`, `running`, `done`, `failed`, `cancelled`, `crashed`). Stopping the parent stops the child. An agent whose parent run died is marked `crashed` and its worktree removed at the next run or `beast agents`.
+- Added: several `spawn_agent` calls in one model turn run as a batch, at most `[agents] max_parallel` (default 2; 0 or 1 means one at a time) at once. Each child gets an equal share of the requests, tokens, cost, and tool calls the parent has left, with one tool call per spawn call held back. A child that waited for a place gets only the wall time the parent still has. Diffs are applied in call order after every child has ended; a later diff that clashes with an earlier one is not applied and names that agent.
+- Added: a `spawn_agent` call with the same role and task as an agent of the session, or as an earlier call of the turn, is refused, starts nothing, and is not counted as a delegation.
+- Added: an `agent_batch` event, and `max_parallel` in `beast agents`.
+- Changed: a child in its private worktree takes and honours no file claims. Its change still reaches the parent only as a patch applied under the parent's claims.
+- Added: the scripted provider takes a `tools` step that returns several tool calls in one reply.
+- Changed: `beast agents` lists whether sub-agents are enabled, the roles, and the agents recorded in the workspace. It printed a fixed note.
+- Fixed: the shell guard removed an empty guarded directory that existed before the command, and a guarded file past the 2,000-file watch limit.
+
+Wiring existing parts into the run:
+
+- Added: `model = "auto"` in `.beast/config.toml`, or `--model auto`, lets the router choose the model for a run. Candidates are the registry cards of the configured provider, with `.beast/models.toml` applied and recorded request outcomes as statistics. The choice is stored as a `model_routed` event with its reasons and fallbacks.
+- Added: when a model request fails with a provider error, a routed run moves to the next model in its route, records `provider_failover`, and continues. A user stop does not fail over. A resumed session keeps its stored model and has no fallbacks.
+- Added: the `code_index` tool. The model can ask for the definitions of a name, its callers, and the files a change to it reaches. It was reachable only through `beast index` and `beast lsp`.
+- Removed: `spawn_agent` from the tools offered to the model. The default policy denies it and nothing schedules a second agent, so every call failed.
+- Added: `[policy]` in `.beast/config.toml` with `allow` and `deny` lists of capability names. The run's policy was the built-in default with no way to change it. A name in both lists is denied.
+- Fixed: a shell command could rewrite `.beast/config.toml`, hooks, filter packs, contracts, `contracts/protected`, and `eval/holdout`, which the file tools refuse. Those files are recorded before a shell call and put back after it, and the call is marked failed, unless the policy grants `write_policy` or `write_eval_criteria`.
+
 Bug hunt, run loop and store:
 
 - Fixed: a run that weakened a test and committed the change was verified. The diff was taken with `git diff HEAD` at the end, which a commit empties. It is taken against the revision the run started at.
