@@ -2,7 +2,7 @@
 
 ## Decision
 
-`authorize` takes a policy and a capability. It does not take model text. The default policy allows read, write, exec, and git-write inside the workspace and denies network, secrets, policy edits, evaluation-criteria edits, and agent spawn. Nested `compose` calls the same function. If OS network isolation is required and `unshare` is missing, the shell is refused.
+`authorize` takes a policy and a capability. It does not take model text. The default policy allows read, write, exec, and git-write inside the workspace and denies network, secrets, policy edits, evaluation-criteria edits, and agent spawn. Nested `compose` calls the same function, and its nested calls pass the run's hooks and tool-call budget. If OS network isolation is required and `unshare` is missing, the shell is refused.
 
 ## Why
 

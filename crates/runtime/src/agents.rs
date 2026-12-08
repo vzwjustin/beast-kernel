@@ -586,6 +586,10 @@ async fn run_waves(
         let outside =
             |root: &Path| (worktree_base(root).ok(), workspace_diff_with(root, "HEAD", &[]));
         let guard = Guard::before(&children[active[0]].role.child_policy(parent.policy));
+        // The children share the parent's `.git`: a config value, hook, or
+        // attribute they plant would make the harness's own git calls run a
+        // program. Those are put back too.
+        let git_guard = Guard::for_git(parent.workspace);
         let outside_before = outside(parent.workspace);
 
         let running: Vec<&Child> = active.iter().map(|&c| &children[c]).collect();
@@ -608,6 +612,7 @@ async fn run_waves(
             })
             .collect();
         let mut breach = guard.after();
+        breach.extend(git_guard.after());
         if outside(parent.workspace) != outside_before {
             breach.push("files of the parent workspace changed while the sub-agents ran".into());
         }
@@ -682,6 +687,23 @@ fn dependency_context(children: &[Child], c: usize, settled: &[Option<Settled>])
     )
 }
 
+/// The most file names a dependent's task lists for one dependency.
+const DEP_FILES: usize = 20;
+/// The most characters of one such name.
+const DEP_FILE_CHARS: usize = 120;
+
+/// The names of the files a dependency changed, for the task of the call that
+/// waits for it: at most [`DEP_FILES`] of them, each cut and redacted, with the
+/// count of the rest. A file name is text the dependency chose.
+fn file_list(files: &[String]) -> String {
+    let mut names: Vec<String> =
+        files.iter().take(DEP_FILES).map(|name| cap(&redact(name), DEP_FILE_CHARS)).collect();
+    if files.len() > DEP_FILES {
+        names.push(format!("and {} more", files.len() - DEP_FILES));
+    }
+    names.join(", ")
+}
+
 /// Put the applied changes of the children `diffs` came from into the worktree
 /// at `dir`, in the order they were applied to the parent, and return the id
 /// of a git tree holding the result. The child's own change is read against
@@ -703,14 +725,8 @@ fn seed_worktree(
         })?;
     }
     let git = |args: &[&str]| -> std::result::Result<String, String> {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
+        let output = beast_tools::git_in(dir)
             .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .stdin(std::process::Stdio::null())
             .output()
             .map_err(|error| format!("git failed to start: {error}"))?;
         if !output.status.success() {
@@ -1042,7 +1058,7 @@ async fn settle_all(
                 };
                 match &change {
                     Change::Applied(files) => {
-                        outcome.changes = format!("applied to the workspace: {}", files.join(", "));
+                        outcome.changes = format!("applied to the workspace: {}", file_list(files));
                         outcome.applied = Some(text);
                         applied.push((agent.to_string(), paths));
                     }
@@ -1608,6 +1624,20 @@ pub fn reap_crashed_agents(store: &Store, workspace: &Path) -> Result<Vec<AgentR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dependency_file_list_is_cut_to_twenty_names_of_bounded_length() {
+        let few = vec!["a.txt".to_string(), "b/c.txt".to_string()];
+        assert_eq!(file_list(&few), "a.txt, b/c.txt");
+        let many: Vec<String> = (0..25).map(|n| format!("f{n}.txt")).collect();
+        let listed = file_list(&many);
+        assert!(listed.starts_with("f0.txt, f1.txt"), "{listed}");
+        assert!(listed.contains("f19.txt"), "{listed}");
+        assert!(!listed.contains("f20.txt"), "{listed}");
+        assert!(listed.ends_with("and 5 more"), "{listed}");
+        let long = vec!["x".repeat(500)];
+        assert!(file_list(&long).chars().count() < 200, "{}", file_list(&long));
+    }
 
     #[test]
     fn a_child_budget_is_what_the_parent_has_left_and_never_delegates() {

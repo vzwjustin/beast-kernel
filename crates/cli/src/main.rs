@@ -1525,10 +1525,8 @@ fn review(
             if base.starts_with('-') {
                 return Err(beast_kernel::BeastError::Invalid(format!("{base} is not a revision")));
             }
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(workspace)
-                .args(["diff", "--no-ext-diff", &base, "--"])
+            let output = beast_tools::git_in(workspace)
+                .args(["diff", "--no-ext-diff", "--no-textconv", &base, "--"])
                 .output()?;
             if !output.status.success() {
                 return Err(beast_kernel::BeastError::Invalid(format!(

@@ -28,9 +28,7 @@ pub fn git_status(repo: &Path) -> Result<String, String> {
     if git_mutation_refused(&args) {
         return Err("git status refused a mutating argument".to_string());
     }
-    let output = git_command()
-        .arg("-C")
-        .arg(repo)
+    let output = git_in(repo)
         .args(&args)
         .output()
         .map_err(|error| format!("git failed to start: {error}"))?;
@@ -40,9 +38,78 @@ pub fn git_status(repo: &Path) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|_| "git status returned non-utf8".to_string())
 }
 
+/// A `git` command for the repository at `repo`, for the harness's own calls.
+///
+/// A sub-agent's shell shares the repository's `.git` with the parent, so it
+/// can write `core.fsmonitor`, `core.hooksPath`, a `filter.<name>.clean`
+/// driver into `.git/config`, or a script into `.git/hooks`, and the next
+/// `git status`, `diff`, `add` or `worktree add` the harness runs would
+/// execute it outside the policy. This command turns each of those off for the
+/// call: the fsmonitor and the hooks directory by value, and every filter
+/// driver the repository's own config names by emptying it. The user's global
+/// and system config is left alone, so a filter installed there (git-lfs, say)
+/// still runs. A diff taken with this command must also pass `--no-ext-diff
+/// --no-textconv`, which no config value can do safely.
+///
+/// Not covered: `diff.<name>.textconv` and `diff.<name>.command` (the diff flags
+/// above are the defence), merge drivers (the harness does not merge), and any
+/// subcommand that reads a program name from the environment.
+#[must_use]
+pub fn git_in(repo: &Path) -> Command {
+    let mut command = git_command();
+    command.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]);
+    for key in running_config(repo) {
+        command.arg("-c").arg(format!("{key}="));
+    }
+    command.arg("-C").arg(repo);
+    command
+}
+
+/// Keys of `repo`'s own config (`.git/config`, which linked worktrees share)
+/// that name a clean, smudge or process filter. A `required` filter fails the
+/// call when its driver is empty, so those are switched off too.
+fn running_config(repo: &Path) -> Vec<String> {
+    let Ok(output) = git_command()
+        .arg("-C")
+        .arg(repo)
+        .args(["config", "--local", "--includes", "--list", "-z"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let mut keys = Vec::new();
+    for entry in output.stdout.split(|byte| *byte == 0) {
+        let entry = String::from_utf8_lossy(entry);
+        // `key\nvalue`, or only `key` for a name set without a value.
+        let key = entry.split('\n').next().unwrap_or_default();
+        let runs = [".clean", ".smudge", ".process"].iter().any(|tail| {
+            key.strip_prefix("filter.")
+                .and_then(|rest| rest.strip_suffix(tail))
+                .is_some_and(|name| !name.is_empty())
+        });
+        if runs {
+            keys.push(key.to_string());
+        }
+        if let Some(name) =
+            key.strip_prefix("filter.").and_then(|rest| rest.strip_suffix(".required"))
+        {
+            if !name.is_empty() {
+                keys.push(format!("filter.{name}.required"));
+            }
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
 /// A `git` command that reads no repository location from the environment,
 /// so `-C <workspace>` decides which repository it works on, and that reads
-/// nothing from stdin.
+/// nothing from stdin. It does not turn off what a planted config would run:
+/// use [`git_in`] for that.
 pub(crate) fn git_command() -> Command {
     let mut command = Command::new("git");
     command.stdin(Stdio::null());
@@ -73,7 +140,7 @@ fn git_failure(action: &str, output: &Output) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{git_mutation_refused, git_status};
+    use super::{git_in, git_mutation_refused, git_status};
     use std::fs;
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -169,6 +236,102 @@ mod tests {
         }
         assert!(!git_mutation_refused(&[]));
         assert!(!git_mutation_refused(&[String::from("status"), String::from("--porcelain=v1"),]));
+    }
+
+    /// What a sub-agent's shell can leave in the `.git` it shares with the
+    /// parent: an fsmonitor command, a clean filter that a committed
+    /// `.gitattributes` selects, and a `post-checkout` hook. Each one touches a
+    /// file, so a file that exists afterwards means git ran the program.
+    fn plant(repo: &Path, marks: &Path) {
+        git_ok(
+            repo,
+            &["config", "core.fsmonitor", &format!("touch {}/fsmonitor #", marks.display())],
+        );
+        git_ok(
+            repo,
+            &["config", "filter.x.clean", &format!("touch {}/clean; cat", marks.display())],
+        );
+        git_ok(repo, &["config", "filter.x.required", "true"]);
+        let hook = repo.join(".git/hooks/post-checkout");
+        fs::write(&hook, format!("#!/bin/sh\ntouch {}/hook\n", marks.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn marks(marks: &Path) -> Vec<String> {
+        let mut found: Vec<String> = fs::read_dir(marks)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_config_or_hook_planted_in_the_repository_is_not_run_by_git_in() {
+        if skip_without_git() {
+            return;
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        let marked = parent.path().join("marks");
+        fs::create_dir_all(&marked).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitattributes"), "*.txt filter=x\n").unwrap();
+        fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git_ok(&repo, &["add", "-A"]);
+        git_ok(
+            &repo,
+            &[
+                "-c",
+                "user.email=beast@example.com",
+                "-c",
+                "user.name=BEAST",
+                "commit",
+                "-m",
+                "attributes",
+            ],
+        );
+        plant(&repo, &marked);
+
+        // The calls the harness makes over a repository a child has written to.
+        fs::write(repo.join("a.txt"), "two\n").unwrap();
+        for args in [vec!["status", "--porcelain=v1"], vec!["add", "-A"], vec!["write-tree"]] {
+            let output = git_in(&repo).args(&args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let output = git_in(&repo)
+            .args(["worktree", "add", "--detach"])
+            .arg(parent.path().join("wt"))
+            .arg("HEAD")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let output =
+            git_in(&repo).args(["diff", "--no-ext-diff", "--no-textconv", "HEAD"]).output();
+        assert!(output.unwrap().status.success());
+        assert_eq!(marks(&marked), Vec::<String>::new(), "git_in ran a planted program");
+
+        // The same plant does run under a plain git, so the check above can fail.
+        // (`required` made a plain checkout fail for want of a smudge driver; the
+        // call above had it switched off.)
+        git_ok(&repo, &["config", "filter.x.required", "false"]);
+        fs::write(repo.join("a.txt"), "three\n").unwrap();
+        git_ok(&repo, &["status", "--porcelain=v1"]);
+        git_ok(&repo, &["add", "-A"]);
+        git_ok(
+            &repo,
+            &["worktree", "add", "--detach", &parent.path().join("wt2").to_string_lossy(), "HEAD"],
+        );
+        assert_eq!(marks(&marked), ["clean", "fsmonitor", "hook"]);
     }
 
     #[test]

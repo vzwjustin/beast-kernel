@@ -2895,6 +2895,47 @@ async fn a_child_that_reaches_outside_its_worktree_fails_and_keeps_no_policy_cha
 }
 
 #[tokio::test]
+async fn a_child_cannot_plant_a_git_config_or_hook_that_the_harness_would_run() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 2);
+    let marks = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join(".git/config");
+    let config_before = fs::read_to_string(&config_path).unwrap();
+    // The child's worktree is <repo>/.beast/worktrees/<agent>, and its git
+    // shares <repo>/.git. The harness runs `git diff` and `git status` over
+    // the parent after the wave, which is when a planted fsmonitor would fire.
+    let command = format!(
+        "git config core.fsmonitor 'touch {m}/fsmonitor #'; \
+         git config filter.x.clean 'touch {m}/clean; cat'; \
+         printf '#!/bin/sh\\ntouch {m}/hook\\n' > ../../../.git/hooks/post-checkout; \
+         chmod 755 ../../../.git/hooks/post-checkout; \
+         echo mine > b.txt",
+        m = marks.path().display()
+    );
+    let request = parent_request(
+        vec![spawn("implementer", "change things"), done()],
+        vec![vec![tool("shell", serde_json::json!({"command": command})), done()]],
+    );
+    let report = application.run(request).await.unwrap();
+
+    // The child did plant them: its shell ran.
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    let ran = &events_of(&application, &agents[0].session_id.clone().unwrap(), "tool_result")[0];
+    assert_eq!(ran["is_error"], false, "{ran}");
+    // The parent's git config and hooks are as they were, and nothing ran.
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), config_before);
+    assert!(!dir.path().join(".git/hooks/post-checkout").exists());
+    assert_eq!(fs::read_dir(marks.path()).unwrap().count(), 0, "a planted program ran");
+    // The wave is a breach: the child failed and its own change was not applied.
+    assert_eq!(agents[0].state, "failed", "{:?}", agents[0]);
+    assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "alpha\nbeta\ngamma\n");
+    let finished = &events_of(&application, &report.session_id, "agent_finished")[0];
+    let outside = finished["outside_worktree"].to_string();
+    assert!(outside.contains(".git/config (restored)"), "{finished}");
+    assert!(outside.contains(".git/hooks/post-checkout (new file removed)"), "{finished}");
+}
+
+#[tokio::test]
 async fn under_the_default_policy_spawn_agent_is_not_offered_and_a_call_is_an_error_result() {
     let dir = git_workspace();
     let application = app(dir.path());
@@ -4349,4 +4390,173 @@ async fn a_later_wave_is_not_blamed_for_the_changes_an_earlier_wave_applied() {
     assert!(events_of(&application, &report.session_id, "agent_finished")
         .iter()
         .all(|event| event["outside_worktree"].as_array().unwrap().is_empty()));
+}
+
+// ---- compose: nested calls are held to the same rules as direct calls ----
+
+fn compose_of(calls: serde_json::Value) -> ScriptStep {
+    tool("compose", serde_json::json!({ "calls": calls }))
+}
+
+fn call(name: &str, arguments: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"name": name, "arguments": arguments})
+}
+
+#[tokio::test]
+async fn a_pre_tool_hook_sees_and_can_refuse_each_call_inside_a_compose() {
+    let dir = workspace();
+    let application = app(dir.path());
+    // A hook cannot be a shell, so awk reads the environment. It refuses a
+    // shell command naming `forbidden` and a write to a path naming `blocked`. The hook sees `compose` itself with no command and no path,
+    // so only a nested call can trip it.
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"pre_tool\"\nprogram = \"awk\"\nargs = ['BEGIN { t = ENVIRON[\"BEAST_TOOL\"]; c = ENVIRON[\"BEAST_TOOL_COMMAND\"]; p = ENVIRON[\"BEAST_TOOL_PATH\"]; if ((t == \"shell\" && c ~ /forbidden/) || (t == \"write_file\" && p ~ /blocked/)) exit 1 }']\n",
+    )
+    .unwrap();
+    let mut request = RunRequest::task("hide calls inside a compose");
+    request.script = Some(vec![
+        compose_of(serde_json::json!([
+            call("write_file", serde_json::json!({"path": "blocked.txt", "content": "x"})),
+            call("shell", serde_json::json!({"command": "touch forbidden.txt"})),
+            call("write_file", serde_json::json!({"path": "fine.txt", "content": "y"})),
+        ])),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    assert!(!dir.path().join("blocked.txt").exists(), "the hook refused this write");
+    assert!(!dir.path().join("forbidden.txt").exists(), "the hook refused this command");
+    assert_eq!(fs::read_to_string(dir.path().join("fine.txt")).unwrap(), "y");
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    assert_eq!(result["is_error"], true);
+    let output = result["output"].as_str().unwrap();
+    assert_eq!(output.matches("the tool call was not run").count(), 2, "{output}");
+    let hooks = events_of(&application, &report.session_id, "hook");
+    let refused: Vec<_> = hooks
+        .iter()
+        .filter(|hook| hook["outcome"].as_str().unwrap_or("").contains("call refused"))
+        .map(|hook| hook["hook"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        refused,
+        ["pre_tool:awk for write_file in compose", "pre_tool:awk for shell in compose"],
+        "{hooks:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_post_tool_hook_runs_after_each_call_inside_a_compose_and_then_after_the_compose() {
+    let dir = workspace();
+    let application = app(dir.path());
+    fs::write(
+        dir.path().join(".beast/hooks.toml"),
+        "[[hook]]\nname = \"post_tool\"\nprogram = \"awk\"\nargs = ['BEGIN { print ENVIRON[\"BEAST_TOOL\"] >> \"post.log\" }']\n",
+    )
+    .unwrap();
+    let mut request = RunRequest::task("two calls in one compose");
+    request.script = Some(vec![
+        compose_of(serde_json::json!([
+            call("write_file", serde_json::json!({"path": "a.txt", "content": "x"})),
+            call("list_dir", serde_json::json!({"path": "."})),
+        ])),
+        done(),
+    ]);
+    application.run(request).await.unwrap();
+    let log = fs::read_to_string(dir.path().join("post.log")).unwrap();
+    assert_eq!(log.lines().collect::<Vec<_>>(), ["write_file", "list_dir", "compose"]);
+}
+
+#[tokio::test]
+async fn every_call_inside_a_compose_counts_against_the_tool_call_budget() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("eight listings in one call");
+    request.budget = Some(Budget { max_tool_calls: 4, ..Budget::default() });
+    request.script = Some(vec![
+        compose_of(serde_json::Value::Array(
+            (0..8).map(|_| call("list_dir", serde_json::json!({"path": "."}))).collect(),
+        )),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let result = &events_of(&application, &report.session_id, "tool_result")[0];
+    let output = result["output"].as_str().unwrap();
+    // One call for the compose leaves room for three of the eight.
+    assert_eq!(output.matches("leaves no room for list_dir").count(), 5, "{output}");
+    assert_eq!(report.usage.tool_calls, 4, "{:?}", report.usage);
+    assert_eq!(result["is_error"], true);
+}
+
+#[tokio::test]
+async fn a_compose_cannot_reach_a_tool_only_the_run_loop_answers_or_start_an_agent() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 2);
+    let mut request = parent_request(
+        vec![
+            compose_of(serde_json::json!([
+                call(
+                    "spawn_agent",
+                    serde_json::json!({"role": "investigator", "task": "look around"})
+                ),
+                call("hypothesis", serde_json::json!({"action": "propose", "statement": "x"})),
+                call("tool_output", serde_json::json!({"id": "x"})),
+                call("code_index", serde_json::json!({"query": "main"})),
+            ])),
+            // A compose inside a compose is refused before any of its calls runs.
+            compose_of(serde_json::json!([
+                call("write_file", serde_json::json!({"path": "early.txt", "content": "x"})),
+                call("compose", serde_json::json!({"calls": []})),
+            ])),
+            done(),
+        ],
+        vec![],
+    );
+    request.task = "try the run loop's own tools from a compose".into();
+    let report = application.run(request).await.unwrap();
+    let output = events_of(&application, &report.session_id, "tool_result")[0]["output"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for name in ["spawn_agent", "hypothesis", "tool_output", "code_index"] {
+        assert!(output.contains(&format!("unknown tool {name}")), "{name}: {output}");
+    }
+    let nested = events_of(&application, &report.session_id, "tool_result")[1]["output"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(nested.contains("compose cannot call compose; no call was run"), "{nested}");
+    assert!(!dir.path().join("early.txt").exists(), "an earlier call of that compose ran");
+    assert!(application.store.agents_of(&report.session_id).unwrap().is_empty());
+    assert_eq!(worktrees_listed(dir.path()), 1, "no worktree was made");
+}
+
+#[tokio::test]
+async fn a_write_inside_a_compose_to_a_file_another_session_holds_is_refused_alone() {
+    let dir = workspace();
+    fs::write(dir.path().join("held.txt"), "theirs").unwrap();
+    let application = app(dir.path());
+    application
+        .store
+        .acquire_session_lease("another-session", "other-run", beast_kernel::now_ms(), 600_000)
+        .unwrap();
+    application.store.claim_file("another-session", "held.txt", "h").unwrap();
+    let mut request = RunRequest::task("write two files in one compose");
+    request.script = Some(vec![
+        compose_of(serde_json::json!([
+            call("write_file", serde_json::json!({"path": "held.txt", "content": "mine"})),
+            call("write_file", serde_json::json!({"path": "free.txt", "content": "mine"})),
+        ])),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let output = events_of(&application, &report.session_id, "tool_result")[0]["output"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(output.contains("claimed by another-session"), "{output}");
+    assert_eq!(fs::read_to_string(dir.path().join("held.txt")).unwrap(), "theirs");
+    assert_eq!(fs::read_to_string(dir.path().join("free.txt")).unwrap(), "mine");
+    let claims = application.store.claims().unwrap();
+    assert_eq!(claims.get("held.txt").map(String::as_str), Some("another-session"));
+    assert!(!claims.contains_key("free.txt"), "the run's own claim ended with it: {claims:?}");
 }
