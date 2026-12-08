@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Docs:
+
+- README and the `[agents]` doc comment now say that `max_delegations` caps the sub-agents of the whole run (resumes included, tested) and that a role needs `model = "auto"` to be routed and escalated.
+
 Sub-agents, model choice:
 
 - Tested: a sub-agent whose role has `model = "auto"` and whose standing contract rejects it continues on the next stronger model, within its share of the parent's budget; its change comes back only after that leg verifies. A role without `model = "auto"` does not escalate: a child is given the model its parent was routed to. `RunRequest.child_escalation_scripts` is the test seam, like `child_scripts`.

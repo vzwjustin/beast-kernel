@@ -134,6 +134,9 @@ pub struct PolicyConfig {
 ///
 /// Role names are `implementer`, `test_engineer`, `investigator`, `reviewer`,
 /// and `security`. A role with no entry runs on the parent's model and budget.
+/// That is the model the parent was routed to, so a child is routed and
+/// escalated (`max_escalations`) only when its role sets `model = "auto"`.
+/// `max_delegations` in `[budget]` caps the sub-agents of the whole run.
 /// `max_parallel` is how many sub-agents started by one model turn run at the
 /// same time; 0 or 1 runs them one at a time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
