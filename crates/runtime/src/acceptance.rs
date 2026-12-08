@@ -633,7 +633,15 @@ fn benchmark_and_doctor_report_measured_and_unavailable_capabilities() {
     assert!(report.duration_us > 0 || report.bytes_out > 0);
     let reports = doctor(Path::new("."));
     assert!(reports.iter().any(|item| item.name == "sqlite" && item.available));
-    for name in ["ebpf", "postgresql", "wasmtime", "formal_verification", "gemini", "bedrock"] {
+    for name in [
+        "ebpf",
+        "postgresql",
+        "wasmtime",
+        "formal_verification",
+        "gemini",
+        "bedrock",
+        "debug_adapter",
+    ] {
         let item = reports
             .iter()
             .find(|item| item.name == name)

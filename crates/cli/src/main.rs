@@ -336,7 +336,10 @@ enum Commands {
     },
     /// Check declared crate boundaries.
     Contracts,
-    /// Propose a file outside protected policy paths.
+    /// Write a file at once, unless it is under a protected path.
+    ///
+    /// There is no evaluation gate and no review: the only check is that the path is not
+    /// `security/`, `eval/holdout`, `contracts/protected`, `.beast/`, or `.git/`.
     Evolve {
         #[arg(long)]
         path: String,
@@ -385,7 +388,9 @@ enum Commands {
     Lsp,
     /// Read DAP JSON-RPC from stdin and write one response line per request.
     ///
-    /// Stops at EOF. Does not open a socket.
+    /// This is not a debugger: every request that would debug (breakpoints, launch,
+    /// attach, stepping, stack, evaluate) is refused as unsupported and nothing is
+    /// spawned. Stops at EOF. Does not open a socket.
     Dap,
     /// Print shell completions.
     Completions { shell: String },

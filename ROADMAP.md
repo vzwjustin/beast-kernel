@@ -8,7 +8,7 @@ States match `IMPLEMENTATION_STATUS.md`. A phase is not done because its directo
 - Phase 1 runtime: CLI, two HTTP protocols, scripted provider, tools, permissions, sessions, acceptance tests that do not need a paid API.
 - Phase 2 slice: context compiler, compaction, invalidation, regex index, token filters. Retrieval is the compiler's trust order, not a vector index.
 - Phase 3 slice: contracts, protected test diffs, baseline split, certificates. A failing check cannot be accepted by the model saying so.
-- Resume: `beast resume` continues a stored session from its events. It has no lock against a live session.
+- Resume: `beast resume` continues a stored session from its events. A live or crashed run holds a session lease, so resume is refused for up to 60 seconds after a crash.
 
 ## Next
 

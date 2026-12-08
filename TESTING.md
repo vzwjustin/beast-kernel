@@ -1,8 +1,12 @@
 # Testing
 
 ```bash
-cargo test --workspace
+cargo fmt
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --no-fail-fast
 ```
+
+Tests that need the filesystem sandbox need `bwrap` on PATH (`apt-get install bubblewrap` on Ubuntu). One provider test, `status_text_decides_signed_in...`, can fail under heavy load and passes on a rerun.
 
 The suite is the acceptance evidence for this build. Do not weaken a test to match a bug.
 
@@ -16,6 +20,9 @@ The suite is the acceptance evidence for this build. Do not weaken a test to mat
 - Tools: outside writes, symlink writes, stale hashes, claims, compose jail, HTTP deny, unified diff, secret redaction, shell exit or fail-closed, git commit refused.
 - Provider: scripted determinism, OpenAI SSE tool-call assembly, one 429 retry, timeout text without the API key, Anthropic SSE, router profiles, registry overlay.
 - Runtime acceptance: local OpenAI SSE session, mock edit plus contract, tool failure recorded, unauthorized write, network and compose, resume from recorded events (transcript rebuilt, interrupted tool call not re-run, tool-call budget carried over, wrong workspace refused), failover, model switch keeping a mandatory sentence, budget stop, stagnation versus stress, secrets and malicious grant text, failed contract, isolated workspaces, concurrent claims, worker exit 1, checkpoint and replay, plugin and self-improvement lock, lightweight delegation ceiling, benchmark and doctor.
+- Sub-agents: roles and policy narrowing, worktrees, batches and the task graph (waves, dependents seeing applied changes, cancellation, bad graphs, budget shares), a child reaching outside its worktree, and a child planting a git config or hook that the harness would run.
+- Compose: nested calls pass hooks and the tool-call budget, and a compose inside a compose is refused.
+- Git: `git_in` does not run a planted fsmonitor, filter driver, or hook, and a plain git does (the control).
 - TUI: one frame contains the session id, and the text cockpit does not invent a percent.
 - CLI: `doctor` reports sqlite and reports formal verification and tree-sitter unavailable; a typo task reports zero delegations.
 
