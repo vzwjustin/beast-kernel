@@ -1286,6 +1286,60 @@ mod tests {
             permissions.set_mode(0o755);
             fs::set_permissions(path, permissions).unwrap();
         }
+        wait_until_nobody_holds_open(path);
+    }
+
+    /// Whether any process has `target` open. Linux only; elsewhere `false`.
+    fn held_open(target: &Path) -> bool {
+        let Ok(processes) = fs::read_dir("/proc") else { return false };
+        processes.flatten().any(|process| {
+            fs::read_dir(process.path().join("fd"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|fd| fs::read_link(fd.path()).is_ok_and(|link| link == target))
+        })
+    }
+
+    /// Tests run on parallel threads. A process another thread forks while this
+    /// file is open for writing keeps that handle until it execs, and running
+    /// a file that is open for writing fails with "Text file busy". Any such
+    /// child already exists when `fs::write` returns, so waiting until no
+    /// process holds the file open removes the race without touching the code
+    /// under test.
+    fn wait_until_nobody_holds_open(path: &Path) {
+        let target = fs::canonicalize(path).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while held_open(&target) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_open_for_writing_cannot_be_run_and_the_wait_ends_when_it_is_closed() {
+        let dir = temp_dir();
+        let path = dir.join("tool");
+        let handle = fs::File::create(&path).unwrap();
+        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The failure the helper prevents: a writer still holds the file.
+        let busy = std::process::Command::new(&path).status().unwrap_err();
+        assert_eq!(busy.raw_os_error(), Some(26), "{busy}");
+        assert!(held_open(&fs::canonicalize(&path).unwrap()));
+
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(handle);
+        });
+        let started = std::time::Instant::now();
+        wait_until_nobody_holds_open(&path);
+        assert!(started.elapsed() >= Duration::from_millis(100), "returned while still open");
+        closer.join().unwrap();
+        assert!(std::process::Command::new(&path).status().unwrap().success());
     }
 
     fn provider(id: &str, path_env: &str) -> SubscriptionProvider {
