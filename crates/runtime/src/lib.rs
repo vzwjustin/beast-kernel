@@ -636,7 +636,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "escalate_on_rejection",
         BeastConfig::load(workspace).is_ok_and(|config| config.max_escalations > 0 && config.model == "auto"),
-        "off unless max_escalations > 0 and model = \"auto\" in .beast/config.toml. A run the contract rejected is then continued on the next stronger card of the provider (higher tier, then price), up to that many times, against the run's original budget. A named model is never replaced and beast resume does not escalate. Only the scripted provider has driven it; card prices and limits are placeholders unless verified",
+        "off unless max_escalations > 0 and model = \"auto\" in .beast/config.toml. A run the contract rejected is then continued on the next stronger card of the provider (higher tier, then price), up to that many times, against the run's original budget. A named model is never replaced and beast resume does not escalate. A sub-agent gets the model its parent was routed to, so it escalates only when its role has model = \"auto\" under [agents.roles.<role>] and a standing contract can reject it; its legs count against its share of the parent budget. Only the scripted provider has driven it; card prices and limits are placeholders unless verified",
     ));
     reports.push(report(
         "compose_nested_calls",

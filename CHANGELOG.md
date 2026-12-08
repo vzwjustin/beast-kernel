@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Sub-agents, model choice:
+
+- Tested: a sub-agent whose role has `model = "auto"` and whose standing contract rejects it continues on the next stronger model, within its share of the parent's budget; its change comes back only after that leg verifies. A role without `model = "auto"` does not escalate: a child is given the model its parent was routed to. `RunRequest.child_escalation_scripts` is the test seam, like `child_scripts`.
+
 Sub-agents, lease and clock:
 
 - Fixed: a parent that lost its session lease while a child ran took the loss for a git failure, settled that child into the session another run now held, and went on with a new model turn. The loss now ends the parent run at once and writes nothing more. Found by a new test that takes the lease while a child runs.
