@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Docs, model limits:
+
+- README has a `models.toml` card for `claude-sonnet-5-5` with the window, max output and prices from the vendor's models overview (read 2026-12-08), and lists the other Claude 5.x ids. Not probed live, so `verified_limits` stays false. KNOWN_ISSUES now notes that the built-in seed prices look about 1000 times below their field's unit.
+
 Providers, model card output limit:
 
 - A model card may state `max_output_tokens` in `.beast/models.toml`. The run lowers the config's `max_output_tokens` to it for the request (`max_tokens`, the request time limit, and the `output_truncated` event) and again after a failover to another model. The card never raises the cap, and a missing or 0 limit changes nothing. The built-in cards state no limit, because none was probed. Tested with the scripted provider and a unit test of the rule; no live API was called.

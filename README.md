@@ -92,7 +92,7 @@ The run loop reads these files from `.beast/` once at the start of each run. Fil
 | --- | --- |
 | `hooks.toml` | `[[hook]]` entries named `pre_tool` run before each tool call and refuse it on a non-zero exit. `post_tool` entries run after it. `program` is one file name on `PATH`, with `args` as a list. The hook sees `BEAST_TOOL`, `BEAST_TOOL_PATH`, and a redacted `BEAST_TOOL_COMMAND`, and never file contents |
 | `filters/*.toml` | Filter packs applied to shell output. They shorten text and never change the exit code |
-| `models.toml` | `[[models]]` cards that replace or add to the built-in registry for `plan`, `model route`, and the run loop's cost estimate and transcript budget |
+| `models.toml` | `[[models]]` cards that replace or add to the built-in registry for `plan`, `model route`, and the run loop's cost estimate, transcript budget, and reply cap (`max_output_tokens`, see the example below) |
 | `config.toml` | `filesystem_sandbox = true` runs shell calls in bubblewrap with `.beast/` read-only. `max_escalations = N` (with `model = "auto"`) continues a run the contract rejected on the next stronger model, up to N times, within the original budget. `model = "auto"` lets the router pick the run's model from the configured provider's cards and move to the next one on a provider error. `[policy]` with `allow = [...]` and `deny = [...]` adds or removes capabilities such as `network` for runs in this workspace. Sub-agents need `allow = ["spawn_agent"]` and `[budget] max_delegations` above 0 (the most sub-agents a whole run may start, counted again from its events on `beast resume`); `[agents] max_parallel` (default 2) bounds how many children of one turn run at once; `[agents.roles.reviewer]` sets a role's `model`, `max_requests`, and `max_tokens`; a child otherwise gets the model its parent was routed to, so it escalates after a rejected contract only if its role has `model = "auto"`. `beast agents` shows the roles and what ran |
 
 ```toml
@@ -102,6 +102,26 @@ name = "pre_tool"
 program = "git"
 args = ["diff", "--quiet", "--", "Cargo.lock"]
 ```
+
+A `models.toml` card for a Claude model, with the limits and prices the vendor's [models overview](https://platform.claude.com/docs/en/models/overview) lists for `claude-sonnet-5-5` (read 2026-12-08; BEAST has not probed them, so `verified_limits` stays false). Prices are micros of a dollar per million tokens: $2 is `2000000`.
+
+```toml
+# .beast/models.toml
+[[models]]
+id = "claude-sonnet-5-5"
+provider = "anthropic"
+context_window = 1000000
+max_output_tokens = 128000
+input_cost_per_mtok_micros = 2000000
+output_cost_per_mtok_micros = 10000000
+supports_tools = true
+supports_streaming = true
+local = false
+tier = "standard"
+verified_limits = false
+```
+
+The same page lists `claude-opus-5-5` ($4 in, $20 out), `claude-fable-5-2` ($8 in, $40 out) and `claude-haiku-5-5` (from $0.10 in, from $0.50 out), each with a 1M-token window and 128K max output. `max_output_tokens` only lowers the configured `max_output_tokens`; it never raises it.
 
 ## License
 

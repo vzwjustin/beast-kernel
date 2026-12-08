@@ -627,6 +627,22 @@ verified_limits = true
         assert!(saw_remote);
     }
 
+    #[test]
+    fn the_readme_card_for_a_claude_model_loads_with_its_output_limit() {
+        // The same card as the README example.
+        let text = "[[models]]\nid = \"claude-sonnet-5-5\"\nprovider = \"anthropic\"\n\
+            context_window = 1000000\nmax_output_tokens = 128000\n\
+            input_cost_per_mtok_micros = 2000000\noutput_cost_per_mtok_micros = 10000000\n\
+            supports_tools = true\nsupports_streaming = true\nlocal = false\n\
+            tier = \"standard\"\nverified_limits = false\n";
+        let registry = load_registry(Some(text)).unwrap();
+        let card = registry.iter().find(|card| card.id == "claude-sonnet-5-5").unwrap();
+        assert_eq!((card.context_window, card.max_output_tokens), (1_000_000, Some(128_000)));
+        assert!(!card.verified_limits);
+        // 1M input tokens cost $2, which is 2,000,000 micros.
+        assert_eq!(estimate_cost_micros(card, 1_000_000, 0), 2_000_000);
+    }
+
     fn card_with_window(id: &str, window: u32) -> ModelCard {
         ModelCard {
             id: id.into(),
