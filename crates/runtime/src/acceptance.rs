@@ -2720,6 +2720,9 @@ fn errors_that_differ_only_in_numbers_count_as_the_same_error_but_other_text_doe
         "1.txt",
         "2.txt",
         "3.txt",
+        "download (1).txt",
+        "download (2).txt",
+        "download (3).txt",
     ] {
         assert_eq!(
             streak.observe("read_file", &format!("no such file: {file}"), true),

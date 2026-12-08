@@ -274,14 +274,14 @@ const ERROR_STREAK_NOTE: &str = "\n[harness] This tool has now failed 3 times in
 
 /// The first 200 characters of an error with each standalone number replaced
 /// by `#`, so errors that differ only in a line number, a retry count or a pid
-/// compare equal. A number is standalone when it is not touching a letter,
-/// `_`, `.`, `-` or `/` on either side, so `main.rs:12:5` and `try 3` collapse
-/// while `chunk1.txt`, `1.txt` and `E0308` keep their digits and stay
-/// different errors.
+/// compare equal. A number is standalone only when a space, `:`, `=` or `,`
+/// (or the text's edge) sits on each side, so `main.rs:12:5` and `try 3`
+/// collapse while `chunk1.txt`, `1.txt`, `download (1).txt` and `E0308` keep
+/// their digits and stay different errors.
 fn error_head(output: &str) -> String {
     let chars: Vec<char> = output.chars().take(200).collect();
-    let before_ok = |c: char| matches!(c, ' ' | '\t' | ':' | '(' | '[' | '=' | ',' | '#');
-    let after_ok = |c: char| matches!(c, ' ' | '\t' | '\n' | ':' | ')' | ']' | '=' | ',');
+    let before_ok = |c: char| matches!(c, ' ' | '\t' | ':' | '=' | ',' | '#');
+    let after_ok = |c: char| matches!(c, ' ' | '\t' | '\n' | ':' | '=' | ',');
     let mut head = String::new();
     let mut at = 0;
     while at < chars.len() {
