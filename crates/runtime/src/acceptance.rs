@@ -2706,9 +2706,21 @@ fn errors_that_differ_only_in_numbers_count_as_the_same_error_but_other_text_doe
         streak.observe("shell", "src/main.rs:301:1: error[E0308]: mismatched types", true),
         ErrorSignal::Warn
     );
-    // A different file is a different error and restarts the count.
+    // A different file is a different error and restarts the count, also when
+    // the names differ only in a digit.
     let mut streak = ErrorStreak::default();
-    for file in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+    for file in [
+        "a.rs",
+        "b.rs",
+        "c.rs",
+        "d.rs",
+        "chunk1.txt",
+        "chunk2.txt",
+        "chunk3.txt",
+        "1.txt",
+        "2.txt",
+        "3.txt",
+    ] {
         assert_eq!(
             streak.observe("read_file", &format!("no such file: {file}"), true),
             ErrorSignal::Fine

@@ -272,23 +272,36 @@ const ERROR_STOP_AT: u32 = 6;
 /// The note added to the tool result that triggers [`ErrorSignal::Warn`].
 const ERROR_STREAK_NOTE: &str = "\n[harness] This tool has now failed 3 times in a row with the same error. Repeating it with small changes is not working. Read the error, check your assumption about the cause, and try a different approach.";
 
-/// The first 200 characters of an error with every run of digits replaced by
-/// `#`, so errors that differ only in a line number, a retry count, a pid, or
-/// a timing compare equal. Letters, paths and punctuation are kept, so two
-/// different files or messages stay different errors.
+/// The first 200 characters of an error with each standalone number replaced
+/// by `#`, so errors that differ only in a line number, a retry count or a pid
+/// compare equal. A number is standalone when it is not touching a letter,
+/// `_`, `.`, `-` or `/` on either side, so `main.rs:12:5` and `try 3` collapse
+/// while `chunk1.txt`, `1.txt` and `E0308` keep their digits and stay
+/// different errors.
 fn error_head(output: &str) -> String {
+    let chars: Vec<char> = output.chars().take(200).collect();
+    let before_ok = |c: char| matches!(c, ' ' | '\t' | ':' | '(' | '[' | '=' | ',' | '#');
+    let after_ok = |c: char| matches!(c, ' ' | '\t' | '\n' | ':' | ')' | ']' | '=' | ',');
     let mut head = String::new();
-    let mut in_digits = false;
-    for ch in output.chars().take(200) {
-        if ch.is_ascii_digit() {
-            if !in_digits {
-                head.push('#');
-            }
-            in_digits = true;
-        } else {
-            head.push(ch);
-            in_digits = false;
+    let mut at = 0;
+    while at < chars.len() {
+        if !chars[at].is_ascii_digit() {
+            head.push(chars[at]);
+            at += 1;
+            continue;
         }
+        let mut end = at;
+        while end < chars.len() && chars[end].is_ascii_digit() {
+            end += 1;
+        }
+        let starts = at == 0 || before_ok(chars[at - 1]);
+        let ends = end == chars.len() || after_ok(chars[end]);
+        if starts && ends {
+            head.push('#');
+        } else {
+            head.extend(&chars[at..end]);
+        }
+        at = end;
     }
     head
 }
