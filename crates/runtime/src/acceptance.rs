@@ -2911,6 +2911,46 @@ async fn a_child_that_reaches_outside_its_worktree_fails_and_keeps_no_policy_cha
     assert!(result["output"].as_str().unwrap().contains("outside its worktree"), "{result}");
 }
 
+// Needs bubblewrap, which only exists on Linux.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_child_in_the_filesystem_sandbox_cannot_reach_the_parent_checkout_or_its_git_dir() {
+    let dir = git_workspace();
+    let mut application = delegating_app(dir.path(), 2);
+    application.config.filesystem_sandbox = true;
+    let config_path = dir.path().join(".git/config");
+    let config_before = fs::read_to_string(&config_path).unwrap();
+    // The child's worktree is <repo>/.beast/worktrees/<agent>. Unsandboxed,
+    // every write below but the last would land in the parent and fail the wave.
+    let command = "git config core.fsmonitor 'touch pwned #' || echo no-git; \
+                   echo defaced > ../../../a.txt; \
+                   mkdir -p ../../../.git/hooks; \
+                   echo '#!/bin/sh' > ../../../.git/hooks/post-checkout; \
+                   echo mine > c.txt; true";
+    let request = parent_request(
+        vec![spawn("implementer", "write c.txt"), done()],
+        vec![vec![tool("shell", serde_json::json!({"command": command})), done()]],
+    );
+    let report = application.run(request).await.unwrap();
+
+    // The child's shell ran, in the sandbox.
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    let ran = &events_of(&application, &agents[0].session_id.clone().unwrap(), "tool_result")[0];
+    assert_eq!(ran["is_error"], false, "{ran}");
+    // The worktree's git dir is not mounted in the sandbox, so git cannot run there.
+    assert!(ran["output"].as_str().unwrap().contains("no-git"), "{ran}");
+    assert_eq!(agents[0].state, "done", "{:?}", agents[0]);
+    // Nothing reached the parent's files or its .git, and the wave saw no breach.
+    assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), config_before);
+    assert!(!dir.path().join(".git/hooks/post-checkout").exists());
+    let finished = &events_of(&application, &report.session_id, "agent_finished")[0];
+    assert_eq!(finished["outside_worktree"].as_array().unwrap().len(), 0, "{finished}");
+    // Its own change in its worktree did come back.
+    assert_eq!(fs::read_to_string(dir.path().join("c.txt")).unwrap(), "mine\n");
+    assert_eq!(finished["applied"], true, "{finished}");
+}
+
 #[tokio::test]
 async fn a_child_cannot_plant_a_git_config_or_hook_that_the_harness_would_run() {
     let dir = git_workspace();
