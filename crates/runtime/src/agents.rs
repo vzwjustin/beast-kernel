@@ -25,6 +25,7 @@ use beast_tools::{
 use futures::StreamExt;
 use serde_json::{json, Value};
 
+use crate::agent_graph::{valid_label, Graph, Node, MAX_LABEL};
 use crate::engine::{execute, keep_lease, workspace_diff_with, RunReport, RunRequest};
 use crate::extensions::{claim_before_write, run_with_hooks, Extensions, PreClaim};
 use crate::{BeastConfig, RoleConfig};
@@ -35,6 +36,10 @@ pub(crate) const SPAWN_AGENT: &str = "spawn_agent";
 const REPLY_CHARS: usize = 8_000;
 /// The most characters of an unapplied diff the parent is shown.
 const DIFF_CHARS: usize = 20_000;
+/// The most characters of a dependency's final message its dependents are shown.
+const DEP_SUMMARY_CHARS: usize = 2_000;
+/// The most characters of the reason a dependency failed in a dependent's result.
+const DEP_WHY_CHARS: usize = 300;
 
 /// What the model is told the tool does.
 pub(crate) fn description() -> String {
@@ -46,11 +51,20 @@ pub(crate) fn description() -> String {
          you are given the diff. The other roles are read-only and nothing they change is kept. \
          The sub-agent starts from your last commit (HEAD): edits you have not committed are not \
          visible to it. It spends from your remaining budget, has its own session, and cannot \
-         start agents itself. Several spawn_agent calls in one turn run as one batch, as many at \
-         a time as the configuration allows (possibly one), and your remaining budget is split \
-         equally among them. They cannot see each \
-         other's changes, so tasks that depend on each other must go in separate turns. A call \
-         with the same role and task as an earlier sub-agent is refused.",
+         start agents itself. Several spawn_agent calls in one turn run together, as many at a \
+         time as the configuration allows (possibly one), and your remaining budget is split \
+         equally among all of them. Sub-agents that run together cannot see each other's \
+         changes. To make one wait for another in the same turn, give the first an id (1 to 32 \
+         letters, digits, - or _, unique in the turn) and the second after: [that id]. A call \
+         runs only after every call it names has ended, and it then starts from your last \
+         commit plus the changes of those calls (and theirs in turn) that were applied to your \
+         workspace, and its task is followed by each of those calls' id, role, end state, and \
+         final message. If a call it waits for did not end done, or a writing one's change was \
+         not applied, it is not started and its result says so. Ids and after only name calls \
+         of this same turn: a call with an unknown or repeated id, that names itself, that is \
+         on a cycle, or that waits for a refused call is refused and starts nothing. Calls \
+         with no id and no after are independent. A call with the same role and task as an \
+         earlier sub-agent is refused.",
         roles.join(", ")
     )
 }
@@ -62,6 +76,17 @@ pub(crate) fn schema() -> Value {
         "properties": {
             "role": {"type": "string", "enum": roles, "description": "What the sub-agent is for"},
             "task": {"type": "string", "description": "What it should do. It sees only this text"},
+            "id": {
+                "type": "string",
+                "description": "A short label other spawn_agent calls of this turn can name in \
+                                after: 1 to 32 letters, digits, - or _, unique in the turn"
+            },
+            "after": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Ids of other spawn_agent calls of this same turn that must end \
+                                first. This sub-agent then sees their applied changes and results"
+            },
         },
         "required": ["role", "task"],
     })
@@ -130,8 +155,20 @@ pub(crate) struct Parent<'a> {
 /// the task with its surrounding space cut off.
 pub(crate) type Key = (AgentRole, String);
 
+/// A call's place in the turn's dependency graph.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Link {
+    pub label: Option<String>,
+    pub after: Vec<String>,
+}
+
+/// The `id` of a call if it has a well-formed one, whatever else is wrong with it.
+fn label_of(arguments: &Value) -> Option<String> {
+    arguments.get("id").and_then(Value::as_str).filter(|id| valid_label(id)).map(str::to_string)
+}
+
 /// Read a call's arguments. A call that cannot run is an error result.
-fn parse_call(arguments: &Value) -> std::result::Result<Key, ToolOutput> {
+fn parse_call(arguments: &Value) -> std::result::Result<(Key, Link), ToolOutput> {
     if let Some(problem) = schema_error(SPAWN_AGENT, &schema(), arguments) {
         return Err(ToolOutput::error(problem));
     }
@@ -141,12 +178,35 @@ fn parse_call(arguments: &Value) -> std::result::Result<Key, ToolOutput> {
     if task.is_empty() {
         return Err(ToolOutput::error("spawn_agent: task must not be empty"));
     }
-    Ok((role, task.to_string()))
+    let mut link = Link::default();
+    if let Some(id) = arguments.get("id").filter(|value| !value.is_null()) {
+        match id.as_str().filter(|id| valid_label(id)) {
+            Some(id) => link.label = Some(id.to_string()),
+            None => {
+                return Err(ToolOutput::error(format!(
+                    "spawn_agent: id must be 1 to {MAX_LABEL} letters, digits, - or _"
+                )))
+            }
+        }
+    }
+    if let Some(after) = arguments.get("after").and_then(Value::as_array) {
+        for entry in after {
+            let Some(name) = entry.as_str() else {
+                return Err(ToolOutput::error(
+                    "spawn_agent: after must be a list of ids (strings)",
+                ));
+            };
+            if !link.after.iter().any(|seen| seen == name) {
+                link.after.push(name.to_string());
+            }
+        }
+    }
+    Ok(((role, task.to_string()), link))
 }
 
 /// The key of a call whose arguments are valid.
 pub(crate) fn key_of(arguments: &Value) -> Option<Key> {
-    parse_call(arguments).ok()
+    parse_call(arguments).ok().map(|(key, _)| key)
 }
 
 /// What a repeated call repeats.
@@ -183,6 +243,9 @@ struct Plan {
     role_config: RoleConfig,
     task: String,
     budget: Budget,
+    link: Link,
+    /// The plans this one waits for directly, by place in `Planned::plans`.
+    deps: Vec<usize>,
 }
 
 /// How each call of a batch is to be answered.
@@ -191,6 +254,22 @@ struct Planned {
     answered: Vec<Option<ToolOutput>>,
     repeats: Vec<(usize, Repeat)>,
     plans: Vec<Plan>,
+    /// The plans of each wave, by place in `plans`, in call order.
+    waves: Vec<Vec<usize>>,
+}
+
+impl Planned {
+    fn nothing_to_run(answered: Vec<Option<ToolOutput>>, repeats: Vec<(usize, Repeat)>) -> Self {
+        Self { answered, repeats, plans: Vec::new(), waves: Vec::new() }
+    }
+}
+
+/// A spawn call of the turn that is not part of the batch: a pre-tool hook
+/// refused it, or the run stopped before it. Another call may still name its
+/// `id`, and is then refused.
+pub(crate) struct Unrun<'a> {
+    pub arguments: &'a Value,
+    pub reason: String,
 }
 
 /// A planned child once its row exists, and its worktree if one could be made.
@@ -207,6 +286,18 @@ struct Child {
     /// free place starts later than its budget was carved.
     deadline_ms: u128,
     worktree: std::result::Result<Worktree, String>,
+    link: Link,
+    /// The children this one waits for directly, and all it waits for.
+    deps: Vec<usize>,
+    closure: Vec<usize>,
+    /// What the worktree is compared with to read this child's own change:
+    /// a tree holding the applied changes of its dependencies. `None` when
+    /// there are none, and the worktree's revision is the base.
+    base: Option<String>,
+    /// The section of the task that reports what its dependencies did.
+    context: String,
+    /// Why the dependencies' changes could not be put in the worktree.
+    seed_error: Option<String>,
 }
 
 /// How a child ended before the parent settles it.
@@ -218,6 +309,22 @@ enum Ended {
         report: Box<RunReport>,
         diff: std::result::Result<String, String>,
     },
+}
+
+/// What a settled child leaves for the children that wait for it.
+#[derive(Clone, Default)]
+struct Settled {
+    /// Whether the children that wait for it may start.
+    satisfied: bool,
+    /// Why they may not.
+    why_not: String,
+    state: String,
+    /// What became of its change, in a few words.
+    changes: String,
+    /// Its final message, redacted and cut.
+    summary: String,
+    /// Its diff, when that was applied to the parent.
+    applied: Option<String>,
 }
 
 fn cancelled(parent: &Parent<'_>) -> bool {
@@ -232,39 +339,53 @@ fn cancelled(parent: &Parent<'_>) -> bool {
 /// Answer the `spawn_agent` calls of one model turn, in call order.
 ///
 /// A call that cannot run is an error result, not an `Err`. `Err` is only a
-/// store failure or a lost session lease, which end the parent run too; the
-/// rows and worktrees of the batch are then ended best-effort first.
+/// store failure or a lost session lease, which end the parent run too; every
+/// row and worktree of the turn is then ended best-effort first. `unrun` are
+/// the other spawn calls of the turn, which are not part of the batch.
 ///
-/// The calls that can run form a batch. Their rows, `agent_spawned` events,
-/// and worktrees are made in call order before any child starts. The children
-/// then run at the same time, at most `[agents] max_parallel` at once, each
-/// with an equal share of what the parent has left. Only after every child
-/// has ended are the worktrees removed, the parent's files checked, and the
-/// diffs applied, one at a time in call order.
+/// The calls that can run are levelled by their `after` lists into waves:
+/// wave 0 waits for nothing, and a call is in the wave after the last call it
+/// waits for. Their rows and `agent_spawned` events are all made first, in call
+/// order. Each wave then runs as one batch: its worktrees are made, the
+/// applied changes of the calls its children wait for are put in them, the
+/// children run at the same time (at most `[agents] max_parallel` at once),
+/// and only after every one has ended are the worktrees removed, the parent's
+/// files checked, and the diffs applied, one at a time in call order. Only
+/// then does the next wave start. A call with no `id` and no `after` is wave 0
+/// and a turn with no such calls is one wave, as before the graph existed.
 pub(crate) async fn run_batch(
     parent: Parent<'_>,
     usage: &mut Usage,
     calls: &[&Value],
+    unrun: &[Unrun<'_>],
 ) -> Result<Vec<ToolOutput>> {
     let (store, session_id) = (parent.store, parent.session_id);
-    let planned = plan_batch(&parent, usage, calls)?;
-    let Planned { mut answered, repeats, plans } = planned;
+    let planned = plan_batch(&parent, usage, calls, unrun)?;
+    let Planned { mut answered, repeats, plans, waves } = planned;
 
     // Rows and events first, in call order, so that the Nth spawn of the
     // session takes the Nth scripted run whatever the children then do.
     let mut children: Vec<Child> = Vec::with_capacity(plans.len());
-    for plan in plans {
+    let closures = closures_of(&plans);
+    for (at, plan) in plans.into_iter().enumerate() {
         // The row of this call, once it exists, so a failure after it ends it too.
         let mut made = None;
         let recorded = (|| -> Result<(usize, String)> {
             let ordinal = store.agents_of(session_id)?.len();
             let agent = store.create_agent(session_id, plan.role.as_str(), &redact(&plan.task))?;
             made = Some(agent.clone());
-            store.append_event(
-                session_id,
-                "agent_spawned",
-                json!({"agent": agent, "role": plan.role.as_str(), "task": redact(&plan.task)}),
-            )?;
+            let mut spawned = json!({
+                "agent": agent,
+                "role": plan.role.as_str(),
+                "task": redact(&plan.task),
+            });
+            if let Some(label) = &plan.link.label {
+                spawned["label"] = json!(label);
+            }
+            if !plan.link.after.is_empty() {
+                spawned["after"] = json!(plan.link.after);
+            }
+            store.append_event(session_id, "agent_spawned", spawned)?;
             Ok((ordinal, agent))
         })();
         let (ordinal, agent) = match recorded {
@@ -289,91 +410,41 @@ pub(crate) async fn run_batch(
             ordinal,
             deadline_ms: usage.started_ms.saturating_add(u128::from(parent.env.budget.max_wall_ms)),
             worktree: Err(String::new()),
+            link: plan.link,
+            deps: plan.deps,
+            closure: closures[at].clone(),
+            base: None,
+            context: String::new(),
+            seed_error: None,
         });
     }
     let max_parallel = usize::try_from(parent.config.agents.max_parallel.max(1)).unwrap_or(1);
-    if children.len() > 1 {
-        let ids: Vec<&str> = children.iter().map(|child| child.agent.as_str()).collect();
-        store.append_event(
-            session_id,
-            "agent_batch",
-            json!({"agents": ids, "max_parallel": max_parallel}),
-        )?;
+    let mut results: Vec<Option<ToolOutput>> = children.iter().map(|_| None).collect();
+    let ran = async {
+        if waves.len() > 1 {
+            let ids: Vec<Vec<&str>> = waves
+                .iter()
+                .map(|wave| wave.iter().map(|&c| children[c].agent.as_str()).collect())
+                .collect();
+            store.append_event(session_id, "agent_graph", json!({"waves": ids}))?;
+        }
+        run_waves(parent, usage, &mut children, &waves, max_parallel, &mut results).await
     }
-    for child in &mut children {
-        child.worktree = create_experiment_worktree(parent.workspace, &child.agent);
-    }
-
-    // The worktrees sit inside the parent checkout, and a shell command is
-    // not confined to them. The parent's policy files and acceptance criteria
-    // are put back if a child changed them, and any other change to the
-    // parent's files while the batch ran fails every agent of it: one
-    // snapshot around the whole batch cannot tell which child did it.
-    let outside = |root: &Path| (worktree_base(root).ok(), workspace_diff_with(root, "HEAD", &[]));
-    let guard =
-        children.first().map(|child| Guard::before(&child.role.child_policy(parent.policy)));
-    let outside_before = outside(parent.workspace);
-
-    let ended: Vec<(usize, Result<Ended>)> = futures::stream::iter(
-        children
-            .iter()
-            .enumerate()
-            .map(|(at, child)| async move { (at, run_one(parent, child).await) }),
-    )
-    .buffer_unordered(max_parallel)
-    .collect()
     .await;
-
-    // Every worktree of the batch is removed whatever happened to its child.
-    let removed: Vec<std::result::Result<(), String>> = children
-        .iter()
-        .map(|child| match &child.worktree {
-            Ok(worktree) => remove_experiment_worktree(parent.workspace, &worktree.path),
-            Err(_) => Ok(()),
-        })
-        .collect();
-    let mut breach = guard.map(|guard| guard.after()).unwrap_or_default();
-    if outside(parent.workspace) != outside_before {
-        breach.push("files of the parent workspace changed while the sub-agents ran".into());
-    }
-
-    let mut results: Vec<Option<Result<Ended>>> = children.iter().map(|_| None).collect();
-    for (at, result) in ended {
-        results[at] = Some(result);
-    }
-    let mut settled = Vec::with_capacity(children.len());
-    let mut failure = None;
-    for result in results {
-        match result {
-            Some(Ok(ended)) => settled.push(ended),
-            Some(Err(error)) => {
-                failure.get_or_insert(error);
+    if let Err(error) = ran {
+        // Every worktree is removed and no row of the turn is left open. Rows
+        // that already ended are left as they are: the call fails.
+        for child in &children {
+            if let Ok(worktree) = &child.worktree {
+                let _ = remove_experiment_worktree(parent.workspace, &worktree.path);
             }
-            None => {
-                failure.get_or_insert(BeastError::Invalid("a sub-agent was never run".into()));
-            }
+            let _ =
+                store.finish_agent(&child.agent, AgentState::Failed.as_str(), &error.to_string());
         }
+        return Err(error);
     }
-    let settled = match failure {
-        Some(error) => Err(error),
-        None => settle_all(&parent, usage, &children, settled, &removed, &breach).await,
-    };
-    let outputs = match settled {
-        Ok(outputs) => outputs,
-        Err(error) => {
-            // Rows that already ended are left as they are: the call fails.
-            for child in &children {
-                let _ = store.finish_agent(
-                    &child.agent,
-                    AgentState::Failed.as_str(),
-                    &error.to_string(),
-                );
-            }
-            return Err(error);
-        }
-    };
-    for (child, output) in children.iter().zip(outputs) {
-        answered[child.call] = Some(output);
+    for (child, output) in children.iter().zip(results) {
+        answered[child.call] = output;
     }
     for (call, repeat) in repeats {
         let repeated = match repeat {
@@ -399,22 +470,302 @@ pub(crate) async fn run_batch(
         .collect())
 }
 
+/// For each plan, every plan it waits for, directly or not.
+fn closures_of(plans: &[Plan]) -> Vec<Vec<usize>> {
+    (0..plans.len())
+        .map(|start| {
+            let mut seen = vec![false; plans.len()];
+            let mut stack = plans[start].deps.clone();
+            while let Some(at) = stack.pop() {
+                if !seen[at] {
+                    seen[at] = true;
+                    stack.extend(plans[at].deps.iter().copied());
+                }
+            }
+            (0..plans.len()).filter(|&at| seen[at]).collect()
+        })
+        .collect()
+}
+
+/// Run the waves of the graph one after the other. `results` gets one answer
+/// per child, by place in `children`.
+async fn run_waves(
+    parent: Parent<'_>,
+    usage: &mut Usage,
+    children: &mut [Child],
+    waves: &[Vec<usize>],
+    max_parallel: usize,
+    results: &mut [Option<ToolOutput>],
+) -> Result<()> {
+    let (store, session_id) = (parent.store, parent.session_id);
+    let mut settled: Vec<Option<Settled>> = children.iter().map(|_| None).collect();
+    // The agents whose change was applied, with their files, and their diffs,
+    // both in the order they were applied to the parent.
+    let mut applied: Vec<(String, Vec<String>)> = Vec::new();
+    let mut applied_diffs: Vec<(usize, String)> = Vec::new();
+    let mut halted: Option<String> = None;
+
+    for (wave, members) in waves.iter().enumerate() {
+        let mut active: Vec<usize> = Vec::new();
+        for &c in members {
+            let why = if let Some(breach) = &halted {
+                Some(format!(
+                    "it was not started: no further wave runs after a sub-agent of an earlier \
+                     wave changed files outside its worktree ({breach})"
+                ))
+            } else if cancelled(&parent) {
+                Some("the parent was stopped before it started".to_string())
+            } else {
+                blocked_by(children, c, &settled)
+            };
+            match why {
+                Some(detail) => {
+                    let child = &children[c];
+                    let output = finish_unrun(
+                        parent,
+                        child.role,
+                        &child.agent,
+                        &detail,
+                        AgentState::Cancelled,
+                    )?;
+                    results[c] = Some(output);
+                    settled[c] = Some(Settled {
+                        why_not: format!("was cancelled ({})", cap(&detail, DEP_WHY_CHARS)),
+                        state: AgentState::Cancelled.to_string(),
+                        changes: "none".into(),
+                        ..Settled::default()
+                    });
+                }
+                None => active.push(c),
+            }
+        }
+        if active.is_empty() {
+            continue;
+        }
+        if active.len() > 1 {
+            let ids: Vec<&str> = active.iter().map(|&c| children[c].agent.as_str()).collect();
+            store.append_event(
+                session_id,
+                "agent_batch",
+                json!({"agents": ids, "max_parallel": max_parallel, "wave": wave}),
+            )?;
+        }
+        for &c in &active {
+            children[c].worktree = create_experiment_worktree(parent.workspace, &children[c].agent);
+        }
+        for &c in &active {
+            children[c].context = dependency_context(children, c, &settled);
+            let Ok(worktree) = &children[c].worktree else { continue };
+            let diffs: Vec<String> = applied_diffs
+                .iter()
+                .filter(|(who, _)| children[c].closure.contains(who))
+                .map(|(_, diff)| diff.clone())
+                .collect();
+            if diffs.is_empty() {
+                continue;
+            }
+            let mut policy = parent.policy.clone();
+            policy.workspace.clone_from(&worktree.path);
+            let (session, dir) = (session_id.to_string(), worktree.path.clone());
+            let seeding =
+                tokio::task::spawn_blocking(move || seed_worktree(&policy, &session, &dir, &diffs));
+            match keep_lease(store, session_id, parent.lease_owner, seeding).await? {
+                Ok(Ok(base)) => children[c].base = Some(base),
+                Ok(Err(reason)) => children[c].seed_error = Some(reason),
+                Err(error) => children[c].seed_error = Some(error.to_string()),
+            }
+        }
+
+        // The worktrees sit inside the parent checkout, and a shell command is
+        // not confined to them. The parent's policy files and acceptance
+        // criteria are put back if a child changed them, and any other change
+        // to the parent's files while the wave ran fails every agent of it: one
+        // snapshot around the wave cannot tell which child did it. Settling an
+        // earlier wave changed the parent's files legitimately, which is why
+        // the snapshot is taken for each wave.
+        let outside =
+            |root: &Path| (worktree_base(root).ok(), workspace_diff_with(root, "HEAD", &[]));
+        let guard = Guard::before(&children[active[0]].role.child_policy(parent.policy));
+        let outside_before = outside(parent.workspace);
+
+        let running: Vec<&Child> = active.iter().map(|&c| &children[c]).collect();
+        let ended: Vec<(usize, Result<Ended>)> = futures::stream::iter(
+            running
+                .iter()
+                .enumerate()
+                .map(|(at, child)| async move { (at, run_one(parent, child).await) }),
+        )
+        .buffer_unordered(max_parallel)
+        .collect()
+        .await;
+
+        // Every worktree of the wave is removed whatever happened to its child.
+        let removed: Vec<std::result::Result<(), String>> = running
+            .iter()
+            .map(|child| match &child.worktree {
+                Ok(worktree) => remove_experiment_worktree(parent.workspace, &worktree.path),
+                Err(_) => Ok(()),
+            })
+            .collect();
+        let mut breach = guard.after();
+        if outside(parent.workspace) != outside_before {
+            breach.push("files of the parent workspace changed while the sub-agents ran".into());
+        }
+
+        let mut ordered: Vec<Option<Result<Ended>>> = active.iter().map(|_| None).collect();
+        for (at, result) in ended {
+            ordered[at] = Some(result);
+        }
+        let mut ends = Vec::with_capacity(active.len());
+        for result in ordered {
+            match result {
+                Some(Ok(ended)) => ends.push(ended),
+                Some(Err(error)) => return Err(error),
+                None => return Err(BeastError::Invalid("a sub-agent was never run".into())),
+            }
+        }
+        let done =
+            settle_all(&parent, usage, children, &active, ends, &removed, &breach, &mut applied)
+                .await?;
+        for (&c, (output, outcome)) in active.iter().zip(done) {
+            if let Some(diff) = &outcome.applied {
+                applied_diffs.push((c, diff.clone()));
+            }
+            results[c] = Some(output);
+            settled[c] = Some(outcome);
+        }
+        if !breach.is_empty() {
+            halted = Some(breach.join(", "));
+        }
+    }
+    Ok(())
+}
+
+/// Why child `c` may not start, from what the children it waits for left:
+/// the first that did not end done, or whose change was not applied.
+fn blocked_by(children: &[Child], c: usize, settled: &[Option<Settled>]) -> Option<String> {
+    children[c].deps.iter().find_map(|&d| {
+        let outcome = settled[d].as_ref()?;
+        (!outcome.satisfied).then(|| {
+            format!(
+                "it was not started because dependency `{}` (agent {}) {}",
+                children[d].link.label.as_deref().unwrap_or("?"),
+                children[d].agent,
+                outcome.why_not
+            )
+        })
+    })
+}
+
+/// The part of child `c`'s task that reports what each child it waits for
+/// directly did. Empty when it waits for none.
+fn dependency_context(children: &[Child], c: usize, settled: &[Option<Settled>]) -> String {
+    let mut text = String::new();
+    for &d in &children[c].deps {
+        let (child, outcome) = (&children[d], settled[d].clone().unwrap_or_default());
+        text.push_str(&format!(
+            "\n- `{}` ({}, agent {}): ended {}; changes: {}\n  Final message: {}\n",
+            child.link.label.as_deref().unwrap_or("?"),
+            child.role,
+            child.agent,
+            outcome.state,
+            outcome.changes,
+            outcome.summary.replace('\n', "\n  "),
+        ));
+    }
+    if text.is_empty() {
+        return text;
+    }
+    format!(
+        "\n\nYou were started after these sub-agents ended. The changes of theirs that were \
+         applied, and of the ones they waited for, are already in your copy:{text}"
+    )
+}
+
+/// Put the applied changes of the children `diffs` came from into the worktree
+/// at `dir`, in the order they were applied to the parent, and return the id
+/// of a git tree holding the result. The child's own change is read against
+/// that tree.
+///
+/// The tree is only an object in the repository's store: no commit is made, no
+/// ref is written, and the parent's HEAD, index, and files are not touched.
+/// The worktree's own index is used, and goes with the worktree.
+fn seed_worktree(
+    policy: &Policy,
+    session: &str,
+    dir: &Path,
+    diffs: &[String],
+) -> std::result::Result<String, String> {
+    let claims = std::collections::HashMap::new();
+    for diff in diffs {
+        apply_unified_diff(policy, session, &claims, diff).map_err(|error| {
+            format!("a change of a dependency did not apply to the sub-agent's copy: {error}")
+        })?;
+    }
+    let git = |args: &[&str]| -> std::result::Result<String, String> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| format!("git failed to start: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    git(&["add", "-A"])?;
+    let tree = git(&["write-tree"])?;
+    if tree.is_empty() || tree.chars().any(char::is_whitespace) {
+        return Err("git write-tree returned an unusable tree".into());
+    }
+    Ok(tree)
+}
+
 /// Sort the calls of a batch into the ones answered at once, the repeats, and
 /// the children to run, and give each child its share of the budget.
-fn plan_batch(parent: &Parent<'_>, usage: &Usage, calls: &[&Value]) -> Result<Planned> {
+fn plan_batch(
+    parent: &Parent<'_>,
+    usage: &Usage,
+    calls: &[&Value],
+    unrun: &[Unrun<'_>],
+) -> Result<Planned> {
     let mut answered: Vec<Option<ToolOutput>> = calls.iter().map(|_| None).collect();
     let mut repeats = Vec::new();
-    let mut plans = Vec::new();
+    let mut candidates: Vec<(usize, Key, Link)> = Vec::new();
     let mut earlier: Vec<Option<Key>> = Vec::with_capacity(calls.len());
+    // The graph holds the calls that are not part of the batch first, then
+    // every call of it, so a call's node is `unrun.len() + call`.
+    let mut nodes: Vec<Node> = unrun
+        .iter()
+        .map(|call| Node {
+            label: label_of(call.arguments),
+            after: Vec::new(),
+            refused: Some(call.reason.clone()),
+        })
+        .collect();
     for (call, arguments) in calls.iter().enumerate() {
+        let mut node = Node { label: label_of(arguments), after: Vec::new(), refused: None };
         if !offered(parent.policy, parent.env.budget) {
             answered[call] = Some(ToolOutput::error(unavailable(parent.policy, parent.env.budget)));
+            node.refused = Some("spawn_agent is not available in this run".into());
+            nodes.push(node);
             earlier.push(None);
             continue;
         }
-        let key = match parse_call(arguments) {
-            Ok(key) => key,
+        let (key, link) = match parse_call(arguments) {
+            Ok(parsed) => parsed,
             Err(output) => {
+                node.refused = Some(output.content.clone());
+                nodes.push(node);
                 answered[call] = Some(output);
                 earlier.push(None);
                 continue;
@@ -423,41 +774,70 @@ fn plan_batch(parent: &Parent<'_>, usage: &Usage, calls: &[&Value]) -> Result<Pl
         let repeat = repeat_of(parent.store, parent.session_id, &key, &earlier)?;
         earlier.push(Some(key.clone()));
         if let Some(repeat) = repeat {
+            node.refused = Some("it repeats the work of another sub-agent".into());
+            nodes.push(node);
             repeats.push((call, repeat));
             continue;
         }
-        let (role, task) = key;
-        let role_config = parent.config.agents.roles.get(&role).cloned().unwrap_or_default();
-        plans.push(Plan { call, role, role_config, task, budget: Budget::default() });
+        node.after.clone_from(&link.after);
+        nodes.push(node);
+        candidates.push((call, key, link));
     }
-    if plans.is_empty() {
-        return Ok(Planned { answered, repeats, plans });
+    if candidates.is_empty() {
+        return Ok(Planned::nothing_to_run(answered, repeats));
     }
 
-    let refuse_all = |plans: Vec<Plan>, answered: &mut Vec<Option<ToolOutput>>, text: String| {
-        for plan in plans {
-            answered[plan.call] = Some(ToolOutput::error(text.clone()));
+    let offset = unrun.len();
+    let mut graph = Graph::build(&nodes);
+    let say =
+        |reason: &str| ToolOutput::error(format!("spawn_agent: {reason}. No agent was started."));
+    let mut survivors = Vec::with_capacity(candidates.len());
+    for (call, key, link) in candidates {
+        match graph.refusal(offset + call) {
+            Some(reason) => answered[call] = Some(say(reason)),
+            None => survivors.push((call, key, link)),
+        }
+    }
+    if survivors.is_empty() {
+        return Ok(Planned::nothing_to_run(answered, repeats));
+    }
+
+    let refuse_all = |survivors: Vec<(usize, Key, Link)>,
+                      answered: &mut Vec<Option<ToolOutput>>,
+                      text: String| {
+        for (call, _, _) in survivors {
+            answered[call] = Some(ToolOutput::error(text.clone()));
         }
     };
-    let ways = u32::try_from(plans.len()).unwrap_or(u32::MAX);
+    // One split across every call that can run, as for a batch that runs all
+    // at once: what a call that is never started would have used is not given
+    // to the others, so the parent's limits bound the whole tree.
+    let ways = u32::try_from(survivors.len()).unwrap_or(u32::MAX);
     let (shared, shared_spent) =
         match share_of_remaining(parent.env.budget, &usage.since(parent.env.allowance), ways) {
             Ok(shared) => shared,
             Err(reason) => {
-                refuse_all(plans, &mut answered, format!("spawn_agent: {reason}"));
-                return Ok(Planned { answered, repeats, plans: Vec::new() });
+                refuse_all(survivors, &mut answered, format!("spawn_agent: {reason}"));
+                return Ok(Planned::nothing_to_run(answered, repeats));
             }
         };
-    let mut runnable = Vec::with_capacity(plans.len());
-    for mut plan in plans {
-        match carve_budget(&shared, &shared_spent, usage.started_ms, now_ms(), &plan.role_config) {
-            Ok(budget) => {
-                plan.budget = budget;
-                runnable.push(plan);
-            }
+    let mut carved: Vec<(usize, Key, Link, Budget)> = Vec::with_capacity(survivors.len());
+    for (call, key, link) in survivors {
+        let role_config = parent.config.agents.roles.get(&key.0).cloned().unwrap_or_default();
+        match carve_budget(&shared, &shared_spent, usage.started_ms, now_ms(), &role_config) {
+            Ok(budget) => carved.push((call, key, link, budget)),
             Err(reason) => {
-                answered[plan.call] = Some(ToolOutput::error(format!("spawn_agent: {reason}")));
+                // What waits for this call is refused with it.
+                graph.refuse(offset + call, format!("spawn_agent: {reason}"));
+                answered[call] = Some(ToolOutput::error(format!("spawn_agent: {reason}")));
             }
+        }
+    }
+    let mut runnable = Vec::with_capacity(carved.len());
+    for (call, key, link, budget) in carved {
+        match graph.refusal(offset + call) {
+            Some(reason) => answered[call] = Some(say(reason)),
+            None => runnable.push((call, key, link, budget)),
         }
     }
     // The worktrees are made from the parent's HEAD, so the parent must be the
@@ -465,19 +845,45 @@ fn plan_batch(parent: &Parent<'_>, usage: &Usage, calls: &[&Value]) -> Result<Pl
     if !runnable.is_empty()
         && (!parent.workspace.join(".git").exists() || worktree_base(parent.workspace).is_err())
     {
-        refuse_all(
-            runnable,
-            &mut answered,
-            "spawn_agent needs the workspace to be the top of a git checkout with at least one \
-             commit: a sub-agent runs in a git worktree of it. No agent was started."
-                .to_string(),
-        );
-        return Ok(Planned { answered, repeats, plans: Vec::new() });
+        for (call, ..) in runnable {
+            answered[call] = Some(ToolOutput::error(
+                "spawn_agent needs the workspace to be the top of a git checkout with at least \
+                 one commit: a sub-agent runs in a git worktree of it. No agent was started.",
+            ));
+        }
+        return Ok(Planned::nothing_to_run(answered, repeats));
     }
-    Ok(Planned { answered, repeats, plans: runnable })
+
+    // Plans in call order; the graph names calls, so map each to its plan.
+    let mut plan_of = std::collections::HashMap::new();
+    for (at, (call, ..)) in runnable.iter().enumerate() {
+        plan_of.insert(offset + call, at);
+    }
+    let plans: Vec<Plan> = runnable
+        .into_iter()
+        .map(|(call, (role, task), link, budget)| Plan {
+            call,
+            role,
+            role_config: parent.config.agents.roles.get(&role).cloned().unwrap_or_default(),
+            task,
+            budget,
+            link,
+            deps: graph
+                .deps(offset + call)
+                .iter()
+                .filter_map(|d| plan_of.get(d).copied())
+                .collect(),
+        })
+        .collect();
+    let waves = graph
+        .waves()
+        .into_iter()
+        .map(|wave| wave.into_iter().filter_map(|node| plan_of.get(&node).copied()).collect())
+        .collect();
+    Ok(Planned { answered, repeats, plans, waves })
 }
 
-/// Run one child of a batch to its end and read the change it left. `Err` is a
+/// Run one child of a wave to its end and read the change it left. `Err` is a
 /// store failure or a lost lease.
 async fn run_one(parent: Parent<'_>, child: &Child) -> Result<Ended> {
     let (store, session_id) = (parent.store, parent.session_id);
@@ -487,6 +893,9 @@ async fn run_one(parent: Parent<'_>, child: &Child) -> Result<Ended> {
             return Ok(Ended::CouldNotRun(format!("the worktree could not be created: {error}")));
         }
     };
+    if let Some(reason) = &child.seed_error {
+        return Ok(Ended::CouldNotRun(reason.clone()));
+    }
     // A child that has not begun when the parent is stopped never does.
     if cancelled(&parent) {
         return Ok(Ended::NotStarted);
@@ -506,9 +915,10 @@ async fn run_one(parent: Parent<'_>, child: &Child) -> Result<Ended> {
     child_policy.workspace.clone_from(&worktree.path);
     let mut request = RunRequest::task(format!(
         "{}\n\nYou work in an isolated copy of the repository at its last commit. A change you \
-         make comes back to the parent as a patch, and only if your role may write.\n\nTask: {}",
+         make comes back to the parent as a patch, and only if your role may write.\n\nTask: {}{}",
         role.brief(),
-        child.task
+        child.task,
+        child.context
     ));
     request.script = parent.env.request.child_scripts.get(child.ordinal).cloned();
     request.profile = Some(parent.env.profile.clone());
@@ -543,7 +953,8 @@ async fn run_one(parent: Parent<'_>, child: &Child) -> Result<Ended> {
             return Ok(Ended::CouldNotRun(format!("the sub-agent could not run: {error}")))
         }
     };
-    let (dir, base) = (worktree.path.clone(), worktree.revision.clone());
+    let (dir, base) =
+        (worktree.path.clone(), child.base.clone().unwrap_or_else(|| worktree.revision.clone()));
     let taking = tokio::task::spawn_blocking(move || {
         workspace_diff_with(&dir, &base, &["--no-renames", "--src-prefix=a/", "--dst-prefix=b/"])
     });
@@ -554,35 +965,51 @@ async fn run_one(parent: Parent<'_>, child: &Child) -> Result<Ended> {
     Ok(Ended::Ran { report: Box::new(report), diff })
 }
 
-/// Charge, settle, and record every child of a batch, in call order. Only now
-/// are diffs applied, one at a time, so a diff that an earlier child's change
-/// made stale is refused instead of half-applied.
+/// Charge, settle, and record the children `active` of one wave, in call
+/// order. Only now are diffs applied, one at a time, so a diff that an earlier
+/// child's change made stale is refused instead of half-applied. `applied`
+/// holds the agents whose change was already applied to the parent this turn.
+#[allow(clippy::too_many_arguments)]
 async fn settle_all(
     parent: &Parent<'_>,
     usage: &mut Usage,
     children: &[Child],
+    active: &[usize],
     ended: Vec<Ended>,
     removed: &[std::result::Result<(), String>],
     breach: &[String],
-) -> Result<Vec<ToolOutput>> {
+    applied: &mut Vec<(String, Vec<String>)>,
+) -> Result<Vec<(ToolOutput, Settled)>> {
     let store = parent.store;
-    let batch = children.len() > 1;
-    let mut applied: Vec<(String, Vec<String>)> = Vec::new();
-    let mut outputs = Vec::with_capacity(children.len());
-    for ((child, ended), removed) in children.iter().zip(ended).zip(removed) {
+    let batch = active.len() > 1;
+    let mut outputs = Vec::with_capacity(active.len());
+    for ((&c, ended), removed) in active.iter().zip(ended).zip(removed) {
+        let child = &children[c];
         let (role, agent) = (child.role, child.agent.as_str());
-        let output = match ended {
+        let unsatisfied = |state: AgentState, why: String| Settled {
+            satisfied: false,
+            why_not: why,
+            state: state.to_string(),
+            changes: "none".into(),
+            ..Settled::default()
+        };
+        let (output, outcome) = match ended {
             Ended::NotStarted => {
                 let (state, detail) = if breach.is_empty() {
                     (AgentState::Cancelled, "the parent was stopped before it started".to_string())
                 } else {
                     (AgentState::Failed, unrun_breach("it never started", breach))
                 };
-                finish_unrun(*parent, role, agent, &detail, state)?
+                let outcome = unsatisfied(state, format!("ended {state} ({detail})"));
+                (finish_unrun(*parent, role, agent, &detail, state)?, outcome)
             }
             Ended::CouldNotRun(detail) => {
                 let detail = if breach.is_empty() { detail } else { unrun_breach(&detail, breach) };
-                finish_unrun(*parent, role, agent, &detail, AgentState::Failed)?
+                let outcome = unsatisfied(
+                    AgentState::Failed,
+                    format!("ended failed ({})", cap(&detail, DEP_WHY_CHARS)),
+                );
+                (finish_unrun(*parent, role, agent, &detail, AgentState::Failed)?, outcome)
             }
             Ended::Ran { report, diff } => {
                 charge(usage, &report.usage);
@@ -594,11 +1021,44 @@ async fn settle_all(
                     AgentState::Failed
                 };
                 let paths = diff.as_ref().map(|diff| patch_target_paths(diff)).unwrap_or_default();
-                let change = settle(parent, role, &report, state, diff, &applied).await?;
-                if matches!(change, Change::Applied(_)) {
-                    applied.push((agent.to_string(), paths));
+                let text = diff.as_ref().ok().cloned().unwrap_or_default();
+                // A change of a call this one waited for was never hidden from it.
+                let hidden: Vec<(String, Vec<String>)> = applied
+                    .iter()
+                    .filter(|(who, _)| !child.closure.iter().any(|&d| children[d].agent == *who))
+                    .cloned()
+                    .collect();
+                let change = settle(parent, role, &report, state, diff, &hidden).await?;
+                let mut outcome = Settled {
+                    satisfied: state == AgentState::Done,
+                    why_not: format!(
+                        "ended {state} (status {})",
+                        crate::status_name(&report.status)
+                    ),
+                    state: state.to_string(),
+                    changes: "none".into(),
+                    summary: cap(&redact(&report.assistant_text), DEP_SUMMARY_CHARS),
+                    applied: None,
+                };
+                match &change {
+                    Change::Applied(files) => {
+                        outcome.changes = format!("applied to the workspace: {}", files.join(", "));
+                        outcome.applied = Some(text);
+                        applied.push((agent.to_string(), paths));
+                    }
+                    Change::NotApplied { reason, .. } => {
+                        outcome.satisfied = false;
+                        outcome.changes = "NOT applied to the workspace".into();
+                        if state == AgentState::Done {
+                            outcome.why_not = format!(
+                                "ended done but its change was not applied ({})",
+                                cap(reason, DEP_WHY_CHARS)
+                            );
+                        }
+                    }
+                    Change::Discarded(_) | Change::Empty => {}
                 }
-                finish(
+                let output = finish(
                     *parent,
                     FinishedChild {
                         role,
@@ -610,10 +1070,11 @@ async fn settle_all(
                         breach: breach.to_vec(),
                         batch,
                     },
-                )?
+                )?;
+                (output, outcome)
             }
         };
-        outputs.push(output);
+        outputs.push((output, outcome));
     }
     Ok(outputs)
 }
@@ -1341,6 +1802,72 @@ mod tests {
         }
         let other = (AgentRole::Investigator, "look".to_string());
         assert!(repeat_of(&store, &session.id, &other, &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_seeded_worktree_reads_only_its_own_change_and_leaves_the_parent_repository_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        git(dir.path(), &["init", "-q"]);
+        std::fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+        std::fs::write(dir.path().join("a.txt"), "1\n2\n").unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "seed"]);
+        let state = |dir: &Path| {
+            [
+                &["rev-parse", "HEAD"][..],
+                &["for-each-ref"],
+                &["stash", "list"],
+                &["diff", "--cached"],
+                &["status", "--porcelain"],
+            ]
+            .map(|args| git(dir, args))
+            .concat()
+        };
+        let before = state(dir.path());
+        let worktree = create_experiment_worktree(dir.path(), "seeded").unwrap();
+        let policy = Policy::workspace_default(worktree.path.clone());
+        let created =
+            "diff --git a/n.txt b/n.txt\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+one\n";
+        let edited =
+            "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n-1\n+ONE\n 2\n";
+        let tree =
+            seed_worktree(&policy, "s", &worktree.path, &[created.into(), edited.into()]).unwrap();
+        assert_eq!(std::fs::read_to_string(worktree.path.join("n.txt")).unwrap(), "one\n");
+        assert_eq!(std::fs::read_to_string(worktree.path.join("a.txt")).unwrap(), "ONE\n2\n");
+        // The seeded state is the base: nothing differs from it yet.
+        let own = ["--no-renames", "--src-prefix=a/", "--dst-prefix=b/"];
+        assert_eq!(workspace_diff_with(&worktree.path, &tree, &own), Some(String::new()));
+        // Against HEAD the same worktree would show the dependency's change too.
+        let against_head = workspace_diff_with(&worktree.path, &worktree.revision, &own).unwrap();
+        assert!(against_head.contains("ONE"), "{against_head}");
+        std::fs::write(worktree.path.join("n.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(worktree.path.join("fresh.txt"), "f\n").unwrap();
+        let diff = workspace_diff_with(&worktree.path, &tree, &own).unwrap();
+        assert!(diff.contains("+two") && diff.contains("fresh.txt"), "{diff}");
+        assert!(!diff.contains("ONE") && !diff.contains("--- /dev/null\n+++ b/n.txt"), "{diff}");
+        // No commit, ref, stash, or staged change reached the parent repository.
+        assert_eq!(state(dir.path()), before);
+        remove_experiment_worktree(dir.path(), &worktree.path).unwrap();
+        assert_eq!(state(dir.path()), before);
+        assert_eq!(git(dir.path(), &["log", "--all", "--oneline"]).lines().count(), 1);
+        // A diff that does not fit is an error, not a partial seed.
+        let stale = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-zzz\n+y\n";
+        let second = create_experiment_worktree(dir.path(), "stale").unwrap();
+        let policy = Policy::workspace_default(second.path.clone());
+        let error = seed_worktree(&policy, "s", &second.path, &[stale.into()]).unwrap_err();
+        assert!(error.contains("did not apply"), "{error}");
+        remove_experiment_worktree(dir.path(), &second.path).unwrap();
     }
 
     #[test]

@@ -2166,18 +2166,23 @@ async fn plan_spawns(
     // The call's place, its arguments, what its hooks reported, and whether it counts.
     type Admitted<'a> = (usize, &'a serde_json::Value, Vec<(String, String)>, bool);
     let mut admitted: Vec<Admitted<'_>> = Vec::new();
+    // The spawn calls of the turn that are not part of the batch, which a call
+    // of the batch may still name in its `after`.
+    let mut unrun: Vec<crate::agents::Unrun<'_>> = Vec::new();
     let mut earlier = Vec::new();
-    for &(at, arguments) in asked {
+    for (position, &(at, arguments)) in asked.iter().enumerate() {
         let ahead = u32::try_from(at - first).unwrap_or(u32::MAX);
         if usage.since(spawn.allowance).tool_calls.saturating_add(ahead)
             >= spawn.budget.max_tool_calls
         {
             plans.insert(at, SpawnPlan::Stop(SpawnStop::ToolCalls));
+            unrun.extend(cut_off(&asked[position..]));
             break;
         }
         let signature = format!("{}:{arguments}", crate::agents::SPAWN_AGENT);
         if stagnation.observe(&signature).is_some() {
             plans.insert(at, SpawnPlan::Stop(SpawnStop::Stagnation(signature)));
+            unrun.extend(cut_off(&asked[position..]));
             break;
         }
         // A call while the tool is not offered is answered with an error that
@@ -2196,6 +2201,7 @@ async fn plan_spawns(
                 usage.delegations += 1;
                 if usage.delegations > spawn.budget.max_delegations {
                     plans.insert(at, SpawnPlan::Stop(SpawnStop::Delegation));
+                    unrun.extend(cut_off(&asked[position..]));
                     break;
                 }
             }
@@ -2211,6 +2217,10 @@ async fn plan_spawns(
             .map_err(|error| BeastError::Tool(error.to_string()))?;
         match refusal {
             Some(refusal) => {
+                unrun.push(crate::agents::Unrun {
+                    arguments,
+                    reason: "a pre-tool hook refused it".into(),
+                });
                 plans.insert(
                     at,
                     SpawnPlan::Answered(PreparedSpawn {
@@ -2242,7 +2252,7 @@ async fn plan_spawns(
         env: spawn,
     };
     let arguments: Vec<&serde_json::Value> = admitted.iter().map(|call| call.1).collect();
-    let answers = crate::agents::run_batch(parent, usage, &arguments).await?;
+    let answers = crate::agents::run_batch(parent, usage, &arguments, &unrun).await?;
     for ((at, _, outcomes, counted), answer) in admitted.into_iter().zip(answers) {
         plans.insert(
             at,
@@ -2250,6 +2260,17 @@ async fn plan_spawns(
         );
     }
     Ok(plans)
+}
+
+/// The spawn calls from the one that stopped the run on: none of them is
+/// started, but a call before them may still name their ids.
+fn cut_off<'a>(
+    rest: &'a [(usize, &'a serde_json::Value)],
+) -> impl Iterator<Item = crate::agents::Unrun<'a>> {
+    rest.iter().map(|(_, arguments)| crate::agents::Unrun {
+        arguments,
+        reason: "the run stopped before it".into(),
+    })
 }
 
 /// The `recheck` event for a second measurement of the failures in `added`.
