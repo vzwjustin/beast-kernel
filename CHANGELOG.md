@@ -4,6 +4,11 @@
 
 Context, compaction:
 
+- `digest_of` is split into small helpers (carry-over of an earlier note, the main argument, one line per call, the rendering) after the review tool rated it complex. No change in what it prints; the unit tests are unchanged and pass. `beast-context` now depends on `serde_json` directly (it was a dev dependency).
+- The `context_compacted` event records `calls_listed`, the number of tool calls the note lists, and the compaction acceptance test checks it against the dropped turns in a real run loop.
+
+Context, compaction:
+
 - The note that replaces dropped turns now lists the tool calls those turns held: name, main argument (`path`, `command`, `pattern`, `query`, `name`, or `task`, cut to 80 characters), and `ok`, `error` or `no result`. At most 60 lines; older calls are counted ("N older tool calls are not listed.") and the lines are carried over when the note is itself compacted later. Mandatory requirements are still repeated verbatim. Unit-tested on the note; no live model was asked whether it uses the list.
 
 Docs, model limits:

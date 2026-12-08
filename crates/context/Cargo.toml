@@ -10,10 +10,10 @@ publish.workspace = true
 [dependencies]
 beast-kernel.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]
