@@ -3321,6 +3321,223 @@ fn conflicts_exits_zero_for_disjoint_diffs_and_names_the_collision_otherwise() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("beast init"), "{output:?}");
 }
 
+/// Ten commits `c0` to `c9`. Each rewrites `app.txt` to `state_of(index)` and
+/// also touches `notes/<index>.md`; `c6` also changes `docs.md`. `check.sh`
+/// fails when `app.txt` says BROKEN and exits 125 when it says NOBUILD. Returns
+/// the repository and the ten commit hashes.
+fn bisect_repo(state_of: impl Fn(usize) -> &'static str) -> (tempfile::TempDir, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    // A user keeps `.beast/` out of version control.
+    std::fs::write(dir.path().join(".git/info/exclude"), ".beast/\n").unwrap();
+    std::fs::write(
+        dir.path().join("check.sh"),
+        "grep -q NOBUILD app.txt && exit 125\ngrep -q BROKEN app.txt && { echo 'FAILED app'; exit 1; }\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("docs.md"), "docs\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+    let mut hashes = Vec::new();
+    for index in 0..10 {
+        std::fs::write(dir.path().join("app.txt"), format!("{} {index}\n", state_of(index)))
+            .unwrap();
+        std::fs::write(dir.path().join(format!("notes/{index}.md")), "n\n").unwrap();
+        if index == 6 {
+            std::fs::write(dir.path().join("docs.md"), "docs for the new parser\n").unwrap();
+        }
+        commit_all(dir.path(), &format!("c{index}"));
+        hashes.push(git_stdout(dir.path(), &["rev-parse", "HEAD"]));
+    }
+    (dir, hashes)
+}
+
+/// What a bisection must leave exactly as it was.
+fn checkout_state(repo: &std::path::Path) -> Vec<String> {
+    vec![
+        git_stdout(repo, &["rev-parse", "HEAD"]),
+        git_stdout(repo, &["symbolic-ref", "-q", "HEAD"]),
+        git_stdout(repo, &["branch", "-a", "-v"]),
+        git_stdout(repo, &["status", "--porcelain", "--untracked-files=all"]),
+        git_stdout(repo, &["worktree", "list", "--porcelain"]),
+        git_stdout(repo, &["diff", "HEAD"]),
+        git_stdout(repo, &["ls-files", "-s"]),
+        std::fs::read_to_string(repo.join("app.txt")).unwrap(),
+    ]
+}
+
+#[test]
+fn bisect_names_the_first_bad_commit_and_leaves_the_checkout_alone() {
+    let (dir, hashes) = bisect_repo(|index| if index >= 6 { "BROKEN" } else { "fine" });
+    assert!(beast(dir.path(), &["init"]).status.success());
+    // The user is part way through an edit: a dirty tracked file and a new file.
+    // The bisection reads commits, so neither can change what it finds.
+    std::fs::write(dir.path().join("app.txt"), "BROKEN local edit\n").unwrap();
+    std::fs::write(dir.path().join("scratch.txt"), "mine\n").unwrap();
+    let before = checkout_state(dir.path());
+
+    let output = beast(
+        dir.path(),
+        &[
+            "--json",
+            "bisect",
+            "--good",
+            &hashes[0],
+            "--bad",
+            "HEAD",
+            "--test-command",
+            "sh check.sh",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["outcome"], "culprit", "{report}");
+    assert_eq!(report["culprit"]["commit"], hashes[6].as_str());
+    assert_eq!(report["culprit"]["subject"], "c6");
+    assert_eq!(report["culprit"]["files"], serde_json::json!(["app.txt", "docs.md", "notes/6.md"]));
+    assert!(report["culprit"]["author_date"].as_str().unwrap().contains('T'), "{report}");
+    assert_eq!(report["range_commits"], 9);
+    let tested = report["tested"].as_array().unwrap();
+    assert_eq!(report["commits_tested"], tested.len());
+    assert_eq!(tested[0]["role"], "good");
+    assert_eq!(tested[0]["verdict"], "pass");
+    assert_eq!(tested[1]["role"], "bad");
+    assert_eq!(tested[1]["verdict"], "fail");
+    assert_eq!(tested[1]["exit_code"], 1);
+    // A binary search of nine commits needs at most four runs besides the endpoints.
+    assert!((3..=6).contains(&tested.len()), "{report}");
+    let ran = |commit: &str| tested.iter().find(|run| run["commit"] == commit);
+    assert_eq!(ran(&hashes[5]).map(|run| run["verdict"].clone()), Some("pass".into()), "{report}");
+    assert_eq!(ran(&hashes[6]).map(|run| run["verdict"].clone()), Some("fail".into()), "{report}");
+
+    // The text form says the same in words.
+    let text = beast(
+        dir.path(),
+        &["bisect", "--good", &hashes[0], "--bad", &hashes[9], "--test-command", "sh check.sh"],
+    );
+    assert_eq!(text.status.code(), Some(0), "{text:?}");
+    let body = String::from_utf8_lossy(&text.stdout);
+    for expected in [hashes[6].as_str(), "subject: c6", "date:", "docs.md", "notes/6.md", "tested "]
+    {
+        assert!(body.contains(expected), "{expected}: {body}");
+    }
+    assert!(body.contains("not checkpoint or session time travel"), "{body}");
+
+    // Nothing of the user's moved: HEAD, branch, status, index, edits, worktrees.
+    assert_eq!(checkout_state(dir.path()), before);
+    assert_eq!(std::fs::read_to_string(dir.path().join("scratch.txt")).unwrap(), "mine\n");
+    let left = std::fs::read_dir(dir.path().join(".beast/worktrees"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn bisect_reports_wrong_endpoints_without_searching_and_refuses_bad_input() {
+    let (dir, hashes) = bisect_repo(|index| if index >= 6 { "BROKEN" } else { "fine" });
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let before = checkout_state(dir.path());
+    let run = |good: &str, bad: &str, command: &str, extra: &[&str]| {
+        let mut args =
+            vec!["--json", "bisect", "--good", good, "--bad", bad, "--test-command", command];
+        args.extend_from_slice(extra);
+        beast(dir.path(), &args)
+    };
+
+    // The good revision fails: exit 1, one run, and the message says why.
+    let output = run(&hashes[7], "HEAD", "sh check.sh", &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["outcome"], "good_fails");
+    assert_eq!(report["commits_tested"], 1);
+    assert!(report["message"].as_str().unwrap().contains("good revision"), "{report}");
+    // The bad revision passes: there is no transition to find.
+    let output = run(&hashes[0], &hashes[5], "sh check.sh", &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(json_of(&output)["outcome"], "bad_passes");
+    // The same revision on both ends holds no commit.
+    let output = run(&hashes[3], &hashes[3], "sh check.sh", &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(json_of(&output)["outcome"], "empty_range");
+    // A command that outlives the limit fails at the good revision and says so.
+    let output = run(&hashes[0], "HEAD", "sleep 10", &["--timeout-secs", "1"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["outcome"], "good_fails");
+    assert_eq!(report["tested"][0]["timed_out"], true, "{report}");
+
+    // Usage errors exit 2 and name the problem.
+    let usage = |output: std::process::Output, expected: &str| {
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    };
+    usage(run("no-such-revision", "HEAD", "true", &[]), "no-such-revision");
+    usage(run(&hashes[0], "no-such-revision", "true", &[]), "no-such-revision");
+    usage(run(&hashes[0], "HEAD", "  ", &[]), "test command");
+    usage(run(&hashes[0], "HEAD", "true", &["--timeout-secs", "0"]), "timeout");
+    // Good and bad the wrong way round.
+    usage(run(&hashes[9], &hashes[0], "true", &[]), "ancestor");
+    // A revision that is an option for git is refused, not passed to it.
+    usage(
+        beast(dir.path(), &["bisect", "--good=--all", "--bad", "HEAD", "--test-command", "true"]),
+        "not a revision",
+    );
+
+    // None of that moved the checkout or left a worktree.
+    assert_eq!(checkout_state(dir.path()), before);
+    let left = std::fs::read_dir(dir.path().join(".beast/worktrees"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0);
+    // A workspace that was never initialized says what to run.
+    let bare = tempfile::tempdir().unwrap();
+    git_ok(bare.path(), &["init", "-q"]);
+    let output =
+        beast(bare.path(), &["bisect", "--good", "a", "--bad", "b", "--test-command", "true"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("beast init"), "{output:?}");
+}
+
+#[test]
+fn bisect_says_when_skipped_commits_leave_the_culprit_ambiguous() {
+    // c5 does not build (the command exits 125) and c6 onward fail the test, so
+    // the first bad commit is c5 or c6 and no run can tell which.
+    let (dir, hashes) = bisect_repo(|index| match index {
+        5 => "NOBUILD",
+        6.. => "BROKEN",
+        _ => "fine",
+    });
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let before = checkout_state(dir.path());
+    let args = ["bisect", "--good", &hashes[0], "--bad", "HEAD", "--test-command", "sh check.sh"];
+    let output = beast(dir.path(), &[&["--json"][..], &args].concat());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["outcome"], "ambiguous", "{report}");
+    assert!(report["culprit"].is_null());
+    let candidates: Vec<&str> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| candidate["commit"].as_str().unwrap())
+        .collect();
+    assert_eq!(candidates, [hashes[5].as_str(), hashes[6].as_str()], "{report}");
+    let skipped = report["tested"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["commit"] == hashes[5].as_str())
+        .unwrap();
+    assert_eq!(skipped["verdict"], "skip");
+    assert_eq!(skipped["exit_code"], 125);
+    let text = beast(dir.path(), &args);
+    assert_eq!(text.status.code(), Some(1), "{text:?}");
+    let body = String::from_utf8_lossy(&text.stdout);
+    assert!(body.contains("one of these 2 commits"), "{body}");
+    assert!(body.contains("skip"), "{body}");
+    assert_eq!(checkout_state(dir.path()), before);
+}
+
 const MUTATE_SOURCE: &str =
     "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn big(a: i32) -> bool {\n    a > 10\n}\n";
 

@@ -432,8 +432,31 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
     let Some(command) = arguments.get("command").and_then(|value| value.as_str()) else {
         return ToolOutput::error("shell requires command");
     };
+    let timeout = Duration::from_secs(
+        arguments.get("timeout_secs").and_then(|value| value.as_u64()).unwrap_or(20).min(60),
+    );
+    run_guarded_shell(context, command, timeout, None).unwrap_or_else(ToolOutput::error)
+}
+
+/// Run `command` exactly as the `shell` tool does: the same refusals, the same
+/// Exec check, network isolation, per-command limits, filesystem sandbox, and
+/// undo of changes to protected files. The one difference is the time limit,
+/// which the tool call caps at 60 seconds and this call does not.
+///
+/// `Err` means the command was refused or could not be started, so no exit
+/// code of it exists; the text says why. `Ok` carries what the tool call
+/// returns, with `exit_code` 124 when the time limit ended it. When `stop` is
+/// set while the command runs without the filesystem sandbox, its process group
+/// is killed and the result is `Err("interrupted")`; under the sandbox the flag
+/// is not watched and the command runs to its limit.
+pub fn run_guarded_shell(
+    context: &ToolContext,
+    command: &str,
+    timeout: Duration,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<ToolOutput, String> {
     if let Some(reason) = shell_policy::shell_refused(command) {
-        return ToolOutput::error(reason);
+        return Err(reason.to_string());
     }
     if authorize(
         &context.policy,
@@ -444,18 +467,16 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
         },
     ) != Decision::Allow
     {
-        return ToolOutput::error("Exec is not granted");
+        return Err("Exec is not granted".to_string());
     }
     let network_denied = !context.policy.allows(&Capability::Network);
     let isolate = network_denied && context.policy.require_os_network_isolation;
     if isolate && !context.network_isolation && context.policy.fail_closed {
-        return ToolOutput::error(
-            "OS network isolation is unavailable; shell refused because the policy fails closed",
+        return Err(
+            "OS network isolation is unavailable; shell refused because the policy fails closed"
+                .to_string(),
         );
     }
-    let timeout = Duration::from_secs(
-        arguments.get("timeout_secs").and_then(|value| value.as_u64()).unwrap_or(20).min(60),
-    );
     let before = dirty_files(&context.policy.workspace);
     // Protected files are copied now and put back after the command if it
     // changed them. The sandbox mounts `.beast/` read-only as well, and does
@@ -480,11 +501,12 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
             .collect();
         run_sandboxed("bwrap", &context.policy.workspace, &held, &wrapped)
     } else {
-        run_shell(
+        run_shell_stoppable(
             &limited,
             &context.policy.workspace,
             timeout,
             isolate && context.network_isolation,
+            stop,
         )
     };
     let undone = guard.after();
@@ -497,7 +519,7 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
         )
     };
     match ran {
-        Ok((exit, output)) => ToolOutput {
+        Ok((exit, output)) => Ok(ToolOutput {
             content: format!(
                 "{}{}{refused}",
                 redact(&output),
@@ -510,8 +532,8 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
             is_error: exit != 0 || !undone.is_empty(),
             exit_code: Some(if exit == 0 && !undone.is_empty() { 1 } else { exit }),
             files_touched: changed_files(before, dirty_files(&context.policy.workspace)),
-        },
-        Err(error) => ToolOutput::error(format!("{error}{refused}")),
+        }),
+        Err(error) => Err(format!("{error}{refused}")),
     }
 }
 
@@ -587,11 +609,12 @@ fn changed_files(
     changed
 }
 
-fn run_shell(
+fn run_shell_stoppable(
     command: &str,
     cwd: &Path,
     timeout: Duration,
     isolate_net: bool,
+    stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(i32, String), String> {
     let cmd = if isolate_net {
         isolated_shell(command)
@@ -600,13 +623,24 @@ fn run_shell(
         wrapped.arg("-c").arg(command);
         wrapped
     };
-    run_command(cmd, cwd, timeout)
+    run_command_stoppable(cmd, cwd, timeout, stop)
 }
 
 /// Run `cmd` in `cwd` in its own process group, killing the group at `timeout`.
 ///
 /// Exit code 124 means the limit was reached.
-fn run_command(mut cmd: Command, cwd: &Path, timeout: Duration) -> Result<(i32, String), String> {
+fn run_command(cmd: Command, cwd: &Path, timeout: Duration) -> Result<(i32, String), String> {
+    run_command_stoppable(cmd, cwd, timeout, None)
+}
+
+/// [`run_command`] that also kills the group, and returns `Err("interrupted")`,
+/// when `stop` is set while the command runs.
+fn run_command_stoppable(
+    mut cmd: Command,
+    cwd: &Path,
+    timeout: Duration,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(i32, String), String> {
     cmd.current_dir(cwd).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
     #[cfg(unix)]
     {
@@ -635,6 +669,11 @@ fn run_command(mut cmd: Command, cwd: &Path, timeout: Duration) -> Result<(i32, 
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
+            Ok(None) if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::SeqCst)) => {
+                kill_tree(pid);
+                let _ = child.wait();
+                return Err("interrupted".to_string());
+            }
             Ok(None) if started.elapsed() > timeout => {
                 kill_tree(pid);
                 let _ = child.wait();
@@ -1975,12 +2014,15 @@ diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-two\n+TWO\n"
         let port = listener.local_addr().unwrap().port();
         let connect = format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}");
         let timeout = std::time::Duration::from_secs(10);
-        let (open, _) = crate::run_shell(&connect, root.path(), timeout, false).unwrap();
+        let (open, _) =
+            crate::run_shell_stoppable(&connect, root.path(), timeout, false, None).unwrap();
         assert_eq!(open, 0, "the listener must be reachable without the sandbox");
-        let (isolated, _) = crate::run_shell(&connect, root.path(), timeout, true).unwrap();
+        let (isolated, _) =
+            crate::run_shell_stoppable(&connect, root.path(), timeout, true, None).unwrap();
         assert_ne!(isolated, 0, "the sandboxed shell reached the network");
         let (status, output) =
-            crate::run_shell("echo inside; exit 7", root.path(), timeout, true).unwrap();
+            crate::run_shell_stoppable("echo inside; exit 7", root.path(), timeout, true, None)
+                .unwrap();
         assert_eq!((status, output.trim()), (7, "inside"));
         assert!(network_isolation_available());
     }
@@ -2168,6 +2210,49 @@ diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-two\n+TWO\n"
 
     fn run(context: &ToolContext, command: &str) -> crate::ToolOutput {
         execute_tool(context, "shell", &serde_json::json!({ "command": command }))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_guarded_call_is_the_shell_tool_with_refusals_apart_and_a_stop_flag() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut context = limited_context(root.path(), 1, 0, 0);
+        // The same answer as the tool call, exit status and the limit's note included.
+        let direct = run(&context, "exit 7");
+        let guarded =
+            crate::run_guarded_shell(&context, "exit 7", Duration::from_secs(20), None).unwrap();
+        assert_eq!(direct, guarded);
+        let spun = crate::run_guarded_shell(
+            &context,
+            "while :; do :; done",
+            Duration::from_secs(20),
+            None,
+        )
+        .unwrap();
+        assert_eq!(spun.exit_code, Some(152), "{}", spun.content);
+        // The time limit is the caller's, and 124 says it was reached.
+        let slow =
+            crate::run_guarded_shell(&context, "sleep 5", Duration::from_secs(1), None).unwrap();
+        assert_eq!(slow.exit_code, Some(124), "{}", slow.content);
+        // A set stop flag kills the command and is reported as such.
+        let stop = AtomicBool::new(false);
+        let stopped = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                crate::run_guarded_shell(&context, "sleep 30", Duration::from_secs(60), Some(&stop))
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            stop.store(true, Ordering::SeqCst);
+            handle.join().unwrap()
+        });
+        assert_eq!(stopped, Err("interrupted".to_string()));
+        // A refusal is an `Err`, not an exit status a caller could read as a failed test.
+        context.policy.allow.retain(|capability| *capability != Capability::Exec);
+        let refused = crate::run_guarded_shell(&context, "true", Duration::from_secs(5), None);
+        assert_eq!(refused, Err("Exec is not granted".to_string()));
+        assert!(run(&context, "true").is_error);
     }
 
     #[cfg(unix)]

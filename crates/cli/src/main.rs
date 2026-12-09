@@ -25,6 +25,7 @@ fn emit(line: std::fmt::Arguments<'_>) {
     }
 }
 
+mod bisect;
 mod chat_tui;
 mod mcp_serve;
 mod mission;
@@ -452,6 +453,33 @@ enum Commands {
         /// Unified diff files, at least two. Each is named by its file stem.
         #[arg(required = true, num_args = 2..)]
         diffs: Vec<PathBuf>,
+    },
+    /// Find the first commit in `good..bad` where a test command starts failing.
+    ///
+    /// This is bisection of git history with a command you supply; it is not checkpoint or
+    /// session time travel. It searches the first-parent commits of the range, oldest first,
+    /// in a detached scratch worktree under `.beast/worktrees/` that is removed afterwards,
+    /// so your working tree, index, HEAD and branches are not touched. The command runs
+    /// through the same guarded path as the `shell` tool (Exec check, network isolation,
+    /// configured resource limits) and is read as `git bisect run` reads it: exit 0 passes,
+    /// 125 skips a commit that cannot be tested, anything else fails. The good revision must
+    /// pass and the bad one must fail, or nothing is searched. Exits 0 when one commit is the
+    /// first bad one, 1 when it is ambiguous among skipped commits, when an endpoint is wrong,
+    /// or when the range has no commit, and 2 on a bad revision or option.
+    Bisect {
+        /// A revision where the test command passes.
+        #[arg(long)]
+        good: String,
+        /// A later revision where it fails.
+        #[arg(long)]
+        bad: String,
+        /// Shell command run with `sh -c` in a worktree of each commit.
+        #[arg(long)]
+        test_command: String,
+        /// Seconds one run of the test command may take before its process group is killed.
+        /// A run that is killed counts as a failure.
+        #[arg(long, default_value_t = 60)]
+        timeout_secs: u64,
     },
     /// Change one file in small ways and report whether a test command notices each change.
     ///
@@ -1336,6 +1364,10 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             compete_command(&workspace, &test_command, &options, &diffs, cli.json)
         }
         Commands::Conflicts { diffs } => conflicts_command(&workspace, &diffs, cli.json),
+        Commands::Bisect { good, bad, test_command, timeout_secs } => {
+            let args = bisect::BisectArgs { good, bad, test_command, timeout_secs, json: cli.json };
+            bisect::bisect_command(&workspace, args).await
+        }
         Commands::Mutate { file, test_command, max, timeout_secs } => {
             let args = mutate::MutateArgs { file, test_command, max, timeout_secs, json: cli.json };
             mutate::mutate_command(&workspace, args).await

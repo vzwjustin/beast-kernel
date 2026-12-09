@@ -343,9 +343,9 @@ fn overlap_pairs(items: &[(&str, &[String])]) -> Vec<Overlap> {
 }
 
 /// A worktree that is removed when it goes out of scope, however the run ends.
-struct Scratch<'a> {
+pub(crate) struct Scratch<'a> {
     repo: &'a Path,
-    path: std::path::PathBuf,
+    pub(crate) path: std::path::PathBuf,
 }
 
 impl Drop for Scratch<'_> {
@@ -359,7 +359,7 @@ impl Drop for Scratch<'_> {
 /// these on one repository at once, and two runs in one process share one.
 static WORKTREE_GIT: Mutex<()> = Mutex::new(());
 
-fn scratch<'a>(repo: &'a Path, name: &str) -> Result<(Scratch<'a>, String)> {
+pub(crate) fn scratch<'a>(repo: &'a Path, name: &str) -> Result<(Scratch<'a>, String)> {
     let _git = WORKTREE_GIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let tree = create_experiment_worktree(repo, name).map_err(BeastError::Other)?;
     Ok((Scratch { repo, path: tree.path }, tree.revision))
