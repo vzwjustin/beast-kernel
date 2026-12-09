@@ -2177,6 +2177,10 @@ fn a_lesson_without_an_invariant_is_promoted_by_a_person_and_nothing_else_change
     assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
     let id = json_of(&added)["id"].as_str().unwrap().to_string();
 
+    // `--candidates` lists only the lessons that still wait for an invariant.
+    let waiting = json_of(&beast(dir.path(), &["lessons", "list", "--candidates", "--json"]));
+    assert_eq!(waiting.as_array().unwrap().len(), 1, "{waiting}");
+    assert_eq!(waiting[0]["id"], id.as_str());
     let empty = beast(dir.path(), &["lessons", "promote", &id, "--invariant", " "]);
     assert!(!empty.status.success());
     let unknown = beast(dir.path(), &["lessons", "promote", "no-such", "--invariant", "x"]);
@@ -2191,4 +2195,6 @@ fn a_lesson_without_an_invariant_is_promoted_by_a_person_and_nothing_else_change
     assert_eq!(lesson["root_cause"], "seen");
     let listed = json_of(&beast(dir.path(), &["lessons", "list", "--json"]));
     assert_eq!(listed.as_array().unwrap().len(), 1);
+    let waiting = json_of(&beast(dir.path(), &["lessons", "list", "--candidates", "--json"]));
+    assert!(waiting.as_array().unwrap().is_empty(), "{waiting}");
 }

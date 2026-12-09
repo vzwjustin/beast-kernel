@@ -631,7 +631,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "lessons_on_failures",
         true,
-        "when a tool result is an error and contains a stored lesson's whole signature, ignoring case, the lesson's invariant is added to that result, once per lesson per session, and a lesson_matched event is written. A signature under five characters never matches. Matching is substring only, a lesson is not checked for being right, and a lesson with an empty invariant attaches nothing. A run records a candidate (empty invariant) when the contract rejected it and a stronger model then fixed it; a person promotes it with beast lessons promote",
+        "when a tool result is an error and contains a stored lesson's whole signature, ignoring case, the lesson's invariant is added to that result, once per lesson per session, and a lesson_matched event is written. A signature under five characters never matches. Matching is substring only, a lesson is not checked for being right, and a lesson with an empty invariant attaches nothing. A run records a candidate (empty invariant) when the contract rejected it and a stronger model then fixed it; a person finds it with beast lessons list --candidates and promotes it with beast lessons promote",
     ));
     reports.push(report(
         "daily_cost_limit",

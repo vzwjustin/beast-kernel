@@ -433,7 +433,11 @@ enum LessonAction {
         test: Option<String>,
     },
     /// Print every lesson stored in this workspace.
-    List,
+    List {
+        /// Only lessons with no invariant yet, such as the candidates a run recorded.
+        #[arg(long)]
+        candidates: bool,
+    },
     /// Print lessons relevant to a text.
     Find { text: String },
     /// Copy lessons from another workspace's `.beast/beast.db`.
@@ -721,8 +725,12 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                         application.add_lesson(&signature, &invariant, &root_cause, test)?;
                     print_value(cli.json, &lesson);
                 }
-                LessonAction::List => {
-                    print_value(cli.json, &application.store.lessons()?);
+                LessonAction::List { candidates } => {
+                    let mut lessons = application.store.lessons()?;
+                    if candidates {
+                        lessons.retain(|lesson| lesson.invariant_text.trim().is_empty());
+                    }
+                    print_value(cli.json, &lessons);
                 }
                 LessonAction::Find { text } => {
                     print_value(cli.json, &application.relevant_lessons(&text)?);
