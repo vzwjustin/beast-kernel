@@ -272,6 +272,40 @@ const ERROR_STOP_AT: u32 = 6;
 /// The note added to the tool result that triggers [`ErrorSignal::Warn`].
 const ERROR_STREAK_NOTE: &str = "\n[harness] This tool has now failed 3 times in a row with the same error. Repeating it with small changes is not working. Read the error, check your assumption about the cause, and try a different approach.";
 
+/// The first 200 characters of an error with each standalone number replaced
+/// by `#`, so errors that differ only in a line number, a retry count or a pid
+/// compare equal. A number is standalone only when a space, `:`, `=` or `,`
+/// (or the text's edge) sits on each side, so `main.rs:12:5` and `try 3`
+/// collapse while `chunk1.txt`, `1.txt`, `download (1).txt` and `E0308` keep
+/// their digits and stay different errors.
+fn error_head(output: &str) -> String {
+    let chars: Vec<char> = output.chars().take(200).collect();
+    let before_ok = |c: char| matches!(c, ' ' | '\t' | ':' | '=' | ',' | '#');
+    let after_ok = |c: char| matches!(c, ' ' | '\t' | '\n' | ':' | '=' | ',');
+    let mut head = String::new();
+    let mut at = 0;
+    while at < chars.len() {
+        if !chars[at].is_ascii_digit() {
+            head.push(chars[at]);
+            at += 1;
+            continue;
+        }
+        let mut end = at;
+        while end < chars.len() && chars[end].is_ascii_digit() {
+            end += 1;
+        }
+        let starts = at == 0 || before_ok(chars[at - 1]);
+        let ends = end == chars.len() || after_ok(chars[end]);
+        if starts && ends {
+            head.push('#');
+        } else {
+            head.extend(&chars[at..end]);
+        }
+        at = end;
+    }
+    head
+}
+
 /// Counts consecutive tool results that are the same error from the same
 /// tool, whatever the arguments were. Any other result resets the count.
 #[derive(Debug, Default)]
@@ -287,8 +321,7 @@ impl ErrorStreak {
             self.key.clear();
             return ErrorSignal::Fine;
         }
-        let head: String = output.chars().take(200).collect();
-        let key = format!("{tool}\n{head}");
+        let key = format!("{tool}\n{}", error_head(output));
         if key == self.key {
             self.count += 1;
         } else {

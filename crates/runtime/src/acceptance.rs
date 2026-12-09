@@ -1475,6 +1475,39 @@ async fn the_model_can_ask_the_code_index_during_a_run() {
     assert_eq!(results[3]["is_error"], true, "{}", results[3]);
 }
 
+#[tokio::test]
+async fn the_code_index_sees_a_file_written_between_two_questions_in_one_run() {
+    let dir = workspace();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("ask the index, change a file, ask again");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        tool("code_index", serde_json::json!({"query": "definitions", "name": "beta"})),
+        tool(
+            "write_file",
+            serde_json::json!({"path": "src/b.rs", "content": "pub fn beta() {}\n"}),
+        ),
+        tool("code_index", serde_json::json!({"query": "definitions", "name": "beta"})),
+        // Same length as before, so only the hash can tell the file changed.
+        tool(
+            "write_file",
+            serde_json::json!({"path": "src/b.rs", "content": "pub fn gamm() {}\n"}),
+        ),
+        tool("code_index", serde_json::json!({"query": "definitions", "name": "gamm"})),
+        tool("code_index", serde_json::json!({"query": "definitions", "name": "beta"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    let out = |index: usize| results[index]["output"].as_str().unwrap().to_string();
+    assert!(out(0).contains("no match"), "{}", out(0));
+    assert!(out(2).contains("src/b.rs:1 beta"), "{}", out(2));
+    assert!(out(4).contains("src/b.rs:1 gamm"), "{}", out(4));
+    assert!(out(5).contains("no match"), "{}", out(5));
+}
+
 #[test]
 fn a_tool_that_can_only_fail_is_not_offered_to_the_model() {
     for profile in [
@@ -2655,6 +2688,47 @@ fn an_error_streak_resets_on_a_success_and_on_a_different_error() {
     assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Fine);
     assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Fine);
     assert_eq!(streak.observe("shell", "other", true), ErrorSignal::Stop);
+}
+
+#[test]
+fn errors_that_differ_only_in_numbers_count_as_the_same_error_but_other_text_does_not() {
+    use crate::engine::{ErrorSignal, ErrorStreak};
+    let mut streak = ErrorStreak::default();
+    assert_eq!(
+        streak.observe("shell", "src/main.rs:12:5: error[E0308]: mismatched types", true),
+        ErrorSignal::Fine
+    );
+    assert_eq!(
+        streak.observe("shell", "src/main.rs:48:9: error[E0308]: mismatched types", true),
+        ErrorSignal::Fine
+    );
+    assert_eq!(
+        streak.observe("shell", "src/main.rs:301:1: error[E0308]: mismatched types", true),
+        ErrorSignal::Warn
+    );
+    // A different file is a different error and restarts the count, also when
+    // the names differ only in a digit.
+    let mut streak = ErrorStreak::default();
+    for file in [
+        "a.rs",
+        "b.rs",
+        "c.rs",
+        "d.rs",
+        "chunk1.txt",
+        "chunk2.txt",
+        "chunk3.txt",
+        "1.txt",
+        "2.txt",
+        "3.txt",
+        "download (1).txt",
+        "download (2).txt",
+        "download (3).txt",
+    ] {
+        assert_eq!(
+            streak.observe("read_file", &format!("no such file: {file}"), true),
+            ErrorSignal::Fine
+        );
+    }
 }
 
 #[tokio::test]
