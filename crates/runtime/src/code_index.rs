@@ -21,7 +21,9 @@ pub(crate) const DESCRIPTION: &str =
      without its doc comment. Each other answer line is file:line name. A callers line for a call \
      through a path, such as math::add(1, 2), ends with (path math::add); a method call such as \
      obj.add() ends with (method, receiver type unknown), because the index does not know which \
-     type's add it reaches. Calls inside standard macros such as assert_eq! and println! are \
+     type's add it reaches. A Python or TypeScript call through a module bound by an import that \
+     names an indexed file, such as mod.add() after from pkg import mod, ends with (path mod.add, \
+     resolved to pkg/mod.py). Calls inside standard macros such as assert_eq! and println! are \
      recorded; calls inside other macros, and calls through helpers, closures or dynamic \
      dispatch, are not, so an empty callers answer does not show that nothing calls the name.";
 

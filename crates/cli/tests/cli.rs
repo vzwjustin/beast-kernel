@@ -753,6 +753,150 @@ fn callers_labels_path_and_method_calls_and_reads_std_macro_arguments() {
     );
 }
 
+/// A workspace whose Python and TypeScript files reach their modules through
+/// `from pkg import mod`, `import ... as`, default imports, namespace imports
+/// and `require`.
+fn write_import_binding_workspace(root: &std::path::Path) {
+    let files: [(&str, &str); 12] = [
+        ("pkg/__init__.py", ""),
+        ("pkg/mod.py", "def func():\n    return 1\n"),
+        ("pkg/other.py", "def func():\n    return 2\n"),
+        (
+            "app.py",
+            "from pkg import mod\nfrom pkg import other as o\nimport pkg.other as p\n\ndef run():\n    mod.func()\n    o.func()\n    p.func()\n",
+        ),
+        (
+            "test_mod.py",
+            "from pkg import mod\n\ndef test_mod():\n    assert mod.func() == 1\n",
+        ),
+        ("web/foo.ts", "export default function foo() {}\nexport function bar() {}\n"),
+        ("web/ns.ts", "export function nsfn() {}\n"),
+        ("web/cjs.js", "function cjsfn() {}\nmodule.exports = { cjsfn };\n"),
+        ("web/add.ts", "export default function add() {}\n"),
+        (
+            "web/app.ts",
+            "import foo from \"./foo\";\nimport * as ns from \"./ns\";\nimport plus from \"./add\";\nconst cjs = require(\"./cjs\");\n\nfoo.bar();\nns.nsfn();\ncjs.cjsfn();\nplus();\n",
+        ),
+        ("web/app.test.ts", "import foo from \"./foo\";\n\ntest(\"bar\", () => {\n  foo.bar();\n});\n"),
+        ("web/other.ts", "export function bar() {}\n"),
+    ];
+    for (path, text) in files {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+}
+
+fn stdout_lines(out: &std::process::Output) -> Vec<String> {
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // The index lists files in directory order, which differs between file
+    // systems, so the lines are compared sorted.
+    let mut lines: Vec<String> =
+        String::from_utf8(out.stdout.clone()).unwrap().lines().map(str::to_string).collect();
+    lines.sort();
+    lines
+}
+
+#[test]
+fn callers_follows_python_from_imports_and_typescript_default_namespace_and_require_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    write_import_binding_workspace(dir.path());
+
+    // `mod` and `o` are modules by `from pkg import ...`, `p` by `import ... as`.
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "func"])),
+        vec![
+            "app.py:6 func (path mod.func, resolved to pkg/mod.py)",
+            "app.py:7 func (path o.func, resolved to pkg/other.py)",
+            "app.py:8 func (path p.func, resolved to pkg/other.py)",
+            "test_mod.py:4 func (path mod.func, resolved to pkg/mod.py)",
+        ]
+    );
+    // A default import's member, through a path call, and the bare default
+    // import. `web/other.ts` also defines `bar`; no call reaches it.
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "bar"])),
+        vec![
+            "web/app.test.ts:4 bar (path foo.bar, resolved to web/foo.ts)",
+            "web/app.ts:6 bar (path foo.bar, resolved to web/foo.ts)",
+        ]
+    );
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "nsfn"])),
+        vec!["web/app.ts:7 nsfn (path ns.nsfn, resolved to web/ns.ts)"]
+    );
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "cjsfn"])),
+        vec!["web/app.ts:8 cjsfn (path cjs.cjsfn, resolved to web/cjs.js)"]
+    );
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "add"])),
+        vec!["web/app.ts:9 add (default import plus from web/add.ts)"]
+    );
+}
+
+#[test]
+fn graph_impact_follows_python_from_imports_and_typescript_bindings_and_require() {
+    let dir = tempfile::tempdir().unwrap();
+    write_import_binding_workspace(dir.path());
+    std::fs::create_dir_all(dir.path().join("pkg/sub")).unwrap();
+    std::fs::write(dir.path().join("pkg/sub/__init__.py"), "def inner():\n    pass\n").unwrap();
+    std::fs::write(dir.path().join("uses_sub.py"), "from pkg import sub\n\nsub.inner()\n").unwrap();
+    std::fs::write(dir.path().join("web/index.ts"), "export default function main() {}\n").unwrap();
+    std::fs::write(dir.path().join("web/uses_index.ts"), "import m from \"./index\";\nm();\n")
+        .unwrap();
+
+    let impact = |file: &str| {
+        let mut files: Vec<String> =
+            json_of(&beast(dir.path(), &["graph", "--impact", file, "--json"]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_string())
+                .collect();
+        files.sort();
+        files
+    };
+    assert_eq!(impact("pkg/mod.py"), vec!["app.py", "test_mod.py"]);
+    assert_eq!(impact("pkg/other.py"), vec!["app.py"]);
+    // The stem of a package's file is `__init__`; only the binding finds it.
+    assert_eq!(impact("pkg/sub/__init__.py"), vec!["uses_sub.py"]);
+    assert_eq!(impact("web/cjs.js"), vec!["web/app.ts"]);
+    assert_eq!(impact("web/ns.ts"), vec!["web/app.ts"]);
+    assert_eq!(impact("web/foo.ts"), vec!["web/app.test.ts", "web/app.ts"]);
+    assert_eq!(impact("web/index.ts"), vec!["web/uses_index.ts"]);
+}
+
+#[test]
+fn tests_for_follows_import_bindings_to_the_file_a_call_reaches() {
+    let dir = tempfile::tempdir().unwrap();
+    write_import_binding_workspace(dir.path());
+
+    // `test_mod.py` reaches `pkg/mod.py` through `from pkg import mod`.
+    let python = stdout_lines(&beast(dir.path(), &["tests-for", "pkg/mod.py"]));
+    assert!(
+        python.iter().any(|line| line.starts_with(
+            "test_mod.py:3 test_mod  [direct] calls func (path mod.func) defined in pkg/mod.py"
+        )),
+        "{python:?}"
+    );
+    // A change to `pkg/other.py`, which also defines `func`, does not select it.
+    let other = stdout_lines(&beast(dir.path(), &["tests-for", "pkg/other.py"]));
+    assert!(other.iter().all(|line| !line.contains("test_mod")), "{other:?}");
+
+    // `web/app.test.ts` calls `foo.bar()` for a default import of `./foo`.
+    let web = stdout_lines(&beast(dir.path(), &["tests-for", "web/foo.ts"]));
+    assert!(
+        web.iter().any(|line| line.starts_with(
+            "web/app.test.ts  [direct] calls bar (path foo.bar) defined in web/foo.ts"
+        )),
+        "{web:?}"
+    );
+    // `web/other.ts` also defines `bar`, but `foo` is `web/foo.ts`.
+    let unrelated = stdout_lines(&beast(dir.path(), &["tests-for", "web/other.ts"]));
+    assert!(unrelated.iter().all(|line| !line.contains("app.test.ts")), "{unrelated:?}");
+}
+
 #[test]
 fn tests_for_selects_from_git_changes_and_named_files_and_says_when_none() {
     let dir = tempfile::tempdir().unwrap();
