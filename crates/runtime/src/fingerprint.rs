@@ -206,6 +206,18 @@ impl Normalizer {
         Ok(Self { rules: compiled })
     }
 
+    /// A requirement written in a case, passed through the rules that apply to
+    /// its channel, so a normalized field in the output matches the same field in the text.
+    fn text(&self, stdout: bool, text: &str) -> String {
+        let mut text = text.to_string();
+        for (regex, replace, on_stdout, on_stderr) in &self.rules {
+            if (stdout && *on_stdout) || (!stdout && *on_stderr) {
+                text = regex.replace_all(&text, replace.as_str()).into_owned();
+            }
+        }
+        text
+    }
+
     fn apply(&self, mut observation: Observation) -> Observation {
         for (regex, replace, stdout, stderr) in &self.rules {
             if *stdout {
@@ -361,6 +373,7 @@ fn compare_channel(
 /// written requirements.
 fn compare(
     spec: &FingerprintSpec,
+    normalizer: &Normalizer,
     baseline: &BTreeMap<String, Observation>,
     candidate: &BTreeMap<String, Observation>,
 ) -> FingerprintReport {
@@ -407,7 +420,7 @@ fn compare(
                 name,
                 "stdout",
                 "required",
-                expected,
+                &normalizer.text(true, expected),
                 &actual.stdout,
                 &mut divergences,
             ),
@@ -425,7 +438,7 @@ fn compare(
                 name,
                 "stderr",
                 "required",
-                expected,
+                &normalizer.text(false, expected),
                 &actual.stderr,
                 &mut divergences,
             ),
@@ -468,7 +481,7 @@ pub fn compare_commands(spec: &FingerprintSpec, workspace: &Path) -> Result<Fing
     let normalizer = Normalizer::new(&spec.normalize)?;
     let reference = observe_all(&spec.reference, workspace, spec, &normalizer)?;
     let candidate = observe_all(&spec.candidate, workspace, spec, &normalizer)?;
-    Ok(compare(spec, &reference, &candidate))
+    Ok(compare(spec, &normalizer, &reference, &candidate))
 }
 
 /// Run the reference on every case and keep what it showed.
@@ -501,7 +514,7 @@ pub fn check(
     }
     let normalizer = Normalizer::new(&spec.normalize)?;
     let candidate = observe_all(&spec.candidate, workspace, spec, &normalizer)?;
-    Ok(compare(spec, &stored.observations, &candidate))
+    Ok(compare(spec, &normalizer, &stored.observations, &candidate))
 }
 
 fn stored_path(workspace: &Path, name: &str) -> Result<std::path::PathBuf> {
@@ -546,6 +559,11 @@ pub fn load(workspace: &Path, name: &str) -> Result<StoredFingerprint> {
         .map_err(|error| BeastError::Invalid(format!("{}: {error}", path.display())))
 }
 
+/// `text` as a TOML string, escaped by the TOML rules, not Rust's.
+fn toml_string(text: &str) -> String {
+    toml::Value::String(text.to_string()).to_string()
+}
+
 /// A spec fragment that pins what the reference did for each case that
 /// diverged, as `expect_*` requirements. It is what the reference showed, not
 /// a documented requirement: read it before keeping it.
@@ -565,18 +583,18 @@ pub fn suggested_cases(
         };
         text.push_str(&format!(
             "# Observed in the reference, not documented. Keep only what is a requirement.\n\
-             [[case]]\nname = {:?}\nargs = {}\nstdin = {:?}\n",
-            case.name,
+             [[case]]\nname = {}\nargs = {}\nstdin = {}\n",
+            toml_string(&case.name),
             toml::Value::try_from(&case.args)
                 .map(|v| v.to_string())
                 .unwrap_or_else(|_| "[]".into()),
-            case.stdin,
+            toml_string(&case.stdin),
         ));
         if let Some(code) = reference.exit_code {
             text.push_str(&format!("expect_exit = {code}\n"));
         }
-        text.push_str(&format!("expect_stdout = {:?}\n", reference.stdout));
-        text.push_str(&format!("expect_stderr = {:?}\n\n", reference.stderr));
+        text.push_str(&format!("expect_stdout = {}\n", toml_string(&reference.stdout)));
+        text.push_str(&format!("expect_stderr = {}\n\n", toml_string(&reference.stderr)));
     }
     text
 }
@@ -729,6 +747,33 @@ mod tests {
         for bad in ["", "../x", "a/b", "a.b"] {
             assert!(load(dir.path(), bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_requirement_is_normalized_like_the_output_it_is_compared_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(
+            "echo pid=1",
+            "echo pid=4242",
+            "[[normalize]]\npattern = \"pid=[0-9]+\"\nreplace = \"pid=N\"\n\
+             [[case]]\nname = \"c\"\nexpect_stdout = \"pid=4242\\n\"\n",
+        );
+        let report = compare_commands(&spec, dir.path()).unwrap();
+        assert!(!report.diverged(), "{report:?}");
+    }
+
+    #[test]
+    fn suggested_cases_stay_valid_toml_for_output_with_control_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec =
+            spec("printf 'a\\033[1mb\\tc\\n\"q\"\\\\'", "echo other", "[[case]]\nname = \"c\"\n");
+        let report = compare_commands(&spec, dir.path()).unwrap();
+        let seen = observe_reference(&spec, dir.path()).unwrap();
+        assert!(seen["c"].stdout.contains('\u{1b}'), "{:?}", seen["c"].stdout);
+        let text = suggested_cases(&spec, &seen, &report);
+        let reparsed =
+            FingerprintSpec::from_toml(&format!("candidate = [\"true\"]\n{text}")).unwrap();
+        assert_eq!(reparsed.cases[0].expect_stdout.as_deref(), Some(seen["c"].stdout.as_str()));
     }
 
     #[test]

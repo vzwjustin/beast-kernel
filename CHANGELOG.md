@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed: the code index returned nothing for a workspace that itself sits under `.beast`, `target`, `.git` or `node_modules` (for example a sub-agent's worktree in `.beast/worktrees/<name>`), because the skip rule read the absolute path. It now reads the part below the index root. `beast compete` also reports the `file:symbol` places each candidate touches and which candidates overlap.
+- Fixed: `fingerprint` normalizes a case's `expect_stdout` and `expect_stderr` with the same rules as the output, `--suggest` escapes strings by TOML rules, and `compete` counts a removed line that starts with `--` as a change.
+
 - `beast mutate <FILE> --test-command CMD [--max N] [--timeout-secs S]`: runs a shell test command against small mutants of one git-tracked, unmodified file (`==`/`!=`, `<`/`>=`, `>`/`<=`, `+`/`-`, `*`/`/`, `&&`/`||` or Python `and`/`or`, TypeScript `===`/`!==`, `true`/`false`; Rust, Python, TypeScript/JavaScript, Go) and reports KILLED, SURVIVED or TIMEOUT with a score. The file is backed up to `.beast/mutate-backup/` and restored byte for byte after every mutant, on error, on panic and on SIGINT/SIGTERM; a leftover backup blocks the next run. A failing baseline exits 2; a completed run exits 0 even with survivors. The contract command runner can now be stopped, which kills its process group.
 
 - `beast compete --test-command CMD <diffs...>`: each candidate diff is applied through the run's applier and policy in its own detached worktree, the command runs in each, and they are ranked (verified first, then by change size). Nothing is applied to the workspace. Exits 1 when none is verified.

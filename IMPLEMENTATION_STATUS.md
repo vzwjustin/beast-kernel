@@ -130,7 +130,7 @@ The brief has 46 sections. This table is the honest state of each build section.
 | 30 Distributed | Partial | Local worker, SSH supervision of four commands | Worker registration, artifact transfer |
 | 31 Self-improvement | Unimplemented | A path lock on protected files | Any optimizer or experiment |
 | 32 Optimization compiler | Partial | Profile inference, `beast plan` | Profile transitions, measured feature value |
-| 33 Semantic merge | Partial | File claims held for the length of a run | Symbol-level conflicts |
+| 33 Semantic merge | Partial | File claims held for the length of a run. `beast compete` reports which symbol each candidate diff touches (the nearest definition above each changed line, from the base's index) and which candidates touch the same symbol or file | Merging anything, symbol-level conflict checks for sub-agent batches or parallel runs, and an exact symbol extent (the index records a start line only) |
 | 34 Benchmark lab | Unimplemented | A filter timing fixture, `beast eval` that records no official score | SWE-bench, Terminal-Bench, ablations |
 | 35 Resource governor | Partial | Per-session request, tool, token, cost, and wall limits. A cost limit over 24 hours for the workspace's database. Opt-in per-process CPU seconds, address-space MiB and largest-file MiB for each shell command, tested on Linux with and without bwrap | Limits across a process tree, resident-memory or cgroup limits, a process-count limit, a report of a memory-limit failure, total disk. A budget across workspaces |
 | 36 Mission control | Partial | One Ratatui view and a status page | Live streaming, the macOS app is unbuilt |

@@ -42,6 +42,11 @@ pub struct CandidateResult {
     pub files: Vec<String>,
     pub lines_added: usize,
     pub lines_removed: usize,
+    /// What the diff touches, as `file:symbol` where the base's index has a
+    /// definition at or before the changed line, else the bare file. The symbol
+    /// is the nearest definition above the line, which is wrong for a change in
+    /// the gap after a function's end and for code that is not a definition.
+    pub touches: Vec<String>,
     pub exit_code: Option<i32>,
     /// Tests that failed here and passed on the base.
     pub new_failures: Vec<String>,
@@ -58,28 +63,183 @@ pub struct CompeteReport {
     /// Best first: verified candidates by change size, then the rest by how
     /// few new failures they added, then by change size.
     pub ranking: Vec<CandidateResult>,
+    /// Pairs of candidates that touch the same symbol or file. Two verified
+    /// candidates that overlap are alternatives; two that do not may be able
+    /// to be combined, which this does not try.
+    pub overlaps: Vec<Overlap>,
     /// The first verified candidate, if there is one.
     pub winner: Option<String>,
     pub note: &'static str,
 }
 
-const NOTE: &str = "ranked by test result and then change size only; maintainability, \
-                    performance and security were not scored, and nothing was applied";
+/// Two candidates that touch the same place.
+#[derive(Clone, Debug, Serialize)]
+pub struct Overlap {
+    pub a: String,
+    pub b: String,
+    pub shared: Vec<String>,
+}
 
-fn changed_lines(diff: &str) -> (usize, usize) {
-    let mut added = 0;
-    let mut removed = 0;
+const NOTE: &str = "ranked by test result and then change size only; maintainability, \
+                    performance and security were not scored, and nothing was applied. Touched \
+                    symbols are the nearest definition above each changed line, an approximation";
+
+/// One meaningful line of a unified diff.
+enum Row {
+    /// A file section begins: the path the new side names, or the old side's for a deletion.
+    File(String),
+    /// A hunk begins at this line of the old file.
+    Hunk {
+        old_start: u32,
+        old_empty: bool,
+    },
+    Removed,
+    Added,
+    Context,
+}
+
+/// The lines of `diff` that count, with the headers told apart from the hunk
+/// body by the counts in each `@@` line. A removed line that reads `-- note`
+/// is `--- note` in the diff and is not mistaken for a file header.
+fn rows(diff: &str) -> Vec<Row> {
+    let path_of = |text: &str| -> Option<String> {
+        let path = text.split_whitespace().next()?;
+        let path = path.strip_prefix("a/").or_else(|| path.strip_prefix("b/")).unwrap_or(path);
+        (path != "/dev/null").then(|| path.to_string())
+    };
+    let number = |text: Option<&str>| text.and_then(|n| n.parse::<u32>().ok());
+    let mut out = Vec::new();
+    let mut old_path: Option<String> = None;
+    let (mut remaining_old, mut remaining_new) = (0u32, 0u32);
     for line in diff.lines() {
-        if line.starts_with("+++") || line.starts_with("---") {
-            continue;
-        }
-        if line.starts_with('+') {
-            added += 1;
-        } else if line.starts_with('-') {
-            removed += 1;
+        if remaining_old > 0 || remaining_new > 0 {
+            match line.chars().next() {
+                Some('-') => {
+                    remaining_old = remaining_old.saturating_sub(1);
+                    out.push(Row::Removed);
+                }
+                Some('+') => {
+                    remaining_new = remaining_new.saturating_sub(1);
+                    out.push(Row::Added);
+                }
+                Some('\\') => {}
+                _ => {
+                    remaining_old = remaining_old.saturating_sub(1);
+                    remaining_new = remaining_new.saturating_sub(1);
+                    out.push(Row::Context);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            old_path = path_of(rest);
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            if let Some(path) = path_of(rest).or_else(|| old_path.clone()) {
+                out.push(Row::File(path));
+            }
+        } else if let Some(rest) = line.strip_prefix("@@ -") {
+            let (old, new) = rest.split_once(" +").unwrap_or((rest, ""));
+            let mut old = old.split(',');
+            let old_start = number(old.next()).unwrap_or(1);
+            remaining_old = number(old.next()).unwrap_or(1);
+            let new_count = new.split_whitespace().next().and_then(|n| n.split_once(','));
+            remaining_new = new_count.and_then(|(_, count)| number(Some(count))).unwrap_or(1);
+            out.push(Row::Hunk { old_start, old_empty: remaining_old == 0 });
         }
     }
+    out
+}
+
+fn changed_lines(diff: &str) -> (usize, usize) {
+    let all = rows(diff);
+    let added = all.iter().filter(|row| matches!(row, Row::Added)).count();
+    let removed = all.iter().filter(|row| matches!(row, Row::Removed)).count();
     (added, removed)
+}
+
+/// The lines of the old file each file of `diff` touches: a removed line, or
+/// the line an insertion follows.
+fn old_side_lines(diff: &str) -> std::collections::BTreeMap<String, Vec<u32>> {
+    let mut touched: std::collections::BTreeMap<String, Vec<u32>> =
+        std::collections::BTreeMap::new();
+    let mut file: Option<String> = None;
+    let mut cursor: u32 = 0;
+    for row in rows(diff) {
+        match row {
+            Row::File(name) => {
+                touched.entry(name.clone()).or_default();
+                file = Some(name);
+            }
+            Row::Hunk { old_start, old_empty } => {
+                cursor = if old_empty { old_start + 1 } else { old_start };
+            }
+            Row::Removed => {
+                if let Some(name) = &file {
+                    touched.entry(name.clone()).or_default().push(cursor);
+                }
+                cursor += 1;
+            }
+            Row::Added => {
+                if let Some(name) = &file {
+                    touched.entry(name.clone()).or_default().push(cursor.saturating_sub(1).max(1));
+                }
+            }
+            Row::Context => cursor += 1,
+        }
+    }
+    touched
+}
+
+/// What `diff` touches, by symbol where the base's index allows and by file otherwise.
+fn touches(diff: &str, index: &beast_index::CodeIndex) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    for (file, lines) in old_side_lines(diff) {
+        let mut definitions: Vec<(u32, &str)> = index
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind != "call" && symbol.path == file)
+            .map(|symbol| (symbol.line, symbol.name.as_str()))
+            .collect();
+        definitions.sort_unstable();
+        if lines.is_empty() {
+            found.insert(file.clone());
+        }
+        for line in lines {
+            match definitions.iter().rev().find(|(start, _)| *start <= line) {
+                Some((_, name)) => found.insert(format!("{file}:{name}")),
+                None => found.insert(file.clone()),
+            };
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Pairs of candidates with a place in common.
+fn overlaps(results: &[CandidateResult]) -> Vec<Overlap> {
+    let mut pairs = Vec::new();
+    for (i, first) in results.iter().enumerate() {
+        for second in &results[i + 1..] {
+            // A bare file entry also overlaps any symbol entry of that file.
+            let shared: Vec<String> = first
+                .touches
+                .iter()
+                .filter(|place| {
+                    second.touches.iter().any(|other| {
+                        place == &other
+                            || other
+                                .strip_prefix(place.as_str())
+                                .is_some_and(|rest| rest.starts_with(':'))
+                            || place
+                                .strip_prefix(other.as_str())
+                                .is_some_and(|rest| rest.starts_with(':'))
+                    })
+                })
+                .cloned()
+                .collect();
+            if !shared.is_empty() {
+                pairs.push(Overlap { a: first.name.clone(), b: second.name.clone(), shared });
+            }
+        }
+    }
+    pairs
 }
 
 /// A worktree that is removed when it goes out of scope, however the run ends.
@@ -138,6 +298,7 @@ pub fn compete(
     let base = run_test_command(&base_tree.path, test_command)?;
     let base_failures: BTreeSet<String> = base.failure_set().into_iter().collect();
 
+    let base_index = beast_index::index_path(&base_tree.path).map_err(BeastError::Other)?;
     let mut results = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
         let (tree, _) = scratch(workspace, &format!("compete-{index}"))?;
@@ -149,6 +310,7 @@ pub fn compete(
             files: patch_target_paths(&candidate.diff),
             lines_added,
             lines_removed,
+            touches: touches(&candidate.diff, &base_index),
             exit_code: None,
             new_failures: Vec::new(),
             verified: false,
@@ -180,12 +342,14 @@ pub fn compete(
             result.lines_added + result.lines_removed,
         )
     });
+    let overlaps = overlaps(&ranking);
     let winner = ranking.first().filter(|result| result.verified).map(|result| result.name.clone());
     Ok(CompeteReport {
         base_revision: revision,
         base_exit_code: base.exit_code,
         base_failures: base_failures.into_iter().collect(),
         ranking,
+        overlaps,
         winner,
         note: NOTE,
     })
@@ -275,6 +439,63 @@ mod tests {
             .map(|entries| entries.count())
             .unwrap_or(0);
         assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn candidates_that_touch_the_same_symbol_overlap_and_disjoint_ones_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        fs::write(
+            dir.path().join("lib.rs"),
+            "pub fn one() -> i32 {\n    1\n}\n\npub fn two() -> i32 {\n    2\n}\n",
+        )
+        .unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(
+            dir.path(),
+            &[
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        let edit = |line: u32, from: &str, to: &str| {
+            format!("--- a/lib.rs\n+++ b/lib.rs\n@@ -{line} +{line} @@\n-    {from}\n+    {to}\n")
+        };
+        let candidates = [
+            Candidate { name: "a".into(), diff: edit(2, "1", "10") },
+            Candidate { name: "b".into(), diff: edit(6, "2", "20") },
+            Candidate { name: "c".into(), diff: edit(2, "1", "11") },
+        ];
+        let report = compete(dir.path(), &config(dir.path()), &candidates, "true").unwrap();
+        let touched =
+            |name: &str| report.ranking.iter().find(|r| r.name == name).unwrap().touches.clone();
+        assert_eq!(touched("a"), ["lib.rs:one"], "{report:?}");
+        assert_eq!(touched("b"), ["lib.rs:two"], "{report:?}");
+        assert_eq!(report.overlaps.len(), 1, "{:?}", report.overlaps);
+        let pair = &report.overlaps[0];
+        assert_eq!((pair.a.as_str(), pair.b.as_str()), ("a", "c"));
+        assert_eq!(pair.shared, ["lib.rs:one"]);
+    }
+
+    #[test]
+    fn a_removed_line_that_starts_with_two_dashes_is_counted_not_read_as_a_header() {
+        let diff =
+            "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n--- old comment\n+-- new comment\n keep\n";
+        assert_eq!(changed_lines(diff), (1, 1));
+        assert_eq!(old_side_lines(diff)["q.sql"], [1, 1]);
+        // Two files, one hunk each, and an added line that starts with `++`.
+        let two = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n x\n+++ y\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-1\n+2\n";
+        assert_eq!(changed_lines(two), (2, 1));
+        let files: Vec<String> = old_side_lines(two).into_keys().collect();
+        assert_eq!(files, ["a.txt", "b.txt"]);
     }
 
     #[test]
