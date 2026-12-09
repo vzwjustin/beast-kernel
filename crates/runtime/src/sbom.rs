@@ -281,20 +281,102 @@ pub fn add_licenses(bom: &mut Value, metadata: &str) -> Result<usize> {
     Ok(matched)
 }
 
+/// SPDX license ids a declared license may name. Not the whole SPDX list: a
+/// valid id missing here is kept as a license name, never claimed as an id.
+const SPDX_IDS: &[&str] = &[
+    "0BSD",
+    "AGPL-3.0",
+    "AGPL-3.0-only",
+    "AGPL-3.0-or-later",
+    "Apache-1.1",
+    "Apache-2.0",
+    "Artistic-2.0",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSD-4-Clause",
+    "BSL-1.0",
+    "CC-BY-4.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "EPL-1.0",
+    "EPL-2.0",
+    "GPL-2.0",
+    "GPL-2.0-only",
+    "GPL-2.0-or-later",
+    "GPL-3.0",
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    "HPND",
+    "ISC",
+    "LGPL-2.0",
+    "LGPL-2.0-only",
+    "LGPL-2.0-or-later",
+    "LGPL-2.1",
+    "LGPL-2.1-only",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later",
+    "MIT",
+    "MIT-0",
+    "MPL-1.1",
+    "MPL-2.0",
+    "NCSA",
+    "OFL-1.1",
+    "OpenSSL",
+    "PSF-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Unlicense",
+    "WTFPL",
+    "Zlib",
+];
+
+/// SPDX license exceptions, the word after `WITH`.
+const SPDX_EXCEPTIONS: &[&str] = &[
+    "Autoconf-exception-3.0",
+    "Bison-exception-2.2",
+    "Classpath-exception-2.0",
+    "GCC-exception-3.1",
+    "LLVM-exception",
+];
+
+/// Whether `expression` is an SPDX license expression made of the ids above:
+/// ids (a `+` may follow one), `AND`, `OR`, `WITH <exception>` and balanced
+/// parentheses, in an order that parses. A dangling operator, an empty operand
+/// or an unknown word fails.
+fn is_spdx_expression(expression: &str) -> bool {
+    let padded = expression.replace('(', " ( ").replace(')', " ) ");
+    let (mut expect_term, mut after_id, mut expect_exception, mut depth) =
+        (true, false, false, 0i32);
+    let mut any = false;
+    for word in padded.split_whitespace() {
+        match word {
+            "(" if expect_term => depth += 1,
+            ")" if !expect_term && !expect_exception && depth > 0 => depth -= 1,
+            "AND" | "OR" if !expect_term && !expect_exception => {
+                (expect_term, after_id) = (true, false);
+            }
+            "WITH" if after_id => (after_id, expect_exception) = (false, true),
+            _ if expect_exception && SPDX_EXCEPTIONS.contains(&word) => expect_exception = false,
+            _ if expect_term && SPDX_IDS.contains(&word.strip_suffix('+').unwrap_or(word)) => {
+                (expect_term, after_id, any) = (false, true, true);
+            }
+            _ => return false,
+        }
+    }
+    any && !expect_term && !expect_exception && depth == 0
+}
+
 /// The CycloneDX `licenses` array for one declared license. Cargo's field is an
-/// SPDX expression, older crates use `/` for OR. A string made only of SPDX
-/// tokens becomes an `expression`; anything else is kept as a license name,
-/// not claimed to be an SPDX id.
+/// SPDX expression, and older crates use `/` for OR. Text that parses as an
+/// expression of known SPDX ids becomes an `expression`; anything else, such as
+/// `Proprietary`, `MIT/` or an id this list lacks, is kept as a license name and
+/// not claimed to be SPDX.
 fn license_entry(declared: &str) -> Value {
     let expression = declared.replace('/', " OR ");
-    let spdx_text = expression.split_whitespace().all(|word| {
-        matches!(word, "OR" | "AND" | "WITH")
-            || word
-                .trim_matches(['(', ')'])
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || ".+-".contains(c))
-    });
-    if spdx_text && !expression.trim().is_empty() {
+    if is_spdx_expression(&expression) {
         json!([{"expression": expression.split_whitespace().collect::<Vec<_>>().join(" ")}])
     } else {
         json!([{"license": {"name": declared}}])
@@ -350,6 +432,36 @@ mod tests {
     ) {
         assert_eq!(license_entry("MIT")[0]["expression"], "MIT");
         assert_eq!(license_entry("Custom License v2!")[0]["license"]["name"], "Custom License v2!");
+        // Plain words and a stray slash are kept as names, not claimed as SPDX.
+        for text in [
+            "Proprietary",
+            "Custom License",
+            "MIT/",
+            "/",
+            "MIT OR",
+            "OR MIT",
+            "MIT AND OR Apache-2.0",
+            "MIT WITH",
+            "((MIT)",
+            "(MIT",
+            "MIT)",
+            "()",
+            "",
+            "mit",
+            "Apache-2.0 WITH Nonsense",
+        ] {
+            assert_eq!(license_entry(text)[0]["license"]["name"], text, "{text:?}");
+        }
+        // Real expressions, including a legacy slash, a `+`, `WITH` and nesting.
+        for (text, expected) in [
+            ("MIT/Apache-2.0", "MIT OR Apache-2.0"),
+            ("GPL-3.0+", "GPL-3.0+"),
+            ("Apache-2.0 WITH LLVM-exception", "Apache-2.0 WITH LLVM-exception"),
+            ("(MIT OR Apache-2.0) AND Unicode-3.0", "(MIT OR Apache-2.0) AND Unicode-3.0"),
+            ("ISC AND (Apache-2.0 OR (ISC OR MIT))", "ISC AND (Apache-2.0 OR (ISC OR MIT))"),
+        ] {
+            assert_eq!(license_entry(text)[0]["expression"], expected, "{text:?}");
+        }
         let mut bom = sbom_from_lock(
             "version = 4\n\
              [[package]]\nname = \"twin\"\nversion = \"1.0.0\"\n\
