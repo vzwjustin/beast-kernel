@@ -897,6 +897,153 @@ fn tests_for_follows_import_bindings_to_the_file_a_call_reaches() {
     assert!(unrelated.iter().all(|line| !line.contains("app.test.ts")), "{unrelated:?}");
 }
 
+/// A workspace with a Python package, a TypeScript directory and a Rust crate
+/// that forward names from the files that define them, and a decoy file in
+/// each that defines the same names.
+fn write_reexport_workspace(root: &std::path::Path) {
+    let files: [(&str, &str); 17] = [
+        ("pkg/__init__.py", "from .mod import f\nfrom .mod import g as h\nfrom .more import *\n"),
+        ("pkg/mod.py", "def f():\n    return 1\n\ndef g():\n    return 2\n"),
+        ("pkg/more.py", "def m():\n    return 3\n"),
+        ("pkg/decoy.py", "def f():\n    return 4\n\ndef g():\n    return 5\n\ndef m():\n    return 6\n"),
+        (
+            "test_pkg.py",
+            "import pkg\nfrom pkg import f, h, m\n\ndef test_bare():\n    assert f() == 1\n\ndef test_alias():\n    assert h() == 2\n\ndef test_star():\n    assert m() == 3\n\ndef test_attribute():\n    assert pkg.f() == 1\n",
+        ),
+        ("web/lib/index.ts", "export { x } from \"./ymod\";\nexport * from \"./more\";\n"),
+        ("web/lib/ymod.ts", "export function x() {}\n"),
+        ("web/lib/more.ts", "export function mo() {}\n"),
+        ("web/decoy.ts", "export function x() {}\nexport function mo() {}\n"),
+        (
+            "web/app.test.ts",
+            "import { x, mo } from \"./lib\";\n\ntest(\"both\", () => {\n  x();\n  mo();\n});\n",
+        ),
+        (
+            "rs/src/lib.rs",
+            "mod math;\nmod other;\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn uses_other() {\n        assert_eq!(other::add(1, 2), 3);\n    }\n}\n",
+        ),
+        ("rs/src/math.rs", "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"),
+        ("rs/src/other.rs", "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"),
+        ("rs/Cargo.toml", "[package]\nname = \"rs\"\nversion = \"0.1.0\"\n"),
+        ("README.md", "notes\n"),
+        ("pkg/README.md", "notes\n"),
+        ("web/README.md", "notes\n"),
+    ];
+    for (path, text) in files {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+}
+
+#[test]
+fn callers_follows_reexports_to_the_defining_file_and_a_rust_module_qualifier() {
+    let dir = tempfile::tempdir().unwrap();
+    write_reexport_workspace(dir.path());
+
+    // `from pkg import f` and `pkg.f()` reach `pkg/mod.py` through
+    // `pkg/__init__.py`, not `pkg/decoy.py`.
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "f"])),
+        vec![
+            "test_pkg.py:14 f (path pkg.f, resolved to pkg/mod.py, re-exported by pkg/__init__.py)",
+            "test_pkg.py:5 f (imported from pkg/mod.py, re-exported by pkg/__init__.py)",
+        ]
+    );
+    // The call is `h()`; `pkg/mod.py` defines it as `g`.
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "g"])),
+        vec!["test_pkg.py:8 g (imported as h from pkg/mod.py)"]
+    );
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "m"])),
+        vec!["test_pkg.py:11 m (imported from pkg/more.py, re-exported by pkg/__init__.py)"]
+    );
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "x"])),
+        vec![
+            "web/app.test.ts:4 x (imported from web/lib/ymod.ts, re-exported by web/lib/index.ts)"
+        ]
+    );
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "mo"])),
+        vec![
+            "web/app.test.ts:5 mo (imported from web/lib/more.ts, re-exported by web/lib/index.ts)"
+        ]
+    );
+    // `other::add()` in the crate's test names `rs/src/other.rs`.
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "add"])),
+        vec!["rs/src/lib.rs:10 add (path other::add, resolved to rs/src/other.rs)"]
+    );
+}
+
+#[test]
+fn graph_impact_follows_reexports_to_the_importers_of_the_package_or_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    write_reexport_workspace(dir.path());
+    let impact = |file: &str| {
+        let mut files: Vec<String> =
+            json_of(&beast(dir.path(), &["graph", "--impact", file, "--json"]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_string())
+                .collect();
+        files.sort();
+        files
+    };
+    assert_eq!(impact("pkg/mod.py"), vec!["pkg/__init__.py", "test_pkg.py"]);
+    assert_eq!(impact("pkg/more.py"), vec!["pkg/__init__.py", "test_pkg.py"]);
+    assert_eq!(impact("pkg/decoy.py"), Vec::<String>::new());
+    assert_eq!(impact("web/lib/ymod.ts"), vec!["web/app.test.ts", "web/lib/index.ts"]);
+    assert_eq!(impact("web/decoy.ts"), Vec::<String>::new());
+}
+
+#[test]
+fn tests_for_selects_by_the_defining_file_through_reexports_and_a_rust_module_qualifier() {
+    let dir = tempfile::tempdir().unwrap();
+    write_reexport_workspace(dir.path());
+    let selected_tests = |file: &str| -> Vec<String> {
+        stdout_lines(&beast(dir.path(), &["tests-for", file]))
+            .into_iter()
+            .filter(|line| line.contains("[direct]"))
+            .collect()
+    };
+
+    let module = selected_tests("pkg/mod.py");
+    assert_eq!(module.len(), 3, "{module:?}");
+    assert!(
+        module.iter().any(|line| line.contains("test_attribute")
+            && line.contains(
+                "calls f (path pkg.f) defined in pkg/mod.py (re-exported by pkg/__init__.py)"
+            )),
+        "{module:?}"
+    );
+    assert!(module.iter().all(|line| !line.contains("test_star")), "{module:?}");
+    let star = selected_tests("pkg/more.py");
+    assert_eq!(star.len(), 1, "{star:?}");
+    assert!(star[0].contains("test_star"), "{star:?}");
+    // The decoy defines `f`, `g` and `m`, but no test reaches it.
+    assert!(selected_tests("pkg/decoy.py").is_empty());
+
+    let web = selected_tests("web/lib/ymod.ts");
+    assert_eq!(web.len(), 1, "{web:?}");
+    assert!(web[0].contains("calls x defined in web/lib/ymod.ts (re-exported by web/lib/index.ts)"));
+    assert!(selected_tests("web/decoy.ts").is_empty());
+
+    // `other::add()` is `rs/src/other.rs`; a change to `rs/src/math.rs`, which
+    // also defines `add`, does not select the test.
+    let other = selected_tests("rs/src/other.rs");
+    assert_eq!(other.len(), 1, "{other:?}");
+    assert!(other[0].contains("uses_other"), "{other:?}");
+    assert!(
+        other[0].contains("calls add (path other::add) defined in rs/src/other.rs"),
+        "{other:?}"
+    );
+    assert!(selected_tests("rs/src/math.rs").is_empty());
+}
+
 #[test]
 fn code_search_ranks_by_word_match_shows_score_parts_and_rejects_bad_input() {
     let dir = tempfile::tempdir().unwrap();
