@@ -1359,6 +1359,20 @@ mod tests {
         assert_eq!(read("eval/holdout/case.txt"), "expected 6\n");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_signalled_shell_command_reports_128_plus_the_signal_with_no_limit_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path(), false);
+        assert!(!ctx.shell_limits.any());
+        // The shell itself is killed (SIGKILL is 9), so there is no exit code.
+        let output = execute_tool(&ctx, "shell", &serde_json::json!({ "command": "kill -9 $$" }));
+        assert_eq!(output.exit_code, Some(137), "{}", output.content);
+        assert!(output.is_error);
+        // No limit is set, so no note about one is added.
+        assert!(!output.content.contains("[harness]"), "{}", output.content);
+    }
+
     #[test]
     fn a_shell_command_cannot_rewrite_or_plant_the_architecture_baseline() {
         let dir = tempfile::tempdir().unwrap();

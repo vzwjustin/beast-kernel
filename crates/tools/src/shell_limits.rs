@@ -49,13 +49,13 @@ impl ShellLimits {
         let mut script = String::new();
         // The soft limit is one second under the hard one so the process gets
         // SIGXCPU, which says what happened. With equal limits Linux sends
-        // SIGKILL, which looks like any other kill.
+        // SIGKILL, which looks like any other kill. Only the soft limit has to
+        // be set: a hard limit already at `cpu_seconds` cannot be raised, and
+        // then the command still runs under the limit, with a plain kill.
         if self.cpu_seconds > 0 {
             let hard = self.cpu_seconds.saturating_add(1);
-            script.push_str(&apply(
-                &format!("ulimit -S -t {} && ulimit -H -t {hard}", self.cpu_seconds),
-                "CPU time",
-            ));
+            script.push_str(&apply(&format!("ulimit -S -t {}", self.cpu_seconds), "CPU time"));
+            script.push_str(&format!("ulimit -H -t {hard} 2>/dev/null; "));
         }
         if self.memory_mb > 0 {
             // `ulimit -v` counts KiB.
@@ -133,7 +133,8 @@ mod tests {
     fn the_wrapper_sets_each_limit_before_the_quoted_command() {
         let limits = ShellLimits { cpu_seconds: 3, memory_mb: 256, file_mb: 2 };
         let wrapped = limits.wrap("echo 'a'; echo \"b\"");
-        assert!(wrapped.starts_with("ulimit -S -t 3 && ulimit -H -t 4 || {"), "{wrapped}");
+        assert!(wrapped.starts_with("ulimit -S -t 3 || {"), "{wrapped}");
+        assert!(wrapped.contains("ulimit -H -t 4 2>/dev/null; "), "{wrapped}");
         assert!(wrapped.contains("ulimit -v 262144 || {"), "{wrapped}");
         assert!(wrapped.contains("ulimit -f 4096 || {"), "{wrapped}");
         assert!(wrapped.ends_with("exec sh -c 'echo '\\''a'\\''; echo \"b\"'"), "{wrapped}");
@@ -156,6 +157,20 @@ mod tests {
         assert!(String::from_utf8_lossy(&output.stdout).is_empty());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("CPU time limit could not be applied"), "{stderr}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_limit_already_at_the_cpu_limit_does_not_refuse_the_command() {
+        // The outer shell sets soft and hard to 2 s. The wrapper cannot raise
+        // the hard limit to 3 s, but the 2 s limit holds, so the command runs.
+        let wrapped = ShellLimits { cpu_seconds: 2, ..ShellLimits::default() }.wrap("echo ran");
+        let output = std::process::Command::new("sh")
+            .args(["-c", &format!("ulimit -t 2; {wrapped}")])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ran");
     }
 
     #[test]
