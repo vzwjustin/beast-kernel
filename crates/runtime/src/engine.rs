@@ -537,8 +537,23 @@ async fn escalate(
     mut report: RunReport,
 ) -> Result<RunReport> {
     let mut config = chosen.clone();
+    let mut last_findings: Option<String> = None;
     for attempt in 1..=chosen.max_escalations {
         if report.verdict != Verdict::Rejected {
+            break;
+        }
+        // The stronger model was given these findings and the contract found
+        // the same ones again. Another tier would be paid for the same result.
+        let findings = rejection_findings(&report);
+        if last_findings.as_deref() == Some(findings.as_str()) {
+            store.append_event(
+                &report.session_id,
+                "escalation_stopped",
+                serde_json::json!({
+                    "model": config.model,
+                    "reason": "the contract found the same problems after the last attempt",
+                }),
+            )?;
             break;
         }
         let candidates: Vec<ModelCard> = crate::report::workspace_registry(root)?
@@ -565,7 +580,8 @@ async fn escalate(
         )?;
         config = BeastConfig { model: next.id.clone(), ..config };
         let mut again = request.clone();
-        again.escalation = Some(rejection_findings(&report));
+        again.escalation = Some(findings.clone());
+        last_findings = Some(findings);
         again.follow_up = None;
         again.failover_script = None;
         again.script = request.script.as_ref().and_then(|_| {

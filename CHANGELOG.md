@@ -4,6 +4,7 @@
 
 Stagnation:
 
+- Escalation stops when a stronger model's attempt is rejected with exactly the findings the previous attempt was given (same unsatisfied checks, details and new failing tests): an `escalation_stopped` event records the reason and no further tier is asked. Tested with a third tier added through `.beast/models.toml`. Findings that differ only in changing output (a timing, a temp path) look different and do not stop it.
 - The repeated-error signal reads each standalone number in the first 200 characters of an error as `#`, so `main.rs:12: error` and `main.rs:48: error` count as the same error. A number is collapsed only with a space, `:`, `=` or `,` on each side; any other neighbour (a letter, `_`, `.`, `-`, `/`, a bracket) keeps its digits, so `chunk1.txt`, `1.txt`, `download (1).txt` and `E0308` stay different errors. Unit-tested on the streak; the run-loop acceptance test is unchanged and passes.
 
 Code intelligence:
