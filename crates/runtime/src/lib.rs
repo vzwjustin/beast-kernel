@@ -717,7 +717,17 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "architecture_genome",
         true,
-        "beast genome snapshot records a deterministic baseline of the Cargo workspace's crate-to-crate dependency graph in .beast/genome.json, and beast genome drift reports crates and edges added or removed since, flagging added edges a declared boundary forbids. Manifests only: no features, versions, or symbol-level graph; members are the root Cargo.toml's [workspace] members (a directory or dir/*, minus exclude; any other glob is an error), else the directories under crates/; a manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
+        "beast genome snapshot records a deterministic baseline of the workspace's dependency graphs in .beast/genome.json, and beast genome drift reports what changed since (exit 1 on any drift). Cargo: crates, normal/dev/build edges, each crate's declared features and each edge's optional flag and enabled features, with added edges checked against declared boundary rules; [workspace] members accept glob syntax (**, prefix-*, *-suffix, ?, [..]) and exclude is a literal path as Cargo reads it. npm: a root package.json with workspaces (array or {packages}) is snapshotted with package edges in dependencies, dev, peer and optional kept apart; mixed repos record both. Manifests only: no lock files or resolved versions, features switched on through other features are not followed, implicit Cargo path-dependency members are not added, pnpm-workspace.yaml and other ecosystems are not read, boundary rules apply to Cargo edges only, and there is no symbol-level graph. A baseline written by an older build reads as features and npm not recorded: only crate and edge drift is reported until it is replaced with --overwrite. A manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
+    ));
+    reports.push(report(
+        "symbol_search",
+        true,
+        "beast code-search and the code_index search query rank indexed definitions against a task description by lexical BM25-style word match over symbol name, file path and the comment above the definition, with a light stemmer, a call-site (by name) nudge, an uncommitted-file nudge, and printed score parts. It is not semantic: no embeddings or synonyms, the boosts are untuned and no relevance benchmark has been run (test functions with long descriptive names can outrank the code they test). Parent and signature are not scored (the index keeps neither). It runs only on request; nothing ranks or prefetches symbols into a run's context automatically",
+    ));
+    reports.push(report(
+        "import_bindings",
+        true,
+        "Python from-imports of modules and import-as, and TS/JS default, namespace and require bindings of relative paths, are resolved to the indexed file they name, so callers, graph --impact and tests-for follow them (a test is selected for a change to that file only, not another file defining the same name). A name that does not resolve to exactly one indexed file stays a method call. Not handled: shadowing, re-export chains through __init__.py or index.ts, module.exports =, TS path aliases, and calls more than one segment below the bound name",
     ));
     reports.push(report(
         "mutation_testing",
