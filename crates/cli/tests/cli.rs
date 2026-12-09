@@ -704,6 +704,65 @@ fn callers_prints_helper_and_none_for_a_definition_only() {
 }
 
 #[test]
+fn tests_for_selects_from_git_changes_and_named_files_and_says_when_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    init_repo(&repo);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/math.rs"), "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n")
+        .unwrap();
+    std::fs::write(
+        repo.join("src/checks.rs"),
+        "#[test]\nfn uses_add() {\n    let sum = add(1, 2);\n    assert_eq!(sum, 3);\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/other.rs"),
+        "#[test]\nfn untouched() {\n    let one = 1;\n    assert_eq!(one, 1);\n}\n",
+    )
+    .unwrap();
+    commit_all(&repo, "code");
+
+    let clean = beast(&repo, &["tests-for"]);
+    assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
+    let clean_out = String::from_utf8(clean.stdout).unwrap();
+    assert!(clean_out.contains("no changed files"), "{clean_out}");
+    assert!(clean_out.contains("no affected tests found"), "{clean_out}");
+    assert!(clean_out.contains("not a substitute for the full suite"), "{clean_out}");
+
+    std::fs::write(repo.join("src/math.rs"), "pub fn add(a: i32, b: i32) -> i32 {\n    b + a\n}\n")
+        .unwrap();
+    let dirty = beast(&repo, &["tests-for"]);
+    assert!(dirty.status.success(), "{}", String::from_utf8_lossy(&dirty.stderr));
+    let dirty_out = String::from_utf8(dirty.stdout).unwrap();
+    assert!(
+        dirty_out.contains("src/checks.rs:2 uses_add  [direct] calls add defined in src/math.rs"),
+        "{dirty_out}"
+    );
+    assert!(!dirty_out.contains("untouched"), "{dirty_out}");
+
+    let named = json_of(&beast(&repo, &["tests-for", "src/other.rs", "--json"]));
+    assert_eq!(named["changed"], serde_json::json!(["src/other.rs"]));
+    assert_eq!(named["tests"][0]["function"], "untouched");
+    assert_eq!(named["tests"][0]["rule"], "in_changed_file");
+    assert_eq!(named["tests"].as_array().unwrap().len(), 1);
+
+    let unrelated = beast(&repo, &["tests-for", "README"]);
+    assert!(unrelated.status.success());
+    let unrelated_out = String::from_utf8(unrelated.stdout).unwrap();
+    assert!(unrelated_out.contains("no affected tests found"), "{unrelated_out}");
+
+    let outside = beast(&repo, &["tests-for", "../elsewhere.rs"]);
+    assert!(!outside.status.success(), "a path outside the workspace must be refused");
+
+    let plain = dir.path().join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let no_git = beast(&plain, &["tests-for"]);
+    assert!(!no_git.status.success(), "no git and no files must fail");
+    assert!(String::from_utf8_lossy(&no_git.stderr).contains("pass the files"));
+}
+
+#[test]
 fn reduce_keeps_only_the_line_containing_the_needle() {
     use std::io::Write;
     use std::process::Stdio;

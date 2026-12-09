@@ -329,6 +329,11 @@ enum Commands {
         /// Literal text to find. An empty string is rejected.
         query: String,
     },
+    /// Print the tests a change to these files can affect, from the symbol index.
+    TestsFor {
+        /// Changed files. With none, the files `git status` lists as changed.
+        files: Vec<PathBuf>,
+    },
     /// Print recorded call sites for a name.
     Callers {
         /// Symbol name. An empty string is rejected.
@@ -1070,6 +1075,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         }
         Commands::Search { query } => search_workspace(&workspace, &query),
         Commands::Callers { name } => callers_command(&workspace, &name),
+        Commands::TestsFor { files } => tests_for_command(&workspace, &files, cli.json),
         Commands::Reduce { needle } => reduce_command(&needle),
         Commands::Gaps { file } => gaps_command(&workspace, &file),
         Commands::Contracts => {
@@ -1191,6 +1197,54 @@ fn callers_command(workspace: &Path, name: &str) -> beast_kernel::Result<u8> {
     }
     for hit in hits {
         println!("{hit}");
+    }
+    Ok(0)
+}
+
+const TESTS_FOR_CAVEAT: &str = "note: static, name-based selection from the symbol index; it can miss tests reached through method or path calls, macros, dynamic dispatch, or reflection, and is not a substitute for the full suite";
+
+/// Print `beast_index::tests_affected` for `files`, or for the files git lists
+/// as changed when `files` is empty. Each file is jailed to the workspace. No
+/// selected test still exits 0 and says so. With `--json` the caveat goes to
+/// stderr so stdout stays one JSON value.
+fn tests_for_command(workspace: &Path, files: &[PathBuf], json: bool) -> beast_kernel::Result<u8> {
+    let changed = if files.is_empty() {
+        beast_tools::dirty_paths(workspace).ok_or_else(|| {
+            beast_kernel::BeastError::Invalid(
+                "could not list changed files with git status (not a git repository, git missing, or too many changes); pass the files instead".into(),
+            )
+        })?
+    } else {
+        let mut relative = Vec::new();
+        for file in files {
+            let resolved = file_in_workspace(workspace, file)?;
+            let inside = resolved.strip_prefix(workspace).unwrap_or(&resolved);
+            relative.push(inside.to_string_lossy().replace('\\', "/"));
+        }
+        relative
+    };
+    let index = beast_runtime::index_workspace(workspace)?;
+    let hits = beast_index::tests_affected(&index, &changed);
+    if json {
+        eprintln!("{TESTS_FOR_CAVEAT}");
+        print_value(true, &serde_json::json!({ "changed": changed, "tests": hits }));
+        return Ok(0);
+    }
+    println!("{TESTS_FOR_CAVEAT}");
+    if changed.is_empty() {
+        println!("no changed files");
+    }
+    if hits.is_empty() {
+        println!("no affected tests found");
+        return Ok(0);
+    }
+    for hit in hits {
+        let test = hit.function.as_deref().map_or_else(
+            || hit.path.clone(),
+            |function| format!("{}:{} {function}", hit.path, hit.line),
+        );
+        let strength = if hit.rule.direct() { "direct" } else { "inferred" };
+        println!("{test}  [{strength}] {}", hit.reason);
     }
     Ok(0)
 }
