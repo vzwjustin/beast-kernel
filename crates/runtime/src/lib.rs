@@ -11,6 +11,12 @@ mod acp;
 pub use acp::{handle_acp_request, AcpState};
 mod agent_graph;
 mod agents;
+mod bench;
+pub use bench::{
+    ablatable_keys, compare_results, load_suite, parse_ablations, read_results, render_comparison,
+    render_summary, results_path_refusal, run_suite, write_results, BenchOptions, BenchResults,
+    Comparison, ProviderMode, Suite, NOT_EXTERNAL,
+};
 mod code_index;
 mod compete;
 mod engine;
@@ -19,9 +25,15 @@ mod extensions;
 mod fingerprint;
 mod genome;
 mod hypotheses;
+mod improve;
+pub use improve::{
+    apply_sweep_winner, parse_sweep_params, render_sweep, run_sweep, AppliedImprovement,
+    CandidateVerdict, SweepOptions, SweepParam, SweepReport, MAX_SWEEP_GRID,
+};
 mod intent;
 mod mcp;
 mod mcp_server;
+mod package;
 mod raw_output;
 mod report;
 mod sbom;
@@ -40,6 +52,9 @@ pub use fingerprint::{
     Observation, StoredFingerprint,
 };
 pub use genome::{genome_drift, genome_snapshot, AddedEdge, GenomeDrift, GenomeSnapshotInfo};
+pub use package::{
+    package, verify as package_verify, Checksum, PackageOptions, PackageReport, BUILD_TARGET,
+};
 pub use report::agents_report;
 pub use sbom::{add_licenses, sbom, sbom_from_lock, sbom_with_licenses};
 mod lsp;
@@ -567,7 +582,10 @@ pub fn authorize_mcp_tool(policy: &Policy, tool: &str) -> Decision {
     authorize(policy, &AuthRequest { capability, path: None, detail: format!("mcp:{tool}") })
 }
 
-pub fn apply_improvement(workspace: &Path, relative: &str, bytes: &[u8]) -> Result<()> {
+/// Resolve `relative` inside the workspace and apply the self-improvement block
+/// rules to both the name given and the file it leads to. Returns the resolved
+/// path and that path relative to the workspace.
+fn guarded_target(workspace: &Path, relative: &str) -> Result<(PathBuf, String)> {
     if let Some(reason) = self_improvement_block_reason(relative) {
         return Err(BeastError::Protected(reason.to_string()));
     }
@@ -579,6 +597,68 @@ pub fn apply_improvement(workspace: &Path, relative: &str, bytes: &[u8]) -> Resu
     if let Some(reason) = self_improvement_block_reason(&real) {
         return Err(BeastError::Protected(reason.to_string()));
     }
+    Ok((path, real))
+}
+
+/// The only harness file a self-improvement may write, and only through
+/// [`apply_config_improvement`].
+pub const IMPROVABLE_CONFIG: &str = ".beast/config.toml";
+
+/// Write `bytes` to the workspace's `.beast/config.toml` and to no other file.
+///
+/// `apply_improvement` refuses all of `.beast/`; this is the one exception, for
+/// the parameter sweep (`beast improve sweep --apply`). It runs the same block
+/// rules on the name and on the file the name leads to, and then requires that
+/// file to be the config itself, so a link that leads elsewhere is refused. The
+/// file must already exist: a sweep improves a configuration, it does not
+/// create one.
+pub fn apply_config_improvement(workspace: &Path, bytes: &[u8]) -> Result<()> {
+    let (path, real) = guarded_target(workspace, IMPROVABLE_CONFIG)?;
+    if real != IMPROVABLE_CONFIG {
+        return Err(BeastError::Protected(format!(
+            "{IMPROVABLE_CONFIG} leads to {real}; only the config file itself may be written"
+        )));
+    }
+    if !path.is_file() {
+        return Err(BeastError::Invalid(format!(
+            "{IMPROVABLE_CONFIG} does not exist; run `beast init` in the workspace first"
+        )));
+    }
+    write_replacing(&path, bytes)?;
+    Ok(())
+}
+
+/// Replace `path` with `bytes` so a reader sees the old file or the new one,
+/// never a half-written one: the bytes go to `<path>.tmp` beside it, are
+/// synced, take the old file's permissions, and are renamed over it. A stale
+/// temporary file from a crashed write is removed first, and the temporary
+/// file is removed again if any step fails.
+fn write_replacing(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".tmp");
+    let temporary = PathBuf::from(name);
+    match fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let written = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::set_permissions(&temporary, fs::metadata(path)?.permissions())?;
+        fs::rename(&temporary, path)
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+pub fn apply_improvement(workspace: &Path, relative: &str, bytes: &[u8]) -> Result<()> {
+    let (path, real) = guarded_target(workspace, relative)?;
     if beast_tools::harness_state_path(&real) || beast_tools::repository_state_path(&real) {
         return Err(BeastError::Protected(
             ".beast/ and .git/ are protected from self-improvement".into(),
@@ -768,7 +848,27 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "debug_adapter",
         false,
-        "beast dap answers DAP-style JSON-RPC lines and refuses every request that would debug (breakpoints, launch, attach, stepping, stack, evaluate) as unsupported, without spawning a process. There is no debugger, no listener, and no perf adapter",
+        "beast dap answers DAP-style JSON-RPC lines and refuses every request that would debug (breakpoints, launch, attach, stepping, stack, evaluate) as unsupported, without spawning a process. It is the server side only: there is no listener and no perf adapter. The model-facing debug tool is listed separately as debug_tool",
+    ));
+    reports.push(report(
+        "debug_tool",
+        true,
+        "The model can call debug (start, set_breakpoint, continue, step_over, step_into, step_out, stack, locals, evaluate, stop) to run an ELF program in the workspace under gdb -i dap and read real stack frames and variable values. It needs the exec capability and runs under shell's confinement: the bubblewrap sandbox when filesystem_sandbox = true (refused if bwrap cannot start), otherwise the network cut off and the debugger on the host. Only gdb 15.1 on Linux was tested. There is no attach, remote debugging, watchpoints or conditions, and no perf. start stops at the start of main. evaluate can call the program's functions, so it runs arbitrary code in the debuggee. The beast dap server still refuses every request",
+    ));
+    reports.push(report(
+        "bench_suites",
+        true,
+        "beast bench run runs local TOML suites of tasks in fresh temporary workspaces through the normal run path and records verified-verdict pass/fail, turns, tool calls, estimated tokens and cost, and session ids as JSON; beast bench compare diffs two result files of the same suite, and --ablate changes allow-listed settings such as budget limits. Script-mode tasks are offline and deterministic. These are local suites, not SWE-bench or Terminal-Bench: no dataset is downloaded, no external score is produced, live-mode tasks (which spend money) need --live and have not been run against a real provider, and the shipped suites are small scripted tasks, so a pass is not a measure of any model",
+    ));
+    reports.push(report(
+        "release_packaging",
+        true,
+        "beast package writes a reproducible Linux tar.gz with the binary, README, LICENSE files and a CycloneDX SBOM, plus SHA256SUMS; beast package --verify rechecks it. The archive bytes are reproducible for the same binary and flate2 version. Nothing is signed, so SHA256SUMS detects change, not origin. There is no installer and no Windows or macOS package; it was run on Linux x86_64 only. The SBOM covers Cargo only and has no vulnerability data or suppliers. The release workflow in .github/workflows has never run. The store refuses a database from a newer schema; no migration beyond layout 1 exists yet",
+    ));
+    reports.push(report(
+        "self_improvement_sweep",
+        true,
+        "beast improve sweep tries values of a few settings that bench --ablate allows (budgets, max_escalations, token and output limits, model) on a train suite, checks the best on a different validate suite, and with --apply writes a strict-improvement winner to .beast/config.toml only, recording an event. It is exhaustive grid search over at most 16 combinations. It does not use a model to write changes and does not touch prompts, code, policy, security paths, suites, fixtures or scorers. The shipped suites are scripted, so a win is mostly about budgets and is narrow. No live suite has been run",
     ));
     reports.push(report(
         "escalate_on_rejection",

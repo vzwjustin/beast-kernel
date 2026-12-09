@@ -1,0 +1,80 @@
+# VALIDATE suite for `beast improve sweep` (pair of bench/improve/train.toml).
+#
+# Not SWE-bench or Terminal-Bench, and no external score is claimed. Replies are
+# recorded, so the suite runs offline and its result depends on budgets only.
+# Its task ids and suite id differ from the train suite, as the sweep requires.
+#
+#   validate-two-requests   needs 2 model requests and 1 tool call
+#   validate-batch          needs 2 model requests and 3 tool calls (one reply, three calls)
+#
+# A candidate that lowers `budget.max_tool_calls` to 2 does no worse than the
+# baseline on the train suite and worse here, which is what the validation step
+# exists to catch.
+
+id = "improve-validate"
+description = "Two scripted write tasks, one of which writes three files in one reply."
+
+[[tasks]]
+id = "validate-two-requests"
+fixture = "fixtures/blank"
+task = "Create four.txt containing delta."
+mode = "script"
+tags = ["validate"]
+
+[tasks.contract]
+id = "four-txt"
+
+[[tasks.contract.requirements]]
+type = "file_contains"
+id = "four-has-delta"
+path = "four.txt"
+text = "delta"
+
+[[tasks.script]]
+type = "tool"
+name = "write_file"
+arguments = { path = "four.txt", content = "delta\n" }
+
+[[tasks.script]]
+type = "text"
+text = "Created four.txt."
+
+[[tasks]]
+id = "validate-batch"
+fixture = "fixtures/blank"
+task = "Create five.txt, six.txt and seven.txt in one step."
+mode = "script"
+tags = ["validate"]
+
+[tasks.contract]
+id = "five-six-seven"
+
+[[tasks.contract.requirements]]
+type = "file_contains"
+id = "five-has-epsilon"
+path = "five.txt"
+text = "epsilon"
+
+[[tasks.contract.requirements]]
+type = "file_contains"
+id = "six-has-zeta"
+path = "six.txt"
+text = "zeta"
+
+[[tasks.contract.requirements]]
+type = "file_contains"
+id = "seven-has-eta"
+path = "seven.txt"
+text = "eta"
+
+[[tasks.script]]
+type = "tools"
+calls = [
+  { name = "write_file", arguments = { path = "five.txt", content = "epsilon\n" } },
+  { name = "write_file", arguments = { path = "six.txt", content = "zeta\n" } },
+  { name = "write_file", arguments = { path = "seven.txt", content = "eta\n" } },
+]
+
+[[tasks.script]]
+type = "text"
+text = "Created five.txt, six.txt and seven.txt."

@@ -10,7 +10,11 @@ pub use worktree::{
 };
 
 mod sandbox;
-pub use sandbox::{probe_filesystem_sandbox, run_sandboxed, SandboxProbe};
+pub use sandbox::{probe_filesystem_sandbox, run_sandboxed, spawn_sandboxed, SandboxProbe};
+
+pub mod dap_client;
+mod debug;
+pub use debug::{debug_session_count, end_debug_sessions};
 
 mod hooks;
 pub use hooks::{load_hooks, run_hook, Hook};
@@ -216,6 +220,7 @@ fn execute_inner(
         "list_dir" => list_dir(context, arguments),
         "search" => search(context, arguments),
         "shell" => shell(context, arguments),
+        "debug" => debug::debug(context, arguments),
         "apply_patch" => apply_patch(context, arguments),
         "git" => git(context, arguments),
         "http_request" => http_request(context, arguments),
@@ -1201,6 +1206,75 @@ pub fn tool_specs(include_extended: bool) -> Vec<serde_json::Value> {
         ),
     ];
     if include_extended {
+        specs.push(spec(
+            "debug",
+            "Run a program under a real debugger (gdb) and inspect it: start it stopped at main, \
+             set breakpoints by file and line or by function, continue or step, then read the \
+             stack, local variables, and expressions. The program must be built with debug info \
+             (gcc -g, or a cargo debug build). Needs the exec capability and runs under the same \
+             confinement as shell. evaluate runs an expression in the program and may call its \
+             functions.",
+            object_schema(
+                json!({
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "start", "set_breakpoint", "continue", "step_over", "step_into",
+                            "step_out", "stack", "locals", "evaluate", "stop",
+                        ],
+                        "description": "What to do. start needs program; set_breakpoint needs \
+                                        file and line, or function; evaluate needs expression.",
+                    },
+                    "session": {
+                        "type": "string",
+                        "description": "Name of the debug session, default main",
+                    },
+                    "program": {
+                        "type": "string",
+                        "description": "start: path of the program, inside the workspace",
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "start: command-line arguments of the program",
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "start: working directory, default the workspace",
+                    },
+                    "file": {
+                        "type": "string",
+                        "description": "set_breakpoint: source file",
+                    },
+                    "line": {
+                        "type": "integer",
+                        "description": "set_breakpoint: line number, from 1",
+                    },
+                    "function": {
+                        "type": "string",
+                        "description": "set_breakpoint: function name",
+                    },
+                    "frame": {
+                        "type": "integer",
+                        "description": "locals, evaluate: frame number from stack, default 0",
+                    },
+                    "expression": {
+                        "type": "string",
+                        "description": "evaluate: expression in the program's language",
+                    },
+                    "max_frames": {
+                        "type": "integer",
+                        "description": "stack: frames to show, default 10, at most 30",
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "description": "continue and steps: wait, default 20, at most 60; \
+                                        the program is paused when it runs out",
+                    },
+                }),
+                &["action"],
+            ),
+        ));
         specs.push(spec(
             "apply_patch",
             "Apply a unified diff",

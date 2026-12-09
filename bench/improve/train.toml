@@ -1,0 +1,77 @@
+# TRAIN suite for `beast improve sweep` (see bench/improve/validate.toml for its pair).
+#
+# Not SWE-bench or Terminal-Bench, and no external score is claimed. Replies are
+# recorded, so the suite runs offline and its result depends on budgets only:
+#
+#   train-two-requests    needs 2 model requests and 1 tool call
+#   train-three-requests  needs 3 model requests and 2 tool calls
+#
+# With `budget.max_requests = 2` the second task runs out of requests, so a
+# larger request budget gains one task here.
+#
+#   beast improve sweep --train bench/improve/train.toml --validate bench/improve/validate.toml \
+#     --param budget.max_requests=1,4
+
+id = "improve-train"
+description = "Two scripted write tasks that differ only in how many requests they need."
+
+[[tasks]]
+id = "train-two-requests"
+fixture = "fixtures/blank"
+task = "Create one.txt containing alpha."
+mode = "script"
+tags = ["train"]
+
+[tasks.contract]
+id = "one-txt"
+
+[[tasks.contract.requirements]]
+type = "file_contains"
+id = "one-has-alpha"
+path = "one.txt"
+text = "alpha"
+
+[[tasks.script]]
+type = "tool"
+name = "write_file"
+arguments = { path = "one.txt", content = "alpha\n" }
+
+[[tasks.script]]
+type = "text"
+text = "Created one.txt."
+
+[[tasks]]
+id = "train-three-requests"
+fixture = "fixtures/blank"
+task = "Create two.txt containing beta, then three.txt containing gamma."
+mode = "script"
+tags = ["train"]
+
+[tasks.contract]
+id = "two-three-txt"
+
+[[tasks.contract.requirements]]
+type = "file_contains"
+id = "two-has-beta"
+path = "two.txt"
+text = "beta"
+
+[[tasks.contract.requirements]]
+type = "file_contains"
+id = "three-has-gamma"
+path = "three.txt"
+text = "gamma"
+
+[[tasks.script]]
+type = "tool"
+name = "write_file"
+arguments = { path = "two.txt", content = "beta\n" }
+
+[[tasks.script]]
+type = "tool"
+name = "write_file"
+arguments = { path = "three.txt", content = "gamma\n" }
+
+[[tasks.script]]
+type = "text"
+text = "Created two.txt and three.txt."

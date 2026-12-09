@@ -18,9 +18,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      # The filesystem-sandbox tests need bubblewrap on PATH.
-      - name: Install bubblewrap
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      # The filesystem-sandbox tests need bubblewrap on PATH, and the debug
+      # tool's tests need gdb (15 or later, for DAP) and a C compiler.
+      - name: Install bubblewrap, gdb and gcc
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap gdb gcc
       # Ubuntu 24.04 runners block unprivileged user namespaces with AppArmor, so
       # `unshare --net --map-root-user` fails and the shell tool refuses to run
       # (it fails closed). The tests expect the isolation to work, so allow it

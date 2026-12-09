@@ -279,6 +279,19 @@ enum Commands {
     },
     /// Run the local filter benchmark.
     Benchmark,
+    /// Run local benchmark suites and compare their results. These are not SWE-bench or
+    /// Terminal-Bench, and no external score is produced.
+    Bench {
+        #[command(subcommand)]
+        action: BenchAction,
+    },
+    /// Self-improvement by parameter sweep: try values of a few allow-listed settings on a
+    /// train suite, check the best on a separate validate suite, and optionally write the winner
+    /// to `.beast/config.toml`. Grid search only; no model writes any change.
+    Improve {
+        #[command(subcommand)]
+        action: ImproveAction,
+    },
     /// Report available and unavailable capabilities.
     Doctor,
     /// Probe official subscription CLIs on PATH.
@@ -326,6 +339,24 @@ enum Commands {
         /// Add each package's declared license, read with `cargo metadata --locked --offline`.
         #[arg(long)]
         licenses: bool,
+    },
+    /// Write a reproducible release archive, its SBOM and a SHA256SUMS file; or check them with --verify.
+    Package {
+        /// Directory to write the archive, `sbom.cdx.json` and `SHA256SUMS` into. Created if missing.
+        #[arg(long, default_value = "dist")]
+        out: PathBuf,
+        /// Executable to pack. Default: this executable, so run a release build of beast.
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// Target name in the archive name. Default: the target triple this beast was built for.
+        #[arg(long)]
+        target: Option<String>,
+        /// Add each package's declared license to the SBOM, as `beast sbom --licenses` does.
+        #[arg(long)]
+        licenses: bool,
+        /// Instead of packaging, check every file listed in DIR/SHA256SUMS. Exits non-zero on a mismatch.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["out", "binary", "target", "licenses"])]
+        verify: Option<PathBuf>,
     },
     /// Print source lines that contain a literal query.
     Search {
@@ -488,6 +519,90 @@ enum Commands {
     Dap,
     /// Print shell completions.
     Completions { shell: String },
+}
+
+#[derive(Subcommand)]
+enum BenchAction {
+    /// Run every task of a suite file in a fresh temporary workspace copied from its fixture,
+    /// through the same run path as `beast run`, and record one result per task and repeat.
+    ///
+    /// A task passes only when its contract check gives the verified verdict. Tasks in
+    /// `script` mode replay recorded replies offline; tasks in `live` mode call the configured
+    /// provider, may spend money, and are refused unless `--live` is given. Exits 0 when the
+    /// suite ran, whatever the pass rate; `--require-all-pass` exits 1 when any run failed.
+    Run {
+        /// Suite file (TOML), such as bench/smoke.toml.
+        suite: PathBuf,
+        /// Allow tasks with `mode = "live"`. This calls the provider in `.beast/config.toml` and may spend money.
+        #[arg(long)]
+        live: bool,
+        /// Runs per task.
+        #[arg(long, default_value_t = 1)]
+        repeat: u32,
+        /// Results file. Default: `.beast/bench/<suite>-<unix ms>.json` in the workspace.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Override one setting for every run, as key=value. Repeatable. Only budget limits,
+        /// max_escalations, transcript_token_budget, max_output_tokens, raw_output_bytes, model,
+        /// and contract.protect_tests are accepted; policy, security, evaluation and network
+        /// settings are refused.
+        #[arg(long = "ablate")]
+        ablate: Vec<String>,
+        /// Leave each run's workspace on disk and record its path.
+        #[arg(long)]
+        keep_workspaces: bool,
+        /// Exit 1 when any run did not pass.
+        #[arg(long)]
+        require_all_pass: bool,
+    },
+    /// Print the per-task and aggregate difference between two results files of the same suite.
+    /// Wall time is not compared. Results of different suites are refused.
+    Compare { left: PathBuf, right: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum ImproveAction {
+    /// Run the TRAIN suite for a baseline and for every combination of the swept values, rank
+    /// the combinations (pass rate, then lower estimated cost, then fewer turns), and run the
+    /// best on the VALIDATE suite.
+    ///
+    /// A combination is proposed only if it beats the baseline on train by at least --min-gain
+    /// and scores no lower than the baseline on validate. The baseline is the workspace's
+    /// current value of each swept key (the built-in default when there is no config). Without
+    /// --apply nothing in the workspace changes. With --apply the winning values are written to
+    /// `.beast/config.toml`, and only there; the change is recorded as an event.
+    ///
+    /// Scripted suites replay recorded replies, so results on them are mostly about budgets and
+    /// a win is narrow. Suites, fixtures, scorers and contracts are never written. Train and
+    /// validate must be different suites with no shared task ids and may not be under
+    /// `eval/holdout`, `security/` or `contracts/protected`. Only keys that `beast bench
+    /// --ablate` allows may be swept, and `contract.protect_tests` is refused. At most 16
+    /// combinations.
+    Sweep {
+        /// Suite the candidates are ranked on.
+        #[arg(long)]
+        train: PathBuf,
+        /// A different suite a candidate must not regress on.
+        #[arg(long)]
+        validate: PathBuf,
+        /// A setting and the values to try, as key=v1,v2,... Repeatable.
+        #[arg(long = "param")]
+        param: Vec<String>,
+        /// Runs per task.
+        #[arg(long, default_value_t = 1)]
+        repeat: u32,
+        /// The least gain on train, as a fraction of pass rate (0.25 is 25 points).
+        /// Default: one task of the train suite.
+        #[arg(long)]
+        min_gain: Option<f64>,
+        /// Write the winning values to `.beast/config.toml`. Refused unless the winner is a
+        /// strict improvement.
+        #[arg(long)]
+        apply: bool,
+        /// Also write the full report as JSON to this path.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1073,6 +1188,8 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &report);
             Ok(0)
         }
+        Commands::Bench { action } => bench_command(&workspace, cli.json, action).await,
+        Commands::Improve { action } => improve_command(&workspace, cli.json, action).await,
         Commands::Doctor => {
             let reports = doctor(&workspace);
             print_value(cli.json, &reports);
@@ -1149,6 +1266,35 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 beast_runtime::sbom(&workspace)?
             };
             println!("{}", serde_json::to_string_pretty(&bom).unwrap_or_default());
+            Ok(0)
+        }
+        Commands::Package { out, binary, target, licenses, verify } => {
+            if let Some(dir) = verify {
+                let files = beast_runtime::package_verify(&dir)?;
+                print_value(cli.json, &serde_json::json!({"verified": files}));
+                return Ok(0);
+            }
+            let binary = match binary {
+                Some(path) => path,
+                None => {
+                    if cfg!(debug_assertions) {
+                        eprintln!(
+                            "beast: warning: this is a debug build; packaging it. \
+                             Run `cargo build --release` and package that binary"
+                        );
+                    }
+                    std::env::current_exe()?
+                }
+            };
+            let target = target.unwrap_or_else(|| beast_runtime::BUILD_TARGET.to_string());
+            let report = beast_runtime::package(&beast_runtime::PackageOptions {
+                workspace: &workspace,
+                binary: &binary,
+                out_dir: &out,
+                target: &target,
+                licenses,
+            })?;
+            print_value(cli.json, &report);
             Ok(0)
         }
         Commands::Search { query } => search_workspace(&workspace, &query),
@@ -1578,6 +1724,123 @@ fn reduce_command(needle: &str) -> beast_kernel::Result<u8> {
     let kept = beast_verify::ddmin(&lines, |subset| subset.join("\n").contains(needle));
     for line in kept {
         println!("{line}");
+    }
+    Ok(0)
+}
+
+async fn bench_command(
+    workspace: &Path,
+    json: bool,
+    action: BenchAction,
+) -> beast_kernel::Result<u8> {
+    match action {
+        BenchAction::Run {
+            suite,
+            live,
+            repeat,
+            out,
+            ablate,
+            keep_workspaces,
+            require_all_pass,
+        } => {
+            let ablations = beast_runtime::parse_ablations(&ablate)?;
+            let loaded = beast_runtime::load_suite(&suite)?;
+            // Refuse a protected results path before spending anything.
+            let out = out.unwrap_or_else(|| {
+                workspace.join(".beast/bench").join(format!(
+                    "{}-{}.json",
+                    loaded.id,
+                    beast_kernel::now_ms()
+                ))
+            });
+            if let Some(reason) = beast_runtime::results_path_refusal(&out) {
+                return Err(beast_kernel::BeastError::Protected(format!(
+                    "{}: {reason}",
+                    out.display()
+                )));
+            }
+            let options = beast_runtime::BenchOptions { live, repeat, ablations, keep_workspaces };
+            let results = beast_runtime::run_suite(&loaded, &options, workspace).await?;
+            beast_runtime::write_results(&out, &results)?;
+            if json {
+                print_value(true, &results);
+                eprintln!("results written to {}", out.display());
+            } else {
+                println!("{}", beast_runtime::render_summary(&results));
+                println!();
+                println!("results written to {}", out.display());
+            }
+            Ok(u8::from(require_all_pass && results.summary.passed != results.summary.runs))
+        }
+        BenchAction::Compare { left, right } => {
+            let comparison = beast_runtime::compare_results(
+                &beast_runtime::read_results(&left)?,
+                &beast_runtime::read_results(&right)?,
+            )?;
+            if json {
+                print_value(true, &comparison);
+            } else {
+                println!("{}", beast_runtime::render_comparison(&comparison));
+            }
+            Ok(0)
+        }
+    }
+}
+
+async fn improve_command(
+    workspace: &Path,
+    json: bool,
+    action: ImproveAction,
+) -> beast_kernel::Result<u8> {
+    let ImproveAction::Sweep { train, validate, param, repeat, min_gain, apply, out } = action;
+    let params = beast_runtime::parse_sweep_params(&param)?;
+    // `--apply` needs a config to improve; say so before spending any run.
+    if apply && !workspace.join(beast_runtime::IMPROVABLE_CONFIG).is_file() {
+        return Err(beast_kernel::BeastError::Invalid(format!(
+            "--apply needs {} in the workspace; run `beast init` first",
+            beast_runtime::IMPROVABLE_CONFIG
+        )));
+    }
+    let options = beast_runtime::SweepOptions { repeat, min_gain, report_path: out.clone() };
+    let report = beast_runtime::run_sweep(workspace, &train, &validate, &params, &options).await?;
+    // The report is printed before --apply is tried, so a refusal still shows its reasons.
+    let applied = if apply {
+        match beast_runtime::apply_sweep_winner(workspace, &report) {
+            Ok(applied) => Some(applied),
+            Err(error) => {
+                if json {
+                    print_value(true, &serde_json::json!({ "report": report, "applied": null }));
+                } else {
+                    println!("{}", beast_runtime::render_sweep(&report));
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    if json {
+        print_value(true, &serde_json::json!({ "report": report, "applied": applied }));
+    } else {
+        println!("{}", beast_runtime::render_sweep(&report));
+        if let Some(applied) = &applied {
+            println!();
+            for change in &applied.changes {
+                println!(
+                    "applied to {}: {} {} -> {}",
+                    applied.path, change.key, change.from, change.to
+                );
+            }
+            println!("recorded as event config_improvement in session {}", applied.session_id);
+        } else {
+            println!();
+            println!(
+                "nothing was written to the workspace (pass --apply to write a proposed change)"
+            );
+        }
+        if let Some(out) = &out {
+            println!("report written to {}", out.display());
+        }
     }
     Ok(0)
 }

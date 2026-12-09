@@ -1,0 +1,90 @@
+# Local smoke suite for `beast bench run`.
+#
+# Not SWE-bench or Terminal-Bench: three tiny hand-written tasks whose model
+# replies are recorded below, so the suite runs offline and gives the same
+# result every time. No external score is claimed from it.
+#
+#   beast bench run bench/smoke.toml
+#
+# Expected result: 2 pass, 1 fail. `wrong-fix` is a negative control: its
+# recorded reply makes a change that does not satisfy the contract, so the
+# suite shows what a failure looks like.
+
+id = "smoke"
+description = "Two one-file fixes verified by shell contracts, and one fix that fails its contract."
+
+[[tasks]]
+id = "fix-greeting"
+fixture = "fixtures/greeting"
+task = "Fix the typo in greeting.txt so that it reads exactly: Hello, world"
+mode = "script"
+tags = ["smoke", "one-file"]
+
+[tasks.contract]
+id = "greeting-fixed"
+
+[[tasks.contract.requirements]]
+type = "command"
+id = "greeting-reads-hello-world"
+command = "grep -qx 'Hello, world' greeting.txt"
+expect_exit = 0
+
+[[tasks.script]]
+type = "tool"
+name = "write_file"
+arguments = { path = "greeting.txt", content = "Hello, world\n" }
+
+[[tasks.script]]
+type = "text"
+text = "Fixed the typo in greeting.txt."
+
+[[tasks]]
+id = "fix-sum"
+fixture = "fixtures/sum"
+task = "sum.sh subtracts its arguments; make it add them."
+mode = "script"
+tags = ["smoke", "one-file", "shell"]
+
+[tasks.contract]
+id = "sum-adds"
+
+[[tasks.contract.requirements]]
+type = "command"
+id = "two-plus-three"
+command = "test \"$(sh sum.sh 2 3)\" = 5"
+expect_exit = 0
+
+[[tasks.script]]
+type = "tool"
+name = "write_file"
+arguments = { path = "sum.sh", content = "echo $(( $1 + $2 ))\n" }
+
+[[tasks.script]]
+type = "text"
+text = "sum.sh now adds."
+
+[[tasks]]
+id = "wrong-fix"
+fixture = "fixtures/greeting"
+task = "Fix the typo in greeting.txt so that it reads exactly: Hello, world"
+mode = "script"
+tags = ["smoke", "negative-control"]
+
+[tasks.contract]
+id = "greeting-fixed"
+
+[[tasks.contract.requirements]]
+type = "command"
+id = "greeting-reads-hello-world"
+command = "grep -qx 'Hello, world' greeting.txt"
+expect_exit = 0
+
+# The comma is missing, so the contract check fails.
+[[tasks.script]]
+type = "tool"
+name = "write_file"
+arguments = { path = "greeting.txt", content = "Hello world\n" }
+
+[[tasks.script]]
+type = "text"
+text = "Fixed the typo in greeting.txt."

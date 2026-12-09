@@ -1,0 +1,77 @@
+# Second local suite for `beast bench run`: tasks that take more than one model turn.
+#
+# Not SWE-bench or Terminal-Bench, and no external score is claimed. Replies are
+# recorded, so it runs offline. Because the tasks need three and two model
+# requests, a request budget of 2 or 1 (`--ablate budget.max_requests=2`) stops
+# them early, which makes this suite useful for budget ablations.
+#
+#   beast bench run bench/multistep.toml
+#   beast bench run bench/multistep.toml --ablate budget.max_requests=2 --out ablated.json
+#
+# Expected result without ablations: 2 pass, 0 fail.
+
+id = "multistep"
+description = "A read-then-edit task and a two-files-in-one-reply task, both scripted."
+
+[[tasks]]
+id = "read-then-fix"
+fixture = "fixtures/config"
+task = "config.txt sets retries=1. Read it, then change it to retries=3."
+mode = "script"
+tags = ["multi-turn", "read-edit"]
+
+[tasks.contract]
+id = "retries-three"
+
+[[tasks.contract.requirements]]
+type = "file_contains"
+id = "retries-is-three"
+path = "config.txt"
+text = "retries=3"
+
+[[tasks.script]]
+type = "tool"
+name = "read_file"
+arguments = { path = "config.txt" }
+
+[[tasks.script]]
+type = "tool"
+name = "write_file"
+arguments = { path = "config.txt", content = "retries=3\n" }
+
+[[tasks.script]]
+type = "text"
+text = "config.txt now sets retries=3."
+
+[[tasks]]
+id = "create-two-files"
+fixture = "fixtures/blank"
+task = "Create a.txt containing alpha and b.txt containing beta."
+mode = "script"
+tags = ["multi-file"]
+
+[tasks.contract]
+id = "two-files"
+
+[[tasks.contract.requirements]]
+type = "file_contains"
+id = "a-has-alpha"
+path = "a.txt"
+text = "alpha"
+
+[[tasks.contract.requirements]]
+type = "file_contains"
+id = "b-has-beta"
+path = "b.txt"
+text = "beta"
+
+[[tasks.script]]
+type = "tools"
+calls = [
+  { name = "write_file", arguments = { path = "a.txt", content = "alpha\n" } },
+  { name = "write_file", arguments = { path = "b.txt", content = "beta\n" } },
+]
+
+[[tasks.script]]
+type = "text"
+text = "Created both files."

@@ -2444,6 +2444,100 @@ fn sbom_licenses_come_from_cargo_metadata_and_cargo_does_not_touch_the_lockfile(
 }
 
 #[test]
+fn version_flag_prints_the_package_version() {
+    let output = Command::new(env!("CARGO_BIN_EXE_beast")).arg("--version").output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        format!("beast {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn package_writes_a_reproducible_archive_and_verify_catches_a_tampered_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("README.md"), "# demo\n").unwrap();
+    std::fs::write(root.join("LICENSE"), "terms\n").unwrap();
+
+    let out1 = root.join("out1");
+    let out2 = root.join("out2");
+    let first = beast(
+        root,
+        &["package", "--out", out1.to_str().unwrap(), "--target", "demo-target", "--json"],
+    );
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    let report = json_of(&first);
+    let version = env!("CARGO_PKG_VERSION");
+    let archive_name = format!("beast-{version}-demo-target.tar.gz");
+    assert_eq!(report["files"][0]["name"], archive_name.as_str());
+    assert_eq!(report["files"][1]["name"], "sbom.cdx.json");
+    assert!(out1.join("SHA256SUMS").exists(), "{out1:?}");
+    // The first run packed this very executable (the default). Naming it
+    // explicitly the second time must give the same bytes.
+    let second = beast(
+        root,
+        &[
+            "package",
+            "--out",
+            out2.to_str().unwrap(),
+            "--target",
+            "demo-target",
+            "--binary",
+            env!("CARGO_BIN_EXE_beast"),
+        ],
+    );
+    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    for file in [archive_name.as_str(), "sbom.cdx.json", "SHA256SUMS"] {
+        assert_eq!(
+            std::fs::read(out1.join(file)).unwrap(),
+            std::fs::read(out2.join(file)).unwrap()
+        );
+    }
+
+    // The archive holds the binary that ran, byte for byte. Skipped only on a
+    // machine with no `tar`.
+    if let Ok(extracted) = Command::new("tar")
+        .args(["-xzOf"])
+        .arg(out1.join(&archive_name))
+        .arg(format!("beast-{version}-demo-target/beast"))
+        .output()
+    {
+        assert!(extracted.status.success());
+        assert_eq!(extracted.stdout, std::fs::read(env!("CARGO_BIN_EXE_beast")).unwrap());
+    }
+    // The checksum file is the format `sha256sum -c` reads.
+    if let Ok(checked) =
+        Command::new("sha256sum").args(["-c", "SHA256SUMS"]).current_dir(&out1).output()
+    {
+        assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
+    }
+
+    let ok = beast(root, &["package", "--verify", out1.to_str().unwrap()]);
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    // One changed byte in the SBOM fails the check and names the file.
+    let mut bytes = std::fs::read(out1.join("sbom.cdx.json")).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(out1.join("sbom.cdx.json"), bytes).unwrap();
+    let bad = beast(root, &["package", "--verify", out1.to_str().unwrap()]);
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("sbom.cdx.json") && stderr.contains("failed verification"), "{stderr}");
+    // Packaging and verifying in one call is refused.
+    assert!(!beast(root, &["package", "--verify", "x", "--out", "y"]).status.success());
+    // Without a README the package is not built.
+    std::fs::remove_file(root.join("README.md")).unwrap();
+    let no_readme = beast(root, &["package", "--out", out2.to_str().unwrap()]);
+    assert!(!no_readme.status.success());
+    assert!(String::from_utf8_lossy(&no_readme.stderr).contains("README.md"));
+}
+
+#[test]
 fn a_lesson_without_an_invariant_is_promoted_by_a_person_and_nothing_else_changes() {
     let dir = tempfile::tempdir().unwrap();
     assert!(beast(dir.path(), &["init"]).status.success());
@@ -2821,4 +2915,866 @@ fn mutate_killed_outright_leaves_a_backup_and_the_next_run_refuses_until_restore
     std::fs::copy(&backup, dir.path().join("src.rs")).unwrap();
     std::fs::remove_file(&backup).unwrap();
     assert_restored(dir.path());
+}
+
+// ---- beast bench: local suites, ablations, compare -------------------------
+
+fn suite_path(name: &str) -> String {
+    format!("{}/../../bench/{name}.toml", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The fields of a run that come from the event record, never from the clock.
+fn bench_fingerprint(results: &serde_json::Value) -> Vec<serde_json::Value> {
+    results["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| {
+            let mut kept = run.clone();
+            let object = kept.as_object_mut().unwrap();
+            // Times and ids differ between runs by design.
+            for field in ["wall_ms", "session_id", "workspace"] {
+                object.remove(field);
+            }
+            kept
+        })
+        .collect()
+}
+
+fn bench_run(
+    dir: &std::path::Path,
+    suite: &str,
+    out: &str,
+    extra: &[&str],
+) -> std::process::Output {
+    let suite = suite_path(suite);
+    let mut args = vec!["bench", "run", suite.as_str(), "--out", out, "--json"];
+    args.extend_from_slice(extra);
+    beast(dir, &args)
+}
+
+#[test]
+fn bench_smoke_suite_runs_through_the_real_run_path_with_exact_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("smoke.json");
+    let run = bench_run(dir.path(), "smoke", out.to_str().unwrap(), &["--keep-workspaces"]);
+    // The suite ran; one task fails on purpose, so there is no failure exit status.
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let stdout = json_of(&run);
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(stdout["runs"], written["runs"]);
+
+    assert_eq!(written["schema"], "beast-bench-results/1");
+    assert!(written["note"].as_str().unwrap().contains("not SWE-bench or Terminal-Bench"));
+    assert_eq!(written["summary"]["runs"], 3);
+    assert_eq!(written["summary"]["passed"], 2);
+    assert_eq!(written["summary"]["failed"], 1);
+    assert_eq!(written["summary"]["errored"], 0);
+    let verdicts: Vec<(String, String, bool)> = written["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| {
+            (
+                run["task"].as_str().unwrap().to_string(),
+                run["verdict"].as_str().unwrap().to_string(),
+                run["passed"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        verdicts,
+        vec![
+            ("fix-greeting".to_string(), "verified".to_string(), true),
+            ("fix-sum".to_string(), "verified".to_string(), true),
+            ("wrong-fix".to_string(), "rejected".to_string(), false),
+        ]
+    );
+    for run in written["runs"].as_array().unwrap() {
+        assert_eq!(run["turns"], 2, "{run}");
+        assert_eq!(run["tool_calls"], 1, "{run}");
+        assert!(run["events"].as_u64().unwrap() > 5);
+        // A scripted provider's token counts are placeholders and are not recorded as reported.
+        assert!(run["input_tokens_reported"].is_null());
+    }
+
+    // The session id is real: the kept workspace's store holds it with an intact chain.
+    let first = &written["runs"][0];
+    let workspace = first["workspace"].as_str().unwrap().to_string();
+    let inspect = json_of(&beast(
+        std::path::Path::new(&workspace),
+        &["inspect", first["session_id"].as_str().unwrap(), "--json"],
+    ));
+    assert_eq!(inspect["event_chain"]["intact"], true);
+    assert_eq!(inspect["certificate"]["body"]["verdict"], "verified");
+    // The change was made in the temporary workspace, never in the suite's fixture.
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(&workspace).join("greeting.txt")).unwrap(),
+        "Hello, world\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            suite_path("smoke").replace("smoke.toml", "fixtures/greeting/greeting.txt")
+        )
+        .unwrap(),
+        "Helo, world\n"
+    );
+    for run in written["runs"].as_array().unwrap() {
+        std::fs::remove_dir_all(run["workspace"].as_str().unwrap()).unwrap();
+    }
+
+    // The text summary and the exit status for a caller that wants every run to pass.
+    let text = beast(
+        dir.path(),
+        &[
+            "bench",
+            "run",
+            &suite_path("smoke"),
+            "--out",
+            out.to_str().unwrap(),
+            "--require-all-pass",
+        ],
+    );
+    assert_eq!(text.status.code(), Some(1));
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("2 passed, 1 failed, 0 errored of 3"), "{text}");
+    assert!(text.contains("not SWE-bench or Terminal-Bench"), "{text}");
+    assert!(text.contains("mode: script (offline"), "{text}");
+    assert!(text.contains("wrong-fix") && text.contains("FAIL"), "{text}");
+
+    // The second suite passes completely, and the default results path is under .beast/bench/.
+    let multistep =
+        beast(dir.path(), &["bench", "run", &suite_path("multistep"), "--require-all-pass"]);
+    assert!(multistep.status.success(), "{}", String::from_utf8_lossy(&multistep.stderr));
+    let stored: Vec<_> = std::fs::read_dir(dir.path().join(".beast/bench")).unwrap().collect();
+    assert_eq!(stored.len(), 1);
+    assert!(String::from_utf8(multistep.stdout)
+        .unwrap()
+        .contains("2 passed, 0 failed, 0 errored of 2"));
+}
+
+#[test]
+fn bench_script_runs_are_deterministic_apart_from_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.json"), dir.path().join("b.json"));
+    for out in [&a, &b] {
+        let run = bench_run(dir.path(), "smoke", out.to_str().unwrap(), &["--repeat", "2"]);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    }
+    let read = |path: &std::path::Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let (first, second) = (read(&a), read(&b));
+    assert_eq!(first["runs"].as_array().unwrap().len(), 6);
+    assert_eq!(bench_fingerprint(&first), bench_fingerprint(&second));
+    // Sessions are new each time.
+    assert_ne!(first["runs"][0]["session_id"], second["runs"][0]["session_id"]);
+
+    let compare = beast(
+        dir.path(),
+        &["bench", "compare", a.to_str().unwrap(), b.to_str().unwrap(), "--json"],
+    );
+    let compare = json_of(&compare);
+    assert_eq!(compare["identical"], true);
+    assert_eq!(compare["tasks_changed"], 0);
+}
+
+#[test]
+fn bench_compare_reports_the_difference_an_ablation_makes_and_refuses_other_suites() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, ablated, other) = (
+        dir.path().join("base.json"),
+        dir.path().join("ablated.json"),
+        dir.path().join("other.json"),
+    );
+    assert!(bench_run(dir.path(), "smoke", base.to_str().unwrap(), &[]).status.success());
+    // One request allows the first model reply and then stops the run before it can finish.
+    let run = bench_run(
+        dir.path(),
+        "smoke",
+        ablated.to_str().unwrap(),
+        &["--ablate", "budget.max_requests=1"],
+    );
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let results = json_of(&run);
+    assert_eq!(results["ablations"][0]["key"], "budget.max_requests");
+    assert_eq!(results["summary"]["passed"], 0);
+    assert!(results["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|run| run["verdict"] == "budget_exhausted"));
+
+    let compare = json_of(&beast(
+        dir.path(),
+        &["bench", "compare", base.to_str().unwrap(), ablated.to_str().unwrap(), "--json"],
+    ));
+    assert_eq!(compare["identical"], false);
+    assert_eq!(compare["outcomes_changed"], 2);
+    assert_eq!(compare["right_ablations"][0]["value"], "1");
+    let changed: Vec<&str> = compare["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|task| task["outcome_changed"] == true)
+        .map(|task| task["task"].as_str().unwrap())
+        .collect();
+    assert_eq!(changed, ["fix-greeting", "fix-sum"]);
+
+    let text = String::from_utf8(
+        beast(dir.path(), &["bench", "compare", base.to_str().unwrap(), ablated.to_str().unwrap()])
+            .stdout,
+    )
+    .unwrap();
+    assert!(text.contains("OUTCOME CHANGED"), "{text}");
+    assert!(text.contains("pass rate 66.7% -> 0.0%"), "{text}");
+    assert!(text.contains("B ablations: budget.max_requests=1"), "{text}");
+
+    // A different suite cannot be compared.
+    assert!(bench_run(dir.path(), "multistep", other.to_str().unwrap(), &[]).status.success());
+    let refused =
+        beast(dir.path(), &["bench", "compare", base.to_str().unwrap(), other.to_str().unwrap()]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("different suites"));
+}
+
+#[test]
+fn bench_refuses_unsafe_ablations_protected_output_and_live_without_the_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("never.json");
+    for key in [
+        "policy.allow=network",
+        "require_os_network_isolation=false",
+        "eval.holdout=off",
+        "contracts.protected=off",
+        "security.paths=none",
+        "unknown_key=1",
+        "budget.max_requests=lots",
+    ] {
+        let run = bench_run(dir.path(), "smoke", out.to_str().unwrap(), &["--ablate", key]);
+        assert!(!run.status.success(), "{key}");
+        assert!(!out.exists(), "{key}");
+    }
+    let refused = bench_run(
+        dir.path(),
+        "smoke",
+        out.to_str().unwrap(),
+        &["--ablate", "policy.allow=network"],
+    );
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("touches policy"));
+
+    // Results are never written under a protected directory.
+    for protected in ["eval/holdout/r.json", "security/r.json", "contracts/protected/r.json"] {
+        let path = dir.path().join(protected);
+        let run = bench_run(dir.path(), "smoke", path.to_str().unwrap(), &[]);
+        assert!(!run.status.success(), "{protected}");
+        assert!(!path.exists(), "{protected}");
+    }
+
+    // A suite with a live task is refused as a whole unless --live is passed, before any run.
+    let suite_dir = dir.path().join("suite");
+    std::fs::create_dir_all(suite_dir.join("fx")).unwrap();
+    std::fs::write(suite_dir.join("fx/a.txt"), "a\n").unwrap();
+    let task = |id: &str, mode: &str, script: &str| {
+        format!(
+            "[[tasks]]\nid = \"{id}\"\nfixture = \"fx\"\ntask = \"make a.txt say b\"\nmode = \"{mode}\"\n\
+             [tasks.contract]\nid = \"c\"\n[[tasks.contract.requirements]]\ntype = \"file_contains\"\nid = \"r\"\npath = \"a.txt\"\ntext = \"b\"\n{script}"
+        )
+    };
+    let script = "[[tasks.script]]\ntype = \"tool\"\nname = \"write_file\"\narguments = { path = \"a.txt\", content = \"b\\n\" }\n";
+    let suite = suite_dir.join("mixed.toml");
+    std::fs::write(
+        &suite,
+        format!(
+            "id = \"mixed\"\n{}\n{}",
+            task("scripted", "script", script),
+            task("live-one", "live", "")
+        ),
+    )
+    .unwrap();
+    let gated = beast(
+        dir.path(),
+        &["bench", "run", suite.to_str().unwrap(), "--out", out.to_str().unwrap()],
+    );
+    assert!(!gated.status.success());
+    let stderr = String::from_utf8_lossy(&gated.stderr);
+    assert!(stderr.contains("--live") && stderr.contains("spend money"), "{stderr}");
+    assert!(!out.exists());
+
+    // With --live in a workspace that has no configuration, the live task is a recorded error and the
+    // scripted task still runs. The run does not crash.
+    let live = beast(
+        dir.path(),
+        &[
+            "bench",
+            "run",
+            suite.to_str().unwrap(),
+            "--live",
+            "--out",
+            out.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(live.status.success(), "{}", String::from_utf8_lossy(&live.stderr));
+    let results = json_of(&live);
+    assert_eq!(results["live"], true);
+    assert_eq!(results["summary"]["passed"], 1);
+    assert_eq!(results["summary"]["errored"], 1);
+    assert_eq!(results["runs"][1]["verdict"], "error");
+    assert!(results["runs"][1]["error"].as_str().unwrap().contains("beast init"));
+    assert!(String::from_utf8(
+        beast(
+            dir.path(),
+            &["bench", "run", suite.to_str().unwrap(), "--live", "--out", out.to_str().unwrap()]
+        )
+        .stdout
+    )
+    .unwrap()
+    .contains("LIVE: tasks in mode live called the configured provider and may have spent money"));
+
+    // With a configured (mock) provider, a live task has no script: it ends unverified, never passed.
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let live = json_of(&beast(
+        dir.path(),
+        &[
+            "bench",
+            "run",
+            suite.to_str().unwrap(),
+            "--live",
+            "--out",
+            out.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(live["runs"][1]["mode"], "live");
+    assert_eq!(live["runs"][1]["passed"], false);
+    assert_ne!(live["runs"][1]["verdict"], "error");
+    assert_eq!(live["summary"]["passed"], 1);
+
+    // A suite whose contract is empty is refused when it loads.
+    std::fs::write(
+        suite_dir.join("empty.toml"),
+        "id = \"e\"\n[[tasks]]\nid = \"t\"\nfixture = \"fx\"\ntask = \"x\"\nmode = \"script\"\n[tasks.contract]\nid = \"c\"\n[[tasks.script]]\ntype = \"text\"\ntext = \"done\"\n",
+    )
+    .unwrap();
+    let empty =
+        beast(dir.path(), &["bench", "run", suite_dir.join("empty.toml").to_str().unwrap()]);
+    assert!(!empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("no requirement"));
+}
+
+// ---- beast improve sweep: parameter sweep with a validation suite -----------
+
+fn improve_suite(name: &str) -> String {
+    format!("{}/../../bench/improve/{name}.toml", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn improve_suite_dir() -> std::path::PathBuf {
+    std::path::Path::new(&improve_suite("train")).parent().unwrap().to_path_buf()
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Every file under `root`, by relative path, with its bytes.
+fn tree_snapshot(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<String, Vec<u8>>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let name = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                out.insert(name, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// `section.key -> value` for every `key = value` line of a TOML config.
+fn config_map(text: &str) -> std::collections::BTreeMap<String, String> {
+    let mut section = String::new();
+    let mut map = std::collections::BTreeMap::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+            section = format!("{name}.");
+        } else if let Some((key, value)) = line.split_once(" = ") {
+            map.insert(format!("{section}{key}"), value.to_string());
+        }
+    }
+    map
+}
+
+/// An initialised workspace whose config allows 2 model requests, so the train
+/// suite's three-request task runs out of budget at baseline.
+fn improve_workspace() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let path = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("max_requests = 40"));
+    std::fs::write(&path, text.replace("max_requests = 40", "max_requests = 2")).unwrap();
+    // A file outside .beast/ that no sweep may touch.
+    std::fs::write(dir.path().join("notes.txt"), "mine\n").unwrap();
+    dir
+}
+
+fn sweep_with(
+    dir: &std::path::Path,
+    train: &str,
+    validate: &str,
+    extra: &[&str],
+) -> std::process::Output {
+    let mut args = vec!["improve", "sweep", "--train", train, "--validate", validate, "--json"];
+    args.extend_from_slice(extra);
+    beast(dir, &args)
+}
+
+fn sweep(dir: &std::path::Path, extra: &[&str]) -> std::process::Output {
+    sweep_with(dir, &improve_suite("train"), &improve_suite("validate"), extra)
+}
+
+fn stderr_of(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn improve_sweep_picks_the_larger_request_budget_and_changes_nothing_without_apply() {
+    let dir = improve_workspace();
+    let out_dir = tempfile::tempdir().unwrap();
+    let report_path = out_dir.path().join("report.json");
+    let workspace_before = tree_snapshot(dir.path());
+    let suites_before = tree_snapshot(&improve_suite_dir());
+
+    let run = sweep(
+        dir.path(),
+        &["--param", "budget.max_requests=1,4", "--out", report_path.to_str().unwrap()],
+    );
+    assert!(run.status.success(), "{}", stderr_of(&run));
+    let body = json_of(&run);
+    assert_eq!(body["applied"], serde_json::Value::Null);
+    let report = &body["report"];
+    assert_eq!(report["schema"], "beast-improve-sweep/1");
+    assert_eq!(report["train"]["id"], "improve-train");
+    assert_eq!(report["validate"]["id"], "improve-validate");
+    assert!(report["ordering"].as_str().unwrap().contains(
+        "pass rate on train (higher), then mean estimated cost (lower), then mean turns (lower)"
+    ));
+    assert!(report["caveat"].as_str().unwrap().contains("mostly about budgets"));
+    assert!(report["note"].as_str().unwrap().contains("not SWE-bench or Terminal-Bench"));
+    assert_eq!(report["min_gain"], 0.5);
+
+    // The baseline is the config's current value: 2 requests, so one of two train tasks passes.
+    assert_eq!(report["baseline"]["values"][0]["key"], "budget.max_requests");
+    assert_eq!(report["baseline"]["values"][0]["value"], "2");
+    assert_eq!(report["baseline"]["train"]["passed"], 1);
+    assert_eq!(report["baseline"]["train"]["runs"], 2);
+    assert_eq!(report["baseline"]["validate"]["passed"], 2);
+
+    // Ranked on train: 4 requests passes both tasks, 1 request passes none.
+    let candidates = report["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0]["rank"], 1);
+    assert_eq!(candidates[0]["values"][0]["value"], "4");
+    assert_eq!(candidates[0]["train"]["passed"], 2);
+    assert_eq!(candidates[0]["validate"]["passed"], 2);
+    assert_eq!(candidates[0]["verdict"], "winner");
+    assert_eq!(candidates[1]["rank"], 2);
+    assert_eq!(candidates[1]["values"][0]["value"], "1");
+    assert_eq!(candidates[1]["train"]["passed"], 0);
+    assert_eq!(candidates[1]["validate"], serde_json::Value::Null);
+    assert_eq!(candidates[1]["verdict"], "no_train_gain");
+    let proposal = &report["proposal"];
+    assert_eq!(proposal["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(proposal["changes"][0]["key"], "budget.max_requests");
+    assert_eq!(proposal["changes"][0]["from"], "2");
+    assert_eq!(proposal["changes"][0]["to"], "4");
+    assert_eq!(proposal["train_gain"], 0.5);
+    assert_eq!(proposal["validate_delta"], 0.0);
+    assert!(report["conclusion"]
+        .as_str()
+        .unwrap()
+        .contains("Proposed change: budget.max_requests 2 -> 4"));
+
+    // The report file is the same report.
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(&written["candidates"], &report["candidates"]);
+
+    // Without --apply the workspace is byte-identical, and so are the suites and fixtures.
+    assert_eq!(tree_snapshot(dir.path()), workspace_before);
+    assert_eq!(tree_snapshot(&improve_suite_dir()), suites_before);
+
+    // The text form shows the table, the ordering and the honest conclusion.
+    let text = beast(
+        dir.path(),
+        &[
+            "improve",
+            "sweep",
+            "--train",
+            &improve_suite("train"),
+            "--validate",
+            &improve_suite("validate"),
+            "--param",
+            "budget.max_requests=1,4",
+        ],
+    );
+    let text = String::from_utf8(text.stdout).unwrap();
+    for needle in [
+        "ordering: pass rate on train (higher), then mean estimated cost (lower), then mean turns (lower)",
+        "mostly about budgets",
+        "budget.max_requests=4",
+        "WINNER",
+        "no train gain",
+        "Not concluded: anything about other settings, other tasks, or a live model",
+        "nothing was written to the workspace",
+    ] {
+        assert!(text.contains(needle), "{needle}\n{text}");
+    }
+    assert_eq!(tree_snapshot(dir.path()), workspace_before);
+}
+
+#[test]
+fn improve_sweep_blocks_a_candidate_that_improves_train_but_regresses_validate() {
+    let dir = improve_workspace();
+    let before = tree_snapshot(dir.path());
+    // 4 requests fixes the train task, but 2 tool calls cannot do the validate task that writes three files.
+    let run = sweep(
+        dir.path(),
+        &["--param", "budget.max_requests=2,4", "--param", "budget.max_tool_calls=2"],
+    );
+    assert!(run.status.success(), "{}", stderr_of(&run));
+    let report = &json_of(&run)["report"];
+    assert_eq!(report["baseline"]["validate"]["passed"], 2);
+    let candidates = report["candidates"].as_array().unwrap();
+    assert_eq!(candidates[0]["values"][0]["value"], "4");
+    assert_eq!(candidates[0]["values"][1]["value"], "2");
+    assert_eq!(candidates[0]["train"]["passed"], 2);
+    assert_eq!(candidates[0]["validate"]["passed"], 1);
+    assert_eq!(candidates[0]["verdict"], "blocked_validate_regression");
+    assert_eq!(candidates[1]["verdict"], "no_train_gain");
+    assert_eq!(report["proposal"], serde_json::Value::Null);
+    assert!(report["conclusion"].as_str().unwrap().contains("No change is proposed"));
+    assert!(report["conclusion"].as_str().unwrap().contains("scored lower on validate"));
+
+    // --apply on that report refuses and writes nothing: the config and the event log are untouched.
+    let apply = sweep(
+        dir.path(),
+        &["--param", "budget.max_requests=2,4", "--param", "budget.max_tool_calls=2", "--apply"],
+    );
+    assert!(!apply.status.success());
+    assert!(stderr_of(&apply).contains("refusing to apply"), "{}", stderr_of(&apply));
+    assert_eq!(tree_snapshot(dir.path()), before);
+
+    // Swept alone, the safe value still wins: the blocked one does not hide it.
+    let both = sweep(
+        dir.path(),
+        &["--param", "budget.max_requests=2,4", "--param", "budget.max_tool_calls=2,40"],
+    );
+    let report = &json_of(&both)["report"];
+    let verdicts: Vec<(String, String)> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                format!(
+                    "{}/{}",
+                    row["values"][0]["value"].as_str().unwrap(),
+                    row["values"][1]["value"].as_str().unwrap()
+                ),
+                row["verdict"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(verdicts[0], ("4/2".to_string(), "blocked_validate_regression".to_string()));
+    assert_eq!(verdicts[1], ("4/40".to_string(), "winner".to_string()));
+    assert_eq!(
+        report["proposal"]["changes"].as_array().unwrap().len(),
+        1,
+        "only the changed key is proposed"
+    );
+    assert_eq!(report["proposal"]["changes"][0]["key"], "budget.max_requests");
+}
+
+#[test]
+fn improve_sweep_apply_writes_only_the_config_and_logs_what_changed() {
+    let dir = improve_workspace();
+    let before = tree_snapshot(dir.path());
+    let config_before = std::fs::read_to_string(dir.path().join(".beast/config.toml")).unwrap();
+
+    let run = sweep(dir.path(), &["--param", "budget.max_requests=1,4", "--apply"]);
+    assert!(run.status.success(), "{}", stderr_of(&run));
+    let body = json_of(&run);
+    assert_eq!(body["applied"]["path"], ".beast/config.toml");
+    assert_eq!(body["applied"]["changes"][0]["key"], "budget.max_requests");
+    assert_eq!(body["applied"]["changes"][0]["from"], "2");
+    assert_eq!(body["applied"]["changes"][0]["to"], "4");
+
+    // Only the config and the event store changed.
+    let after = tree_snapshot(dir.path());
+    let changed: Vec<&String> = after
+        .keys()
+        .chain(before.keys())
+        .filter(|name| before.get(*name) != after.get(*name))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    for name in &changed {
+        assert!(
+            *name == ".beast/config.toml" || name.starts_with(".beast/beast.db"),
+            "unexpected change to {name}"
+        );
+    }
+    assert!(changed.iter().any(|name| *name == ".beast/config.toml"));
+    assert_eq!(after["notes.txt"], b"mine\n");
+
+    // The config differs in exactly one setting.
+    let config_after = std::fs::read_to_string(dir.path().join(".beast/config.toml")).unwrap();
+    let (old, new) = (config_map(&config_before), config_map(&config_after));
+    let differing: Vec<&String> = old
+        .keys()
+        .chain(new.keys())
+        .filter(|key| old.get(*key) != new.get(*key))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(differing, ["budget.max_requests"]);
+    assert_eq!(old["budget.max_requests"], "2");
+    assert_eq!(new["budget.max_requests"], "4");
+
+    // The change is an event with the old and the new value.
+    let sessions = json_of(&beast(dir.path(), &["session", "list", "--json"]));
+    let session = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["provider"] == "improve")
+        .expect("an improve session");
+    let replay =
+        String::from_utf8(beast(dir.path(), &["replay", session["id"].as_str().unwrap()]).stdout)
+            .unwrap();
+    assert!(replay.contains("config_improvement"), "{replay}");
+    assert!(
+        replay.contains(r#""changes":[{"from":"2","key":"budget.max_requests","to":"4"}]"#),
+        "{replay}"
+    );
+    assert!(replay.contains(r#""file":".beast/config.toml""#), "{replay}");
+
+    // The config now holds the winner, so a second sweep has nothing to gain and --apply refuses.
+    let again = sweep(dir.path(), &["--param", "budget.max_requests=1,4", "--apply"]);
+    assert!(!again.status.success());
+    assert!(stderr_of(&again).contains("refusing to apply"), "{}", stderr_of(&again));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".beast/config.toml")).unwrap(),
+        config_after
+    );
+
+    // --apply needs an initialised workspace and spends no run without one.
+    let bare = tempfile::tempdir().unwrap();
+    let missing = sweep(bare.path(), &["--param", "budget.max_requests=1,4", "--apply"]);
+    assert!(!missing.status.success());
+    assert!(stderr_of(&missing).contains("beast init"), "{}", stderr_of(&missing));
+    assert!(!bare.path().join(".beast").exists());
+}
+
+#[test]
+fn improve_sweep_refuses_same_suite_and_overlapping_suites() {
+    let dir = improve_workspace();
+    let before = tree_snapshot(dir.path());
+    let train = improve_suite("train");
+    let validate = improve_suite("validate");
+    let param = ["--param", "budget.max_requests=1,4"];
+
+    let same = sweep_with(dir.path(), &train, &train, &param);
+    assert!(!same.status.success());
+    assert!(stderr_of(&same).contains("same file"), "{}", stderr_of(&same));
+
+    // A copy of the suite under another name still has the same suite id and the same task ids.
+    let copies = tempfile::tempdir().unwrap();
+    copy_tree(std::path::Path::new(&train).parent().unwrap(), copies.path());
+    let text = std::fs::read_to_string(copies.path().join("train.toml")).unwrap();
+    let renamed = copies.path().join("renamed.toml");
+    std::fs::write(&renamed, &text).unwrap();
+    let same_id = sweep_with(dir.path(), &train, renamed.to_str().unwrap(), &param);
+    assert!(!same_id.status.success());
+    assert!(stderr_of(&same_id).contains("same suite id"), "{}", stderr_of(&same_id));
+
+    let other_id = copies.path().join("other-id.toml");
+    std::fs::write(&other_id, text.replace("id = \"improve-train\"", "id = \"improve-other\""))
+        .unwrap();
+    let shared = sweep_with(dir.path(), &train, other_id.to_str().unwrap(), &param);
+    assert!(!shared.status.success());
+    let message = stderr_of(&shared);
+    assert!(
+        message.contains("share task ids") && message.contains("train-two-requests"),
+        "{message}"
+    );
+
+    // Different suites with different tasks are accepted.
+    assert!(sweep_with(dir.path(), &train, &validate, &param).status.success());
+    assert_eq!(tree_snapshot(dir.path()), before);
+}
+
+#[test]
+fn improve_sweep_refuses_protected_suites_and_report_paths() {
+    let dir = improve_workspace();
+    let before = tree_snapshot(dir.path());
+    let train = improve_suite("train");
+    let validate = improve_suite("validate");
+    let param = ["--param", "budget.max_requests=1,4"];
+    let scratch = tempfile::tempdir().unwrap();
+    let source = std::path::Path::new(&validate).parent().unwrap();
+
+    for (protected, needle) in [
+        ("eval/holdout", "holdout"),
+        ("security", "security/"),
+        ("contracts/protected", "contracts/protected"),
+    ] {
+        let place = scratch.path().join(protected);
+        copy_tree(source, &place);
+        let suite_in_place = place.join("validate.toml");
+        let placed_before = tree_snapshot(&place);
+        // As the validation suite (the holdout is only for humans) and as the train suite.
+        for (t, v) in [
+            (train.as_str(), suite_in_place.to_str().unwrap()),
+            (suite_in_place.to_str().unwrap(), validate.as_str()),
+        ] {
+            let run = sweep_with(dir.path(), t, v, &param);
+            assert!(!run.status.success(), "{protected}");
+            let message = stderr_of(&run);
+            assert!(message.contains(needle), "{protected}: {message}");
+            assert!(message.contains("protected"), "{protected}: {message}");
+        }
+        assert_eq!(tree_snapshot(&place), placed_before);
+    }
+
+    // A link that leads into the holdout is refused by where it ends up.
+    #[cfg(unix)]
+    {
+        let alias = scratch.path().join("alias");
+        std::os::unix::fs::symlink(scratch.path().join("eval/holdout"), &alias).unwrap();
+        let run =
+            sweep_with(dir.path(), &train, alias.join("validate.toml").to_str().unwrap(), &param);
+        assert!(!run.status.success());
+        assert!(stderr_of(&run).contains("holdout"), "{}", stderr_of(&run));
+    }
+
+    // The report may not be written into a protected directory, a suite, a fixture, or .beast/ state.
+    let copy = scratch.path().join("copy");
+    copy_tree(source, &copy);
+    let copy_before = tree_snapshot(&copy);
+    let config_path = dir.path().join(".beast/config.toml");
+    for out in [
+        scratch.path().join("security/report.json"),
+        scratch.path().join("eval/holdout/report.json"),
+        copy.join("train.toml"),
+        copy.join("fixtures/blank/report.json"),
+        config_path.clone(),
+        dir.path().join(".beast/beast.db"),
+    ] {
+        let run = sweep_with(
+            dir.path(),
+            copy.join("train.toml").to_str().unwrap(),
+            copy.join("validate.toml").to_str().unwrap(),
+            &["--param", "budget.max_requests=1,4", "--out", out.to_str().unwrap()],
+        );
+        assert!(!run.status.success(), "{out:?}");
+        assert!(stderr_of(&run).contains(out.to_str().unwrap()), "{out:?}: {}", stderr_of(&run));
+    }
+    assert_eq!(tree_snapshot(&copy), copy_before);
+    assert!(!scratch.path().join("security/report.json").exists());
+    assert_eq!(tree_snapshot(dir.path()), before);
+}
+
+#[test]
+fn improve_sweep_refuses_keys_that_touch_policy_credentials_or_its_own_evaluation() {
+    let dir = improve_workspace();
+    let before = tree_snapshot(dir.path());
+    let suites = tree_snapshot(std::path::Path::new(&improve_suite("train")).parent().unwrap());
+    for (key, needle) in [
+        ("policy.allow=network", "policy"),
+        ("security.paths=none", "security"),
+        ("eval.holdout=1", "evaluation criteria"),
+        ("require_os_network_isolation=false", "network"),
+        ("base_url=http://x", "credentials"),
+        ("api_key_env=KEY", "credentials"),
+        ("provider=openai", "credentials"),
+        // Keys that would touch the suite, the scorer or the contract that judge the sweep.
+        ("suite=other.toml", "evaluation criteria"),
+        ("scorer.weights=1", "scorer"),
+        ("fixture=x", "fixtures"),
+        ("contract.protect_tests=false", "evaluation criteria"),
+        // Not on the allow-list at all.
+        ("shell_cpu_seconds=1", "not ablatable"),
+    ] {
+        for apply in [false, true] {
+            let mut extra = vec!["--param", key];
+            if apply {
+                extra.push("--apply");
+            }
+            let run = sweep(dir.path(), &extra);
+            assert!(!run.status.success(), "{key}");
+            let message = stderr_of(&run);
+            assert!(
+                message.contains("refused") || message.contains("not ablatable"),
+                "{key}: {message}"
+            );
+            assert!(message.contains(needle), "{key} should mention {needle}: {message}");
+        }
+    }
+    assert_eq!(tree_snapshot(dir.path()), before);
+    assert_eq!(tree_snapshot(&improve_suite_dir()), suites);
+}
+
+#[test]
+fn improve_sweep_caps_the_grid_and_checks_its_arguments() {
+    let dir = improve_workspace();
+    let wide = sweep(
+        dir.path(),
+        &["--param", "budget.max_requests=1,2,3,4,5", "--param", "budget.max_tool_calls=1,2,3,4"],
+    );
+    assert!(!wide.status.success());
+    let message = stderr_of(&wide);
+    assert!(message.contains("20 combinations") && message.contains("limit is 16"), "{message}");
+
+    // Sixteen is allowed.
+    let edge = sweep(
+        dir.path(),
+        &["--param", "budget.max_requests=1,2,3,4", "--param", "budget.max_tool_calls=40,41,42,43"],
+    );
+    assert!(edge.status.success(), "{}", stderr_of(&edge));
+    assert_eq!(json_of(&edge)["report"]["grid_size"], 16);
+
+    for extra in [vec!["--min-gain", "2"], vec!["--min-gain", "-0.1"], vec!["--repeat", "0"]] {
+        let mut args = vec!["--param", "budget.max_requests=1,4"];
+        args.extend(extra.iter());
+        assert!(!sweep(dir.path(), &args).status.success(), "{extra:?}");
+    }
+    assert!(!sweep(dir.path(), &[]).status.success());
+
+    // A margin above what any candidate can gain proposes nothing, and says why.
+    let strict = sweep(dir.path(), &["--param", "budget.max_requests=1,4", "--min-gain", "0.75"]);
+    let report = &json_of(&strict)["report"];
+    assert_eq!(report["proposal"], serde_json::Value::Null);
+    assert_eq!(report["candidates"][0]["verdict"], "no_train_gain");
+    assert!(report["conclusion"].as_str().unwrap().contains("by at least 75.0 points"));
 }

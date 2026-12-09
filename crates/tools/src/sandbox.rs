@@ -85,6 +85,44 @@ pub fn run_sandboxed(
     Ok(combine_output(output))
 }
 
+/// Start `command` inside `program` with `cwd` as the only writable bind and
+/// return the running child with piped stdin, stdout, and stderr.
+///
+/// The mounts, the unshared network, and the refusals are those of
+/// [`run_sandboxed`]; only the way the process is held differs. The caller owns
+/// the child and must kill it.
+pub fn spawn_sandboxed(
+    program: &str,
+    cwd: &Path,
+    read_only: &[String],
+    command: &str,
+) -> Result<std::process::Child, String> {
+    let probe = probe_filesystem_sandbox(program);
+    if !probe.available {
+        return Err(phrase(probe.detail));
+    }
+    let Some(program) = normalized_program(program) else {
+        return Err(phrase("filesystem sandbox unavailable: invalid program name"));
+    };
+    let located = locate_executable(program).map_err(phrase)?;
+    if !is_bwrap(program) || !is_bwrap(&located.to_string_lossy()) {
+        return Err(phrase(format!(
+            "filesystem sandbox unavailable: {program} is not a filesystem sandbox"
+        )));
+    }
+    let args = bwrap_arguments(cwd, read_only, command)?;
+    let mut spawn = Command::new(&located);
+    spawn.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        spawn.process_group(0);
+    }
+    spawn.spawn().map_err(|error| {
+        phrase(format!("filesystem sandbox unavailable: failed to start {program}: {error}"))
+    })
+}
+
 /// `read_only` names files relative to `cwd` that the command may read and
 /// must not change. Each one that is a regular file inside `cwd` is mounted
 /// read-only over the writable workspace, so a write, a delete, and a rename
