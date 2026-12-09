@@ -28,6 +28,7 @@ fn emit(line: std::fmt::Arguments<'_>) {
 mod bisect;
 mod chat_tui;
 mod mcp_serve;
+mod merge;
 mod mission;
 mod mutate;
 
@@ -421,7 +422,9 @@ enum Commands {
     /// and the test command runs in each one, one after another. A candidate is verified when it
     /// applies, the command exits 0, and it fails no test the base passed. Verified candidates are
     /// ranked by change size, then by measured test duration. Nothing is applied to the workspace.
-    /// Exits 1 when none is verified. Test commands run directly on this machine, not in a
+    /// For each pair of candidates that changed a common file it also runs a three-way merge of
+    /// the two diffs and reports whether they conflict in a definition or in the same lines
+    /// (`merge_check`), without running `beast conflicts`. Exits 1 when none is verified. Test commands run directly on this machine, not in a
     /// container or VM.
     Compete {
         /// Shell command run in each worktree, as `beast run --test-command` runs one.
@@ -453,6 +456,35 @@ enum Commands {
         /// Unified diff files, at least two. Each is named by its file stem.
         #[arg(required = true, num_args = 2..)]
         diffs: Vec<PathBuf>,
+    },
+    /// Merge two git revisions against a base, three-way, knowing definitions.
+    ///
+    /// Files only one side changed are taken from that side. A file both sides changed is
+    /// merged from the lines each side changed; two edits conflict when they share lines or
+    /// fall in the same function, struct or other definition (its extent comes from the
+    /// Tree-sitter index), so edits to two different functions merge even on adjacent lines.
+    /// The work is done in a scratch worktree of OURS: your checkout, index and HEAD are not
+    /// touched. Prints the files, the conflicts (file, symbol, both hunks) and a diff to apply
+    /// to OURS. A file with a conflict is left as OURS has it. `--write-to` and `--branch` write
+    /// the merged tree only to a new directory or a new branch you name, and only without
+    /// conflicts. Renames are read as a delete and an add; a binary file, symlink or submodule
+    /// both sides changed is a conflict; a clean merge is not proof the code builds. Exits 1
+    /// when there is a conflict.
+    Merge {
+        /// The common ancestor (any revision `git` resolves).
+        base: String,
+        /// Our side.
+        ours: String,
+        /// Their side.
+        theirs: String,
+        /// Write the merged tree to this new or empty directory (inside the workspace only
+        /// under `.beast/`).
+        #[arg(long, value_name = "DIR")]
+        write_to: Option<PathBuf>,
+        /// Commit the merged tree (parents: ours, theirs) on this new branch. The checkout does
+        /// not move to it.
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
     },
     /// Find the first commit in `good..bad` where a test command starts failing.
     ///
@@ -1364,6 +1396,10 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             compete_command(&workspace, &test_command, &options, &diffs, cli.json)
         }
         Commands::Conflicts { diffs } => conflicts_command(&workspace, &diffs, cli.json),
+        Commands::Merge { base, ours, theirs, write_to, branch } => {
+            let args = merge::MergeArgs { base, ours, theirs, write_to, branch, json: cli.json };
+            merge::merge_command(&workspace, &args)
+        }
         Commands::Bisect { good, bad, test_command, timeout_secs } => {
             let args = bisect::BisectArgs { good, bad, test_command, timeout_secs, json: cli.json };
             bisect::bisect_command(&workspace, args).await
@@ -1577,6 +1613,30 @@ fn compete_command(
         match &report.winner {
             Some(name) => println!("winner: {name}"),
             None => println!("no candidate was verified"),
+        }
+        let check = &report.merge_check;
+        if let Some(error) = &check.error {
+            println!("merge check did not run: {error}");
+        }
+        for item in &check.unchecked {
+            println!("merge check: {} was not merged: {}", item.name, item.reason);
+        }
+        for pair in &check.pairs {
+            if pair.clean {
+                println!(
+                    "merge check: {} and {} both change {} and can be merged as text",
+                    pair.a,
+                    pair.b,
+                    pair.files.join(", ")
+                );
+            }
+            for found in &pair.conflicts {
+                let place = found.symbol.as_deref().map_or("the same lines", |name| name);
+                println!(
+                    "merge check: {} and {} conflict in {} ({}, {place})",
+                    pair.a, pair.b, found.file, found.kind
+                );
+            }
         }
         println!("{}", report.note);
     }

@@ -3468,6 +3468,214 @@ fn conflicts_exits_zero_for_disjoint_diffs_and_names_the_collision_otherwise() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("beast init"), "{output:?}");
 }
 
+const MERGE_BASE_LIB: &str = "pub fn one() -> i32 {\n    1\n}\npub fn two() -> i32 {\n    2\n}\npub fn three() -> i32 {\n    3\n}\n";
+
+/// A repository with `lib.rs` committed, then two branches off that commit,
+/// `ours` and `theirs`, each given the file contents `ours_lib` and `theirs_lib`.
+/// The checkout is left on the base commit, with `.beast/` ignored. Returns it
+/// and the base commit.
+fn merge_repo(ours_lib: &str, theirs_lib: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+    std::fs::write(dir.path().join("lib.rs"), MERGE_BASE_LIB).unwrap();
+    commit_all(dir.path(), "base");
+    let base = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+    for (branch, text) in [("ours", ours_lib), ("theirs", theirs_lib)] {
+        git_ok(dir.path(), &["checkout", "-q", "-b", branch, &base]);
+        std::fs::write(dir.path().join("lib.rs"), text).unwrap();
+        commit_all(dir.path(), branch);
+    }
+    git_ok(dir.path(), &["checkout", "-q", &base]);
+    (dir, base)
+}
+
+#[test]
+fn merge_combines_edits_to_different_functions_and_never_touches_the_checkout() {
+    // `one` ends on line 3 and `two` starts on line 4: adjacent, which git's own merge stops at.
+    let ours = MERGE_BASE_LIB
+        .replace("    1\n", "    10\n")
+        .replace("}\npub fn two", "} // end\npub fn two");
+    let theirs = MERGE_BASE_LIB
+        .replace("pub fn two() -> i32 {", "pub fn two() -> i64 {")
+        .replace("    3\n", "    30\n");
+    let (dir, base) = merge_repo(&ours, &theirs);
+    // A dirty checkout and a staged file that must survive the merge.
+    std::fs::write(dir.path().join("lib.rs"), "uncommitted edit\n").unwrap();
+    std::fs::write(dir.path().join("staged.txt"), "staged\n").unwrap();
+    git_ok(dir.path(), &["add", "staged.txt"]);
+    let snapshot = |repo: &std::path::Path| {
+        (
+            git_stdout(repo, &["status", "--porcelain"]),
+            git_stdout(repo, &["ls-files", "-s"]),
+            git_stdout(repo, &["for-each-ref"]),
+            git_stdout(repo, &["rev-parse", "HEAD"]),
+            std::fs::read_to_string(repo.join("lib.rs")).unwrap(),
+        )
+    };
+    let before = snapshot(dir.path());
+
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("merged");
+    let output = beast(
+        dir.path(),
+        &[
+            "--json",
+            "merge",
+            &base,
+            "ours",
+            "theirs",
+            "--write-to",
+            target.to_str().unwrap(),
+            "--branch",
+            "combined",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["clean"], true, "{report}");
+    assert_eq!(report["files"][0], serde_json::json!({"path": "lib.rs", "how": "merged"}));
+    assert_eq!(report["conflicts"], serde_json::json!([]));
+
+    // The merged file holds both sides' edits, in a directory and on a branch.
+    let expected = "pub fn one() -> i32 {\n    10\n} // end\npub fn two() -> i64 {\n    2\n}\npub fn three() -> i32 {\n    30\n}\n";
+    assert_eq!(std::fs::read_to_string(target.join("lib.rs")).unwrap(), expected);
+    assert_eq!(git_stdout(dir.path(), &["show", "combined:lib.rs"]), expected.trim_end());
+    assert_eq!(
+        git_stdout(dir.path(), &["rev-parse", "combined"]),
+        report["commit"].as_str().unwrap()
+    );
+    assert_eq!(
+        git_stdout(dir.path(), &["log", "-1", "--format=%P", "combined"]),
+        format!(
+            "{} {}",
+            git_stdout(dir.path(), &["rev-parse", "ours"]),
+            git_stdout(dir.path(), &["rev-parse", "theirs"])
+        )
+    );
+    assert!(report["diff"].as_str().unwrap().contains("+pub fn two() -> i64 {"));
+
+    // The checkout, its index, HEAD and the branches it had are as they were; only the
+    // branch the caller named was added.
+    let after = snapshot(dir.path());
+    assert_eq!(
+        (&before.0, &before.1, &before.3, &before.4),
+        (&after.0, &after.1, &after.3, &after.4)
+    );
+    assert_eq!(after.2.lines().count(), before.2.lines().count() + 1, "{}", after.2);
+    assert_eq!(std::fs::read_to_string(dir.path().join("lib.rs")).unwrap(), "uncommitted edit\n");
+    assert!(!dir.path().join(".git/MERGE_HEAD").exists());
+
+    // The text form shows the files and the diff to apply to ours.
+    let text = beast(dir.path(), &["merge", &base, "ours", "theirs"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("- lib.rs: merged") && text.contains("clean;"), "{text}");
+    assert!(text.contains("+pub fn two() -> i64 {"), "{text}");
+}
+
+#[test]
+fn merge_reports_two_edits_to_one_function_with_the_symbol_and_both_hunks_and_writes_nothing() {
+    // Different lines of `two`: a line merge would take both, a definition-level one does not.
+    let ours = MERGE_BASE_LIB.replace("pub fn two() -> i32 {", "pub fn two() -> i64 {");
+    let theirs = MERGE_BASE_LIB.replace("    2\n", "    20\n");
+    let (dir, base) = merge_repo(&ours, &theirs);
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("merged");
+
+    let output = beast(
+        dir.path(),
+        &[
+            "--json",
+            "merge",
+            &base,
+            "ours",
+            "theirs",
+            "--write-to",
+            target.to_str().unwrap(),
+            "--branch",
+            "combined",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["clean"], false);
+    let found = &report["conflicts"][0];
+    assert_eq!(found["file"], "lib.rs");
+    assert_eq!(found["kind"], "same_definition");
+    assert_eq!(found["symbol"], "two");
+    assert_eq!(found["ours"]["added"], serde_json::json!(["pub fn two() -> i64 {"]));
+    assert_eq!(found["theirs"]["added"], serde_json::json!(["    20"]));
+    assert_eq!(found["theirs"]["start_line"], 5);
+    assert!(report["not_written"].as_str().unwrap().contains("nothing was written"), "{report}");
+    assert!(!target.exists());
+    assert!(git_stdout(dir.path(), &["branch", "--list", "combined"]).is_empty());
+
+    let text = beast(dir.path(), &["merge", &base, "ours", "theirs"]);
+    assert_eq!(text.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("conflict: lib.rs (same_definition in `two`)"), "{text}");
+    assert!(text.contains("    + pub fn two() -> i64 {") && text.contains("    + "), "{text}");
+    assert!(text.contains("1 conflict(s)"), "{text}");
+
+    // A revision that does not exist, and a destination inside the checkout, are refused.
+    assert!(!beast(dir.path(), &["merge", &base, "ours", "nonesuch"]).status.success());
+    let inside = dir.path().join("out");
+    let refused = beast(
+        dir.path(),
+        &["merge", &base, "ours", "theirs", "--write-to", inside.to_str().unwrap()],
+    );
+    assert!(!refused.status.success());
+    assert!(!inside.exists());
+}
+
+#[test]
+fn compete_says_which_candidates_can_be_merged_and_which_collide_in_a_definition() {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+    std::fs::write(dir.path().join("lib.rs"), MERGE_BASE_LIB).unwrap();
+    commit_all(dir.path(), "base");
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let patch = |name: &str, line: u32, from: &str, to: &str| {
+        std::fs::write(
+            dir.path().join(format!("{name}.diff")),
+            format!("--- a/lib.rs\n+++ b/lib.rs\n@@ -{line} +{line} @@\n-    {from}\n+    {to}\n"),
+        )
+        .unwrap();
+    };
+    patch("first", 2, "1", "10");
+    patch("second", 8, "3", "30");
+    patch("third", 2, "1", "11");
+    let output = beast(
+        dir.path(),
+        &["--json", "compete", "--test-command", "true", "first.diff", "second.diff", "third.diff"],
+    );
+    let report = json_of(&output);
+    let pairs = report["merge_check"]["pairs"].as_array().unwrap();
+    let pair = |a: &str, b: &str| {
+        pairs.iter().find(|p| p["a"] == a && p["b"] == b).unwrap_or_else(|| panic!("{report}"))
+    };
+    assert_eq!(pair("first", "second")["clean"], true, "{report}");
+    assert_eq!(pair("second", "third")["clean"], true, "{report}");
+    let clash = pair("first", "third");
+    assert_eq!(clash["clean"], false, "{report}");
+    assert_eq!(clash["conflicts"][0]["symbol"], "one");
+
+    let text = beast(
+        dir.path(),
+        &["compete", "--test-command", "true", "first.diff", "second.diff", "third.diff"],
+    );
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("merge check: first and third conflict in lib.rs (same_definition, one)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("merge check: first and second both change lib.rs and can be merged"),
+        "{text}"
+    );
+}
+
 /// Ten commits `c0` to `c9`. Each rewrites `app.txt` to `state_of(index)` and
 /// also touches `notes/<index>.md`; `c6` also changes `docs.md`. `check.sh`
 /// fails when `app.txt` says BROKEN and exits 125 when it says NOBUILD. Returns

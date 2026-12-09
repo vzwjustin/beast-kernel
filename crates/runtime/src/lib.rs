@@ -39,6 +39,7 @@ pub use improve::{
 mod intent;
 mod mcp;
 mod mcp_server;
+mod merge;
 mod package;
 mod raw_output;
 mod report;
@@ -60,6 +61,10 @@ pub use fingerprint::{
 pub use genome::{
     genome_drift, genome_snapshot, AddedEdge, EdgeFeatureChange, FeatureChange, GenomeDrift,
     GenomeSnapshotInfo, NpmDrift,
+};
+pub use merge::{
+    check_diffs as check_diff_merges, merge_refs, Conflict as MergeConflict, DiffMergeCheck,
+    HunkView, MergeOptions, MergeReport, MergedFile, PairMerge, Unchecked,
 };
 pub use package::{
     package, verify as package_verify, Checksum, PackageOptions, PackageReport, BUILD_TARGET,

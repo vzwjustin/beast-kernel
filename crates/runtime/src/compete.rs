@@ -45,12 +45,13 @@ use std::time::Duration;
 
 use beast_kernel::{BeastError, Result};
 use beast_tools::{
-    apply_unified_diff, create_experiment_worktree, patch_target_paths, remove_experiment_worktree,
-    run_shell_cancellable,
+    apply_unified_diff, create_experiment_worktree_at, patch_target_paths,
+    remove_experiment_worktree, run_shell_cancellable,
 };
 use serde::Serialize;
 
 use crate::engine::TestRun;
+use crate::merge::{check_diffs, DiffMergeCheck};
 use crate::BeastConfig;
 
 /// One patch to try.
@@ -123,8 +124,14 @@ pub struct CompeteReport {
     pub ranking: Vec<CandidateResult>,
     /// Pairs of candidates that touch the same symbol or file. Two verified
     /// candidates that overlap are alternatives; two that do not may be able
-    /// to be combined, which this does not try.
+    /// to be combined, which `merge_check` tries as text (not as a build).
     pub overlaps: Vec<Overlap>,
+    /// For each pair of candidates that changed a common file, whether a
+    /// three-way merge of the two diffs against the base finds a conflict: a
+    /// shared definition (by the Tree-sitter index) or shared lines. Pairs that
+    /// changed no common file are not listed. A clean pair can be combined as
+    /// text; this does not build or test the combination.
+    pub merge_check: DiffMergeCheck,
     /// The first verified candidate in the ranking, if there is one.
     pub winner: Option<String>,
     pub stop_at_first_verified: bool,
@@ -360,8 +367,17 @@ impl Drop for Scratch<'_> {
 static WORKTREE_GIT: Mutex<()> = Mutex::new(());
 
 pub(crate) fn scratch<'a>(repo: &'a Path, name: &str) -> Result<(Scratch<'a>, String)> {
+    scratch_at(repo, name, "HEAD")
+}
+
+/// [`scratch`] at `rev` (a revision git resolves) instead of `HEAD`.
+pub(crate) fn scratch_at<'a>(
+    repo: &'a Path,
+    name: &str,
+    rev: &str,
+) -> Result<(Scratch<'a>, String)> {
     let _git = WORKTREE_GIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let tree = create_experiment_worktree(repo, name).map_err(BeastError::Other)?;
+    let tree = create_experiment_worktree_at(repo, name, rev).map_err(BeastError::Other)?;
     Ok((Scratch { repo, path: tree.path }, tree.revision))
 }
 
@@ -576,6 +592,7 @@ fn compete_core(
     // Overlaps are listed in the order the candidates were given, so they do not
     // change with the measured durations that reorder the ranking.
     let overlaps = overlaps(&results);
+    let merge_check = check_diffs(workspace, &config.policy_for(workspace), &revision, candidates);
     let ranking = rank(results, options.stop_at_first_verified);
     let named = |status: CandidateStatus| -> Vec<String> {
         ranking.iter().filter(|r| r.status == status).map(|r| r.name.clone()).collect()
@@ -591,6 +608,7 @@ fn compete_core(
         base_failures: base_failures.into_iter().collect(),
         ranking,
         overlaps,
+        merge_check,
         winner,
         stop_at_first_verified: options.stop_at_first_verified,
         repeat,
@@ -904,6 +922,22 @@ mod tests {
         let pair = &report.overlaps[0];
         assert_eq!((pair.a.as_str(), pair.b.as_str()), ("a", "c"));
         assert_eq!(pair.shared, ["lib.rs:one"]);
+
+        // The report also says, without anyone running `beast conflicts`, which
+        // pairs of diffs a three-way merge can combine: a and b edit different
+        // functions, a and c edit the same one.
+        let check = &report.merge_check;
+        assert!(check.error.is_none(), "{check:?}");
+        let merge = |a: &str, b: &str| check.pairs.iter().find(|p| (&p.a[..], &p.b[..]) == (a, b));
+        assert!(merge("a", "b").unwrap().clean, "{check:?}");
+        let clash = merge("a", "c").unwrap();
+        assert!(!clash.clean && clash.files == ["lib.rs"], "{check:?}");
+        assert_eq!(clash.conflicts[0].symbol.as_deref(), Some("one"), "{check:?}");
+        assert!(!check.clean());
+        // The scratch worktree of the check is gone too.
+        let leftovers =
+            fs::read_dir(dir.path().join(".beast/worktrees")).map_or(0, Iterator::count);
+        assert_eq!(leftovers, 0);
     }
 
     /// A committed `lib.rs` with two functions, one and two, on lines 1 and 5.

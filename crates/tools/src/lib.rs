@@ -5,8 +5,8 @@
 
 mod worktree;
 pub use worktree::{
-    accept_experiment, base_still_matches, create_experiment_worktree, remove_experiment_worktree,
-    worktree_base, Worktree,
+    accept_experiment, base_still_matches, create_experiment_worktree,
+    create_experiment_worktree_at, remove_experiment_worktree, worktree_base, Worktree,
 };
 
 mod sandbox;
