@@ -2,17 +2,21 @@
 //!
 //! Function, class, struct, and type names for Rust, Python, TypeScript, TSX,
 //! and Go come from Tree-sitter and are marked [`ParserKind::TreeSitter`].
-//! A Rust, Python, TypeScript, TSX, or Go call whose function or callee is a
-//! bare identifier, such as `helper()`, is stored from that same tree as a
-//! symbol of kind `call` with [`Relationship::Inferred`]. It is not a
-//! definition. A function definition keeps its existing kind (`fn`, `def`,
-//! `function`, `func`, and the rest) and [`Relationship::Parsed`]. A method or
-//! selector call such as `obj.helper()`, `obj.Helper()`, or `pkg.Helper()` is
-//! not recorded. If Tree-sitter returns no syntax tree, that file uses the
-//! grammar-light line parser and those symbols stay [`ParserKind::Line`]. The
-//! line parser does not record calls. Import, `from`, and `use` edges are
-//! [`Relationship::Inferred`].
-//! This crate does not claim compiler-verified call graphs.
+//! A Rust, Python, TypeScript, TSX, or Go call is stored from that same tree
+//! as a symbol of kind `call` with [`Relationship::Inferred`] and a
+//! [`CallForm`] that says how the callee was written: a bare name such as
+//! `helper()`, a path such as `math::add()` (or, outside Rust, `calc.add()`
+//! where `calc` is a module or package the file imports), or a method call
+//! such as `obj.add()`, whose receiver type is not known. Calls in the
+//! arguments of a Rust standard macro such as `assert_eq!` are recorded when
+//! the arguments parse as expressions. A call is not a definition. A function
+//! definition keeps its existing kind (`fn`, `def`, `function`, `func`, and
+//! the rest) and [`Relationship::Parsed`]. If Tree-sitter returns no syntax
+//! tree, that file uses the grammar-light line parser and those symbols stay
+//! [`ParserKind::Line`]. The line parser does not record calls. Import,
+//! `from`, and `use` edges are [`Relationship::Inferred`].
+//! This crate does not claim compiler-verified call graphs, and it does not
+//! resolve which definition a call reaches.
 //!
 //! [`search_content`] is a separate literal line scan of the same source files.
 //! A comment or a string can match there without becoming a symbol.
@@ -53,6 +57,55 @@ pub struct Symbol {
     pub line: u32,
     pub relationship: Relationship,
     pub parser: ParserKind,
+    /// How a symbol of kind `call` names its callee. [`None`] for a definition.
+    pub call_form: Option<CallForm>,
+}
+
+/// How a recorded call names its callee. The symbol's `name` is always the
+/// last segment: `add` for `add()`, `math::add()`, and `obj.add()`.
+///
+/// The variants are ordered from the surest match to the weakest. None of
+/// them resolves which definition the call reaches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallForm {
+    /// `add()`: the callee is a bare name.
+    Bare,
+    /// `math::add()` or `crate::m::add()` in Rust; `calc.add()` in Python,
+    /// `math.add()` in TypeScript or JavaScript, and `pkg.Add()` in Go when the
+    /// first segment is a module or package the same file imports (Python
+    /// `import calc`, a TypeScript `import * as math`, a Go import). The
+    /// qualifier is the text before the name, such as `crate::m` or `calc`,
+    /// when it is plain names only, else [`None`]. Shadowing of an imported
+    /// name by a local variable is not tracked.
+    Path { qualifier: Option<String> },
+    /// `obj.add()`: a method or attribute call whose receiver is anything
+    /// else. The receiver's type is unknown, so the name may belong to any
+    /// type.
+    Method,
+}
+
+impl CallForm {
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Bare => 0,
+            Self::Path { .. } => 1,
+            Self::Method => 2,
+        }
+    }
+
+    /// How [`callers_of`] and [`tests_affected`] show this form for `name`
+    /// recorded in `path`. A bare call is shown as `name` alone.
+    fn describe(&self, name: &str, path: &str) -> String {
+        match self {
+            Self::Bare => name.to_string(),
+            Self::Path { qualifier: Some(qualifier) } => {
+                let separator = if path.ends_with(".rs") { "::" } else { "." };
+                format!("{name} (path {qualifier}{separator}{name})")
+            }
+            Self::Path { qualifier: None } => format!("{name} (path)"),
+            Self::Method => format!("{name} (method, receiver type unknown)"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,13 +362,15 @@ fn parse_rust(path: &str, text: &str, index: &mut CodeIndex) {
 
 fn parse_python(path: &str, text: &str, index: &mut CodeIndex) {
     if let Some(tree) = syntax_tree(text, tree_sitter_python::LANGUAGE.into()) {
-        collect_definitions_and_plain_calls(
+        let source = text.as_bytes();
+        let modules = imported_names(tree.root_node(), source, &python_module_bindings);
+        collect_definitions_and_calls(
             path,
-            text.as_bytes(),
+            source,
             tree.root_node(),
             index,
             &python_symbol,
-            "call",
+            &|node, source| python_call(node, source, &modules),
             python_test,
         );
         capture_python_imports(path, text, index);
@@ -343,13 +398,15 @@ fn parse_typescript_with(
         index.tests.push(TestSite { function: None, path: path.to_string(), line: 1, end_line });
     }
     if let Some(tree) = syntax_tree(text, language) {
-        collect_definitions_and_plain_calls(
+        let source = text.as_bytes();
+        let namespaces = imported_names(tree.root_node(), source, &typescript_namespace_bindings);
+        collect_definitions_and_calls(
             path,
-            text.as_bytes(),
+            source,
             tree.root_node(),
             index,
             &typescript_symbol,
-            "call_expression",
+            &|node, source| typescript_call(node, source, &namespaces),
             |_, _, _| false,
         );
         capture_typescript_imports(path, text, index);
@@ -359,20 +416,23 @@ fn parse_typescript_with(
 }
 
 /// Go definitions stay [`Relationship::Parsed`] with their existing kind.
-/// A call expression whose function field is a bare identifier, such as
-/// `helper()`, is an extra symbol of kind `call` and [`Relationship::Inferred`].
-/// Both use [`ParserKind::TreeSitter`]. A selector call such as `obj.Helper()`
-/// or `pkg.Helper()` is not recorded. If Tree-sitter returns no tree,
+/// A call expression is an extra symbol of kind `call` and
+/// [`Relationship::Inferred`]: `helper()` is [`CallForm::Bare`], `pkg.Helper()`
+/// is [`CallForm::Path`] when `pkg` is a package the file imports, and any
+/// other selector call such as `obj.Helper()` is [`CallForm::Method`]. All use
+/// [`ParserKind::TreeSitter`]. If Tree-sitter returns no tree,
 /// [`parse_go_lines`] records definitions only and does not invent calls.
 fn parse_go(path: &str, text: &str, index: &mut CodeIndex) {
     if let Some(tree) = syntax_tree(text, tree_sitter_go::LANGUAGE.into()) {
-        collect_definitions_and_plain_calls(
+        let source = text.as_bytes();
+        let packages = imported_names(tree.root_node(), source, &go_package_bindings);
+        collect_definitions_and_calls(
             path,
-            text.as_bytes(),
+            source,
             tree.root_node(),
             index,
             &go_symbol,
-            "call_expression",
+            &|node, source| go_call(node, source, &packages),
             go_test,
         );
         capture_go_imports(path, text, index);
@@ -396,17 +456,21 @@ fn syntax_tree(text: &str, language: tree_sitter::Language) -> Option<tree_sitte
     parser.parse(text, None)
 }
 
-/// Definitions stay [`Relationship::Parsed`]. A call whose function field is a
-/// plain identifier is an extra symbol of kind `call` and
-/// [`Relationship::Inferred`]. Both use [`ParserKind::TreeSitter`].
+/// Definitions stay [`Relationship::Parsed`]. A call expression is an extra
+/// symbol of kind `call` and [`Relationship::Inferred`] with the
+/// [`CallForm`] [`rust_call`] reads. Both use [`ParserKind::TreeSitter`].
+/// Calls in the arguments of a standard macro are added by
+/// [`collect_rust_macro_calls`].
 fn collect_rust_symbols(path: &str, source: &[u8], node: Node<'_>, index: &mut CodeIndex) {
     if let Some((name, kind)) = rust_symbol(node, source) {
         if node.kind() == "function_item" && rust_test_attribute(node, source) {
             push_test(index, path, &name, node);
         }
         push_parsed_symbol(index, name, kind, path, node_line(node), ParserKind::TreeSitter);
-    } else if let Some(name) = rust_plain_call_name(node, source) {
-        push_inferred_symbol(index, name, "call", path, node_line(node), ParserKind::TreeSitter);
+    } else if let Some((name, form)) = rust_call(node, source) {
+        push_call(index, name, form, path, node_line(node));
+    } else if node.kind() == "macro_invocation" {
+        collect_rust_macro_calls(path, source, node, 0, index);
     }
     for child_index in 0..node.named_child_count() {
         if let Some(child) = node.named_child(child_index) {
@@ -415,19 +479,117 @@ fn collect_rust_symbols(path: &str, source: &[u8], node: Node<'_>, index: &mut C
     }
 }
 
-/// Definitions stay [`Relationship::Parsed`] with their existing kind.
-/// A call node whose `function` or `callee` field is a bare identifier is an
-/// extra symbol of kind `call` and [`Relationship::Inferred`]. Both use
-/// [`ParserKind::TreeSitter`]. `call_kind` is `call` for Python and
-/// `call_expression` for TypeScript, TSX, and Go. A definition for which
+/// Standard macros whose arguments are comma-separated expressions (or, for
+/// `vec!`, an array body). `matches!` is not here: its second argument is a
+/// pattern, and a pattern such as `Some(x)` would parse as a call.
+const EXPRESSION_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "dbg",
+    "eprint",
+    "eprintln",
+    "format",
+    "format_args",
+    "panic",
+    "print",
+    "println",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "vec",
+    "write",
+    "writeln",
+];
+
+/// Calls in the arguments of `macro_node`, a Rust `macro_invocation`.
+///
+/// Tree-sitter keeps a macro's arguments as an unparsed token tree. When the
+/// macro's last path segment is in [`EXPRESSION_MACROS`], the text inside the
+/// delimiters is parsed again as the body of an array expression. If that
+/// parse has any error, nothing is recorded for the macro. Otherwise every
+/// call in it, including calls in nested macros, is recorded on its line in
+/// the file. `row_offset` is the 0-based row `source` starts at in the file.
+/// A user macro that reuses one of these names is read the same way.
+fn collect_rust_macro_calls(
+    path: &str,
+    source: &[u8],
+    macro_node: Node<'_>,
+    row_offset: usize,
+    index: &mut CodeIndex,
+) {
+    let Some(name_node) = macro_node.child_by_field_name("macro") else {
+        return;
+    };
+    let name_node = name_node.child_by_field_name("name").unwrap_or(name_node);
+    let Some(name) = node_text(name_node, source) else {
+        return;
+    };
+    if !EXPRESSION_MACROS.contains(&name.as_str()) {
+        return;
+    }
+    let mut cursor = macro_node.walk();
+    let Some(tokens) =
+        macro_node.named_children(&mut cursor).find(|child| child.kind() == "token_tree")
+    else {
+        return;
+    };
+    let Some(inner) =
+        tokens.utf8_text(source).ok().and_then(|text| text.get(1..text.len().saturating_sub(1)))
+    else {
+        return;
+    };
+    // The prefix has no newline, so a row in the wrapper is a row from the
+    // token tree's opening delimiter.
+    let wrapped = format!("fn __beast_macro_arguments() {{[{inner}];}}");
+    let Some(tree) = syntax_tree(&wrapped, tree_sitter_rust::LANGUAGE.into()) else {
+        return;
+    };
+    if tree.root_node().has_error() {
+        return;
+    }
+    let offset = row_offset + tokens.start_position().row;
+    collect_rust_calls(path, wrapped.as_bytes(), tree.root_node(), offset, index);
+}
+
+/// Calls only, for the re-parsed arguments of a macro. `row_offset` is added
+/// to each node's row so the line is the line in the file.
+fn collect_rust_calls(
+    path: &str,
+    source: &[u8],
+    node: Node<'_>,
+    row_offset: usize,
+    index: &mut CodeIndex,
+) {
+    if let Some((name, form)) = rust_call(node, source) {
+        let row = row_offset + node.start_position().row;
+        let line = u32::try_from(row.saturating_add(1)).unwrap_or(u32::MAX);
+        push_call(index, name, form, path, line);
+    } else if node.kind() == "macro_invocation" {
+        collect_rust_macro_calls(path, source, node, row_offset, index);
+    }
+    for child_index in 0..node.named_child_count() {
+        if let Some(child) = node.named_child(child_index) {
+            collect_rust_calls(path, source, child, row_offset, index);
+        }
+    }
+}
+
+/// Definitions stay [`Relationship::Parsed`] with their existing kind. A node
+/// for which `call` returns a name and a [`CallForm`] is an extra symbol of
+/// kind `call` and [`Relationship::Inferred`]. Both use
+/// [`ParserKind::TreeSitter`]. A definition for which
 /// `is_test(path, name, kind)` holds is also a [`TestSite`].
-fn collect_definitions_and_plain_calls(
+fn collect_definitions_and_calls(
     path: &str,
     source: &[u8],
     node: Node<'_>,
     index: &mut CodeIndex,
     symbol: &impl Fn(Node<'_>, &[u8]) -> Option<(String, &'static str)>,
-    call_kind: &str,
+    call: &impl Fn(Node<'_>, &[u8]) -> Option<(String, CallForm)>,
     is_test: fn(&str, &str, &str) -> bool,
 ) {
     if let Some((name, kind)) = symbol(node, source) {
@@ -435,15 +597,230 @@ fn collect_definitions_and_plain_calls(
             push_test(index, path, &name, node);
         }
         push_parsed_symbol(index, name, kind, path, node_line(node), ParserKind::TreeSitter);
-    } else if let Some(name) = plain_identifier_call_name(node, source, call_kind) {
-        push_inferred_symbol(index, name, "call", path, node_line(node), ParserKind::TreeSitter);
+    } else if let Some((name, form)) = call(node, source) {
+        push_call(index, name, form, path, node_line(node));
     }
     for child_index in 0..node.named_child_count() {
         if let Some(child) = node.named_child(child_index) {
-            collect_definitions_and_plain_calls(
-                path, source, child, index, symbol, call_kind, is_test,
-            );
+            collect_definitions_and_calls(path, source, child, index, symbol, call, is_test);
         }
+    }
+}
+
+/// Names bound by the import nodes under `node`, as `bindings` reads each one.
+fn imported_names(
+    node: Node<'_>,
+    source: &[u8],
+    bindings: &impl Fn(Node<'_>, &[u8], &mut BTreeSet<String>),
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        bindings(current, source, &mut names);
+        for child_index in 0..current.named_child_count() {
+            if let Some(child) = current.named_child(child_index) {
+                stack.push(child);
+            }
+        }
+    }
+    names
+}
+
+/// The module names a Python `import` statement binds: `calc` for
+/// `import calc` and for `import calc.ops`, `ops` for `import calc as ops`.
+/// `from calc import add` binds no module here, because the imported name may
+/// be a function, a class, or an object.
+fn python_module_bindings(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>) {
+    if node.kind() != "import_statement" {
+        return;
+    }
+    let mut cursor = node.walk();
+    for imported in node.children_by_field_name("name", &mut cursor) {
+        let bound = match imported.kind() {
+            "dotted_name" => imported.named_child(0).and_then(|first| node_text(first, source)),
+            "aliased_import" => field_text(imported, source, "alias"),
+            _ => None,
+        };
+        names.extend(bound);
+    }
+}
+
+/// The name a TypeScript or JavaScript `import * as math from "..."` binds.
+fn typescript_namespace_bindings(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>) {
+    if node.kind() != "namespace_import" {
+        return;
+    }
+    let mut cursor = node.walk();
+    let bound = node.named_children(&mut cursor).find(|child| child.kind() == "identifier");
+    names.extend(bound.and_then(|identifier| node_text(identifier, source)));
+}
+
+/// The package name a Go import spec binds: its alias, else the last segment
+/// of the import path, skipping a `/v2`-style major version segment and a
+/// `.v2`-style suffix. A blank (`_`) or dot import binds none. A package whose
+/// declared name differs from its path (such as `go-sqlite3`) is not bound,
+/// so its calls stay [`CallForm::Method`].
+fn go_package_bindings(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>) {
+    if node.kind() != "import_spec" {
+        return;
+    }
+    if let Some(alias) = node.child_by_field_name("name") {
+        if alias.kind() == "package_identifier" {
+            names.extend(node_text(alias, source));
+        }
+        return;
+    }
+    let Some(import_path) = field_text(node, source, "path") else {
+        return;
+    };
+    let import_path = import_path.trim_matches(|ch| ch == '"' || ch == '`');
+    let major_version = |segment: &str| {
+        segment
+            .strip_prefix('v')
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()))
+    };
+    let Some(segment) = import_path.rsplit('/').find(|segment| !major_version(segment)) else {
+        return;
+    };
+    let segment = match segment.rsplit_once('.') {
+        Some((stem, suffix)) if major_version(suffix) => stem,
+        _ => segment,
+    };
+    let identifier = !segment.is_empty()
+        && !segment.starts_with(|ch: char| ch.is_ascii_digit())
+        && segment.chars().all(|ch| ch.is_alphanumeric() || ch == '_');
+    if identifier {
+        names.insert(segment.to_string());
+    }
+}
+
+/// The segments of `node` when it is a plain dotted name: an `identifier`,
+/// or a `chain` node (`attribute` in Python, `member_expression` in
+/// TypeScript) whose `object` is a plain dotted name and whose `member` field
+/// is an identifier. `a.b.c` gives `["a", "b", "c"]`; `a().b` gives [`None`].
+fn dotted_segments(
+    node: Node<'_>,
+    source: &[u8],
+    chain: &str,
+    member: &str,
+) -> Option<Vec<String>> {
+    if node.kind() == "identifier" {
+        return node_text(node, source).map(|name| vec![name]);
+    }
+    if node.kind() != chain {
+        return None;
+    }
+    let mut segments = dotted_segments(node.child_by_field_name("object")?, source, chain, member)?;
+    let last = node.child_by_field_name(member)?;
+    if !matches!(last.kind(), "identifier" | "property_identifier") {
+        return None;
+    }
+    segments.push(node_text(last, source)?);
+    Some(segments)
+}
+
+/// The form of a call through `receiver`: [`CallForm::Path`] when the
+/// receiver is a plain dotted name whose first segment is in `imported`,
+/// else [`CallForm::Method`].
+fn member_call_form(
+    receiver: Node<'_>,
+    source: &[u8],
+    chain: &str,
+    member: &str,
+    imported: &BTreeSet<String>,
+) -> CallForm {
+    match dotted_segments(receiver, source, chain, member) {
+        Some(segments) if segments.first().is_some_and(|first| imported.contains(first)) => {
+            CallForm::Path { qualifier: Some(segments.join(".")) }
+        }
+        _ => CallForm::Method,
+    }
+}
+
+/// A Python `call`: `helper()` is bare; `calc.add()` is a path when `calc`
+/// is a module the file imports with `import`; any other attribute call,
+/// such as `obj.add()` or `self.add()`, is a method. A call through a
+/// subscript or a parenthesized expression is not recorded.
+fn python_call(
+    node: Node<'_>,
+    source: &[u8],
+    modules: &BTreeSet<String>,
+) -> Option<(String, CallForm)> {
+    if node.kind() != "call" {
+        return None;
+    }
+    let function = node.child_by_field_name("function")?;
+    match function.kind() {
+        "identifier" => Some((node_text(function, source)?, CallForm::Bare)),
+        "attribute" => {
+            let name = function.child_by_field_name("attribute")?;
+            let receiver = function.child_by_field_name("object")?;
+            let form = member_call_form(receiver, source, "attribute", "attribute", modules);
+            Some((node_text(name, source)?, form))
+        }
+        _ => None,
+    }
+}
+
+/// A TypeScript, TSX, or JavaScript `call_expression`: `helper()` is bare;
+/// `math.add()` is a path when `math` is bound by `import * as math`; any
+/// other member call with a named property, such as `obj.add()` or
+/// `obj?.add()`, is a method. `obj.#add()`, `obj["add"]()`, and `new Add()`
+/// are not recorded.
+fn typescript_call(
+    node: Node<'_>,
+    source: &[u8],
+    namespaces: &BTreeSet<String>,
+) -> Option<(String, CallForm)> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let function = node.child_by_field_name("function")?;
+    match function.kind() {
+        "identifier" => Some((node_text(function, source)?, CallForm::Bare)),
+        "member_expression" => {
+            let name = function.child_by_field_name("property")?;
+            if name.kind() != "property_identifier" {
+                return None;
+            }
+            let receiver = function.child_by_field_name("object")?;
+            let form =
+                member_call_form(receiver, source, "member_expression", "property", namespaces);
+            Some((node_text(name, source)?, form))
+        }
+        _ => None,
+    }
+}
+
+/// A Go `call_expression`: `helper()` is bare; `pkg.Helper()` is a path when
+/// `pkg` is a package the file imports; any other selector call, such as
+/// `obj.Helper()` or `a.b.Helper()`, is a method. A generic instantiation
+/// such as `helper[int]()` is not recorded.
+fn go_call(
+    node: Node<'_>,
+    source: &[u8],
+    packages: &BTreeSet<String>,
+) -> Option<(String, CallForm)> {
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let function = node.child_by_field_name("function")?;
+    match function.kind() {
+        "identifier" => Some((node_text(function, source)?, CallForm::Bare)),
+        "selector_expression" => {
+            let name = function.child_by_field_name("field")?;
+            let operand = function.child_by_field_name("operand")?;
+            let package = (operand.kind() == "identifier")
+                .then(|| node_text(operand, source))
+                .flatten()
+                .filter(|operand| packages.contains(operand));
+            let form = match package {
+                Some(package) => CallForm::Path { qualifier: Some(package) },
+                None => CallForm::Method,
+            };
+            Some((node_text(name, source)?, form))
+        }
+        _ => None,
     }
 }
 
@@ -504,41 +881,50 @@ fn javascript_test_file(path: &str) -> bool {
     file.contains(".test.") || file.contains(".spec.")
 }
 
-/// Name of a `call_kind` node whose function or callee field is an identifier.
-///
-/// `helper()` qualifies. `obj.helper()` stores an attribute or member
-/// expression in that field, so this returns [`None`].
-fn plain_identifier_call_name(node: Node<'_>, source: &[u8], call_kind: &str) -> Option<String> {
-    if node.kind() != call_kind {
-        return None;
-    }
-    let callee =
-        node.child_by_field_name("function").or_else(|| node.child_by_field_name("callee"))?;
-    if callee.kind() != "identifier" {
-        return None;
-    }
-    node_text(callee, source)
-}
-
 fn rust_symbol(node: Node<'_>, source: &[u8]) -> Option<(String, &'static str)> {
     let kind = rust_symbol_kind(node.kind())?;
     rust_symbol_name(node, source).map(|name| (name, kind))
 }
 
-/// Name of a call expression whose function field is an identifier, as in `helper()`.
+/// Name and form of a Rust call expression.
 ///
-/// `obj.helper()` has a field expression in that field. `foo::helper()` is a
-/// scoped identifier, and `helper::<u8>()` is a generic function. Those are
-/// not plain identifiers, so this returns [`None`].
-fn rust_plain_call_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+/// `helper()` is [`CallForm::Bare`]. `foo::helper()` is [`CallForm::Path`]
+/// with qualifier `foo`; a qualifier that is not plain names and `::`, such
+/// as `<T as Trait>` or `Vec::<u8>`, is kept as [`None`]. `obj.helper()` is
+/// [`CallForm::Method`]. A turbofish such as `helper::<u8>()` or
+/// `obj.helper::<u8>()` is read through. A tuple struct or enum variant
+/// constructor such as `Some(1)` or `Shape::Circle(1)` is written like a call
+/// and is recorded as one. A call through a parenthesized expression such as
+/// `(helper)()` is not recorded.
+fn rust_call(node: Node<'_>, source: &[u8]) -> Option<(String, CallForm)> {
     if node.kind() != "call_expression" {
         return None;
     }
-    let function = node.child_by_field_name("function")?;
-    if function.kind() != "identifier" {
-        return None;
+    let mut function = node.child_by_field_name("function")?;
+    if function.kind() == "generic_function" {
+        function = function.child_by_field_name("function")?;
     }
-    node_text(function, source)
+    match function.kind() {
+        "identifier" => Some((node_text(function, source)?, CallForm::Bare)),
+        "scoped_identifier" => {
+            let name = function.child_by_field_name("name")?;
+            if name.kind() != "identifier" {
+                return None;
+            }
+            let qualifier = field_text(function, source, "path").filter(|text| {
+                text.chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == ':')
+            });
+            Some((node_text(name, source)?, CallForm::Path { qualifier }))
+        }
+        "field_expression" => {
+            let name = function.child_by_field_name("field")?;
+            if name.kind() != "field_identifier" {
+                return None;
+            }
+            Some((node_text(name, source)?, CallForm::Method))
+        }
+        _ => None,
+    }
 }
 
 fn python_symbol(node: Node<'_>, source: &[u8]) -> Option<(String, &'static str)> {
@@ -758,40 +1144,41 @@ fn push_parsed_symbol(
     line: u32,
     parser: ParserKind,
 ) {
-    push_symbol(index, name, kind, path, line, Relationship::Parsed, parser);
+    push_symbol(
+        index,
+        Symbol {
+            name,
+            kind: kind.to_string(),
+            path: path.to_string(),
+            line,
+            relationship: Relationship::Parsed,
+            parser,
+            call_form: None,
+        },
+    );
 }
 
-fn push_inferred_symbol(
-    index: &mut CodeIndex,
-    name: String,
-    kind: &str,
-    path: &str,
-    line: u32,
-    parser: ParserKind,
-) {
-    push_symbol(index, name, kind, path, line, Relationship::Inferred, parser);
+/// A recorded call: kind `call`, [`Relationship::Inferred`],
+/// [`ParserKind::TreeSitter`], and its [`CallForm`].
+fn push_call(index: &mut CodeIndex, name: String, form: CallForm, path: &str, line: u32) {
+    push_symbol(
+        index,
+        Symbol {
+            name,
+            kind: "call".to_string(),
+            path: path.to_string(),
+            line,
+            relationship: Relationship::Inferred,
+            parser: ParserKind::TreeSitter,
+            call_form: Some(form),
+        },
+    );
 }
 
-fn push_symbol(
-    index: &mut CodeIndex,
-    name: String,
-    kind: &str,
-    path: &str,
-    line: u32,
-    relationship: Relationship,
-    parser: ParserKind,
-) {
-    if name.is_empty() {
-        return;
+fn push_symbol(index: &mut CodeIndex, symbol: Symbol) {
+    if !symbol.name.is_empty() {
+        index.symbols.push(symbol);
     }
-    index.symbols.push(Symbol {
-        name,
-        kind: kind.to_string(),
-        path: path.to_string(),
-        line,
-        relationship,
-        parser,
-    });
 }
 
 #[must_use]
@@ -811,25 +1198,32 @@ pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
 }
 
 /// Which rule selected an [`AffectedTest`]. The order is the ranking: a test
-/// in a changed file first, then one that calls a changed definition, then one
-/// whose file imports a changed file.
+/// in a changed file first, then one that calls a changed definition by a
+/// bare name or a path, then one that makes a method call with a changed
+/// definition's name, then one whose file imports a changed file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AffectedRule {
     /// The test is in a changed file.
     InChangedFile,
-    /// The test records a bare-name call to a name a changed file defines.
+    /// The test records a [`CallForm::Bare`] or [`CallForm::Path`] call to a
+    /// name a changed file defines.
     CallsChangedSymbol,
+    /// The test records only a [`CallForm::Method`] call to a name a changed
+    /// file defines. The receiver's type is unknown, so the call may reach a
+    /// method of that name on any type.
+    CallsChangedNameAsMethod,
     /// The test's file has an inferred import that [`impact`] matches to a
     /// changed file.
     ImportsChangedFile,
 }
 
 impl AffectedRule {
-    /// The first two rules read the test itself. The import rule is inferred.
+    /// The first two rules read the test itself and name the changed
+    /// definition. A method-call match and the import rule are inferred.
     #[must_use]
     pub fn direct(self) -> bool {
-        self != Self::ImportsChangedFile
+        matches!(self, Self::InChangedFile | Self::CallsChangedSymbol)
     }
 }
 
@@ -847,18 +1241,20 @@ pub struct AffectedTest {
 /// Tests in `index` a change to `changed` files can affect.
 ///
 /// Each [`TestSite`] is reported at most once, under the first rule that
-/// matches, in [`AffectedRule`] order: it is in a changed file; or a bare-name
-/// call recorded inside its span names a definition in a changed file; or its
-/// file imports a changed file by [`impact`]'s inferred, stem-based match.
-/// Results are sorted by rule, then path, then line. Paths are compared as the
-/// index stores them, relative to the indexed root with `/` separators, and a
-/// leading `./` on a changed path is ignored.
+/// matches, in [`AffectedRule`] order: it is in a changed file; or a bare or
+/// path call recorded inside its span names a definition in a changed file;
+/// or only a method call there does (inferred: the receiver's type is
+/// unknown); or its file imports a changed file by [`impact`]'s inferred,
+/// stem-based match. Results are sorted by rule, then path, then line. Paths
+/// are compared as the index stores them, relative to the indexed root with
+/// `/` separators, and a leading `./` on a changed path is ignored.
 ///
-/// This is static and name-based. A method call, a path call such as
-/// `math::add()`, and a call inside a macro are not recorded, so a test that
-/// reaches changed code only that way, or only through a helper, is missed. A
-/// common name defined in a changed file can select tests that call another
-/// function of that name. It reads no coverage data and runs nothing.
+/// This is static and name-based. A path call's qualifier is shown in the
+/// reason but not checked against the changed file, so `other::add()` matches
+/// an `add` defined in `math.rs`. A call in a macro other than the standard
+/// ones [`collect_rust_macro_calls`] reads, or only through a helper, is
+/// missed. A common name defined in a changed file can select tests that call
+/// another function of that name. It reads no coverage data and runs nothing.
 #[must_use]
 pub fn tests_affected(index: &CodeIndex, changed: &[String]) -> Vec<AffectedTest> {
     let changed: BTreeSet<&str> =
@@ -879,7 +1275,7 @@ pub fn tests_affected(index: &CodeIndex, changed: &[String]) -> Vec<AffectedTest
     for test in &index.tests {
         let selected = if changed.contains(test.path.as_str()) {
             Some((AffectedRule::InChangedFile, format!("in changed file {}", test.path)))
-        } else if let Some((name, file)) = index
+        } else if let Some((call, file)) = index
             .symbols
             .iter()
             .filter(|symbol| {
@@ -887,9 +1283,22 @@ pub fn tests_affected(index: &CodeIndex, changed: &[String]) -> Vec<AffectedTest
                     && symbol.path == test.path
                     && (test.line..=test.end_line).contains(&symbol.line)
             })
-            .find_map(|call| defined.iter().find(|(name, _)| *name == call.name).copied())
+            .filter_map(|call| {
+                defined.iter().find(|(name, _)| *name == call.name).map(|(_, file)| (call, *file))
+            })
+            .min_by_key(|(call, _)| call.call_form.as_ref().map_or(0, CallForm::rank))
         {
-            Some((AffectedRule::CallsChangedSymbol, format!("calls {name} defined in {file}")))
+            let name = &call.name;
+            let form = call.call_form.clone().unwrap_or(CallForm::Bare);
+            let shown = form.describe(name, &call.path);
+            if form == CallForm::Method {
+                Some((
+                    AffectedRule::CallsChangedNameAsMethod,
+                    format!("calls .{shown} matching {name} defined in {file} (inferred)"),
+                ))
+            } else {
+                Some((AffectedRule::CallsChangedSymbol, format!("calls {shown} defined in {file}")))
+            }
         } else {
             importers.iter().find(|(from, _)| *from == test.path).map(|(_, file)| {
                 (
@@ -932,26 +1341,35 @@ pub fn importers_of(index: &CodeIndex, target_file: &str) -> Vec<String> {
     hits
 }
 
-/// Recorded call sites for `name`, in index order.
+/// Recorded call sites for `name`: bare calls first, then path calls, then
+/// method calls, each group in index order.
 ///
 /// Each string is `file:line name` for a symbol whose kind is `call` and whose
-/// name equals `name`. A function definition of the same name is not included.
-/// The same file and line are returned once. An unknown name returns an empty
-/// vector. Only symbols the parser stored are read: a missing call is not
-/// invented, and a method call is not resolved.
+/// name equals `name`, followed by its form unless the call is bare:
+/// `file:line add (path math::add)`, `file:line add (path)` for a qualifier
+/// that is not plain names, or `file:line add (method, receiver type unknown)`.
+/// A function definition of the same name is not included. The same text is
+/// returned once. An unknown name returns an empty vector. Only symbols the
+/// parser stored are read: a missing call is not invented, and a method call
+/// is not resolved to a type.
 #[must_use]
 pub fn callers_of(index: &CodeIndex, name: &str) -> Vec<String> {
+    let mut calls: Vec<&Symbol> = index
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.kind == "call" && symbol.name == name)
+        .collect();
+    calls.sort_by_key(|symbol| symbol.call_form.as_ref().map_or(0, CallForm::rank));
     let mut hits = Vec::new();
-    let mut seen = Vec::<(&str, u32)>::new();
-    for symbol in &index.symbols {
-        if symbol.kind != "call" || symbol.name != name {
-            continue;
+    for symbol in calls {
+        let shown = symbol
+            .call_form
+            .as_ref()
+            .map_or_else(|| symbol.name.clone(), |form| form.describe(&symbol.name, &symbol.path));
+        let hit = format!("{}:{} {shown}", symbol.path, symbol.line);
+        if !hits.contains(&hit) {
+            hits.push(hit);
         }
-        if seen.iter().any(|(path, line)| *path == symbol.path && *line == symbol.line) {
-            continue;
-        }
-        seen.push((symbol.path.as_str(), symbol.line));
-        hits.push(format!("{}:{} {}", symbol.path, symbol.line, symbol.name));
     }
     hits
 }
@@ -1326,8 +1744,8 @@ mod tests {
         boundary_forbids, callers_of, check_workspace_boundaries, definitions_named, impact,
         importers_of, index_path, index_path_cached, parse_go_lines, parse_python_lines,
         parse_rust_lines, parse_typescript_lines, search_content, tests_affected,
-        workspace_dependency_graph, AffectedRule, Boundary, CodeIndex, ContentHit, DependencyEdge,
-        DependencyKind, ImportEdge, IndexCache, ParserKind, Relationship, Symbol,
+        workspace_dependency_graph, AffectedRule, Boundary, CallForm, CodeIndex, ContentHit,
+        DependencyEdge, DependencyKind, ImportEdge, IndexCache, ParserKind, Relationship, Symbol,
     };
     use std::collections::BTreeSet;
     use std::fs;
@@ -1574,7 +1992,7 @@ mod tests {
     }
 
     #[test]
-    fn rust_tree_sitter_records_plain_identifier_calls_as_inferred() {
+    fn rust_tree_sitter_records_bare_path_and_method_calls_as_inferred() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("lib.rs"),
@@ -1650,6 +2068,27 @@ fn documented() {
                     ParserKind::TreeSitter,
                 ),
                 (
+                    "helper".to_string(),
+                    5,
+                    "lib.rs".to_string(),
+                    Relationship::Inferred,
+                    ParserKind::TreeSitter,
+                ),
+                (
+                    "helper".to_string(),
+                    6,
+                    "lib.rs".to_string(),
+                    Relationship::Inferred,
+                    ParserKind::TreeSitter,
+                ),
+                (
+                    "helper".to_string(),
+                    7,
+                    "lib.rs".to_string(),
+                    Relationship::Inferred,
+                    ParserKind::TreeSitter,
+                ),
+                (
                     "other".to_string(),
                     4,
                     "lib.rs".to_string(),
@@ -1658,10 +2097,26 @@ fn documented() {
                 ),
             ]
         );
+        // `(helper)()` is not recorded, and `helper!()` is not a macro whose
+        // arguments are read.
+        assert_eq!(
+            call_forms_in(&index, "lib.rs"),
+            vec![
+                ("helper".into(), 3, CallForm::Bare),
+                ("other".into(), 4, CallForm::Bare),
+                ("helper".into(), 5, CallForm::Method),
+                ("helper".into(), 6, CallForm::Path { qualifier: Some("foo".into()) }),
+                ("helper".into(), 7, CallForm::Bare),
+            ]
+        );
+        assert!(index
+            .symbols
+            .iter()
+            .all(|symbol| (symbol.kind == "call") == symbol.call_form.is_some()));
     }
 
     #[test]
-    fn typescript_python_and_tsx_record_plain_identifier_calls() {
+    fn typescript_python_tsx_and_go_record_bare_calls_and_label_method_calls() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("sample.py"),
@@ -1685,21 +2140,41 @@ fn documented() {
         .unwrap();
         let index = index_path(dir.path()).unwrap();
 
+        let inferred = |name: &str, line| {
+            (name.to_string(), line, Relationship::Inferred, ParserKind::TreeSitter)
+        };
         assert_eq!(
             call_records_in(&index, "sample.py"),
-            vec![("helper".into(), 2, Relationship::Inferred, ParserKind::TreeSitter)]
+            vec![inferred("helper", 2), inferred("helper", 3)]
         );
         assert_eq!(
             call_records_in(&index, "sample.ts"),
-            vec![("helper".into(), 1, Relationship::Inferred, ParserKind::TreeSitter)]
+            vec![inferred("helper", 1), inferred("helper", 1)]
         );
         assert_eq!(
             call_records_in(&index, "sample.tsx"),
-            vec![("helper".into(), 1, Relationship::Inferred, ParserKind::TreeSitter)]
+            vec![inferred("helper", 1), inferred("helper", 1)]
         );
         assert_eq!(
             call_records_in(&index, "sample.go"),
-            vec![("helper".into(), 4, Relationship::Inferred, ParserKind::TreeSitter)]
+            vec![inferred("helper", 4), inferred("Helper", 10)]
+        );
+        // Only the bare call is bare; `obj.helper()` and `c.Helper()` are
+        // method calls, because `obj` and `c` are not imported modules.
+        assert_eq!(
+            call_forms_in(&index, "sample.py"),
+            vec![("helper".into(), 2, CallForm::Bare), ("helper".into(), 3, CallForm::Method)]
+        );
+        for path in ["sample.ts", "sample.tsx"] {
+            assert_eq!(
+                call_forms_in(&index, path),
+                vec![("helper".into(), 1, CallForm::Bare), ("helper".into(), 1, CallForm::Method)],
+                "{path}"
+            );
+        }
+        assert_eq!(
+            call_forms_in(&index, "sample.go"),
+            vec![("helper".into(), 4, CallForm::Bare), ("Helper".into(), 10, CallForm::Method)]
         );
 
         let helper_callers = callers_of(&index, "helper");
@@ -1710,6 +2185,16 @@ fn documented() {
             "{helper_callers:?}"
         );
         assert!(helper_callers.iter().any(|hit| hit == "sample.go:4 helper"), "{helper_callers:?}");
+        assert!(
+            helper_callers
+                .iter()
+                .any(|hit| hit == "sample.py:3 helper (method, receiver type unknown)"),
+            "{helper_callers:?}"
+        );
+        assert_eq!(
+            callers_of(&index, "Helper"),
+            vec!["sample.go:10 Helper (method, receiver type unknown)".to_string()]
+        );
         assert_eq!(callers_of(&index, "documented"), Vec::<String>::new());
         assert_eq!(callers_of(&index, "Documented"), Vec::<String>::new());
 
@@ -1719,6 +2204,7 @@ fn documented() {
                 ("Crate".into(), "class".into()),
                 ("documented".into(), "def".into()),
                 ("helper".into(), "call".into()),
+                ("helper".into(), "call".into()),
             ]
         );
         assert_eq!(
@@ -1727,18 +2213,24 @@ fn documented() {
                 ("Crate".into(), "class".into()),
                 ("documented".into(), "function".into()),
                 ("helper".into(), "call".into()),
+                ("helper".into(), "call".into()),
                 ("method".into(), "function".into()),
             ]
         );
         assert_eq!(
             symbol_keys_in(&index, "sample.tsx"),
-            vec![("documented".into(), "function".into()), ("helper".into(), "call".into())]
+            vec![
+                ("documented".into(), "function".into()),
+                ("helper".into(), "call".into()),
+                ("helper".into(), "call".into()),
+            ]
         );
         assert_eq!(
             symbol_keys_in(&index, "sample.go"),
             vec![
                 ("Crate".into(), "struct".into()),
                 ("Documented".into(), "func".into()),
+                ("Helper".into(), "call".into()),
                 ("Method".into(), "func".into()),
                 ("helper".into(), "call".into()),
             ]
@@ -1846,7 +2338,7 @@ fn documented() {
     }
 
     #[test]
-    fn go_records_plain_identifier_calls() {
+    fn go_records_bare_calls_and_selector_calls_without_an_import_as_methods() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("sample.go"),
@@ -1873,11 +2365,31 @@ func documented() {
         assert_eq!(documented.parser, ParserKind::TreeSitter);
         assert_eq!(
             call_records_in(&index, "sample.go"),
-            vec![("helper".into(), 4, Relationship::Inferred, ParserKind::TreeSitter)]
+            vec![
+                ("helper".into(), 4, Relationship::Inferred, ParserKind::TreeSitter),
+                ("Helper".into(), 5, Relationship::Inferred, ParserKind::TreeSitter),
+                ("Helper".into(), 6, Relationship::Inferred, ParserKind::TreeSitter),
+            ]
+        );
+        // The file imports nothing, so `pkg` is not known to be a package and
+        // `pkg.Helper()` is a method call like `obj.Helper()`.
+        assert_eq!(
+            call_forms_in(&index, "sample.go"),
+            vec![
+                ("helper".into(), 4, CallForm::Bare),
+                ("Helper".into(), 5, CallForm::Method),
+                ("Helper".into(), 6, CallForm::Method),
+            ]
         );
         assert!(callers_of(&index, "helper").iter().any(|hit| hit == "sample.go:4 helper"));
         assert_eq!(callers_of(&index, "documented"), Vec::<String>::new());
-        assert_eq!(callers_of(&index, "Helper"), Vec::<String>::new());
+        assert_eq!(
+            callers_of(&index, "Helper"),
+            vec![
+                "sample.go:5 Helper (method, receiver type unknown)".to_string(),
+                "sample.go:6 Helper (method, receiver type unknown)".to_string(),
+            ]
+        );
     }
 
     #[test]
@@ -1950,15 +2462,18 @@ func documented() {
     }
 
     #[test]
-    fn callers_of_keeps_index_order_without_duplicate_file_line() {
-        let call = |path: &str, line: u32, name: &str| Symbol {
+    fn callers_of_lists_bare_then_path_then_method_in_index_order_without_duplicates() {
+        let call = |path: &str, line: u32, name: &str, form: CallForm| Symbol {
             name: name.into(),
             kind: "call".into(),
             path: path.into(),
             line,
             relationship: Relationship::Inferred,
             parser: ParserKind::TreeSitter,
+            call_form: Some(form),
         };
+        let path =
+            |qualifier: Option<&str>| CallForm::Path { qualifier: qualifier.map(Into::into) };
         let index = CodeIndex {
             symbols: vec![
                 Symbol {
@@ -1968,12 +2483,18 @@ func documented() {
                     line: 1,
                     relationship: Relationship::Parsed,
                     parser: ParserKind::TreeSitter,
+                    call_form: None,
                 },
-                call("b.rs", 4, "helper"),
-                call("b.rs", 5, "other"),
-                call("a.rs", 2, "helper"),
-                call("b.rs", 4, "helper"),
-                call("a.rs", 9, "helper"),
+                call("c.rs", 7, "helper", CallForm::Method),
+                call("b.rs", 4, "helper", CallForm::Bare),
+                call("b.rs", 5, "other", CallForm::Bare),
+                call("c.py", 3, "helper", path(Some("util"))),
+                call("a.rs", 2, "helper", CallForm::Bare),
+                call("b.rs", 4, "helper", CallForm::Bare),
+                call("b.rs", 4, "helper", CallForm::Method),
+                call("c.rs", 8, "helper", path(Some("crate::util"))),
+                call("c.rs", 9, "helper", path(None)),
+                call("a.rs", 9, "helper", CallForm::Bare),
             ],
             ..CodeIndex::default()
         };
@@ -1983,13 +2504,18 @@ func documented() {
                 "b.rs:4 helper".to_string(),
                 "a.rs:2 helper".to_string(),
                 "a.rs:9 helper".to_string(),
+                "c.py:3 helper (path util.helper)".to_string(),
+                "c.rs:8 helper (path crate::util::helper)".to_string(),
+                "c.rs:9 helper (path)".to_string(),
+                "c.rs:7 helper (method, receiver type unknown)".to_string(),
+                "b.rs:4 helper (method, receiver type unknown)".to_string(),
             ]
         );
         assert_eq!(callers_of(&index, "documented"), Vec::<String>::new());
     }
 
     #[test]
-    fn callers_of_does_not_resolve_an_unrecorded_method_call() {
+    fn callers_of_labels_a_method_call_without_resolving_its_receiver() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("lib.rs"),
@@ -1997,8 +2523,17 @@ func documented() {
         )
         .unwrap();
         let index = index_path(dir.path()).unwrap();
-        assert_eq!(callers_of(&index, "helper"), vec!["lib.rs:2 helper".to_string()]);
-        assert!(index.symbols.iter().all(|symbol| symbol.kind != "call" || symbol.line != 3));
+        assert_eq!(
+            callers_of(&index, "helper"),
+            vec![
+                "lib.rs:2 helper".to_string(),
+                "lib.rs:3 helper (method, receiver type unknown)".to_string(),
+            ]
+        );
+        let method = index.symbols.iter().find(|symbol| symbol.line == 3).expect("method call");
+        assert_eq!(method.kind, "call");
+        assert_eq!(method.call_form, Some(CallForm::Method));
+        assert_eq!(method.relationship, Relationship::Inferred);
     }
 
     #[test]
@@ -2029,6 +2564,7 @@ func documented() {
             line,
             relationship: Relationship::Parsed,
             parser: ParserKind::TreeSitter,
+            call_form: None,
         };
         let call = |path: &str, line: u32, name: &str| Symbol {
             name: name.into(),
@@ -2037,6 +2573,7 @@ func documented() {
             line,
             relationship: Relationship::Inferred,
             parser: ParserKind::TreeSitter,
+            call_form: Some(CallForm::Bare),
         };
         let index = CodeIndex {
             symbols: vec![
@@ -2539,6 +3076,15 @@ func (c Crate) Method() {}
             .collect()
     }
 
+    fn call_forms_in(index: &CodeIndex, path: &str) -> Vec<(String, u32, CallForm)> {
+        index
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.path == path && symbol.kind == "call")
+            .map(|symbol| (symbol.name.clone(), symbol.line, symbol.call_form.clone().unwrap()))
+            .collect()
+    }
+
     fn symbol_keys(index: &CodeIndex) -> Vec<(String, String)> {
         let mut keys: Vec<_> =
             index.symbols.iter().map(|symbol| (symbol.name.clone(), symbol.kind.clone())).collect();
@@ -2641,7 +3187,7 @@ func (c Crate) Method() {}
             ("src/math.rs", RUST_MATH),
             (
                 "tests/integration.rs",
-                "use mycrate::math::add;\n\n#[test]\nfn through_path() {\n    assert_eq!(mycrate::math::add(1, 2), 3);\n}\n",
+                "use mycrate::math;\n\n#[test]\nfn through_import() {\n    let f = math::add;\n    assert_eq!(f(1, 2), 3);\n}\n",
             ),
             ("tests/other.rs", "#[test]\nfn untouched() {\n    assert_eq!(1, 1);\n}\n"),
         ]);
@@ -2655,14 +3201,18 @@ func (c Crate) Method() {}
                     "in changed file src/math.rs".to_string()
                 ),
                 (
-                    "tests/integration.rs::through_path".to_string(),
+                    "tests/integration.rs::through_import".to_string(),
                     AffectedRule::ImportsChangedFile,
                     "file imports changed file src/math.rs (inferred)".to_string()
                 ),
             ]
         );
+        assert!(AffectedRule::InChangedFile.direct());
         assert!(AffectedRule::CallsChangedSymbol.direct());
+        assert!(!AffectedRule::CallsChangedNameAsMethod.direct());
         assert!(!AffectedRule::ImportsChangedFile.direct());
+        assert!(AffectedRule::CallsChangedSymbol < AffectedRule::CallsChangedNameAsMethod);
+        assert!(AffectedRule::CallsChangedNameAsMethod < AffectedRule::ImportsChangedFile);
     }
 
     #[test]
@@ -2676,12 +3226,26 @@ func (c Crate) Method() {}
     }
 
     #[test]
-    fn tests_affected_misses_a_test_that_reaches_changed_code_only_by_a_path_or_macro_call() {
+    fn tests_affected_selects_a_path_or_std_macro_call_and_misses_a_call_in_another_macro() {
         let dir = workspace(&[
             ("src/math.rs", "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"),
-            ("src/checks.rs", "#[test]\nfn path_call() {\n    let sum = crate::math::add(1, 2);\n    assert_eq!(sum, 3);\n}\n\n#[test]\nfn macro_call() {\n    assert_eq!(add(1, 2), 3);\n}\n"),
+            ("src/checks.rs", "#[test]\nfn path_call() {\n    let sum = crate::math::add(1, 2);\n    assert_eq!(sum, 3);\n}\n\n#[test]\nfn macro_call() {\n    assert_eq!(add(1, 2), 3);\n}\n\n#[test]\nfn other_macro_call() {\n    my_check!(add(1, 2));\n}\n"),
         ]);
-        assert!(selected(&dir, &["src/math.rs"]).is_empty());
+        assert_eq!(
+            selected(&dir, &["src/math.rs"]),
+            vec![
+                (
+                    "src/checks.rs::path_call".to_string(),
+                    AffectedRule::CallsChangedSymbol,
+                    "calls add (path crate::math::add) defined in src/math.rs".to_string()
+                ),
+                (
+                    "src/checks.rs::macro_call".to_string(),
+                    AffectedRule::CallsChangedSymbol,
+                    "calls add defined in src/math.rs".to_string()
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -2709,7 +3273,7 @@ func (c Crate) Method() {}
     }
 
     #[test]
-    fn tests_affected_reads_python_attribute_calls_only_through_imports() {
+    fn tests_affected_reads_a_python_module_attribute_call_as_a_path_call() {
         let dir = workspace(&[
             ("calc.py", "def add(a, b):\n    return a + b\n"),
             ("test_calc.py", "import calc\n\ndef test_add():\n    assert calc.add(1, 2) == 3\n"),
@@ -2718,9 +3282,261 @@ func (c Crate) Method() {}
             selected(&dir, &["calc.py"]),
             vec![(
                 "test_calc.py::test_add".to_string(),
-                AffectedRule::ImportsChangedFile,
-                "file imports changed file calc.py (inferred)".to_string()
+                AffectedRule::CallsChangedSymbol,
+                "calls add (path calc.add) defined in calc.py".to_string()
             )]
+        );
+    }
+
+    #[test]
+    fn rust_std_macro_arguments_record_calls_on_their_own_lines_and_nothing_else() {
+        let dir = workspace(&[(
+            "lib.rs",
+            "\
+fn checks(f: &mut String, value: Option<i32>) {
+    assert_eq!(
+        add(1, 2),
+        math::sub(3, 1),
+    );
+    println!(\"{}\", format!(\"{}\", mul(2, 2)));
+    let v = vec![one(), two()];
+    matches!(value, Some(pattern(x)));
+    assert!(left => add(9));
+    my_macro!(hidden(1));
+    std::assert!(calc.check(1), \"{}\", why());
+    write!(f, \"{}\", shown()).unwrap();
+}
+",
+        )]);
+        let index = index_path(dir.path()).unwrap();
+        let mut forms = call_forms_in(&index, "lib.rs");
+        forms.sort_by(|left, right| (left.1, &left.0).cmp(&(right.1, &right.0)));
+        assert_eq!(
+            forms,
+            vec![
+                ("add".into(), 3, CallForm::Bare),
+                ("sub".into(), 4, CallForm::Path { qualifier: Some("math".into()) }),
+                ("mul".into(), 6, CallForm::Bare),
+                ("one".into(), 7, CallForm::Bare),
+                ("two".into(), 7, CallForm::Bare),
+                ("check".into(), 11, CallForm::Method),
+                ("why".into(), 11, CallForm::Bare),
+                ("shown".into(), 12, CallForm::Bare),
+                ("unwrap".into(), 12, CallForm::Method),
+            ]
+        );
+        // `matches!` takes a pattern, `assert!(left => ...)` does not parse as
+        // expressions, and `my_macro!` is not a standard macro: none of them
+        // adds a call.
+        for name in ["pattern", "Some", "hidden"] {
+            assert_eq!(callers_of(&index, name), Vec::<String>::new(), "{name}");
+        }
+        assert_eq!(callers_of(&index, "add"), vec!["lib.rs:3 add".to_string()]);
+    }
+
+    #[test]
+    fn rust_path_qualifiers_are_kept_when_plain_and_dropped_otherwise() {
+        let dir = workspace(&[(
+            "lib.rs",
+            "fn calls() {\n    crate::m::f();\n    Self::f();\n    <T as Tr>::f();\n    Vec::<u8>::with_capacity(1);\n    ::top::f();\n    x.iter().collect::<Vec<_>>();\n}\n",
+        )]);
+        let index = index_path(dir.path()).unwrap();
+        let path =
+            |qualifier: Option<&str>| CallForm::Path { qualifier: qualifier.map(Into::into) };
+        assert_eq!(
+            call_forms_in(&index, "lib.rs"),
+            vec![
+                ("f".into(), 2, path(Some("crate::m"))),
+                ("f".into(), 3, path(Some("Self"))),
+                ("f".into(), 4, path(None)),
+                ("with_capacity".into(), 5, path(None)),
+                ("f".into(), 6, path(Some("::top"))),
+                ("collect".into(), 7, CallForm::Method),
+                ("iter".into(), 7, CallForm::Method),
+            ]
+        );
+    }
+
+    #[test]
+    fn python_attribute_calls_are_paths_only_through_an_import_statement() {
+        let dir = workspace(&[(
+            "app.py",
+            "import os.path\nimport calc as c\nfrom calc import ops\n\nclass App:\n    def run(self):\n        os.path.join(\"a\")\n        c.add(1)\n        ops.add(1)\n        self.add(1)\n        App().add(1)\n        items[0].add(1)\n",
+        )]);
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(
+            call_forms_in(&index, "app.py"),
+            vec![
+                ("join".into(), 7, CallForm::Path { qualifier: Some("os.path".into()) }),
+                ("add".into(), 8, CallForm::Path { qualifier: Some("c".into()) }),
+                ("add".into(), 9, CallForm::Method),
+                ("add".into(), 10, CallForm::Method),
+                ("add".into(), 11, CallForm::Method),
+                ("App".into(), 11, CallForm::Bare),
+                ("add".into(), 12, CallForm::Method),
+            ]
+        );
+        assert_eq!(
+            callers_of(&index, "add"),
+            vec![
+                "app.py:8 add (path c.add)".to_string(),
+                "app.py:9 add (method, receiver type unknown)".to_string(),
+                "app.py:10 add (method, receiver type unknown)".to_string(),
+                "app.py:11 add (method, receiver type unknown)".to_string(),
+                "app.py:12 add (method, receiver type unknown)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn typescript_and_javascript_member_calls_are_paths_only_through_a_namespace_import() {
+        let source = "import * as math from \"./math\";\nimport def from \"./def\";\n\nmath.add(1);\nmath.inner.add(1);\ndef.add(1);\nobj?.add(1);\nobj.#add();\nobj[\"add\"]();\nnew Add();\n";
+        let dir = workspace(&[("app.ts", source), ("app.jsx", source)]);
+        let index = index_path(dir.path()).unwrap();
+        for path in ["app.ts", "app.jsx"] {
+            assert_eq!(
+                call_forms_in(&index, path),
+                vec![
+                    ("add".into(), 4, CallForm::Path { qualifier: Some("math".into()) }),
+                    ("add".into(), 5, CallForm::Path { qualifier: Some("math.inner".into()) }),
+                    ("add".into(), 6, CallForm::Method),
+                    ("add".into(), 7, CallForm::Method),
+                ],
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_selector_calls_are_paths_only_through_an_imported_package_name() {
+        let dir = workspace(&[(
+            "main.go",
+            "package main\n\nimport (\n\t\"fmt\"\n\tm \"math\"\n\t_ \"embed\"\n\t\"gopkg.in/yaml.v3\"\n\t\"example.com/lib/v2\"\n)\n\nfunc main() {\n\tfmt.Println(1)\n\tm.Abs(1)\n\tyaml.Marshal(1)\n\tlib.Run()\n\tembed.Run()\n\tmath.Abs(1)\n\tx.y.Run()\n}\n",
+        )]);
+        let index = index_path(dir.path()).unwrap();
+        let path = |qualifier: &str| CallForm::Path { qualifier: Some(qualifier.into()) };
+        assert_eq!(
+            call_forms_in(&index, "main.go"),
+            vec![
+                ("Println".into(), 12, path("fmt")),
+                ("Abs".into(), 13, path("m")),
+                ("Marshal".into(), 14, path("yaml")),
+                ("Run".into(), 15, path("lib")),
+                // A blank import binds no name, and `math` is imported as `m`.
+                ("Run".into(), 16, CallForm::Method),
+                ("Abs".into(), 17, CallForm::Method),
+                ("Run".into(), 18, CallForm::Method),
+            ]
+        );
+    }
+
+    #[test]
+    fn tests_affected_ranks_rust_path_calls_direct_and_method_calls_inferred() {
+        let dir = workspace(&[
+            ("src/math.rs", "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"),
+            ("src/counter.rs", "pub struct Counter(i32);\n\nimpl Counter {\n    pub fn add(&mut self, n: i32) {\n        self.0 += n;\n    }\n}\n"),
+            ("tests/checks.rs", "#[test]\nfn by_path() {\n    assert_eq!(mycrate::math::add(1, 2), 3);\n}\n\n#[test]\nfn by_method_on_an_unrelated_type() {\n    let mut counter = mycrate::counter::Counter(0);\n    counter.add(1);\n}\n\n#[test]\nfn by_bare_and_method() {\n    counter.add(1);\n    let _ = add(1, 2);\n}\n"),
+        ]);
+        // `counter.add(1)` reaches `Counter::add`, not `math::add`; the index
+        // cannot tell, so it is reported, as an inferred method-name match.
+        assert_eq!(
+            selected(&dir, &["src/math.rs"]),
+            vec![
+                (
+                    "tests/checks.rs::by_path".to_string(),
+                    AffectedRule::CallsChangedSymbol,
+                    "calls add (path mycrate::math::add) defined in src/math.rs".to_string()
+                ),
+                (
+                    "tests/checks.rs::by_bare_and_method".to_string(),
+                    AffectedRule::CallsChangedSymbol,
+                    "calls add defined in src/math.rs".to_string()
+                ),
+                (
+                    "tests/checks.rs::by_method_on_an_unrelated_type".to_string(),
+                    AffectedRule::CallsChangedNameAsMethod,
+                    "calls .add (method, receiver type unknown) matching add defined in src/math.rs (inferred)".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn tests_affected_ranks_python_path_calls_direct_and_method_calls_inferred() {
+        let dir = workspace(&[
+            ("calc.py", "def add(a, b):\n    return a + b\n"),
+            ("counter.py", "class Counter:\n    def add(self, n):\n        return n\n"),
+            ("test_calc.py", "import calc\nimport calc as c\nfrom counter import Counter\n\n\ndef test_module_path():\n    assert calc.add(1, 2) == 3\n\n\ndef test_alias_path():\n    assert c.add(1, 2) == 3\n\n\ndef test_method_on_an_unrelated_class():\n    assert Counter().add(1) == 1\n"),
+        ]);
+        assert_eq!(
+            selected(&dir, &["calc.py"]),
+            vec![
+                (
+                    "test_calc.py::test_module_path".to_string(),
+                    AffectedRule::CallsChangedSymbol,
+                    "calls add (path calc.add) defined in calc.py".to_string()
+                ),
+                (
+                    "test_calc.py::test_alias_path".to_string(),
+                    AffectedRule::CallsChangedSymbol,
+                    "calls add (path c.add) defined in calc.py".to_string()
+                ),
+                (
+                    "test_calc.py::test_method_on_an_unrelated_class".to_string(),
+                    AffectedRule::CallsChangedNameAsMethod,
+                    "calls .add (method, receiver type unknown) matching add defined in calc.py (inferred)".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn tests_affected_ranks_typescript_and_javascript_path_calls_direct_and_method_calls_inferred()
+    {
+        let dir = workspace(&[
+            ("src/math.ts", "export function add(a: number, b: number): number {\n  return a + b;\n}\n"),
+            ("src/counter.ts", "export class Counter {\n  add(n: number): number {\n    return n;\n  }\n}\n"),
+            ("src/math.test.ts", "import * as math from \"./math\";\n\ntest(\"adds\", () => {\n  expect(math.add(1, 2)).toBe(3);\n});\n"),
+            ("src/counter.spec.js", "const { Counter } = require(\"./counter\");\n\ntest(\"counts\", () => {\n  expect(new Counter().add(1)).toBe(1);\n});\n"),
+        ]);
+        assert_eq!(
+            selected(&dir, &["src/math.ts"]),
+            vec![
+                (
+                    "src/math.test.ts::<file>".to_string(),
+                    AffectedRule::CallsChangedSymbol,
+                    "calls add (path math.add) defined in src/math.ts".to_string()
+                ),
+                (
+                    "src/counter.spec.js::<file>".to_string(),
+                    AffectedRule::CallsChangedNameAsMethod,
+                    "calls .add (method, receiver type unknown) matching add defined in src/math.ts (inferred)".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn tests_affected_ranks_go_package_calls_direct_and_method_calls_inferred() {
+        let dir = workspace(&[
+            ("calc/calc.go", "package calc\n\nfunc Add(a int, b int) int {\n\treturn a + b\n}\n"),
+            ("counter/counter.go", "package counter\n\ntype Counter struct{}\n\nfunc (c *Counter) Add(n int) int {\n\treturn n\n}\n"),
+            ("app/app_test.go", "package app\n\nimport (\n\t\"testing\"\n\n\t\"example.com/mod/calc\"\n\t\"example.com/mod/counter\"\n)\n\nfunc TestPath(t *testing.T) {\n\tif calc.Add(1, 2) != 3 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n\nfunc TestMethodOnAnUnrelatedType(t *testing.T) {\n\tc := counter.Counter{}\n\tif c.Add(1) != 1 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n"),
+        ]);
+        assert_eq!(
+            selected(&dir, &["calc/calc.go"]),
+            vec![
+                (
+                    "app/app_test.go::TestPath".to_string(),
+                    AffectedRule::CallsChangedSymbol,
+                    "calls Add (path calc.Add) defined in calc/calc.go".to_string()
+                ),
+                (
+                    "app/app_test.go::TestMethodOnAnUnrelatedType".to_string(),
+                    AffectedRule::CallsChangedNameAsMethod,
+                    "calls .Add (method, receiver type unknown) matching Add defined in calc/calc.go (inferred)".to_string()
+                ),
+            ]
         );
     }
 

@@ -1181,7 +1181,8 @@ fn search_workspace(workspace: &Path, query: &str) -> beast_kernel::Result<u8> {
     Ok(0)
 }
 
-/// Print `callers_of` hits, one per line.
+/// Print `callers_of` hits, one per line: bare calls, then path calls and
+/// method calls, each labelled with its form.
 ///
 /// An empty name is rejected before the workspace is indexed.
 /// A name with no recorded call site prints `(none)`.
@@ -1201,7 +1202,7 @@ fn callers_command(workspace: &Path, name: &str) -> beast_kernel::Result<u8> {
     Ok(0)
 }
 
-const TESTS_FOR_CAVEAT: &str = "note: static, name-based selection from the symbol index; it can miss tests reached through method or path calls, macros, dynamic dispatch, or reflection, and is not a substitute for the full suite";
+const TESTS_FOR_CAVEAT: &str = "note: static, name-based selection from the symbol index; a method-call match is by name only, because the receiver's type is unknown; it can miss tests reached through helpers, non-standard macros, dynamic dispatch, or reflection, and is not a substitute for the full suite";
 
 /// Print `beast_index::tests_affected` for `files`, or for the files git lists
 /// as changed when `files` is empty. Each file is jailed to the workspace. No
