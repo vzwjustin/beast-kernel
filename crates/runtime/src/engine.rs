@@ -456,6 +456,7 @@ pub fn visible_tool_names(profile: &ExecutionProfile) -> Vec<&'static str> {
             "apply_patch",
             "http_request",
             "compose",
+            "debug",
             // `spawn_agent` is not offered: no scheduler can launch a child,
             // so the tool could only fail and end the run as blocked.
             crate::code_index::CODE_INDEX,
@@ -1621,6 +1622,15 @@ pub(crate) async fn keep_lease<T>(
     }
 }
 
+/// Ends the `debug` tool's sessions of one run when dropped.
+struct DebugSessions(String);
+
+impl Drop for DebugSessions {
+    fn drop(&mut self) {
+        beast_tools::end_debug_sessions(&self.0);
+    }
+}
+
 /// Run the loop under the lease in `prepared`, then release the lease.
 async fn drive(
     store: &Store,
@@ -1630,6 +1640,9 @@ async fn drive(
 ) -> Result<RunReport> {
     let session_id = prepared.session_id.clone();
     let owner = prepared.lease_owner.clone();
+    // Debugger sessions the model started end with the run, however it ends,
+    // including when this future is dropped.
+    let _debuggers = DebugSessions(session_id.clone());
     let result = drive_leased(store, config, request, prepared).await;
     // Claims guard files against a second run in the same workspace while
     // this one is live. They end with the run, like the lease, unless another
