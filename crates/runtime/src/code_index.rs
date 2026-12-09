@@ -16,10 +16,12 @@ pub(crate) const CODE_INDEX: &str = "code_index";
 pub(crate) const DESCRIPTION: &str =
     "Ask the code index instead of reading files. query \"definitions\" lists where name is \
      defined, \"callers\" lists where name is called, and \"impact\" lists the files that import \
-     the file named by name. Each answer line is file:line name. Only a call written as a bare \
-     name, such as add(1, 2), is recorded: a method call, a call through a path such as \
-     math::add(1, 2), and a call inside a macro such as println! are not, so an empty callers \
-     answer does not show that nothing calls the name.";
+     the file named by name. Each answer line is file:line name. A callers line for a call \
+     through a path, such as math::add(1, 2), ends with (path math::add); a method call such as \
+     obj.add() ends with (method, receiver type unknown), because the index does not know which \
+     type's add it reaches. Calls inside standard macros such as assert_eq! and println! are \
+     recorded; calls inside other macros, and calls through helpers, closures or dynamic \
+     dispatch, are not, so an empty callers answer does not show that nothing calls the name.";
 
 /// The most lines one answer returns.
 const ANSWER_LINES: usize = 200;

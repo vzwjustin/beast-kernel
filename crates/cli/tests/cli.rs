@@ -704,6 +704,30 @@ fn callers_prints_helper_and_none_for_a_definition_only() {
 }
 
 #[test]
+fn callers_labels_path_and_method_calls_and_reads_std_macro_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lib.rs"),
+        "fn uses() {\n    add(1, 2);\n    math::add(1, 2);\n    counter.add(1);\n    assert_eq!(add(1, 2), 3);\n    my_macro!(add(1, 2));\n}\n",
+    )
+    .unwrap();
+
+    let out = beast(dir.path(), &["callers", "add"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        vec![
+            "lib.rs:2 add",
+            "lib.rs:5 add",
+            "lib.rs:3 add (path math::add)",
+            "lib.rs:4 add (method, receiver type unknown)",
+        ],
+        "{stdout}"
+    );
+}
+
+#[test]
 fn tests_for_selects_from_git_changes_and_named_files_and_says_when_none() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
@@ -713,7 +737,7 @@ fn tests_for_selects_from_git_changes_and_named_files_and_says_when_none() {
         .unwrap();
     std::fs::write(
         repo.join("src/checks.rs"),
-        "#[test]\nfn uses_add() {\n    let sum = add(1, 2);\n    assert_eq!(sum, 3);\n}\n",
+        "#[test]\nfn uses_add() {\n    let sum = add(1, 2);\n    assert_eq!(sum, 3);\n}\n\n#[test]\nfn uses_a_method_named_add() {\n    counter.add(1);\n}\n",
     )
     .unwrap();
     std::fs::write(
@@ -739,6 +763,13 @@ fn tests_for_selects_from_git_changes_and_named_files_and_says_when_none() {
         dirty_out.contains("src/checks.rs:2 uses_add  [direct] calls add defined in src/math.rs"),
         "{dirty_out}"
     );
+    assert!(
+        dirty_out.contains("src/checks.rs:8 uses_a_method_named_add  [inferred] calls .add (method, receiver type unknown) matching add defined in src/math.rs (inferred)"),
+        "{dirty_out}"
+    );
+    let direct_at = dirty_out.find("uses_add ").unwrap();
+    let method_at = dirty_out.find("uses_a_method_named_add").unwrap();
+    assert!(direct_at < method_at, "a method-call match ranks after a direct one: {dirty_out}");
     assert!(!dirty_out.contains("untouched"), "{dirty_out}");
 
     let named = json_of(&beast(&repo, &["tests-for", "src/other.rs", "--json"]));

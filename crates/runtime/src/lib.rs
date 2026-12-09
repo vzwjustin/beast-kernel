@@ -613,7 +613,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "regression_test_selection",
         true,
-        "beast tests-for lists the tests a change can affect, from the symbol index: tests in a changed file, tests whose bare-name calls name a definition in a changed file, and (inferred) tests whose file imports a changed file. Rust #[test], Python test_*.py, Go *_test.go and JS/TS *.test.*/*.spec.* files are detected. It does not see method calls, path calls such as math::add(), calls inside macros, calls through helpers, dynamic dispatch or reflection. It reads no coverage data, runs nothing, and is not a substitute for the full suite",
+        "beast tests-for lists the tests a change can affect, from the symbol index: tests in a changed file, tests whose bare or path calls name a definition in a changed file, (inferred) tests that only make a method call with such a name, because the receiver's type is unknown, and (inferred) tests whose file imports a changed file. Rust #[test], Python test_*.py, Go *_test.go and JS/TS *.test.*/*.spec.* files are detected. Calls in standard Rust macros such as assert_eq! are read; calls in other macros, calls through helpers, dynamic dispatch and reflection are not. It reads no coverage data, runs nothing, and is not a substitute for the full suite",
     ));
     reports.push(report(
         "shell_resource_limits",
@@ -663,7 +663,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "code_index_tool",
         true,
-        "the model can ask code_index for definitions, callers, and impact during a run. Each call reads every source file and parses only those whose text changed since the last call in this process. Callers are bare-name calls only: method calls, path calls such as math::add(), and calls inside macros are not recorded",
+        "the model can ask code_index for definitions, callers, and impact during a run. Each call reads every source file and parses only those whose text changed since the last call in this process. Callers lists bare calls, then path calls such as math::add() labelled (path math::add), then method calls labelled (method, receiver type unknown). Calls in standard Rust macros are recorded; calls in other macros are not",
     ));
     reports.push(report(
         "policy_from_config",
