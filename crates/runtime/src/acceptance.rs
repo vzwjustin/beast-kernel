@@ -2943,6 +2943,9 @@ async fn a_failed_tool_result_that_names_a_lessons_signature_carries_the_lesson_
         ("l1", "E0499-double-borrow", "Split the borrow before the loop."),
         ("l2", "err", "A signature this short must never match."),
         ("l3", "unrelated-signature", "Not about this failure."),
+        // A candidate a run recorded: its signature is in the failure, and it
+        // has no invariant, so it adds nothing to the result.
+        ("l4", "double-borrow", ""),
     ] {
         application
             .store
@@ -2983,12 +2986,65 @@ async fn a_failed_tool_result_that_names_a_lessons_signature_carries_the_lesson_
             beast_kernel::ContentBlock::ToolResult { output, .. } => {
                 assert!(!output.contains("must never match"), "{output}");
                 assert!(!output.contains("Not about this failure"), "{output}");
+                assert!(!output.contains("(double-borrow)"), "{output}");
                 Some(output.matches("Split the borrow before the loop.").count())
             }
             _ => None,
         })
         .collect();
     assert_eq!(noted, [1, 0, 0]);
+}
+
+#[tokio::test]
+async fn a_run_the_contract_rejected_and_a_stronger_model_fixed_leaves_a_candidate_lesson() {
+    let dir = workspace();
+    let application = escalating_app(dir.path(), 1);
+    let report = application.run(demo_request("return a * b", &["return a + b"])).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Verified, "{report:?}");
+    let id = &report.session_id;
+    let candidates = events_of(&application, id, "lesson_candidate");
+    assert_eq!(candidates.len(), 1, "{candidates:?}");
+    assert_eq!(candidates[0]["signature"], "body");
+
+    let lessons = application.store.lessons().unwrap();
+    assert_eq!(lessons.len(), 1, "{lessons:?}");
+    let candidate = &lessons[0];
+    assert_eq!(candidate.id, candidates[0]["lesson"].as_str().unwrap());
+    assert_eq!(candidate.signature, "body");
+    // It says what the first rejection found, and it carries no invariant, so
+    // it reaches no prompt until a person writes one.
+    assert!(candidate.root_cause.contains("rejected your work"), "{}", candidate.root_cause);
+    assert!(candidate.invariant_text.is_empty());
+    assert_eq!(application.store.lessons_by_signature("body").unwrap().len(), 1);
+
+    // A person promotes it; an empty invariant and an unknown id are refused.
+    assert!(application.promote_lesson(&candidate.id, "  ").is_err());
+    assert!(matches!(
+        application.promote_lesson("no-such-lesson", "x"),
+        Err(beast_kernel::BeastError::NotFound(_))
+    ));
+    let promoted =
+        application.promote_lesson(&candidate.id, "Write the sum, not the product.").unwrap();
+    assert_eq!(promoted.invariant_text, "Write the sum, not the product.");
+    assert_eq!(promoted.signature, "body");
+    assert_eq!(application.store.lessons().unwrap().len(), 1);
+
+    // A second fixed run on the same check adds no second lesson.
+    let other = workspace();
+    let again = escalating_app(other.path(), 1);
+    let shared = again.store.put_lesson(&promoted);
+    assert!(shared.is_ok());
+    let report = again.run(demo_request("return a * b", &["return a + b"])).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Verified, "{report:?}");
+    assert!(events_of(&again, &report.session_id, "lesson_candidate").is_empty());
+    assert_eq!(again.store.lessons().unwrap().len(), 1);
+
+    // A run that was never rejected leaves nothing.
+    let clean = workspace();
+    let quiet = escalating_app(clean.path(), 1);
+    let report = quiet.run(demo_request("return a + b", &[])).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Verified, "{report:?}");
+    assert!(quiet.store.lessons().unwrap().is_empty());
 }
 
 #[tokio::test]

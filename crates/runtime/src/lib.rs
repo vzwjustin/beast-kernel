@@ -455,6 +455,26 @@ impl App {
         Ok(lesson)
     }
 
+    /// Give a stored lesson its invariant. A run records a candidate with none,
+    /// and a person writes it here: only text a person supplied reaches a
+    /// prompt, so a run cannot put its own conclusion into one.
+    ///
+    /// # Errors
+    /// When the invariant is empty or no lesson has that id.
+    pub fn promote_lesson(&self, id: &str, invariant: &str) -> Result<Lesson> {
+        if invariant.trim().is_empty() {
+            return Err(BeastError::Invalid("an invariant cannot be empty".into()));
+        }
+        if !self.store.set_lesson_invariant(id, &beast_kernel::redact(invariant))? {
+            return Err(BeastError::NotFound(format!("lesson {id}")));
+        }
+        self.store
+            .lessons()?
+            .into_iter()
+            .find(|lesson| lesson.id == id)
+            .ok_or_else(|| BeastError::NotFound(format!("lesson {id}")))
+    }
+
     /// Copy lessons from another workspace's database file.
     pub fn import_lessons(&self, database: &Path) -> Result<usize> {
         if !database.is_file() {
@@ -611,7 +631,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "lessons_on_failures",
         true,
-        "when a tool result is an error and contains a stored lesson's whole signature, ignoring case, the lesson's invariant is added to that result, once per lesson per session, and a lesson_matched event is written. A signature under five characters never matches. Matching is substring only, nothing writes a lesson by itself, and a lesson is not checked for being right",
+        "when a tool result is an error and contains a stored lesson's whole signature, ignoring case, the lesson's invariant is added to that result, once per lesson per session, and a lesson_matched event is written. A signature under five characters never matches. Matching is substring only, a lesson is not checked for being right, and a lesson with an empty invariant attaches nothing. A run records a candidate (empty invariant) when the contract rejected it and a stronger model then fixed it; a person promotes it with beast lessons promote",
     ));
     reports.push(report(
         "daily_cost_limit",

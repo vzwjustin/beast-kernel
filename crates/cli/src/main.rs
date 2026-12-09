@@ -438,6 +438,13 @@ enum LessonAction {
     Find { text: String },
     /// Copy lessons from another workspace's `.beast/beast.db`.
     Import { db: PathBuf },
+    /// Write the invariant of a stored lesson, such as a candidate a run recorded. Only this text reaches a prompt.
+    Promote {
+        /// The lesson id, as `lessons list` prints it.
+        id: String,
+        #[arg(long)]
+        invariant: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -719,6 +726,10 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 }
                 LessonAction::Find { text } => {
                     print_value(cli.json, &application.relevant_lessons(&text)?);
+                }
+                LessonAction::Promote { id, invariant } => {
+                    let lesson = application.promote_lesson(&id, &invariant)?;
+                    print_value(cli.json, &lesson);
                 }
                 LessonAction::Import { db } => {
                     let imported = application.import_lessons(&db)?;

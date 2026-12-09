@@ -566,13 +566,16 @@ async fn escalate(
 ) -> Result<RunReport> {
     let mut config = chosen.clone();
     let mut last_findings: Option<String> = None;
+    let mut first_rejection: Option<Vec<(String, String)>> = None;
     for attempt in 1..=chosen.max_escalations {
         if report.verdict != Verdict::Rejected {
             break;
         }
         // The stronger model was given these findings and the contract found
         // the same ones again. Another tier would be paid for the same result.
-        let digest = findings_digest(&rejection_entries(&report));
+        let entries = rejection_entries(&report);
+        let digest = findings_digest(&entries);
+        first_rejection.get_or_insert(entries);
         if last_findings.as_deref() == Some(digest.as_str()) {
             store.append_event(
                 &report.session_id,
@@ -620,7 +623,63 @@ async fn escalate(
         });
         report = resume(store, &config, &report.session_id, again).await?;
     }
+    if report.verdict == Verdict::Verified {
+        if let Some(entries) = first_rejection {
+            record_lesson_candidate(store, &report.session_id, &entries)?;
+        }
+    }
     Ok(report)
+}
+
+/// The most characters of checker output kept in a candidate's root cause.
+const CANDIDATE_CAUSE_LIMIT: usize = 1_000;
+
+/// The check id of the first unsatisfied requirement. A label reads
+/// `- <id> <Status>: `, so the id is its first word after the dash; the
+/// `- new failing test: ` entries name no check and cannot be a signature.
+fn candidate_signature(entries: &[(String, String)]) -> Option<String> {
+    entries
+        .iter()
+        .filter(|(label, _)| !label.starts_with("- new failing test"))
+        .find_map(|(label, _)| label.trim_start_matches("- ").split_whitespace().next())
+        .map(str::to_string)
+}
+
+/// Record what a rejected-then-fixed run found, for a person to read.
+///
+/// The signature is the id of the first check the contract did not accept
+/// (its first word, if the id holds a space). The root cause is the redacted checker output. The invariant
+/// is empty, so the candidate reaches no prompt and no tool result until a
+/// person promotes it. A signature that already has a lesson is left alone.
+fn record_lesson_candidate(
+    store: &Store,
+    session_id: &str,
+    entries: &[(String, String)],
+) -> Result<()> {
+    let Some(signature) = candidate_signature(entries) else {
+        return Ok(());
+    };
+    if !store.lessons_by_signature(&signature)?.is_empty() {
+        return Ok(());
+    }
+    let cause: String = findings_message(entries).chars().take(CANDIDATE_CAUSE_LIMIT).collect();
+    let lesson = beast_store::Lesson {
+        id: format!("candidate:{session_id}:{signature}"),
+        root_cause: format!(
+            "Session {session_id} was rejected by the contract and a stronger model then fixed it. \
+             What the first rejection found: {cause}"
+        ),
+        invariant_text: String::new(),
+        signature: signature.clone(),
+        test_name: None,
+    };
+    store.put_lesson(&lesson)?;
+    store.append_event(
+        session_id,
+        "lesson_candidate",
+        serde_json::json!({"lesson": lesson.id, "signature": signature}),
+    )?;
+    Ok(())
 }
 
 /// The model name that asks the router to choose.
@@ -2571,7 +2630,12 @@ fn lesson_notes(
         .map(String::from)
         .collect();
     let mut notes = Vec::new();
-    for lesson in matched.into_iter().filter(|lesson| !shown.contains(&lesson.id)) {
+    // A candidate a run recorded has no invariant until a person writes one.
+    for lesson in matched
+        .into_iter()
+        .filter(|lesson| !lesson.invariant_text.trim().is_empty())
+        .filter(|lesson| !shown.contains(&lesson.id))
+    {
         let invariant: String = lesson.invariant_text.chars().take(LESSON_NOTE_LIMIT).collect();
         let note = redact(&format!(
             "\n[harness] This failure matches a lesson recorded from an earlier one ({}): {invariant}",
@@ -3124,6 +3188,19 @@ fn tool_definitions(names: &[&str]) -> Vec<ToolSpec> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_candidate_is_named_for_the_first_check_and_never_for_a_new_failing_test() {
+        let check = |label: &str| (label.to_string(), String::new());
+        let entries = vec![
+            check("- new failing test: "),
+            check("- body Unsatisfied: "),
+            check("- other Unsatisfied: "),
+        ];
+        assert_eq!(super::candidate_signature(&entries).as_deref(), Some("body"));
+        assert_eq!(super::candidate_signature(&entries[..1]), None);
+        assert_eq!(super::candidate_signature(&[]), None);
+    }
+
     use beast_store::{db_path, Lesson, Store};
 
     use super::compile_context;
