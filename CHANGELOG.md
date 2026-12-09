@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `beast mutate <FILE> --test-command CMD [--max N] [--timeout-secs S]`: runs a shell test command against small mutants of one git-tracked, unmodified file (`==`/`!=`, `<`/`>=`, `>`/`<=`, `+`/`-`, `*`/`/`, `&&`/`||` or Python `and`/`or`, TypeScript `===`/`!==`, `true`/`false`; Rust, Python, TypeScript/JavaScript, Go) and reports KILLED, SURVIVED or TIMEOUT with a score. The file is backed up to `.beast/mutate-backup/` and restored byte for byte after every mutant, on error, on panic and on SIGINT/SIGTERM; a leftover backup blocks the next run. A failing baseline exits 2; a completed run exits 0 even with survivors. The contract command runner can now be stopped, which kills its process group.
+
 - `beast compete --test-command CMD <diffs...>`: each candidate diff is applied through the run's applier and policy in its own detached worktree, the command runs in each, and they are ranked (verified first, then by change size). Nothing is applied to the workspace. Exits 1 when none is verified.
 
 - `beast fingerprint <spec.toml> [--record NAME | --against NAME] [--suggest]`: behavioral comparison of a reference and a candidate command over a set of cases, with regex normalization of nondeterministic fields, written `expect_*` requirements kept apart from behavior merely observed in the reference, and `[[case]]` suggestions from divergences. Exits 1 on any non-timing difference.

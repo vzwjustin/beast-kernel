@@ -621,6 +621,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "beast genome snapshot records a deterministic baseline of the Cargo workspace's crate-to-crate dependency graph in .beast/genome.json, and beast genome drift reports crates and edges added or removed since, flagging added edges a declared boundary forbids. Manifests only: no features, versions, or symbol-level graph; crates one level under crates/; a manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
     ));
     reports.push(report(
+        "mutation_testing",
+        true,
+        "beast mutate swaps comparison, arithmetic, &&/|| (and/or) and true/false operators in one git-tracked, unmodified Rust/Python/TS/JS/Go file. It runs a test command per mutant and restores the file after each, backed up under .beast/mutate-backup. It is a report, not a gate. It does not detect equivalent mutants, does not separate non-compiling mutants from killed ones, does not mutate inside Rust macros or test code, runs mutants in place one at a time (no isolation, no parallelism), and covers one file per run",
+    ));
+    reports.push(report(
         "competing_patches",
         true,
         "beast compete --test-command CMD a.diff b.diff ... applies each diff in its own detached git worktree of HEAD, through the run's applier and policy (a protected path is refused), runs the command in each, and ranks them: verified (applies, exits 0, fails no test the base passed) first, by change size, then the rest. Nothing is applied to the workspace and the worktrees are removed. Candidates run one after another. Only tests and change size are scored, not maintainability, performance or security; nothing generates the candidates. The test command is run as written by whoever runs the command. Tested with sh scripts on a throwaway git repository",

@@ -28,6 +28,7 @@ fn emit(line: std::fmt::Arguments<'_>) {
 mod chat_tui;
 mod mcp_serve;
 mod mission;
+mod mutate;
 
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -384,6 +385,28 @@ enum Commands {
         /// Unified diff files, at least two. Each is named by its file stem.
         #[arg(required = true, num_args = 2..)]
         diffs: Vec<PathBuf>,
+    },
+    /// Change one file in small ways and report whether a test command notices each change.
+    ///
+    /// The file must be tracked by git and unmodified. It is backed up under
+    /// `.beast/mutate-backup/` and restored byte for byte after every mutant.
+    /// Operators: comparison, `+`/`-`, `*`/`/`, `&&`/`||` (Python `and`/`or`), and
+    /// `true`/`false`, in Rust, Python, TypeScript/JavaScript, and Go. A mutant is
+    /// KILLED when the command exits non-zero or times out, SURVIVED when it exits 0.
+    /// Exits 0 when the run completes, even with survivors; 2 when the command fails on
+    /// the unmodified file or the file is refused.
+    Mutate {
+        /// Source file inside the workspace.
+        file: PathBuf,
+        /// Shell command run in the workspace with `sh -c`. Exit 0 means the tests pass.
+        #[arg(long)]
+        test_command: String,
+        /// Most mutants to run. More sites than this are sampled evenly.
+        #[arg(long, default_value_t = 20)]
+        max: usize,
+        /// Seconds one run of the test command may take before its process group is killed.
+        #[arg(long, default_value_t = 60)]
+        timeout_secs: u64,
     },
     /// Check declared crate boundaries.
     Contracts,
@@ -1118,6 +1141,10 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         }
         Commands::Compete { test_command, diffs } => {
             compete_command(&workspace, &test_command, &diffs, cli.json)
+        }
+        Commands::Mutate { file, test_command, max, timeout_secs } => {
+            let args = mutate::MutateArgs { file, test_command, max, timeout_secs, json: cli.json };
+            mutate::mutate_command(&workspace, args).await
         }
         Commands::Contracts => {
             let violations = beast_runtime::check_architecture(&workspace)?;

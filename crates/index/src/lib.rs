@@ -30,6 +30,9 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 use walkdir::WalkDir;
 
+mod mutation;
+pub use mutation::{mutation_sites, sample_sites, MutationSite};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Relationship {
     Parsed,
