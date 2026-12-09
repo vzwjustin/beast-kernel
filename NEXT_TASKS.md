@@ -25,5 +25,6 @@
 22. The edit-revert signal (a file going back to earlier content) has only been driven by the scripted provider. Watch whether a real model heeds the note before adding a stronger intervention, and whether four returns is the right stop.
 23. `beast tests-for` selects tests statically and runs nothing. Whether `run --test-command` should use it to run only the affected tests is open; it needs a measured case where the full suite is too slow, and a fallback to the full suite when the selection is empty.
 24. `beast fingerprint` has only compared `sh` scripts. Run it once against a real pair (a program and its reimplementation, or two versions of one tool) before saying more about behavioral parity. Open: environment isolation for the commands (they run in the workspace with the caller's environment), state and file-effect capture, and timing distributions from repeated runs.
+25. `beast compete` takes diffs a person supplies. Whether a run should ask an agent for several approaches and feed them to it needs a real task where one attempt is not enough, and the cost of N model runs approved first. Running candidates in parallel and cancelling a loser early are open.
 
 Do not start a swarm, a vector database, or a Kubernetes runner for these tasks.

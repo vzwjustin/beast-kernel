@@ -12,6 +12,7 @@ pub use acp::{handle_acp_request, AcpState};
 mod agent_graph;
 mod agents;
 mod code_index;
+mod compete;
 mod engine;
 mod experiment;
 mod extensions;
@@ -24,6 +25,7 @@ mod raw_output;
 mod report;
 mod sbom;
 pub use agents::reap_crashed_agents;
+pub use compete::{compete, Candidate as CompeteCandidate, CandidateResult, CompeteReport};
 pub use experiment::{commit_experiment_result, run_checked_experiment};
 pub use fingerprint::{
     check as fingerprint_check, compare_commands as fingerprint_compare, load as fingerprint_load,
@@ -617,6 +619,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "architecture_genome",
         true,
         "beast genome snapshot records a deterministic baseline of the Cargo workspace's crate-to-crate dependency graph in .beast/genome.json, and beast genome drift reports crates and edges added or removed since, flagging added edges a declared boundary forbids. Manifests only: no features, versions, or symbol-level graph; crates one level under crates/; a manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
+    ));
+    reports.push(report(
+        "competing_patches",
+        true,
+        "beast compete --test-command CMD a.diff b.diff ... applies each diff in its own detached git worktree of HEAD, through the run's applier and policy (a protected path is refused), runs the command in each, and ranks them: verified (applies, exits 0, fails no test the base passed) first, by change size, then the rest. Nothing is applied to the workspace and the worktrees are removed. Candidates run one after another. Only tests and change size are scored, not maintainability, performance or security; nothing generates the candidates. The test command is run as written by whoever runs the command. Tested with sh scripts on a throwaway git repository",
     ));
     reports.push(report(
         "behavioral_fingerprint",

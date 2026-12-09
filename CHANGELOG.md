@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `beast compete --test-command CMD <diffs...>`: each candidate diff is applied through the run's applier and policy in its own detached worktree, the command runs in each, and they are ranked (verified first, then by change size). Nothing is applied to the workspace. Exits 1 when none is verified.
+
 - `beast fingerprint <spec.toml> [--record NAME | --against NAME] [--suggest]`: behavioral comparison of a reference and a candidate command over a set of cases, with regex normalization of nondeterministic fields, written `expect_*` requirements kept apart from behavior merely observed in the reference, and `[[case]]` suggestions from divergences. Exits 1 on any non-timing difference.
 
 - `beast resume` now continues a rejected run on the next stronger model, under the same opt-in as `beast run` (`model = "auto"`, `max_escalations > 0`, a routed session). A named model is never replaced.

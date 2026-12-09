@@ -2500,3 +2500,46 @@ fn fingerprint_compares_two_commands_records_a_reference_and_checks_against_it()
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(json_of(&output)["diverged"], false);
 }
+
+#[test]
+fn compete_ranks_candidate_diffs_by_a_test_command_and_applies_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join("answer.txt"), "0\n").unwrap();
+    std::fs::write(dir.path().join("check.sh"), "[ \"$(cat answer.txt)\" = 42 ] || exit 1\n")
+        .unwrap();
+    commit_all(dir.path(), "base");
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let patch = |name: &str, value: &str| {
+        std::fs::write(
+            dir.path().join(format!("{name}.diff")),
+            format!("--- a/answer.txt\n+++ b/answer.txt\n@@ -1 +1 @@\n-0\n+{value}\n"),
+        )
+        .unwrap();
+    };
+    patch("wrong", "41");
+    patch("right", "42");
+
+    let output = beast(
+        dir.path(),
+        &["--json", "compete", "--test-command", "sh check.sh", "wrong.diff", "right.diff"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["winner"], "right", "{report}");
+    assert_eq!(report["ranking"][0]["name"], "right");
+    assert_eq!(report["ranking"][1]["verified"], false);
+    assert_eq!(std::fs::read_to_string(dir.path().join("answer.txt")).unwrap(), "0\n");
+
+    // With only wrong candidates there is no winner, and the exit says so.
+    patch("also-wrong", "40");
+    let output = beast(
+        dir.path(),
+        &["compete", "--test-command", "sh check.sh", "wrong.diff", "also-wrong.diff"],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("no candidate was verified"));
+    // One diff is not a competition.
+    let output = beast(dir.path(), &["compete", "--test-command", "true", "right.diff"]);
+    assert!(!output.status.success());
+}
