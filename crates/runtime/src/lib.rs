@@ -25,6 +25,7 @@ mod mcp_server;
 mod raw_output;
 mod report;
 mod sbom;
+mod test_failures;
 pub use agents::reap_crashed_agents;
 pub use compete::{
     compete, compete_with_jobs, conflicts, Candidate as CompeteCandidate, CandidateResult,

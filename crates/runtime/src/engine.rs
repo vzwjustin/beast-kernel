@@ -1672,6 +1672,7 @@ async fn drive_leased(
     let mut stagnation = StagnationDetector::default();
     let mut error_streak = ErrorStreak::default();
     let mut file_cycles = FileCycles::default();
+    let mut failing_tests = crate::test_failures::TestFailureStreak::default();
     let isolation = network_isolation_available();
     let mut turns = 0u32;
     // The message digests of the request before this one in this leg, to tell
@@ -2071,6 +2072,27 @@ async fn drive_leased(
                 }
                 _ => ErrorSignal::Fine,
             };
+            if let Some(ContentBlock::ToolResult { id, name, output, .. }) =
+                result.blocks.first_mut().filter(|_| signal == ErrorSignal::Fine)
+            {
+                if name == "shell" {
+                    if let Some(hit) = failing_tests.observe(output) {
+                        let note = crate::test_failures::note(&hit);
+                        store.append_event(
+                            &session_id,
+                            "stagnation_warning",
+                            serde_json::json!({
+                                "id": id,
+                                "tool": name,
+                                "failing_tests": hit.tests,
+                                "runs": hit.runs,
+                                "note": note,
+                            }),
+                        )?;
+                        output.push_str(&note);
+                    }
+                }
+            }
             let cycle = file_cycles.observe_all(&touched);
             if let (Some(hit), Some(ContentBlock::ToolResult { id, name, output, .. })) =
                 (&cycle, result.blocks.first_mut())

@@ -3194,6 +3194,69 @@ async fn a_file_edited_back_and_forth_is_warned_about_once_and_then_stops_the_ru
     assert_eq!(noted, [false, false, false, true, false, false]);
 }
 
+/// A shell call that prints `head` and then a libtest failure line for each
+/// test in `failing`, and exits non-zero, like a failing test run.
+fn failing_run(head: &str, failing: &[&str]) -> beast_provider::ScriptStep {
+    let lines: String = failing.iter().map(|name| format!("test {name} ... FAILED\\n")).collect();
+    tool("shell", serde_json::json!({"command": format!("printf '{head}\\n{lines}'; exit 1")}))
+}
+
+#[tokio::test]
+async fn the_same_tests_failing_three_runs_in_a_row_get_one_note_and_the_run_goes_on() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("make the tests pass");
+    // The heads differ, so the identical-error streak never builds; the
+    // failing test names are what repeats.
+    request.script = Some(vec![
+        failing_run("first try", &["parse::empty"]),
+        failing_run("second try", &["parse::empty"]),
+        failing_run("third try", &["parse::empty"]),
+        failing_run("fourth try", &["parse::empty"]),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results.len(), 4);
+    let warnings = events_of(&application, &report.session_id, "stagnation_warning");
+    assert_eq!(warnings.len(), 1, "one note for the streak, not one per run");
+    assert_eq!(warnings[0]["id"], results[2]["id"]);
+    assert_eq!(warnings[0]["failing_tests"], serde_json::json!(["parse::empty"]));
+    assert_eq!(warnings[0]["runs"], 3);
+    assert!(events_of(&application, &report.session_id, "stagnation").is_empty());
+    // A resume rebuilds the transcript with the note on the third result only.
+    let events = application.store.events(&report.session_id).unwrap();
+    let recorded = crate::engine::rebuild_transcript(&events).unwrap();
+    let noted: Vec<bool> = recorded
+        .messages
+        .iter()
+        .filter_map(|message| match &message.blocks[0] {
+            beast_kernel::ContentBlock::ToolResult { output, .. } => {
+                Some(output.contains("[harness] The same tests failed in 3 test runs"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(noted, [false, false, true, false]);
+}
+
+#[tokio::test]
+async fn a_changing_set_of_failing_tests_is_progress_and_gets_no_note() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("make the tests pass");
+    request.script = Some(vec![
+        failing_run("first try", &["a::one", "a::two", "a::three"]),
+        failing_run("second try", &["a::two", "a::three"]),
+        failing_run("third try", &["a::three"]),
+        failing_run("fourth try", &["a::four"]),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    assert_eq!(events_of(&application, &report.session_id, "tool_result").len(), 4);
+    assert!(events_of(&application, &report.session_id, "stagnation_warning").is_empty());
+}
+
 #[tokio::test]
 async fn writing_new_content_each_time_is_not_a_cycle() {
     let dir = workspace();
