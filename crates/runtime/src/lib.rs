@@ -12,9 +12,11 @@ pub use acp::{handle_acp_request, AcpState};
 mod agent_graph;
 mod agents;
 mod code_index;
+mod compete;
 mod engine;
 mod experiment;
 mod extensions;
+mod fingerprint;
 mod genome;
 mod hypotheses;
 mod mcp;
@@ -23,7 +25,15 @@ mod raw_output;
 mod report;
 mod sbom;
 pub use agents::reap_crashed_agents;
+pub use compete::{compete, Candidate as CompeteCandidate, CandidateResult, CompeteReport};
 pub use experiment::{commit_experiment_result, run_checked_experiment};
+pub use fingerprint::{
+    check as fingerprint_check, compare_commands as fingerprint_compare, load as fingerprint_load,
+    observe_reference as fingerprint_observe_reference, record as fingerprint_record,
+    save as fingerprint_save, suggested_cases as fingerprint_suggested_cases,
+    Case as FingerprintCase, Divergence, FingerprintReport, FingerprintSpec, NormalizeRule,
+    Observation, StoredFingerprint,
+};
 pub use genome::{genome_drift, genome_snapshot, AddedEdge, GenomeDrift, GenomeSnapshotInfo};
 pub use report::agents_report;
 pub use sbom::{add_licenses, sbom, sbom_from_lock, sbom_with_licenses};
@@ -611,6 +621,21 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "beast genome snapshot records a deterministic baseline of the Cargo workspace's crate-to-crate dependency graph in .beast/genome.json, and beast genome drift reports crates and edges added or removed since, flagging added edges a declared boundary forbids. Manifests only: no features, versions, or symbol-level graph; crates one level under crates/; a manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
     ));
     reports.push(report(
+        "mutation_testing",
+        true,
+        "beast mutate swaps comparison, arithmetic, &&/|| (and/or) and true/false operators in one git-tracked, unmodified Rust/Python/TS/JS/Go file. It runs a test command per mutant and restores the file after each, backed up under .beast/mutate-backup. It is a report, not a gate. It does not detect equivalent mutants, does not separate non-compiling mutants from killed ones, does not mutate inside Rust macros or test code, runs mutants in place one at a time (no isolation, no parallelism), and covers one file per run",
+    ));
+    reports.push(report(
+        "competing_patches",
+        true,
+        "beast compete --test-command CMD a.diff b.diff ... applies each diff in its own detached git worktree of HEAD, through the run's applier and policy (a protected path is refused), runs the command in each, and ranks them: verified (applies, exits 0, fails no test the base passed) first, by change size, then the rest. Each result lists the file:symbol places it touches (the nearest definition above each changed line, an approximation) and the report lists candidates that touch the same place. Nothing is applied to the workspace and the worktrees are removed. Candidates run one after another. Only tests and change size are scored, not maintainability, performance or security; nothing generates the candidates. The test command is run as written by whoever runs the command. Tested with sh scripts on a throwaway git repository",
+    ));
+    reports.push(report(
+        "behavioral_fingerprint",
+        true,
+        "beast fingerprint <spec.toml> runs a reference and a candidate command on the spec's cases and compares exit code, timeout, stdout and stderr after the spec's regex normalization rules; wall time is advisory only. --record stores the reference's observations in .beast/fingerprints/<name>.json and --against checks a candidate with no reference run. A case's expect_* fields are written requirements, reported as required; everything else found is behavior observed in that reference and says the two differ, not which is right. --suggest prints [[case]] fragments that pin the reference's output for divergent cases. Not captured: files, network, memory, thread ordering, timing distributions. The commands run as written, outside the agent's policy, by whoever runs the command; a too-wide normalize rule hides real differences. Tested with sh scripts only",
+    ));
+    reports.push(report(
         "regression_test_selection",
         true,
         "beast tests-for lists the tests a change can affect, from the symbol index: tests in a changed file, tests whose bare or path calls name a definition in a changed file, (inferred) tests that only make a method call with such a name, because the receiver's type is unknown, and (inferred) tests whose file imports a changed file. Rust #[test], Python test_*.py, Go *_test.go and JS/TS *.test.*/*.spec.* files are detected. Calls in standard Rust macros such as assert_eq! are read; calls in other macros, calls through helpers, dynamic dispatch and reflection are not. It reads no coverage data, runs nothing, and is not a substitute for the full suite",
@@ -713,7 +738,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "escalate_on_rejection",
         BeastConfig::load(workspace).is_ok_and(|config| config.max_escalations > 0 && config.model == "auto"),
-        "off unless max_escalations > 0 and model = \"auto\" in .beast/config.toml. A run the contract rejected is then continued on the next stronger card of the provider (higher tier, then price), up to that many times, against the run's original budget. A named model is never replaced and beast resume does not escalate. A sub-agent gets the model its parent was routed to, so it escalates only when its role has model = \"auto\" under [agents.roles.<role>] and a standing contract can reject it; its legs count against its share of the parent budget. Only the scripted provider has driven it; card prices and limits are placeholders unless verified",
+        "off unless max_escalations > 0 and model = \"auto\" in .beast/config.toml. A run the contract rejected is then continued on the next stronger card of the provider (higher tier, then price), up to that many times, against the run's original budget. A named model is never replaced. beast resume escalates a rejected continuation the same way, when the configuration asks for it and the session was routed. A sub-agent gets the model its parent was routed to, so it escalates only when its role has model = \"auto\" under [agents.roles.<role>] and a standing contract can reject it; its legs count against its share of the parent budget. Only the scripted provider has driven it; card prices and limits are placeholders unless verified",
     ));
     reports.push(report(
         "compose_nested_calls",

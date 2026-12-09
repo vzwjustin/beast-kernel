@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Fixed: the code index returned nothing for a workspace that itself sits under `.beast`, `target`, `.git` or `node_modules` (for example a sub-agent's worktree in `.beast/worktrees/<name>`), because the skip rule read the absolute path. It now reads the part below the index root. `beast compete` also reports the `file:symbol` places each candidate touches and which candidates overlap.
+- Fixed: `fingerprint` normalizes a case's `expect_stdout` and `expect_stderr` with the same rules as the output, `--suggest` escapes strings by TOML rules, and `compete` counts a removed line that starts with `--` as a change.
+
+- `beast mutate <FILE> --test-command CMD [--max N] [--timeout-secs S]`: runs a shell test command against small mutants of one git-tracked, unmodified file (`==`/`!=`, `<`/`>=`, `>`/`<=`, `+`/`-`, `*`/`/`, `&&`/`||` or Python `and`/`or`, TypeScript `===`/`!==`, `true`/`false`; Rust, Python, TypeScript/JavaScript, Go) and reports KILLED, SURVIVED or TIMEOUT with a score. The file is backed up to `.beast/mutate-backup/` and restored byte for byte after every mutant, on error, on panic and on SIGINT/SIGTERM; a leftover backup blocks the next run. A failing baseline exits 2; a completed run exits 0 even with survivors. The contract command runner can now be stopped, which kills its process group.
+
+- `beast compete --test-command CMD <diffs...>`: each candidate diff is applied through the run's applier and policy in its own detached worktree, the command runs in each, and they are ranked (verified first, then by change size). Nothing is applied to the workspace. Exits 1 when none is verified.
+
+- `beast fingerprint <spec.toml> [--record NAME | --against NAME] [--suggest]`: behavioral comparison of a reference and a candidate command over a set of cases, with regex normalization of nondeterministic fields, written `expect_*` requirements kept apart from behavior merely observed in the reference, and `[[case]]` suggestions from divergences. Exits 1 on any non-timing difference.
+
+- `beast resume` now continues a rejected run on the next stronger model, under the same opt-in as `beast run` (`model = "auto"`, `max_escalations > 0`, a routed session). A named model is never replaced.
+
 Stagnation:
 
 - New: a file edited back to content it held earlier is counted. The second return adds a note to the tool result (`stagnation_warning` with `oscillating_file` and `returns`, and the note is put back when a session is rebuilt), and the fourth stops the run as blocked. Writing the same content again, or new content each time, is not counted. Only what a file holds after each of the run's writes is compared, so restoring the content it had before the run's first write is not seen. Unit test, and two acceptance tests (an edit-revert loop and a run of new content each time).
@@ -13,6 +24,7 @@ Limits:
 
 Architecture:
 
+- A contract can now gate a run on architecture drift: a `command` requirement that runs `beast genome drift` with `expect_exit = 0` is satisfied while the dependency graph matches the baseline, rejected on a new or removed edge (exit 1), and rejected when there is no baseline (exit 2). No new requirement kind: the existing one is exercised by a CLI test through the real binary.
 - New: `beast genome snapshot [--overwrite]` and `beast genome drift`. The snapshot records the workspace's crate dependency graph (normal, dev and build edges kept apart; an edge is a dependency whose package name matches a workspace member, with `package =` renames and `workspace = true` resolved) in `.beast/genome.json`, sorted and with no timestamp. Drift lists crates and edges added or removed since the baseline and marks an added edge that a declared `architecture.toml` boundary forbids (the same first-rule semantics as the boundary check). Exit 1 on any drift, 2 with no or a broken baseline, 8 when `snapshot` would replace an existing baseline without `--overwrite`. Run on this repository: 11 crates, 21 edges, no drift against its own snapshot. Index, runtime and CLI tests, including one through the real binary on a two-crate workspace.
 - The shell write guard now watches `.beast/genome.json`, so a shell command cannot rewrite, delete or plant the baseline (the file tools already refused `.beast/` writes). Tested, and the test fails without the entry.
 

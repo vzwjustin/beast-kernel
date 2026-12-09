@@ -30,6 +30,9 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 use walkdir::WalkDir;
 
+mod mutation;
+pub use mutation::{mutation_sites, sample_sites, MutationSite};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Relationship {
     Parsed,
@@ -152,7 +155,7 @@ pub fn index_path(root: &Path) -> Result<CodeIndex, String> {
             continue;
         }
         let path = entry.path();
-        if skipped(path) {
+        if skipped(root, path) {
             continue;
         }
         let Some(kind) = language(path) else {
@@ -216,7 +219,7 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
             continue;
         }
         let path = entry.path();
-        if skipped(path) {
+        if skipped(root, path) {
             continue;
         }
         let Some(kind) = language(path) else {
@@ -277,7 +280,7 @@ pub fn search_content(root: &Path, query: &str) -> Result<Vec<ContentHit>, Strin
             continue;
         }
         let path = entry.path();
-        if skipped(path) || language(path).is_none() {
+        if skipped(root, path) || language(path).is_none() {
             continue;
         }
         if canonical_path_escapes(root_canonical.as_deref(), path) {
@@ -319,8 +322,11 @@ fn relative_inside_root(root: &Path, path: &Path) -> Option<String> {
     Some(relative.to_string_lossy().replace('\\', "/"))
 }
 
-fn skipped(path: &Path) -> bool {
-    path.components().any(|component| {
+/// Whether `path` lies under a directory the index leaves out. Only the part of
+/// the path below `root` counts, so a workspace that itself sits under one of
+/// those names, such as a sub-agent's worktree in `.beast/worktrees`, is indexed.
+fn skipped(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).unwrap_or(path).components().any(|component| {
         matches!(
             component.as_os_str().to_str(),
             Some("target" | ".git" | "node_modules" | ".beast")
@@ -3008,6 +3014,27 @@ func (c Crate) Method() {}
         fs::write(dir.path().join("lib.rs"), "// unique-needle-comment\n").unwrap();
         let hits = search_content(dir.path(), "no-such-needle").unwrap();
         assert_eq!(hits, Vec::<ContentHit>::new());
+    }
+
+    #[test]
+    fn a_root_that_sits_under_a_skipped_name_is_still_indexed() {
+        // A sub-agent's worktree lives in `<repo>/.beast/worktrees/<name>`.
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join(".beast/worktrees/child");
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::create_dir_all(root.join(".beast")).unwrap();
+        fs::write(root.join("lib.rs"), "pub fn kept() {}\n").unwrap();
+        fs::write(root.join("target/hidden.rs"), "pub fn in_target() {}\n").unwrap();
+        fs::write(root.join(".beast/hidden.rs"), "pub fn in_beast() {}\n").unwrap();
+        let index = index_path(&root).unwrap();
+        let names: Vec<&str> = index.symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+        assert_eq!(names, ["kept"], "only the file outside the skipped names is indexed");
+        assert_eq!(index.symbols[0].path, "lib.rs");
+        let mut cache = IndexCache::default();
+        let cached = index_path_cached(&root, &mut cache).unwrap();
+        assert_eq!(cached.index.symbols.len(), 1);
+        assert_eq!(search_content(&root, "in_target").unwrap(), Vec::<ContentHit>::new());
+        assert_eq!(search_content(&root, "kept").unwrap().len(), 1);
     }
 
     #[test]

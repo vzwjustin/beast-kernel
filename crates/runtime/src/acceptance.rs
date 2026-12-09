@@ -1467,6 +1467,42 @@ async fn escalation_is_off_by_default_and_never_overrides_a_named_model() {
 }
 
 #[tokio::test]
+async fn a_resumed_rejected_run_escalates_when_allowed_and_a_named_model_does_not() {
+    let dir = workspace();
+    let mut application = escalating_app(dir.path(), 0);
+    let first = application.run(demo_request("return a * b", &[])).await.unwrap();
+    assert_eq!(first.verdict, Verdict::Rejected, "{first:?}");
+    let id = first.session_id.clone();
+    assert!(events_of(&application, &id, "model_escalated").is_empty());
+
+    // The same session, resumed with escalations allowed: the continuation
+    // goes wrong again on the routed model and is fixed by the stronger one.
+    application.config.max_escalations = 1;
+    let mut again = demo_request("return a * b", &["return a + b"]);
+    again.follow_up = Some("The contract rejected the last attempt; fix it.".into());
+    let resumed = application.resume(&id, again).await.unwrap();
+    assert_eq!(resumed.verdict, Verdict::Verified, "{resumed:?}");
+    let escalated = events_of(&application, &id, "model_escalated");
+    assert_eq!(escalated.len(), 1, "{escalated:?}");
+    assert_eq!(escalated[0]["from"], "mock-standard");
+    assert_eq!(escalated[0]["to"], "mock-premium");
+    assert_eq!(application.store.session(&id).unwrap().model, "mock-premium");
+
+    // A session on a model the user named is never replaced on resume.
+    let dir = workspace();
+    let mut named = escalating_app(dir.path(), 0);
+    named.config.model = "mock-standard".into();
+    let first = named.run(demo_request("return a * b", &[])).await.unwrap();
+    assert_eq!(first.verdict, Verdict::Rejected, "{first:?}");
+    named.config.max_escalations = 2;
+    let mut again = demo_request("return a * b", &["return a + b"]);
+    again.follow_up = Some("fix it".into());
+    let resumed = named.resume(&first.session_id, again).await.unwrap();
+    assert_eq!(resumed.verdict, Verdict::Rejected, "{resumed:?}");
+    assert!(events_of(&named, &first.session_id, "model_escalated").is_empty());
+}
+
+#[tokio::test]
 async fn an_escalation_buys_no_new_budget() {
     let dir = workspace();
     let application = escalating_app(dir.path(), 1);

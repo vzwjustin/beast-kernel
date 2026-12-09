@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use beast_kernel::{CheckResult, CheckStatus, ContractBudget, Verdict};
@@ -39,6 +40,9 @@ pub use counterfactual_gate::verify_with_counterfactual;
 mod counterfactual;
 
 pub use counterfactual::{counterfactual_class, counterfactual_is_not_a_verdict};
+mod mutation;
+
+pub use mutation::{MutantOutcome, MutationGuard};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Contract {
@@ -543,7 +547,7 @@ fn run_requirement(workspace: &Path, requirement: &Requirement) -> CheckResult {
             }
         }
         Requirement::Command { id, command, expect_exit, max_seconds } => {
-            let ran = run_command(workspace, command, max_seconds.map(Duration::from_secs));
+            let ran = run_command(workspace, command, max_seconds.map(Duration::from_secs), None);
             let (status, detail) = match ran {
                 Ok(Some(exit)) if exit == *expect_exit => {
                     (CheckStatus::Satisfied, format!("exit {exit}"))
@@ -563,11 +567,14 @@ fn run_requirement(workspace: &Path, requirement: &Requirement) -> CheckResult {
 }
 
 /// Run `command` with `sh -c` in its own process group. `Ok(None)` means it
-/// was still running at `limit` and the whole group was killed.
+/// was still running at `limit` and the whole group was killed. When `stop`
+/// is set while the command runs, the whole group is killed the same way and
+/// the result is `Err("interrupted")`.
 fn run_command(
     workspace: &Path,
     command: &str,
     limit: Option<Duration>,
+    stop: Option<&AtomicBool>,
 ) -> Result<Option<i32>, String> {
     let mut shell = Command::new("sh");
     shell
@@ -584,16 +591,21 @@ fn run_command(
     }
     let mut child = shell.spawn().map_err(|error| format!("failed to start command: {error}"))?;
     let started = std::time::Instant::now();
+    let kill_group = |child: &mut std::process::Child| {
+        // The group id is the child's pid, so its children die too.
+        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).status();
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     loop {
         match child.try_wait().map_err(|error| format!("failed to wait for command: {error}"))? {
             Some(status) => return Ok(Some(status.code().unwrap_or(1))),
+            None if stop.is_some_and(|stop| stop.load(Ordering::SeqCst)) => {
+                kill_group(&mut child);
+                return Err("interrupted".into());
+            }
             None if limit.is_some_and(|limit| started.elapsed() >= limit) => {
-                // The group id is the child's pid, so its children die too.
-                let _ = Command::new("kill")
-                    .args(["-KILL", "--", &format!("-{}", child.id())])
-                    .status();
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_group(&mut child);
                 return Ok(None);
             }
             None => std::thread::sleep(Duration::from_millis(20)),

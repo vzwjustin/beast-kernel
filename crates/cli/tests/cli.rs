@@ -1901,6 +1901,46 @@ fn genome_snapshot_then_drift_reports_a_new_dependency_and_exits_nonzero() {
 }
 
 #[test]
+fn a_contract_command_requirement_can_gate_a_run_on_architecture_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    write_crate(dir.path(), "lib", "");
+    write_crate(dir.path(), "app", "");
+    assert!(beast(dir.path(), &["init"]).status.success());
+    assert!(beast(dir.path(), &["genome", "snapshot"]).status.success());
+    // The contract runs the binary itself, in the workspace, so the check needs
+    // nothing on PATH.
+    let contract = dir.path().join("gate.toml");
+    std::fs::write(
+        &contract,
+        format!(
+            "id = \"gate\"\nprotect_tests = false\n[[requirements]]\ntype = \"command\"\nid = \"no-architecture-drift\"\ncommand = \"'{}' --workspace . genome drift\"\nexpect_exit = 0\n",
+            env!("CARGO_BIN_EXE_beast")
+        ),
+    )
+    .unwrap();
+    let arguments = ["verify", "--contract", contract.to_str().unwrap(), "--json"];
+
+    let clean = json_of(&beast(dir.path(), &arguments));
+    assert_eq!(clean["verdict"], "verified", "{clean}");
+
+    // A new crate-to-crate dependency is drift: the contract no longer holds.
+    write_crate(dir.path(), "app", "\n[dependencies]\nlib = { path = \"../lib\" }\n");
+    let drifted = json_of(&beast(dir.path(), &arguments));
+    assert_eq!(drifted["verdict"], "rejected", "{drifted}");
+    let detail = drifted["checks"][0]["detail"].as_str().unwrap_or_default().to_string();
+    assert!(detail.contains("exit 1, expected 0"), "{drifted}");
+
+    // No baseline is not a pass either: `genome drift` exits 2.
+    std::fs::remove_file(dir.path().join(".beast/genome.json")).unwrap();
+    let missing = json_of(&beast(dir.path(), &arguments));
+    assert_eq!(missing["verdict"], "rejected", "{missing}");
+    assert!(
+        missing["checks"][0]["detail"].as_str().unwrap_or_default().contains("exit 2, expected 0"),
+        "{missing}"
+    );
+}
+
+#[test]
 fn two_beast_processes_writing_one_file_the_second_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     assert!(beast(dir.path(), &["init"]).status.success());
@@ -2418,4 +2458,278 @@ fn a_lesson_without_an_invariant_is_promoted_by_a_person_and_nothing_else_change
     assert_eq!(listed.as_array().unwrap().len(), 1);
     let waiting = json_of(&beast(dir.path(), &["lessons", "list", "--candidates", "--json"]));
     assert!(waiting.as_array().unwrap().is_empty(), "{waiting}");
+}
+
+#[test]
+fn fingerprint_compares_two_commands_records_a_reference_and_checks_against_it() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let spec = |candidate: &str| {
+        format!(
+            "reference = [\"sh\", \"-c\", \"echo \\\"v1 $1 at 12:01\\\"\", \"cmd\"]\n\
+             candidate = [\"sh\", \"-c\", {candidate:?}, \"cmd\"]\n\
+             [[normalize]]\npattern = \"[0-9]{{2}}:[0-9]{{2}}\"\nreplace = \"HH:MM\"\n\
+             [[case]]\nname = \"greet\"\nargs = [\"bob\"]\n"
+        )
+    };
+    let same = dir.path().join("same.toml");
+    std::fs::write(&same, spec("echo \"v1 $1 at 99:99\"")).unwrap();
+    let output = beast(dir.path(), &["--json", "fingerprint", "same.toml"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(json_of(&output)["diverged"], false);
+
+    // A difference exits 1 and names the case, the channel, and the line.
+    let differs = dir.path().join("differs.toml");
+    std::fs::write(&differs, spec("echo \"v2 $1 at 99:99\"")).unwrap();
+    let output = beast(dir.path(), &["--json", "fingerprint", "differs.toml", "--suggest"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["divergences"][0]["case"], "greet");
+    assert_eq!(report["divergences"][0]["channel"], "stdout");
+    assert!(report["suggested_cases"].as_str().unwrap().contains("expect_stdout"), "{report}");
+
+    // Record the reference, then check a candidate against the record alone.
+    let output = beast(dir.path(), &["--json", "fingerprint", "differs.toml", "--record", "ref"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(dir.path().join(".beast/fingerprints/ref.json").is_file());
+    let again = beast(dir.path(), &["fingerprint", "differs.toml", "--record", "ref"]);
+    assert!(!again.status.success(), "an existing record is not replaced silently");
+    let output = beast(dir.path(), &["--json", "fingerprint", "differs.toml", "--against", "ref"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let output = beast(dir.path(), &["--json", "fingerprint", "same.toml", "--against", "ref"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(json_of(&output)["diverged"], false);
+}
+
+#[test]
+fn compete_ranks_candidate_diffs_by_a_test_command_and_applies_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join("answer.txt"), "0\n").unwrap();
+    std::fs::write(dir.path().join("check.sh"), "[ \"$(cat answer.txt)\" = 42 ] || exit 1\n")
+        .unwrap();
+    commit_all(dir.path(), "base");
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let patch = |name: &str, value: &str| {
+        std::fs::write(
+            dir.path().join(format!("{name}.diff")),
+            format!("--- a/answer.txt\n+++ b/answer.txt\n@@ -1 +1 @@\n-0\n+{value}\n"),
+        )
+        .unwrap();
+    };
+    patch("wrong", "41");
+    patch("right", "42");
+
+    let output = beast(
+        dir.path(),
+        &["--json", "compete", "--test-command", "sh check.sh", "wrong.diff", "right.diff"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["winner"], "right", "{report}");
+    assert_eq!(report["ranking"][0]["name"], "right");
+    assert_eq!(report["ranking"][1]["verified"], false);
+    assert_eq!(std::fs::read_to_string(dir.path().join("answer.txt")).unwrap(), "0\n");
+
+    // With only wrong candidates there is no winner, and the exit says so.
+    patch("also-wrong", "40");
+    let output = beast(
+        dir.path(),
+        &["compete", "--test-command", "sh check.sh", "wrong.diff", "also-wrong.diff"],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("no candidate was verified"));
+    // One diff is not a competition.
+    let output = beast(dir.path(), &["compete", "--test-command", "true", "right.diff"]);
+    assert!(!output.status.success());
+}
+
+const MUTATE_SOURCE: &str =
+    "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn big(a: i32) -> bool {\n    a > 10\n}\n";
+
+/// A git repository whose committed `src.rs` has two mutation sites:
+/// `+` on line 2 and `>` on line 6.
+fn mutate_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    std::fs::write(dir.path().join("src.rs"), MUTATE_SOURCE).unwrap();
+    commit_all(dir.path(), "source");
+    dir
+}
+
+fn assert_restored(dir: &std::path::Path) {
+    assert_eq!(std::fs::read(dir.join("src.rs")).unwrap(), MUTATE_SOURCE.as_bytes());
+    assert!(!dir.join(".beast/mutate-backup/src.rs").exists(), "the backup was left behind");
+    assert_eq!(git_stdout(dir, &["status", "--porcelain", "--", "src.rs"]), "");
+}
+
+fn text_of(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[test]
+fn mutate_reports_a_killed_and_a_survived_mutant_and_restores_the_file() {
+    let dir = mutate_repo();
+    let output =
+        beast(dir.path(), &["mutate", "src.rs", "--test-command", "grep -q 'a + b' src.rs"]);
+    let text = text_of(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("src.rs:2 + -> -  KILLED"), "{text}");
+    assert!(text.contains("src.rs:6 > -> <=  SURVIVED"), "{text}");
+    assert!(text.contains("2 mutants, 1 killed, 1 survived, mutation score 50%"), "{text}");
+    assert!(text.contains("the tests do not notice it"), "{text}");
+    assert!(text.contains("equivalent mutant"), "{text}");
+    assert_restored(dir.path());
+}
+
+#[test]
+fn mutate_json_is_one_value_and_a_test_that_asserts_nothing_scores_zero() {
+    let dir = mutate_repo();
+    let output = beast(dir.path(), &["--json", "mutate", "src.rs", "--test-command", "true"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
+    let value = json_of(&output);
+    assert_eq!(value["file"], "src.rs");
+    assert_eq!(value["sites_found"], 2);
+    assert_eq!(value["survived"], 2);
+    assert_eq!(value["killed"], 0);
+    assert_eq!(value["score_percent"], 0);
+    let mutants = value["mutants"].as_array().unwrap();
+    assert_eq!(mutants.len(), 2);
+    assert_eq!(mutants[0]["original"], "+");
+    assert_eq!(mutants[0]["replacement"], "-");
+    assert_eq!(mutants[0]["line"], 2);
+    assert_eq!(mutants[0]["outcome"], "SURVIVED");
+    assert_restored(dir.path());
+}
+
+#[test]
+fn mutate_max_samples_and_a_hanging_mutant_times_out() {
+    let dir = mutate_repo();
+    let output = beast(
+        dir.path(),
+        &[
+            "mutate",
+            "src.rs",
+            "--test-command",
+            "grep -q 'a + b' src.rs || sleep 30",
+            "--max",
+            "1",
+            "--timeout-secs",
+            "2",
+        ],
+    );
+    let text = text_of(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("testing 1 of 2 mutation sites"), "{text}");
+    assert!(text.contains("src.rs:2 + -> -  TIMEOUT"), "{text}");
+    assert!(!text.contains("src.rs:6"), "{text}");
+    assert!(text.contains("1 mutants, 1 killed (1 of them by timeout), 0 survived"), "{text}");
+    assert_restored(dir.path());
+}
+
+#[test]
+fn mutate_with_a_failing_baseline_exits_2_and_runs_no_mutant() {
+    let dir = mutate_repo();
+    let output = beast(dir.path(), &["mutate", "src.rs", "--test-command", "exit 3"]);
+    let text = text_of(&output);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(text.contains("exited 3 on the unmodified src.rs"), "{text}");
+    assert!(!text.contains("KILLED") && !text.contains("SURVIVED"), "{text}");
+    assert_restored(dir.path());
+}
+
+#[test]
+fn mutate_refuses_a_modified_an_untracked_and_an_outside_file() {
+    let dir = mutate_repo();
+    let edited = format!("{MUTATE_SOURCE}// my edit\n");
+    std::fs::write(dir.path().join("src.rs"), &edited).unwrap();
+    let output = beast(dir.path(), &["mutate", "src.rs", "--test-command", "true"]);
+    let text = text_of(&output);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(text.contains("uncommitted changes; commit or stash"), "{text}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("src.rs")).unwrap(), edited);
+    assert!(!dir.path().join(".beast/mutate-backup").exists());
+
+    std::fs::write(dir.path().join("new.rs"), MUTATE_SOURCE).unwrap();
+    let output = beast(dir.path(), &["mutate", "new.rs", "--test-command", "true"]);
+    let text = text_of(&output);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(text.contains("not tracked by git"), "{text}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("new.rs")).unwrap(), MUTATE_SOURCE);
+
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("lib.rs"), MUTATE_SOURCE).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("lib.rs"), dir.path().join("link.rs")).unwrap();
+    for file in ["link.rs", "../lib.rs"] {
+        let output = beast(dir.path(), &["mutate", file, "--test-command", "true"]);
+        let text = text_of(&output);
+        assert_eq!(output.status.code(), Some(2), "{file}: {text}");
+        assert!(text.contains("outside the workspace"), "{file}: {text}");
+    }
+    assert_eq!(std::fs::read_to_string(outside.path().join("lib.rs")).unwrap(), MUTATE_SOURCE);
+}
+
+/// Start `beast mutate` with a test command that blocks on the first mutant
+/// (`a - b`) until `release` exists, and wait until it is blocked there.
+fn start_blocked_mutate(dir: &std::path::Path) -> std::process::Child {
+    let command = "if grep -q 'a - b' src.rs; then touch started; i=0; while [ ! -f release ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; fi";
+    let child = Command::new(env!("CARGO_BIN_EXE_beast"))
+        .arg("--workspace")
+        .arg(dir)
+        .args(["mutate", "src.rs", "--test-command", command, "--timeout-secs", "60"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("beast binary");
+    let start = std::time::Instant::now();
+    while !dir.join("started").exists() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(30), "the mutant never ran");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child
+}
+
+#[test]
+fn mutate_interrupted_mid_mutant_kills_the_test_and_restores_the_file() {
+    for signal in ["-INT", "-TERM"] {
+        let dir = mutate_repo();
+        let child = start_blocked_mutate(dir.path());
+        assert!(std::fs::read_to_string(dir.path().join("src.rs")).unwrap().contains("a - b"));
+        let sent = Command::new("kill").args([signal, &child.id().to_string()]).status().unwrap();
+        assert!(sent.success());
+        let output = wait_for_child(child, std::time::Duration::from_secs(30));
+        assert_eq!(output.status.code(), Some(130), "{signal}: {}", text_of(&output));
+        assert_restored(dir.path());
+    }
+}
+
+#[test]
+fn mutate_killed_outright_leaves_a_backup_and_the_next_run_refuses_until_restored() {
+    let dir = mutate_repo();
+    let child = start_blocked_mutate(dir.path());
+    let sent = Command::new("kill").args(["-KILL", &child.id().to_string()]).status().unwrap();
+    assert!(sent.success());
+    let _ = wait_for_child(child, std::time::Duration::from_secs(30));
+    std::fs::write(dir.path().join("release"), "").unwrap();
+
+    let backup = dir.path().join(".beast/mutate-backup/src.rs");
+    assert_eq!(std::fs::read(&backup).unwrap(), MUTATE_SOURCE.as_bytes());
+    let mutated = std::fs::read_to_string(dir.path().join("src.rs")).unwrap();
+    assert!(mutated.contains("a - b"), "{mutated}");
+
+    let output = beast(dir.path(), &["mutate", "src.rs", "--test-command", "true"]);
+    let text = text_of(&output);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(text.contains("unfinished mutation run"), "{text}");
+    assert!(text.contains(".beast/mutate-backup/src.rs"), "{text}");
+    assert!(!text.contains("commit or stash"), "{text}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("src.rs")).unwrap(), mutated);
+
+    std::fs::copy(&backup, dir.path().join("src.rs")).unwrap();
+    std::fs::remove_file(&backup).unwrap();
+    assert_restored(dir.path());
 }

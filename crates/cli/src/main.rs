@@ -28,6 +28,7 @@ fn emit(line: std::fmt::Arguments<'_>) {
 mod chat_tui;
 mod mcp_serve;
 mod mission;
+mod mutate;
 
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -349,6 +350,63 @@ enum Commands {
     Gaps {
         /// Source file inside the workspace.
         file: PathBuf,
+    },
+    /// Compare what two commands do on the same cases, or a command against a stored fingerprint.
+    ///
+    /// The spec (TOML) lists the reference and candidate argument vectors, the cases, and the
+    /// normalization rules. Observed: exit code, timeout, stdout, stderr, and wall time (advisory).
+    /// Exits 1 when the candidate differs in anything but timing.
+    Fingerprint {
+        /// The spec file, relative to the workspace.
+        spec: PathBuf,
+        /// Run the reference and store what it showed as `.beast/fingerprints/<NAME>.json`.
+        #[arg(long, conflicts_with_all = ["against", "suggest"])]
+        record: Option<String>,
+        /// Compare the candidate with a stored fingerprint instead of running the reference.
+        #[arg(long, conflicts_with = "suggest")]
+        against: Option<String>,
+        /// With a comparison, print `[[case]]` fragments that pin the reference's output for each divergent case.
+        #[arg(long)]
+        suggest: bool,
+        /// With `--record`, replace an existing fingerprint.
+        #[arg(long, requires = "record")]
+        overwrite: bool,
+    },
+    /// Try several candidate diffs against the same base, each in its own git worktree, and rank them.
+    ///
+    /// Each diff is applied through the run's applier and policy in a detached worktree of HEAD,
+    /// and the test command runs in each one, one after another. A candidate is verified when it
+    /// applies, the command exits 0, and it fails no test the base passed. Verified candidates are
+    /// ranked by change size. Nothing is applied to the workspace. Exits 1 when none is verified.
+    Compete {
+        /// Shell command run in each worktree, as `beast run --test-command` runs one.
+        #[arg(long)]
+        test_command: String,
+        /// Unified diff files, at least two. Each is named by its file stem.
+        #[arg(required = true, num_args = 2..)]
+        diffs: Vec<PathBuf>,
+    },
+    /// Change one file in small ways and report whether a test command notices each change.
+    ///
+    /// The file must be tracked by git and unmodified. It is backed up under
+    /// `.beast/mutate-backup/` and restored byte for byte after every mutant.
+    /// Operators: comparison, `+`/`-`, `*`/`/`, `&&`/`||` (Python `and`/`or`), and
+    /// `true`/`false`, in Rust, Python, TypeScript/JavaScript, and Go. A mutant is
+    /// KILLED when the command exits non-zero or times out, SURVIVED when it exits 0.
+    /// Exits 0 when the run completes, even with survivors; 2 when the command fails on
+    /// the unmodified file or the file is refused.
+    Mutate {
+        /// Source file inside the workspace.
+        file: PathBuf,
+        /// Shell command run in the workspace with `sh -c`. Exit 0 means the tests pass.
+        #[arg(long)]
+        test_command: String,
+        /// Most mutants to run. More sites than this are sampled evenly.
+        #[arg(long, default_value_t = 20)]
+        max: usize,
+        /// Seconds one run of the test command may take before its process group is killed.
+        #[arg(long, default_value_t = 60)]
+        timeout_secs: u64,
     },
     /// Check declared crate boundaries.
     Contracts,
@@ -1078,6 +1136,16 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::TestsFor { files } => tests_for_command(&workspace, &files, cli.json),
         Commands::Reduce { needle } => reduce_command(&needle),
         Commands::Gaps { file } => gaps_command(&workspace, &file),
+        Commands::Fingerprint { spec, record, against, suggest, overwrite } => {
+            fingerprint_command(&workspace, &spec, record, against, suggest, overwrite, cli.json)
+        }
+        Commands::Compete { test_command, diffs } => {
+            compete_command(&workspace, &test_command, &diffs, cli.json)
+        }
+        Commands::Mutate { file, test_command, max, timeout_secs } => {
+            let args = mutate::MutateArgs { file, test_command, max, timeout_secs, json: cli.json };
+            mutate::mutate_command(&workspace, args).await
+        }
         Commands::Contracts => {
             let violations = beast_runtime::check_architecture(&workspace)?;
             for name in beast_runtime::unmatched_architecture_rules(&workspace)? {
@@ -1186,6 +1254,124 @@ fn search_workspace(workspace: &Path, query: &str) -> beast_kernel::Result<u8> {
 ///
 /// An empty name is rejected before the workspace is indexed.
 /// A name with no recorded call site prints `(none)`.
+/// `beast compete`: rank candidate diffs by what a test command says in a worktree of each.
+fn compete_command(
+    workspace: &Path,
+    test_command: &str,
+    diffs: &[PathBuf],
+    json: bool,
+) -> beast_kernel::Result<u8> {
+    let mut candidates = Vec::new();
+    for path in diffs {
+        let full = workspace.join(path);
+        let diff = std::fs::read_to_string(&full).map_err(|error| {
+            beast_kernel::BeastError::Invalid(format!("{}: {error}", full.display()))
+        })?;
+        let name = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("candidate");
+        candidates.push(beast_runtime::CompeteCandidate { name: name.to_string(), diff });
+    }
+    let config = beast_runtime::BeastConfig::load(workspace)?;
+    let report = beast_runtime::compete(workspace, &config, &candidates, test_command)?;
+    if json {
+        print_value(true, &report);
+    } else {
+        println!("base {} (exit {:?})", report.base_revision, report.base_exit_code);
+        for result in &report.ranking {
+            let state = if result.verified {
+                "verified".to_string()
+            } else if !result.applied {
+                format!("did not apply: {}", result.apply_error.as_deref().unwrap_or("?"))
+            } else {
+                format!("exit {:?}, {} new failure(s)", result.exit_code, result.new_failures.len())
+            };
+            println!(
+                "- {}: {state} (+{} -{} in {} file(s))",
+                result.name,
+                result.lines_added,
+                result.lines_removed,
+                result.files.len()
+            );
+        }
+        match &report.winner {
+            Some(name) => println!("winner: {name}"),
+            None => println!("no candidate was verified"),
+        }
+        println!("{}", report.note);
+    }
+    Ok(u8::from(report.winner.is_none()))
+}
+
+/// `beast fingerprint`: record a reference, compare two commands, or check one against a record.
+fn fingerprint_command(
+    workspace: &Path,
+    spec_path: &Path,
+    record: Option<String>,
+    against: Option<String>,
+    suggest: bool,
+    overwrite: bool,
+    json: bool,
+) -> beast_kernel::Result<u8> {
+    let path = workspace.join(spec_path);
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        beast_kernel::BeastError::Invalid(format!("{}: {error}", path.display()))
+    })?;
+    let spec = beast_runtime::FingerprintSpec::from_toml(&text)?;
+    if let Some(name) = record {
+        let stored = beast_runtime::fingerprint_record(&spec, workspace, &name)?;
+        let written = beast_runtime::fingerprint_save(workspace, &stored, overwrite)?;
+        print_value(
+            json,
+            &serde_json::json!({
+                "recorded": written.display().to_string(),
+                "cases": stored.observations.len(),
+                "note": "what the reference showed, not what is required",
+            }),
+        );
+        return Ok(0);
+    }
+    let (report, baseline) = match against {
+        Some(name) => {
+            let stored = beast_runtime::fingerprint_load(workspace, &name)?;
+            (beast_runtime::fingerprint_check(&spec, workspace, &stored)?, None)
+        }
+        None => (
+            beast_runtime::fingerprint_compare(&spec, workspace)?,
+            suggest
+                .then(|| beast_runtime::fingerprint_observe_reference(&spec, workspace))
+                .transpose()?,
+        ),
+    };
+    let suggestions =
+        baseline.map(|seen| beast_runtime::fingerprint_suggested_cases(&spec, &seen, &report));
+    if json {
+        print_value(
+            true,
+            &serde_json::json!({
+                "cases": report.cases,
+                "diverged": report.diverged(),
+                "divergences": report.divergences,
+                "suggested_cases": suggestions,
+            }),
+        );
+    } else {
+        println!(
+            "{} case(s), {}",
+            report.cases,
+            if report.diverged() { "the candidate differs" } else { "no difference" }
+        );
+        for divergence in &report.divergences {
+            println!(
+                "- {} {} ({}): {}",
+                divergence.case, divergence.channel, divergence.against, divergence.detail
+            );
+        }
+        if let Some(text) = suggestions.filter(|text| !text.is_empty()) {
+            println!("\n{text}");
+        }
+    }
+    Ok(u8::from(report.diverged()))
+}
+
 fn callers_command(workspace: &Path, name: &str) -> beast_kernel::Result<u8> {
     if name.is_empty() {
         return Err(beast_kernel::BeastError::Invalid("callers name must not be empty".into()));
