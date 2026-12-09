@@ -454,9 +454,10 @@ pub fn visible_tool_names(profile: &ExecutionProfile) -> Vec<&'static str> {
             "shell",
             "git",
             "apply_patch",
-            "http_request",
+            "http_fetch",
             "compose",
             "debug",
+            "pty",
             // `spawn_agent` is not offered: no scheduler can launch a child,
             // so the tool could only fail and end the run as blocked.
             crate::code_index::CODE_INDEX,
@@ -1622,12 +1623,13 @@ pub(crate) async fn keep_lease<T>(
     }
 }
 
-/// Ends the `debug` tool's sessions of one run when dropped.
-struct DebugSessions(String);
+/// Ends the `debug` and `pty` tools' sessions of one run when dropped.
+struct ToolSessions(String);
 
-impl Drop for DebugSessions {
+impl Drop for ToolSessions {
     fn drop(&mut self) {
         beast_tools::end_debug_sessions(&self.0);
+        beast_tools::end_pty_sessions(&self.0);
     }
 }
 
@@ -1640,9 +1642,9 @@ async fn drive(
 ) -> Result<RunReport> {
     let session_id = prepared.session_id.clone();
     let owner = prepared.lease_owner.clone();
-    // Debugger sessions the model started end with the run, however it ends,
-    // including when this future is dropped.
-    let _debuggers = DebugSessions(session_id.clone());
+    // Debugger and terminal sessions the model started end with the run,
+    // however it ends, including when this future is dropped.
+    let _sessions = ToolSessions(session_id.clone());
     let result = drive_leased(store, config, request, prepared).await;
     // Claims guard files against a second run in the same workspace while
     // this one is live. They end with the run, like the lease, unless another
@@ -3015,6 +3017,8 @@ async fn run_tool_call(
         network_isolation: isolation,
         filesystem_sandbox: config.filesystem_sandbox,
         shell_limits: config.shell_limits(),
+        // A stop during a `pty` read ends the read and the program.
+        stop: spawn.request.cancel.clone(),
     };
     let tool_name = name.clone();
     let tool_args = arguments.clone();

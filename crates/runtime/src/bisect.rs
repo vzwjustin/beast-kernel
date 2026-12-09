@@ -352,6 +352,7 @@ pub fn bisect(
             network_isolation: network_isolation_available(),
             filesystem_sandbox: config.filesystem_sandbox,
             shell_limits: config.shell_limits(),
+            stop: None,
         },
         command: options.test_command,
         timeout: options.timeout,

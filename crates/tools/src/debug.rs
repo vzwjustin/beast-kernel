@@ -996,6 +996,7 @@ int main(void) {\n\
             network_isolation: network_isolation_available(),
             filesystem_sandbox: sandbox,
             shell_limits: ShellLimits::default(),
+            stop: None,
         }
     }
 

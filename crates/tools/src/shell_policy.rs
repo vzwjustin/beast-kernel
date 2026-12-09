@@ -174,6 +174,7 @@ mod tests {
             network_isolation: false,
             filesystem_sandbox: false,
             shell_limits: crate::ShellLimits::default(),
+            stop: None,
         }
     }
 
