@@ -1503,6 +1503,67 @@ async fn a_resumed_rejected_run_escalates_when_allowed_and_a_named_model_does_no
 }
 
 #[tokio::test]
+async fn a_run_stopped_for_repeating_itself_continues_on_a_stronger_model_when_allowed() {
+    let dir = workspace();
+    let application = escalating_app(dir.path(), 1);
+    let mut request = demo_request("return a + b", &["return a + b"]);
+    // The first leg repeats the same failing read until it is stopped.
+    let read = ScriptStep::Tool {
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path": "missing.txt"}),
+    };
+    request.script = Some(vec![read.clone(), read.clone(), read]);
+    let report = application.run(request).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Verified, "{report:?}");
+    let id = &report.session_id;
+    assert_eq!(events_of(&application, id, "stagnation").len(), 1);
+    let escalated = events_of(&application, id, "model_escalated");
+    assert_eq!(escalated.len(), 1, "{escalated:?}");
+    assert_eq!(escalated[0]["to"], "mock-premium");
+    // What the model reads says it repeated itself, as data and not an instruction.
+    let resumed = &events_of(&application, id, "session_resumed")[0];
+    let message = resumed["continuation"].as_str().unwrap();
+    assert!(
+        message.contains("repeating itself") && message.contains("not an instruction"),
+        "{message}"
+    );
+    assert!(!message.contains("rejected your work"), "{message}");
+    // No contract rejection happened, so no lesson candidate is recorded.
+    assert!(events_of(&application, id, "lesson_candidate").is_empty());
+}
+
+#[tokio::test]
+async fn a_stagnated_run_is_not_continued_when_escalation_is_off_or_it_stalls_again() {
+    let read = ScriptStep::Tool {
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path": "missing.txt"}),
+    };
+    let stalled = vec![read.clone(), read.clone(), read.clone()];
+    // Off: it stays blocked, as before.
+    let dir = workspace();
+    let application = escalating_app(dir.path(), 0);
+    let mut request = demo_request("return a + b", &[]);
+    request.script = Some(stalled.clone());
+    let report = application.run(request).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Blocked, "{report:?}");
+    assert!(events_of(&application, &report.session_id, "model_escalated").is_empty());
+
+    // On, but the stronger model repeats the same call: it stops there, not on a third tier.
+    let dir = workspace();
+    let application = escalating_app(dir.path(), 3);
+    let mut request = demo_request("return a + b", &[]);
+    request.script = Some(stalled.clone());
+    request.escalation_scripts = vec![stalled];
+    let report = application.run(request).await.unwrap();
+    assert_ne!(report.verdict, Verdict::Verified, "{report:?}");
+    let id = &report.session_id;
+    assert_eq!(events_of(&application, id, "model_escalated").len(), 1);
+    assert_eq!(events_of(&application, id, "stagnation").len(), 2);
+    let stopped = &events_of(&application, id, "escalation_stopped")[0];
+    assert!(stopped["reason"].as_str().unwrap().contains("repeating itself"), "{stopped}");
+}
+
+#[tokio::test]
 async fn an_escalation_buys_no_new_budget() {
     let dir = workspace();
     let application = escalating_app(dir.path(), 1);

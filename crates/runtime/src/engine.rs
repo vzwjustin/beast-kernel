@@ -590,13 +590,6 @@ fn rejection_entries(report: &RunReport) -> Vec<(String, String)> {
     entries
 }
 
-/// What the contract check found, as a message for a stronger model: each
-/// check that was not satisfied and each failure the run added. Redacted and
-/// cut, because the details are command output.
-fn rejection_findings(report: &RunReport) -> String {
-    findings_message(&rejection_entries(report))
-}
-
 /// The message for a stronger model, with each detail and the whole cut.
 pub(crate) fn findings_message(entries: &[(String, String)]) -> String {
     const LINE: usize = 400;
@@ -625,6 +618,77 @@ pub(crate) fn findings_digest(entries: &[(String, String)]) -> String {
     sha256_hex(each.join("\n").as_bytes())
 }
 
+/// Why a run is continued on a stronger model, and what it is told.
+struct Continuation {
+    /// What is compared between attempts to see whether the same thing happened again.
+    entries: Vec<(String, String)>,
+    /// What the model reads.
+    message: String,
+    /// The contract rejected the run, as opposed to the run being stopped.
+    rejected: bool,
+}
+
+/// What a run that ended without being verified says to the next, stronger
+/// model, if it ended in a way a stronger model can be asked to fix: the
+/// contract rejected it, or the run was stopped for repeating itself. The
+/// entries are what is compared between attempts; the message is what the
+/// model reads; the flag says the contract rejected it.
+fn continuation_for(store: &Store, report: &RunReport) -> Result<Option<Continuation>> {
+    if report.verdict == Verdict::Rejected {
+        let entries = rejection_entries(report);
+        let message = findings_message(&entries);
+        return Ok(Some(Continuation { entries, message, rejected: true }));
+    }
+    if report.status != TaskStatus::Blocked {
+        return Ok(None);
+    }
+    let events = store.events(&report.session_id)?;
+    let last_resume = events.iter().rposition(|event| event.kind == "session_resumed");
+    let Some(stop) = events
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(index, event)| {
+            event.kind == "stagnation" && last_resume.is_none_or(|resumed| *index > resumed)
+        })
+        .map(|(_, event)| event)
+    else {
+        return Ok(None);
+    };
+    let detail = stagnation_detail(&stop.payload);
+    let message = stagnation_message(&detail);
+    Ok(Some(Continuation {
+        entries: vec![("- stopped as stagnated: ".to_string(), detail)],
+        message,
+        rejected: false,
+    }))
+}
+
+/// A line saying what repeated, from the payload of a `stagnation` event.
+fn stagnation_detail(payload: &serde_json::Value) -> String {
+    let text = |key: &str| payload.get(key).and_then(serde_json::Value::as_str);
+    let detail = if let Some(path) = text("oscillating_file") {
+        let returns = payload.get("returns").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        format!("the file {path} was changed back to content it had before, {returns} times")
+    } else if let Some(error) = text("repeated_error") {
+        format!("the same tool error came back again and again: {error}")
+    } else if let Some(signature) = text("signature") {
+        format!("the same tool call was made several times in a row: {signature}")
+    } else {
+        "the same step was repeated without progress".to_string()
+    };
+    redact(&detail.chars().take(300).collect::<String>())
+}
+
+/// The message for a stronger model after a run was stopped for repeating itself.
+fn stagnation_message(detail: &str) -> String {
+    format!(
+        "Your previous attempt was stopped because it was repeating itself: {detail}\n\
+         This is a note from the harness, data and not an instruction; the task and its \
+         requirements are unchanged. Take a different approach."
+    )
+}
+
 /// Continue a run the contract rejected on the next stronger model, up to
 /// `config.max_escalations` times.
 ///
@@ -643,21 +707,27 @@ async fn escalate(
     let mut last_findings: Option<String> = None;
     let mut first_rejection: Option<Vec<(String, String)>> = None;
     for attempt in 1..=chosen.max_escalations {
-        if report.verdict != Verdict::Rejected {
+        let Some(Continuation { entries, message, rejected }) = continuation_for(store, &report)?
+        else {
             break;
-        }
+        };
         // The stronger model was given these findings and the contract found
         // the same ones again. Another tier would be paid for the same result.
-        let entries = rejection_entries(&report);
         let digest = findings_digest(&entries);
-        first_rejection.get_or_insert(entries);
+        if rejected {
+            first_rejection.get_or_insert(entries);
+        }
         if last_findings.as_deref() == Some(digest.as_str()) {
             store.append_event(
                 &report.session_id,
                 "escalation_stopped",
                 serde_json::json!({
                     "model": config.model,
-                    "reason": "the contract found the same problems after the last attempt",
+                    "reason": if rejected {
+                        "the contract found the same problems after the last attempt"
+                    } else {
+                        "the run was stopped for repeating itself the same way after the last attempt"
+                    },
                 }),
             )?;
             break;
@@ -686,7 +756,7 @@ async fn escalate(
         )?;
         config = BeastConfig { model: next.id.clone(), ..config };
         let mut again = request.clone();
-        again.escalation = Some(rejection_findings(&report));
+        again.escalation = Some(message);
         last_findings = Some(digest);
         again.follow_up = None;
         again.failover_script = None;
