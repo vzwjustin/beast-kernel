@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `beast compete --jobs N` applies and tests up to N candidates at once (default one at a time). The worktrees are still made one after another; only the apply and the test command run in threads, and the ranking does not depend on finish order. A test shows two candidates that can only pass by running together, and a CLI test shows the same ranking with `--jobs 2`. The test commands share the machine, so a fixed port or shared database can still collide.
+
 - `beast genome` now reads the root `Cargo.toml`'s `[workspace] members` (a directory, or `dir/*`, minus `exclude`) instead of only the directories under `crates/`, so members in `tools/` or `apps/` are in the baseline and the drift report. A pattern it cannot expand (`**`, `?`, a `*` that is not the last segment, `..`, an absolute path) or a listed directory with no `Cargo.toml` is an error rather than a skipped crate. A workspace with no `members` list behaves as before. Tests on members outside `crates/`, an exclude, and each error; on this repository the baseline is unchanged.
 
 - `beast conflicts <a.diff> <b.diff> ...`: applies diffs in the order given to one scratch copy of HEAD, through the run's applier and policy, and reports which diff does not apply after the earlier ones and which pairs touch the same file or symbol. It runs no test and applies nothing to the workspace; exits 1 unless every diff applies and none overlap. It shares the symbol-touch logic with `beast compete`. Unit tests on a collision, a disjoint pair and bad batches; a CLI test on exit codes, the text form and the untouched workspace.

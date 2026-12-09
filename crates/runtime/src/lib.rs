@@ -27,8 +27,8 @@ mod report;
 mod sbom;
 pub use agents::reap_crashed_agents;
 pub use compete::{
-    compete, conflicts, Candidate as CompeteCandidate, CandidateResult, CompeteReport,
-    ConflictReport, MergeStep,
+    compete, compete_with_jobs, conflicts, Candidate as CompeteCandidate, CandidateResult,
+    CompeteReport, ConflictReport, MergeStep,
 };
 pub use experiment::{commit_experiment_result, run_checked_experiment};
 pub use fingerprint::{
@@ -632,7 +632,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "competing_patches",
         true,
-        "beast compete --test-command CMD a.diff b.diff ... applies each diff in its own detached git worktree of HEAD, through the run's applier and policy (a protected path is refused), runs the command in each, and ranks them: verified (applies, exits 0, fails no test the base passed) first, by change size, then the rest. Each result lists the file:symbol places it touches (the nearest definition above each changed line, an approximation) and the report lists candidates that touch the same place. Nothing is applied to the workspace and the worktrees are removed. Candidates run one after another. Only tests and change size are scored, not maintainability, performance or security; nothing generates the candidates. The test command is run as written by whoever runs the command. Tested with sh scripts on a throwaway git repository",
+        "beast compete --test-command CMD a.diff b.diff ... applies each diff in its own detached git worktree of HEAD, through the run's applier and policy (a protected path is refused), runs the command in each, and ranks them: verified (applies, exits 0, fails no test the base passed) first, by change size, then the rest. Each result lists the file:symbol places it touches (the nearest definition above each changed line, an approximation) and the report lists candidates that touch the same place. Nothing is applied to the workspace and the worktrees are removed. Candidates run one after another unless --jobs N tests up to N at once (each in its own worktree, but the test commands share the machine, so a fixed port, a shared database or a timing-sensitive test can fail only because of a neighbor); the ranking does not depend on finish order. Only tests and change size are scored, not maintainability, performance or security; nothing generates the candidates. The test command is run as written by whoever runs the command. Tested with sh scripts on a throwaway git repository",
     ));
     reports.push(report(
         "diff_conflict_check",

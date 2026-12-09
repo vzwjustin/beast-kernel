@@ -2556,6 +2556,22 @@ fn compete_ranks_candidate_diffs_by_a_test_command_and_applies_nothing() {
     assert_eq!(report["ranking"][0]["name"], "right");
     assert_eq!(report["ranking"][1]["verified"], false);
     assert_eq!(std::fs::read_to_string(dir.path().join("answer.txt")).unwrap(), "0\n");
+    // Testing both at once gives the same ranking.
+    let output = beast(
+        dir.path(),
+        &[
+            "--json",
+            "compete",
+            "--jobs",
+            "2",
+            "--test-command",
+            "sh check.sh",
+            "wrong.diff",
+            "right.diff",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(json_of(&output)["ranking"][0]["name"], "right");
 
     // With only wrong candidates there is no winner, and the exit says so.
     patch("also-wrong", "40");

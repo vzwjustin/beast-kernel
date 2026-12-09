@@ -277,6 +277,21 @@ pub fn compete(
     candidates: &[Candidate],
     test_command: &str,
 ) -> Result<CompeteReport> {
+    compete_with_jobs(workspace, config, candidates, test_command, 1)
+}
+
+/// [`compete`] with up to `jobs` candidates applied and tested at once (at
+/// least one). Each runs in its own worktree, so the files do not collide, but
+/// the test commands share the machine: a fixed port, a shared database, or a
+/// timing-sensitive test can fail only because another candidate is running.
+/// The ranking does not depend on the order they finish in.
+pub fn compete_with_jobs(
+    workspace: &Path,
+    config: &BeastConfig,
+    candidates: &[Candidate],
+    test_command: &str,
+    jobs: usize,
+) -> Result<CompeteReport> {
     if candidates.len() < 2 {
         return Err(BeastError::Invalid("compete needs at least two candidate diffs".into()));
     }
@@ -308,9 +323,13 @@ pub fn compete(
     let base_failures: BTreeSet<String> = base.failure_set().into_iter().collect();
 
     let base_index = beast_index::index_path(&base_tree.path).map_err(BeastError::Other)?;
-    let mut results = Vec::new();
-    for (index, candidate) in candidates.iter().enumerate() {
-        let (tree, _) = scratch(workspace, &format!("compete-{run}-{index}"))?;
+    // Every worktree is made first, one after another, so git is not asked to
+    // add several at once. Only the apply and the test command run in parallel.
+    let mut trees = Vec::new();
+    for index in 0..candidates.len() {
+        trees.push(scratch(workspace, &format!("compete-{run}-{index}"))?.0);
+    }
+    let evaluate = |candidate: &Candidate, tree: &Scratch| -> Result<CandidateResult> {
         let (lines_added, lines_removed) = changed_lines(&candidate.diff);
         let mut result = CandidateResult {
             name: candidate.name.clone(),
@@ -339,7 +358,32 @@ pub fn compete(
                 .collect();
             result.verified = run.passed && result.new_failures.is_empty();
         }
-        results.push(result);
+        Ok(result)
+    };
+    let mut results = Vec::new();
+    let order: Vec<usize> = (0..candidates.len()).collect();
+    for batch in order.chunks(jobs.max(1)) {
+        let outcomes: Vec<Result<CandidateResult>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|&index| {
+                    let (evaluate, candidate, tree) =
+                        (&evaluate, &candidates[index], &trees[index]);
+                    scope.spawn(move || evaluate(candidate, tree))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(BeastError::Other("a candidate's thread panicked".into()))
+                    })
+                })
+                .collect()
+        });
+        for outcome in outcomes {
+            results.push(outcome?);
+        }
     }
 
     let mut ranking = results;
@@ -605,6 +649,43 @@ mod tests {
 
     fn edit(line: u32, from: &str, to: &str) -> String {
         format!("--- a/lib.rs\n+++ b/lib.rs\n@@ -{line} +{line} @@\n-    {from}\n+    {to}\n")
+    }
+
+    #[test]
+    fn jobs_runs_candidates_at_once_and_ranks_them_as_a_sequential_run_does() {
+        let dir = repo();
+        let shared = tempfile::tempdir().unwrap();
+        // The base exits at once. A candidate passes only when another candidate's
+        // marker appears while it waits, so the two must be running together.
+        let command = format!(
+            "case \"$PWD\" in *-base) exit 1;; esac; S='{}'; touch \"$S/$(basename \"$PWD\")\"; \
+             i=0; while [ $i -lt 100 ]; do \
+             [ \"$(ls \"$S\" | grep -v -- -base | wc -l)\" -ge 2 ] && exit 0; i=$((i+1)); sleep 0.1; done; exit 1",
+            shared.path().display()
+        );
+        let candidates = [
+            Candidate {
+                name: "big".into(),
+                diff: format!("{}{}", diff("answer.txt", "0", "1"), diff("note.txt", "a", "b")),
+            },
+            Candidate { name: "small".into(), diff: diff("answer.txt", "0", "2") },
+        ];
+        let report =
+            compete_with_jobs(dir.path(), &config(dir.path()), &candidates, &command, 2).unwrap();
+        assert!(report.ranking.iter().all(|result| result.verified), "{report:?}");
+        // Verified candidates are ranked by size whatever order they finished in.
+        let order: Vec<&str> = report.ranking.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(order, ["small", "big"]);
+        // A zero is read as one.
+        let one = compete_with_jobs(
+            dir.path(),
+            &config(dir.path()),
+            &candidates,
+            "case \"$PWD\" in *-base) exit 1;; esac; exit 0",
+            0,
+        )
+        .unwrap();
+        assert!(one.ranking.iter().all(|result| result.verified), "{one:?}");
     }
 
     #[test]

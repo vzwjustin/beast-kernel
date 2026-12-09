@@ -384,6 +384,10 @@ enum Commands {
         /// Shell command run in each worktree, as `beast run --test-command` runs one.
         #[arg(long)]
         test_command: String,
+        /// How many candidates to test at once. The default is one at a time. Each runs in its
+        /// own worktree, but the test commands share the machine (ports, databases, CPU).
+        #[arg(long, default_value_t = 1)]
+        jobs: usize,
         /// Unified diff files, at least two. Each is named by its file stem.
         #[arg(required = true, num_args = 2..)]
         diffs: Vec<PathBuf>,
@@ -1155,8 +1159,8 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Fingerprint { spec, record, against, suggest, overwrite } => {
             fingerprint_command(&workspace, &spec, record, against, suggest, overwrite, cli.json)
         }
-        Commands::Compete { test_command, diffs } => {
-            compete_command(&workspace, &test_command, &diffs, cli.json)
+        Commands::Compete { test_command, jobs, diffs } => {
+            compete_command(&workspace, &test_command, jobs, &diffs, cli.json)
         }
         Commands::Conflicts { diffs } => conflicts_command(&workspace, &diffs, cli.json),
         Commands::Mutate { file, test_command, max, timeout_secs } => {
@@ -1308,6 +1312,7 @@ fn conflicts_command(workspace: &Path, diffs: &[PathBuf], json: bool) -> beast_k
 fn compete_command(
     workspace: &Path,
     test_command: &str,
+    jobs: usize,
     diffs: &[PathBuf],
     json: bool,
 ) -> beast_kernel::Result<u8> {
@@ -1321,7 +1326,8 @@ fn compete_command(
         candidates.push(beast_runtime::CompeteCandidate { name: name.to_string(), diff });
     }
     let config = beast_runtime::BeastConfig::load(workspace)?;
-    let report = beast_runtime::compete(workspace, &config, &candidates, test_command)?;
+    let report =
+        beast_runtime::compete_with_jobs(workspace, &config, &candidates, test_command, jobs)?;
     if json {
         print_value(true, &report);
     } else {
