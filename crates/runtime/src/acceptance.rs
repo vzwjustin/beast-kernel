@@ -411,6 +411,46 @@ async fn intent_lists_requirement_versions_and_files_no_instruction_points_at() 
 }
 
 #[tokio::test]
+async fn tokens_reports_that_a_new_file_observation_changes_the_system_message() {
+    let dir = workspace();
+    fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("read the file, then list the directory");
+    let read = tool("read_file", serde_json::json!({"path": "a.txt"}));
+    request.script = Some(vec![read, tool("list_files", serde_json::json!({"path": "."})), done()]);
+    let report = application.run(request).await.unwrap();
+    let requests = events_of(&application, &report.session_id, "model_request");
+    assert_eq!(requests.len(), 3);
+    // The first request of a leg has nothing before it to compare with.
+    assert!(requests[0]["shared_prefix_messages"].is_null(), "{}", requests[0]);
+    assert_eq!(requests[0]["previous_messages"], serde_json::Value::Null);
+
+    // Reading the file records an observation that joins the system message, so
+    // the second request does not start with the first one's messages (the
+    // system message is the first of them). The third adds only to the end.
+    let compiled = events_of(&application, &report.session_id, "context_compiled");
+    assert!(
+        compiled[1]["selected"].as_array().unwrap().len()
+            > compiled[0]["selected"].as_array().unwrap().len(),
+        "{compiled:?}"
+    );
+    assert_eq!(requests[1]["shared_prefix_messages"], 0, "{}", requests[1]);
+    assert_eq!(
+        requests[2]["shared_prefix_messages"], requests[2]["previous_messages"],
+        "{}",
+        requests[2]
+    );
+
+    let tokens = application.token_report(&report.session_id).unwrap();
+    let prefix = &tokens["prompt_prefix"];
+    assert_eq!(prefix["requests_measured"], 2, "{tokens}");
+    assert_eq!(prefix["extended_the_previous_request"], 1, "{tokens}");
+    let broken = prefix["changed_an_earlier_message"].as_array().unwrap();
+    assert_eq!(broken.len(), 1, "{tokens}");
+    assert_eq!(broken[0]["shared_prefix_messages"], 0);
+}
+
+#[tokio::test]
 async fn debug_lists_the_checks_a_rejected_run_missed_and_the_escalation() {
     let dir = workspace();
     let application = escalating_app(dir.path(), 0);

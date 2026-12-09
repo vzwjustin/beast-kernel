@@ -618,6 +618,23 @@ pub(crate) fn findings_digest(entries: &[(String, String)]) -> String {
     sha256_hex(each.join("\n").as_bytes())
 }
 
+/// A short digest of each message of a request, in order, so two requests can
+/// be compared by their start without keeping the text.
+fn message_digests(transcript: &[Message]) -> Vec<String> {
+    transcript
+        .iter()
+        .map(|message| {
+            let json = serde_json::to_vec(message).unwrap_or_default();
+            sha256_hex(&json)[..16].to_string()
+        })
+        .collect()
+}
+
+/// How many messages at the start of `current` equal those of `previous`.
+fn shared_prefix(previous: &[String], current: &[String]) -> usize {
+    previous.iter().zip(current).take_while(|(before, now)| before == now).count()
+}
+
 /// Why a run is continued on a stronger model, and what it is told.
 struct Continuation {
     /// What is compared between attempts to see whether the same thing happened again.
@@ -1657,6 +1674,9 @@ async fn drive_leased(
     let mut file_cycles = FileCycles::default();
     let isolation = network_isolation_available();
     let mut turns = 0u32;
+    // The message digests of the request before this one in this leg, to tell
+    // how much of the next request repeats its start.
+    let mut previous_request: Option<Vec<String>> = None;
     // What the whole workspace spent over the last day, and this session's
     // share of it so far. Another run that is live now is not seen until it
     // has written its replies, so two runs can pass the limit together by at
@@ -1775,6 +1795,7 @@ async fn drive_leased(
             usage.input_tokens_estimate.saturating_add(u64::from(sent_tokens));
         turns += 1;
         usage.requests += 1;
+        let digests = message_digests(&transcript);
         store.append_event(
             &session_id,
             "model_request",
@@ -1782,9 +1803,14 @@ async fn drive_leased(
                 "model": config.model,
                 "provider": config.provider,
                 "messages": transcript.len(),
+                "previous_messages": previous_request.as_ref().map(Vec::len),
+                "shared_prefix_messages": previous_request
+                    .as_ref()
+                    .map(|previous| shared_prefix(previous, &digests)),
                 "tools": names,
             }),
         )?;
+        previous_request = Some(digests);
         let asking = ModelAsk {
             store,
             config,

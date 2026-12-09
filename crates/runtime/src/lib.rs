@@ -660,6 +660,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "beast intent <session> lists the requirement versions a session holds (version 1 is the task, each follow-up adds the next, all mandatory) with the path-like words each names, the files the run changed, and the changed files that no instruction points at (the same path, a path under a named directory, the same file name, or a neighbour of a named file). Advisory and text only: it cannot tell a needed side effect from a stray edit, it finds nothing when no instruction names a file or directory, and a path written another way (a module name, a description) is not seen. It reads the record and asks no model. It is not a gate, and no contract requirement uses it",
     ));
     reports.push(report(
+        "prompt_prefix_tracking",
+        true,
+        "each model_request event records how many of its messages repeat the start of the previous request of the same leg (shared_prefix_messages of previous_messages), and beast tokens lists the requests that changed an earlier message. It compares the messages this program sends as stored JSON; it does not know a provider's cache breakpoints, tokenization or time-to-live, and it measures nothing for the first request of a leg. Observed: the system message is compiled again every turn and gains a component whenever a memory is added, such as the file observation after a read, so that request shares no messages with the one before. Nothing yet keeps the prefix stable or marks a cache breakpoint; provider_reported.cached_tokens is the only evidence of a cache hit",
+    ));
+    reports.push(report(
         "regression_test_selection",
         true,
         "beast tests-for lists the tests a change can affect, from the symbol index: tests in a changed file, tests whose bare or path calls name a definition in a changed file, (inferred) tests that only make a method call with such a name, because the receiver's type is unknown, and (inferred) tests whose file imports a changed file. Rust #[test], Python test_*.py, Go *_test.go and JS/TS *.test.*/*.spec.* files are detected. Calls in standard Rust macros such as assert_eq! are read; calls in other macros, calls through helpers, dynamic dispatch and reflection are not. It reads no coverage data, runs nothing, and is not a substitute for the full suite",
