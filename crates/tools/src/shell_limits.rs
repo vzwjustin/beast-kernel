@@ -27,7 +27,7 @@ pub struct ShellLimits {
 
 /// Phrases an allocator, the C library, or a language runtime prints when an
 /// allocation fails. Exact text, case as printed.
-const OUT_OF_MEMORY: &[&str] = &[
+pub(crate) const OUT_OF_MEMORY: &[&str] = &[
     "Cannot allocate memory",
     "out of memory",
     "Out of memory",

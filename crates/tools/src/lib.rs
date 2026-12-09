@@ -2169,8 +2169,15 @@ diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-two\n+TWO\n"
         assert!(!free.is_error, "{}", free.content);
         let limited = run(&limited_context(root.path(), 0, 100, 0), command);
         assert!(limited.is_error, "{}", limited.content);
-        // Nothing is claimed about why: a failed allocation is an ordinary error.
-        assert!(!limited.content.contains("[harness]"), "{}", limited.content);
+        // The note appears exactly when the command's own output holds a phrase an
+        // out-of-memory failure prints. Which `tail` is installed decides that:
+        // GNU's message is not on the list, uutils' ("memory allocation of N bytes
+        // failed") is.
+        let (output, _) =
+            limited.content.split_once("\n[harness]").unwrap_or((&limited.content, ""));
+        let has_phrase =
+            crate::shell_limits::OUT_OF_MEMORY.iter().any(|phrase| output.contains(phrase));
+        assert_eq!(limited.content.contains("[harness]"), has_phrase, "{}", limited.content);
         // The 100 MB limit leaves an ordinary command alone.
         let small = run(&limited_context(root.path(), 0, 100, 0), "echo fine");
         assert_eq!(small.content.trim(), "fine");
