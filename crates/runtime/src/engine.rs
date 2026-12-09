@@ -541,9 +541,13 @@ pub(crate) fn findings_message(entries: &[(String, String)]) -> String {
 /// A digest of everything the contract found, before any cut. Two rejections
 /// with the same digest found the same things, however long the output was.
 pub(crate) fn findings_digest(entries: &[(String, String)]) -> String {
-    let full: Vec<String> =
-        entries.iter().map(|(label, detail)| format!("{label}{detail}")).collect();
-    sha256_hex(full.join("\n").as_bytes())
+    // Each entry is hashed on its own, so a detail that holds a newline and a
+    // line shaped like another finding cannot be read as two entries.
+    let each: Vec<String> = entries
+        .iter()
+        .map(|(label, detail)| sha256_hex(format!("{label}{detail}").as_bytes()))
+        .collect();
+    sha256_hex(each.join("\n").as_bytes())
 }
 
 /// Continue a run the contract rejected on the next stronger model, up to
