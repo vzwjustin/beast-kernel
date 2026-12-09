@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `beast intent <session>`: lists the requirement versions of a stored session (version 1 is the task, each follow-up is the next, with its event, time and the file or directory names it contains), the files the run changed, and the changed files that no instruction points at: not the same path, not under a named directory, not a named file's name, not next to a named file. An advisory drift signal from text alone; it reports "not assessable" when no instruction names a file or directory. Reads the record, appends no event, asks no model. Unit tests on the path words and the scope rule; an acceptance test on a run, a follow-up and an instruction with no path.
+
 - Fixed: `fingerprint` kept no output when a background process held a pipe open after the command exited; it now keeps what was read. `--suggest` writes the case's `env`. `compete` names its worktrees per run, so concurrent runs no longer delete each other's. An escalated leg after `resume` with a follow-up keeps that leg's budget allowance instead of being charged the whole session's spend.
 
 - Escalation (`max_escalations`, `model = "auto"`) now also continues a run that was stopped as stagnated, not only one the contract rejected, on the next stronger model with a note of what repeated. It stops when the stronger model stalls the same way, and a stagnated run records no lesson candidate.

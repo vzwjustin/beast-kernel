@@ -70,6 +70,32 @@ fn debug_names_the_stop_of_a_stalled_session_and_fails_on_an_unknown_one() {
 }
 
 #[test]
+fn intent_lists_the_task_as_version_one_and_flags_a_stray_file() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let script = dir.path().join("script.json");
+    let write = |path: &str| {
+        format!(
+            r#"{{"type":"tool","name":"write_file","arguments":{{"path":"{path}","content":"x\n"}}}}"#
+        )
+    };
+    std::fs::write(&script, format!("[{},{}]", write("notes/a.txt"), write("stray.txt"))).unwrap();
+    let run = beast(
+        dir.path(),
+        &["run", "--task", "create notes/a.txt", "--script", script.to_str().unwrap(), "--json"],
+    );
+    let session = json_of(&run)["session_id"].as_str().unwrap().to_string();
+
+    let intent = beast(dir.path(), &["intent", &session, "--json"]);
+    assert!(intent.status.success(), "{}", String::from_utf8_lossy(&intent.stderr));
+    let report = json_of(&intent);
+    assert_eq!(report["versions"][0]["version"], 1);
+    assert_eq!(report["versions"][0]["paths"][0], "notes/a.txt");
+    assert_eq!(report["drift"]["outside_the_instructions"], serde_json::json!(["stray.txt"]));
+    assert!(!beast(dir.path(), &["intent", "no-such-session"]).status.success());
+}
+
+#[test]
 fn subscriptions_probe_official_clis_and_connect_does_not_spawn_an_empty_login() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");

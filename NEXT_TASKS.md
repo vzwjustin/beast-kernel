@@ -28,3 +28,4 @@
 25. `beast compete` takes diffs a person supplies. Whether a run should ask an agent for several approaches and feed them to it needs a real task where one attempt is not enough, and the cost of N model runs approved first. Running candidates in parallel and cancelling a loser early are open.
 
 Do not start a swarm, a vector database, or a Kubernetes runner for these tasks.
+26. `beast intent` flags changed files that no instruction names, from text alone. Run it on a real session before trusting the flags: count how many are true strays and how many are side effects. Whether a contract requirement should gate on it, and a version diff between two requirement versions, are open; neither is built.

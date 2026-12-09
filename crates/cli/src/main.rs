@@ -168,6 +168,8 @@ enum Commands {
     Inspect { session: String },
     /// Explain how a session ended: the events that stopped or redirected it, the unmet checks, the last tool errors.
     Debug { session: String },
+    /// List a session's requirement versions (the task and each follow-up) and the files changed that no instruction points at. Advisory; text only.
+    Intent { session: String },
     /// Show two sessions side by side and name the fields that differ.
     Compare { left: String, right: String },
     /// List skills in .beast/skills and the capabilities the policy grants each one.
@@ -743,6 +745,11 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Debug { session } => {
             let application = App::open(&workspace)?;
             print_value(cli.json, &application.debug_report(&session)?);
+            Ok(0)
+        }
+        Commands::Intent { session } => {
+            let application = App::open(&workspace)?;
+            print_value(cli.json, &application.intent_report(&session)?);
             Ok(0)
         }
         Commands::Inspect { session } => {

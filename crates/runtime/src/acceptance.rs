@@ -365,6 +365,52 @@ async fn debug_explains_a_stalled_run_from_its_record_and_changes_nothing() {
 }
 
 #[tokio::test]
+async fn intent_lists_requirement_versions_and_files_no_instruction_points_at() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let write = |path: &str| ScriptStep::Tool {
+        name: "write_file".into(),
+        arguments: serde_json::json!({"path": path, "content": "x\n"}),
+    };
+    let mut request = RunRequest::task("create notes/a.txt with one line");
+    request.script = Some(vec![write("notes/a.txt"), write("stray.txt"), done()]);
+    let first = application.run(request).await.unwrap();
+    let before = application.store.events(&first.session_id).unwrap().len();
+
+    let report = application.intent_report(&first.session_id).unwrap();
+    assert_eq!(report["versions"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["versions"][0]["kind"], "task");
+    assert_eq!(report["versions"][0]["paths"][0], "notes/a.txt");
+    assert_eq!(report["drift"]["assessable"], true);
+    // notes/a.txt is named; stray.txt is in another directory under another name.
+    assert_eq!(report["drift"]["outside_the_instructions"], serde_json::json!(["stray.txt"]));
+    // Reading the record writes nothing to it.
+    assert_eq!(application.store.events(&first.session_id).unwrap().len(), before);
+
+    // A follow-up is version 2, and what it names is no longer outside.
+    let mut follow = RunRequest::task("");
+    follow.follow_up = Some("also keep stray.txt".into());
+    follow.script = Some(vec![done()]);
+    application.resume(&first.session_id, follow).await.unwrap();
+    let report = application.intent_report(&first.session_id).unwrap();
+    let versions = report["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2, "{report}");
+    assert_eq!(versions[1]["version"], 2);
+    assert_eq!(versions[1]["kind"], "follow_up");
+    assert_eq!(versions[1]["mandatory"], true);
+    assert!(report["drift"]["outside_the_instructions"].as_array().unwrap().is_empty());
+
+    // An instruction that names no file or directory cannot be drifted from.
+    let mut vague = RunRequest::task("make it better");
+    vague.script = Some(vec![write("whatever.txt"), done()]);
+    let vague = application.run(vague).await.unwrap();
+    let report = application.intent_report(&vague.session_id).unwrap();
+    assert_eq!(report["drift"]["assessable"], false);
+    assert!(report["drift"]["outside_the_instructions"].as_array().unwrap().is_empty());
+    assert!(application.intent_report("no-such-session").is_err());
+}
+
+#[tokio::test]
 async fn debug_lists_the_checks_a_rejected_run_missed_and_the_escalation() {
     let dir = workspace();
     let application = escalating_app(dir.path(), 0);

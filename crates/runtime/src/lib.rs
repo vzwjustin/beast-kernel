@@ -19,6 +19,7 @@ mod extensions;
 mod fingerprint;
 mod genome;
 mod hypotheses;
+mod intent;
 mod mcp;
 mod mcp_server;
 mod raw_output;
@@ -634,6 +635,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "behavioral_fingerprint",
         true,
         "beast fingerprint <spec.toml> runs a reference and a candidate command on the spec's cases and compares exit code, timeout, stdout and stderr after the spec's regex normalization rules; wall time is advisory only. --record stores the reference's observations in .beast/fingerprints/<name>.json and --against checks a candidate with no reference run. A case's expect_* fields are written requirements, reported as required; everything else found is behavior observed in that reference and says the two differ, not which is right. --suggest prints [[case]] fragments that pin the reference's output for divergent cases. Not captured: files, network, memory, thread ordering, timing distributions. The commands run as written, outside the agent's policy, by whoever runs the command; a too-wide normalize rule hides real differences. Tested with sh scripts only",
+    ));
+    reports.push(report(
+        "intent_tracking",
+        true,
+        "beast intent <session> lists the requirement versions a session holds (version 1 is the task, each follow-up adds the next, all mandatory) with the path-like words each names, the files the run changed, and the changed files that no instruction points at (the same path, a path under a named directory, the same file name, or a neighbour of a named file). Advisory and text only: it cannot tell a needed side effect from a stray edit, it finds nothing when no instruction names a file or directory, and a path written another way (a module name, a description) is not seen. It reads the record and asks no model. It is not a gate, and no contract requirement uses it",
     ));
     reports.push(report(
         "regression_test_selection",
