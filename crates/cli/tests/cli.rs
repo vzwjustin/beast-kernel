@@ -212,6 +212,56 @@ fn intent_lists_the_task_as_version_one_and_flags_a_stray_file() {
 }
 
 #[test]
+fn an_intent_contract_rejects_a_stray_edit_and_intent_diff_shows_the_stored_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let contract = dir.path().join("contract.toml");
+    std::fs::write(
+        &contract,
+        "id = \"scope\"\n[[requirements]]\ntype = \"intent\"\nid = \"in-scope\"\n",
+    )
+    .unwrap();
+    let write = |path: &str| {
+        format!(
+            r#"{{"type":"tool","name":"write_file","arguments":{{"path":"{path}","content":"x\n"}}}}"#
+        )
+    };
+    let run_with = |files: &[&str]| {
+        let script = dir.path().join("script.json");
+        let steps: Vec<String> = files.iter().map(|file| write(file)).collect();
+        std::fs::write(&script, format!("[{}]", steps.join(","))).unwrap();
+        beast(
+            dir.path(),
+            &[
+                "run",
+                "--task",
+                "create notes/a.txt",
+                "--script",
+                script.to_str().unwrap(),
+                "--contract",
+                contract.to_str().unwrap(),
+                "--json",
+            ],
+        )
+    };
+    let stray = run_with(&["notes/a.txt", "stray.txt"]);
+    assert!(!stray.status.success());
+    let body = json_of(&stray);
+    assert_eq!(body["verdict"], "rejected", "{body}");
+    let stray_session = body["session_id"].as_str().unwrap();
+    let inspected = beast(dir.path(), &["inspect", stray_session, "--json"]);
+    assert!(String::from_utf8_lossy(&inspected.stdout).contains("stray.txt"), "{body}");
+
+    let tidy = run_with(&["notes/a.txt"]);
+    assert!(tidy.status.success(), "{}", String::from_utf8_lossy(&tidy.stdout));
+    let session = json_of(&tidy)["session_id"].as_str().unwrap().to_string();
+    let diff = beast(dir.path(), &["intent", "diff", &session, "1", "1", "--json"]);
+    assert!(diff.status.success(), "{}", String::from_utf8_lossy(&diff.stderr));
+    assert_eq!(json_of(&diff)["scope"]["added"], serde_json::json!([]));
+    assert!(!beast(dir.path(), &["intent", "diff", &session, "1", "9"]).status.success());
+}
+
+#[test]
 fn subscriptions_probe_official_clis_and_connect_does_not_spawn_an_empty_login() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");

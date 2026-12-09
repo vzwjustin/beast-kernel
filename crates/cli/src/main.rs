@@ -202,7 +202,12 @@ enum Commands {
     /// Explain how a session ended: the events that stopped or redirected it, the unmet checks, the last tool errors.
     Debug { session: String },
     /// List a session's requirement versions (the task and each follow-up) and the files changed that no instruction points at. Advisory; text only.
-    Intent { session: String },
+    #[command(args_conflicts_with_subcommands = true)]
+    Intent {
+        session: Option<String>,
+        #[command(subcommand)]
+        action: Option<IntentAction>,
+    },
     /// Show two sessions side by side and name the fields that differ.
     Compare { left: String, right: String },
     /// List skills in .beast/skills and the capabilities the policy grants each one.
@@ -856,6 +861,12 @@ enum ModelAction {
 }
 
 #[derive(Subcommand)]
+enum IntentAction {
+    /// Show what changed between two intent versions (default: 1 and the latest): the instructions added or removed, the paths they name, the acceptance criteria. Stored data; no model.
+    Diff { session: String, from: Option<usize>, to: Option<usize> },
+}
+
+#[derive(Subcommand)]
 enum CheckpointAction {
     Create {
         session: String,
@@ -1094,7 +1105,15 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &application.debug_report(&session)?);
             Ok(0)
         }
-        Commands::Intent { session } => {
+        Commands::Intent { action: Some(IntentAction::Diff { session, from, to }), .. } => {
+            let application = App::open(&workspace)?;
+            print_value(cli.json, &application.intent_diff(&session, from, to)?);
+            Ok(0)
+        }
+        Commands::Intent { session, .. } => {
+            let session = session.ok_or_else(|| {
+                beast_kernel::BeastError::Invalid("intent needs a session id or `diff`".into())
+            })?;
             let application = App::open(&workspace)?;
             print_value(cli.json, &application.intent_report(&session)?);
             Ok(0)
@@ -1372,6 +1391,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 baseline_failures: &baseline_failures,
                 current_failures: &current_failures,
                 diff: diff.as_deref(),
+                intent: None,
             };
             let outcome = match diff.as_deref() {
                 Some(diff) => beast_verify::verify_with_counterfactual(

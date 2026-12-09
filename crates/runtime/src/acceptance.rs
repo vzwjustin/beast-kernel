@@ -410,6 +410,54 @@ async fn intent_lists_requirement_versions_and_files_no_instruction_points_at() 
     assert!(application.intent_report("no-such-session").is_err());
 }
 
+fn intent_contract() -> beast_verify::Contract {
+    load_contract("id = \"scope\"\n[[requirements]]\ntype = \"intent\"\nid = \"stays-in-scope\"\n")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_intent_requirement_rejects_an_out_of_scope_edit_and_verifies_an_in_scope_one() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let write = |path: &str| ScriptStep::Tool {
+        name: "write_file".into(),
+        arguments: serde_json::json!({"path": path, "content": "x\n"}),
+    };
+    let mut stray = RunRequest::task("create notes/a.txt with one line");
+    stray.script = Some(vec![write("notes/a.txt"), write("stray.txt"), done()]);
+    stray.contract = Some(intent_contract());
+    let stray = application.run(stray).await.unwrap();
+    assert_eq!(stray.verdict, Verdict::Rejected, "{stray:?}");
+    let checks = &stray.certificate.as_ref().unwrap().verification;
+    let check = checks.iter().find(|check| check.id == "stays-in-scope").unwrap();
+    assert!(
+        check.detail.contains("stray.txt") && !check.detail.contains("notes/a.txt ("),
+        "{check:?}"
+    );
+
+    let mut tidy = RunRequest::task("create notes/a.txt with one line");
+    tidy.script = Some(vec![write("notes/a.txt"), done()]);
+    tidy.contract = Some(intent_contract());
+    let tidy = application.run(tidy).await.unwrap();
+    assert_eq!(tidy.verdict, Verdict::Verified, "{tidy:?}");
+
+    // A recorded follow-up that names the extra file widens the scope.
+    let mut follow = RunRequest::task("");
+    follow.follow_up = Some("also create extra/b.txt".into());
+    follow.script = Some(vec![write("extra/b.txt"), done()]);
+    let resumed = application.resume(&tidy.session_id, follow).await.unwrap();
+    assert_eq!(resumed.verdict, Verdict::Verified, "{resumed:?}");
+    let diff = application.intent_diff(&tidy.session_id, None, None).unwrap();
+    assert_eq!(diff["from"], 1);
+    assert_eq!(diff["to"], 2);
+    assert_eq!(diff["scope"]["added"], serde_json::json!(["extra/b.txt"]));
+    assert_eq!(diff["instructions_between"][0]["version"], 2);
+    assert_eq!(diff["acceptance_criteria"]["added"], serde_json::json!([]));
+    let back = application.intent_diff(&tidy.session_id, Some(2), Some(1)).unwrap();
+    assert_eq!(back["scope"]["removed"], serde_json::json!(["extra/b.txt"]));
+    assert!(application.intent_diff(&tidy.session_id, Some(1), Some(3)).is_err());
+}
+
 #[tokio::test]
 async fn tokens_reports_that_a_new_file_observation_changes_the_system_message() {
     let dir = workspace();

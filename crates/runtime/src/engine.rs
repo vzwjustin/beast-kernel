@@ -2247,6 +2247,7 @@ async fn drive_leased(
             let contract = contract.clone();
             let dir = workspace.clone();
             let baseline = request.baseline_failures.clone();
+            let intent = crate::intent::intent_record(&store.events(&session_id)?);
             let (current, diff) = match &measured {
                 Some((failures, diff)) => (failures.clone(), diff.clone().or(request.diff.clone())),
                 None => (request.current_failures.clone(), request.diff.clone()),
@@ -2258,6 +2259,7 @@ async fn drive_leased(
                     baseline_failures: &baseline,
                     current_failures: &current,
                     diff: diff.as_deref(),
+                    intent: Some(&intent),
                 };
                 // With a diff, a baseline failure that disappears through a
                 // test-only change is rejected as not a fix.
