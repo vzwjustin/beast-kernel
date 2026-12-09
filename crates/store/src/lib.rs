@@ -16,6 +16,85 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// The layout version this build writes and reads: the `schema` row of `meta`.
+/// Every database made so far is version 1. Raise it only together with an entry
+/// in [`MIGRATIONS`] that carries older databases forward.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// `MIGRATIONS[n]` is the SQL that turns a version `n + 1` database into version
+/// `n + 2`. It is empty because no layout change has shipped since version 1.
+const MIGRATIONS: &[&str] = &[];
+
+/// The version a database file records, or `None` for a file with no `meta`
+/// table (a new, empty database).
+///
+/// # Errors
+/// When the file is not a database, or its version is not a number from 1 up to
+/// [`SCHEMA_VERSION`]. A database from a newer build is refused, not opened.
+fn stored_schema_version(conn: &Connection) -> Result<Option<u32>> {
+    let has_meta: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(storage)?;
+    if has_meta == 0 {
+        return Ok(None);
+    }
+    let text: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'schema'", [], |row| row.get(0))
+        .map(Some)
+        .or_else(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })
+        .map_err(storage)?;
+    let Some(text) = text else { return Ok(None) };
+    match text.trim().parse::<u32>() {
+        Ok(0) | Err(_) => Err(BeastError::Storage(format!(
+            "this database records schema version {text:?}, which is not a version number; \
+             it is not a database this build can open"
+        ))),
+        Ok(found) if found > SCHEMA_VERSION => Err(BeastError::Storage(format!(
+            "this database has schema version {found}, but this build of beast only reads up to \
+             version {SCHEMA_VERSION}. Use the beast that wrote it, or a newer one. \
+             The file was not changed"
+        ))),
+        Ok(found) => Ok(Some(found)),
+    }
+}
+
+/// Bring a database at version `from` up to `to` by running `steps` in order,
+/// each in one transaction with the `meta` row updated, so a failed step leaves
+/// the database at the last version that completed.
+fn migrate(conn: &Connection, from: u32, to: u32, steps: &[&str]) -> Result<()> {
+    if steps.len() as u64 + 1 != u64::from(to) {
+        return Err(BeastError::Storage(format!(
+            "schema {to} needs {} migration steps, found {}",
+            to.saturating_sub(1),
+            steps.len()
+        )));
+    }
+    for version in from..to {
+        let sql = steps[version as usize - 1];
+        let tx = conn.unchecked_transaction().map_err(storage)?;
+        tx.execute_batch(sql).map_err(|error| {
+            BeastError::Storage(format!(
+                "migrating the database from schema {version} to {} failed: {error}",
+                version + 1
+            ))
+        })?;
+        tx.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'schema'",
+            params![(version + 1).to_string()],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+    }
+    Ok(())
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -214,7 +293,13 @@ impl Store {
             fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path).map_err(storage)?;
+        // Look at the version before touching anything, so a database from a
+        // newer build is refused unmodified.
+        let found = stored_schema_version(&conn)?;
         conn.execute_batch(SCHEMA).map_err(storage)?;
+        if let Some(found) = found {
+            migrate(&conn, found, SCHEMA_VERSION, MIGRATIONS)?;
+        }
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")
             .map_err(storage)?;
         Ok(Self { conn: Mutex::new(conn) })
@@ -1448,9 +1533,135 @@ fn agent_unchanged(conn: &Connection, id: &str) -> BeastError {
 
 #[cfg(test)]
 mod tests {
-    use super::{db_path, Lesson, SessionRow, Store};
+    use super::{db_path, migrate, Lesson, SessionRow, Store, SCHEMA_VERSION};
     use beast_kernel::{now_rfc3339, MemoryClass, MemoryRecord, VerificationState};
     use std::fs;
+
+    fn session_row(id: &str) -> SessionRow {
+        SessionRow {
+            id: id.into(),
+            created_at: now_rfc3339(),
+            updated_at: now_rfc3339(),
+            provider: "p".into(),
+            model: "m".into(),
+            status: "done".into(),
+            workspace: "w".into(),
+            parent_id: None,
+        }
+    }
+
+    fn recorded_version(path: &std::path::Path) -> String {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_database_made_by_this_code_reopens_with_its_rows_and_its_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(dir.path());
+        let first = Store::open(&path).unwrap();
+        first.create_session(&session_row("s1")).unwrap();
+        drop(first);
+        assert_eq!(recorded_version(&path), SCHEMA_VERSION.to_string());
+        let again = Store::open(&path).unwrap();
+        assert_eq!(again.session("s1").unwrap().id, "s1");
+        drop(again);
+        assert_eq!(recorded_version(&path), SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
+    fn a_database_from_before_the_version_row_is_stamped_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(dir.path());
+        {
+            // A database with the `sessions` table and a `meta` table that has no
+            // version row, which the version check must accept as version 1.
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY, created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+                   status TEXT NOT NULL, workspace TEXT NOT NULL, parent_id TEXT);
+                 INSERT INTO sessions VALUES ('old', 't', 't', 'p', 'm', 'done', 'w', NULL);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.session("old").unwrap().id, "old");
+        drop(store);
+        assert_eq!(recorded_version(&path), "1");
+    }
+
+    #[test]
+    fn a_database_from_a_newer_build_is_refused_and_left_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(dir.path());
+        Store::open(&path).unwrap();
+        let newer = (SCHEMA_VERSION + 1).to_string();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE meta SET value = ?1 WHERE key = 'schema'", [&newer])
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        let error = Store::open(&path).err().expect("a newer database must be refused").to_string();
+        assert!(error.contains(&format!("schema version {newer}")), "{error}");
+        assert!(error.contains("only reads up to"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(recorded_version(&path), newer);
+    }
+
+    #[test]
+    fn a_version_row_that_is_not_a_version_number_is_refused() {
+        for bad in ["abc", "0", "", "-1"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = db_path(dir.path());
+            Store::open(&path).unwrap();
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute("UPDATE meta SET value = ?1 WHERE key = 'schema'", [bad])
+                .unwrap();
+            let error = Store::open(&path).err().expect("a bad version must be refused");
+            assert!(error.to_string().contains("not a version number"), "{bad:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn migration_steps_run_in_order_and_a_failed_step_stops_at_the_last_good_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("m.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta VALUES ('schema', '1');
+             CREATE TABLE t (id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        let version = |conn: &rusqlite::Connection| -> String {
+            conn.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |row| row.get(0))
+                .unwrap()
+        };
+        // One step too few or too many for the target is refused before any SQL runs.
+        assert!(migrate(&conn, 1, 3, &["ALTER TABLE t ADD COLUMN a TEXT"]).is_err());
+        assert_eq!(version(&conn), "1");
+        // Step 2 fails: the database stays at version 2 with step 1 applied.
+        let error = migrate(
+            &conn,
+            1,
+            3,
+            &["ALTER TABLE t ADD COLUMN a TEXT DEFAULT 'x'", "ALTER TABLE nope ADD COLUMN b TEXT"],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("from schema 2 to 3 failed"), "{error}");
+        assert_eq!(version(&conn), "2");
+        // From version 2, only the second step is left to run.
+        migrate(&conn, 2, 3, &["ignored", "ALTER TABLE t ADD COLUMN b TEXT DEFAULT 'y'"]).unwrap();
+        assert_eq!(version(&conn), "3");
+        conn.execute("INSERT INTO t(id) VALUES (1)", []).unwrap();
+        let (a, b): (String, String) =
+            conn.query_row("SELECT a, b FROM t", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!((a.as_str(), b.as_str()), ("x", "y"));
+    }
 
     #[test]
     fn a_run_that_lost_its_lease_does_not_release_its_successors_claims() {

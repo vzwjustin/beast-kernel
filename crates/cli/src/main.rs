@@ -333,6 +333,24 @@ enum Commands {
         #[arg(long)]
         licenses: bool,
     },
+    /// Write a reproducible release archive, its SBOM and a SHA256SUMS file; or check them with --verify.
+    Package {
+        /// Directory to write the archive, `sbom.cdx.json` and `SHA256SUMS` into. Created if missing.
+        #[arg(long, default_value = "dist")]
+        out: PathBuf,
+        /// Executable to pack. Default: this executable, so run a release build of beast.
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// Target name in the archive name. Default: the target triple this beast was built for.
+        #[arg(long)]
+        target: Option<String>,
+        /// Add each package's declared license to the SBOM, as `beast sbom --licenses` does.
+        #[arg(long)]
+        licenses: bool,
+        /// Instead of packaging, check every file listed in DIR/SHA256SUMS. Exits non-zero on a mismatch.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["out", "binary", "target", "licenses"])]
+        verify: Option<PathBuf>,
+    },
     /// Print source lines that contain a literal query.
     Search {
         /// Literal text to find. An empty string is rejected.
@@ -1195,6 +1213,35 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 beast_runtime::sbom(&workspace)?
             };
             println!("{}", serde_json::to_string_pretty(&bom).unwrap_or_default());
+            Ok(0)
+        }
+        Commands::Package { out, binary, target, licenses, verify } => {
+            if let Some(dir) = verify {
+                let files = beast_runtime::package_verify(&dir)?;
+                print_value(cli.json, &serde_json::json!({"verified": files}));
+                return Ok(0);
+            }
+            let binary = match binary {
+                Some(path) => path,
+                None => {
+                    if cfg!(debug_assertions) {
+                        eprintln!(
+                            "beast: warning: this is a debug build; packaging it. \
+                             Run `cargo build --release` and package that binary"
+                        );
+                    }
+                    std::env::current_exe()?
+                }
+            };
+            let target = target.unwrap_or_else(|| beast_runtime::BUILD_TARGET.to_string());
+            let report = beast_runtime::package(&beast_runtime::PackageOptions {
+                workspace: &workspace,
+                binary: &binary,
+                out_dir: &out,
+                target: &target,
+                licenses,
+            })?;
+            print_value(cli.json, &report);
             Ok(0)
         }
         Commands::Search { query } => search_workspace(&workspace, &query),
