@@ -15,6 +15,7 @@ mod code_index;
 mod engine;
 mod experiment;
 mod extensions;
+mod fingerprint;
 mod genome;
 mod hypotheses;
 mod mcp;
@@ -24,6 +25,13 @@ mod report;
 mod sbom;
 pub use agents::reap_crashed_agents;
 pub use experiment::{commit_experiment_result, run_checked_experiment};
+pub use fingerprint::{
+    check as fingerprint_check, compare_commands as fingerprint_compare, load as fingerprint_load,
+    observe_reference as fingerprint_observe_reference, record as fingerprint_record,
+    save as fingerprint_save, suggested_cases as fingerprint_suggested_cases,
+    Case as FingerprintCase, Divergence, FingerprintReport, FingerprintSpec, NormalizeRule,
+    Observation, StoredFingerprint,
+};
 pub use genome::{genome_drift, genome_snapshot, AddedEdge, GenomeDrift, GenomeSnapshotInfo};
 pub use report::agents_report;
 pub use sbom::{add_licenses, sbom, sbom_from_lock, sbom_with_licenses};
@@ -609,6 +617,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "architecture_genome",
         true,
         "beast genome snapshot records a deterministic baseline of the Cargo workspace's crate-to-crate dependency graph in .beast/genome.json, and beast genome drift reports crates and edges added or removed since, flagging added edges a declared boundary forbids. Manifests only: no features, versions, or symbol-level graph; crates one level under crates/; a manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
+    ));
+    reports.push(report(
+        "behavioral_fingerprint",
+        true,
+        "beast fingerprint <spec.toml> runs a reference and a candidate command on the spec's cases and compares exit code, timeout, stdout and stderr after the spec's regex normalization rules; wall time is advisory only. --record stores the reference's observations in .beast/fingerprints/<name>.json and --against checks a candidate with no reference run. A case's expect_* fields are written requirements, reported as required; everything else found is behavior observed in that reference and says the two differ, not which is right. --suggest prints [[case]] fragments that pin the reference's output for divergent cases. Not captured: files, network, memory, thread ordering, timing distributions. The commands run as written, outside the agent's policy, by whoever runs the command; a too-wide normalize rule hides real differences. Tested with sh scripts only",
     ));
     reports.push(report(
         "regression_test_selection",

@@ -2459,3 +2459,44 @@ fn a_lesson_without_an_invariant_is_promoted_by_a_person_and_nothing_else_change
     let waiting = json_of(&beast(dir.path(), &["lessons", "list", "--candidates", "--json"]));
     assert!(waiting.as_array().unwrap().is_empty(), "{waiting}");
 }
+
+#[test]
+fn fingerprint_compares_two_commands_records_a_reference_and_checks_against_it() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let spec = |candidate: &str| {
+        format!(
+            "reference = [\"sh\", \"-c\", \"echo \\\"v1 $1 at 12:01\\\"\", \"cmd\"]\n\
+             candidate = [\"sh\", \"-c\", {candidate:?}, \"cmd\"]\n\
+             [[normalize]]\npattern = \"[0-9]{{2}}:[0-9]{{2}}\"\nreplace = \"HH:MM\"\n\
+             [[case]]\nname = \"greet\"\nargs = [\"bob\"]\n"
+        )
+    };
+    let same = dir.path().join("same.toml");
+    std::fs::write(&same, spec("echo \"v1 $1 at 99:99\"")).unwrap();
+    let output = beast(dir.path(), &["--json", "fingerprint", "same.toml"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(json_of(&output)["diverged"], false);
+
+    // A difference exits 1 and names the case, the channel, and the line.
+    let differs = dir.path().join("differs.toml");
+    std::fs::write(&differs, spec("echo \"v2 $1 at 99:99\"")).unwrap();
+    let output = beast(dir.path(), &["--json", "fingerprint", "differs.toml", "--suggest"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["divergences"][0]["case"], "greet");
+    assert_eq!(report["divergences"][0]["channel"], "stdout");
+    assert!(report["suggested_cases"].as_str().unwrap().contains("expect_stdout"), "{report}");
+
+    // Record the reference, then check a candidate against the record alone.
+    let output = beast(dir.path(), &["--json", "fingerprint", "differs.toml", "--record", "ref"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(dir.path().join(".beast/fingerprints/ref.json").is_file());
+    let again = beast(dir.path(), &["fingerprint", "differs.toml", "--record", "ref"]);
+    assert!(!again.status.success(), "an existing record is not replaced silently");
+    let output = beast(dir.path(), &["--json", "fingerprint", "differs.toml", "--against", "ref"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let output = beast(dir.path(), &["--json", "fingerprint", "same.toml", "--against", "ref"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(json_of(&output)["diverged"], false);
+}

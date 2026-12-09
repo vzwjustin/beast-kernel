@@ -350,6 +350,27 @@ enum Commands {
         /// Source file inside the workspace.
         file: PathBuf,
     },
+    /// Compare what two commands do on the same cases, or a command against a stored fingerprint.
+    ///
+    /// The spec (TOML) lists the reference and candidate argument vectors, the cases, and the
+    /// normalization rules. Observed: exit code, timeout, stdout, stderr, and wall time (advisory).
+    /// Exits 1 when the candidate differs in anything but timing.
+    Fingerprint {
+        /// The spec file, relative to the workspace.
+        spec: PathBuf,
+        /// Run the reference and store what it showed as `.beast/fingerprints/<NAME>.json`.
+        #[arg(long, conflicts_with_all = ["against", "suggest"])]
+        record: Option<String>,
+        /// Compare the candidate with a stored fingerprint instead of running the reference.
+        #[arg(long, conflicts_with = "suggest")]
+        against: Option<String>,
+        /// With a comparison, print `[[case]]` fragments that pin the reference's output for each divergent case.
+        #[arg(long)]
+        suggest: bool,
+        /// With `--record`, replace an existing fingerprint.
+        #[arg(long, requires = "record")]
+        overwrite: bool,
+    },
     /// Check declared crate boundaries.
     Contracts,
     /// Record the crate dependency graph as a baseline, or report drift from it. Cargo workspaces only.
@@ -1078,6 +1099,9 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::TestsFor { files } => tests_for_command(&workspace, &files, cli.json),
         Commands::Reduce { needle } => reduce_command(&needle),
         Commands::Gaps { file } => gaps_command(&workspace, &file),
+        Commands::Fingerprint { spec, record, against, suggest, overwrite } => {
+            fingerprint_command(&workspace, &spec, record, against, suggest, overwrite, cli.json)
+        }
         Commands::Contracts => {
             let violations = beast_runtime::check_architecture(&workspace)?;
             for name in beast_runtime::unmatched_architecture_rules(&workspace)? {
@@ -1186,6 +1210,77 @@ fn search_workspace(workspace: &Path, query: &str) -> beast_kernel::Result<u8> {
 ///
 /// An empty name is rejected before the workspace is indexed.
 /// A name with no recorded call site prints `(none)`.
+/// `beast fingerprint`: record a reference, compare two commands, or check one against a record.
+fn fingerprint_command(
+    workspace: &Path,
+    spec_path: &Path,
+    record: Option<String>,
+    against: Option<String>,
+    suggest: bool,
+    overwrite: bool,
+    json: bool,
+) -> beast_kernel::Result<u8> {
+    let path = workspace.join(spec_path);
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        beast_kernel::BeastError::Invalid(format!("{}: {error}", path.display()))
+    })?;
+    let spec = beast_runtime::FingerprintSpec::from_toml(&text)?;
+    if let Some(name) = record {
+        let stored = beast_runtime::fingerprint_record(&spec, workspace, &name)?;
+        let written = beast_runtime::fingerprint_save(workspace, &stored, overwrite)?;
+        print_value(
+            json,
+            &serde_json::json!({
+                "recorded": written.display().to_string(),
+                "cases": stored.observations.len(),
+                "note": "what the reference showed, not what is required",
+            }),
+        );
+        return Ok(0);
+    }
+    let (report, baseline) = match against {
+        Some(name) => {
+            let stored = beast_runtime::fingerprint_load(workspace, &name)?;
+            (beast_runtime::fingerprint_check(&spec, workspace, &stored)?, None)
+        }
+        None => (
+            beast_runtime::fingerprint_compare(&spec, workspace)?,
+            suggest
+                .then(|| beast_runtime::fingerprint_observe_reference(&spec, workspace))
+                .transpose()?,
+        ),
+    };
+    let suggestions =
+        baseline.map(|seen| beast_runtime::fingerprint_suggested_cases(&spec, &seen, &report));
+    if json {
+        print_value(
+            true,
+            &serde_json::json!({
+                "cases": report.cases,
+                "diverged": report.diverged(),
+                "divergences": report.divergences,
+                "suggested_cases": suggestions,
+            }),
+        );
+    } else {
+        println!(
+            "{} case(s), {}",
+            report.cases,
+            if report.diverged() { "the candidate differs" } else { "no difference" }
+        );
+        for divergence in &report.divergences {
+            println!(
+                "- {} {} ({}): {}",
+                divergence.case, divergence.channel, divergence.against, divergence.detail
+            );
+        }
+        if let Some(text) = suggestions.filter(|text| !text.is_empty()) {
+            println!("\n{text}");
+        }
+    }
+    Ok(u8::from(report.diverged()))
+}
+
 fn callers_command(workspace: &Path, name: &str) -> beast_kernel::Result<u8> {
     if name.is_empty() {
         return Err(beast_kernel::BeastError::Invalid("callers name must not be empty".into()));

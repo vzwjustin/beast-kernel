@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `beast fingerprint <spec.toml> [--record NAME | --against NAME] [--suggest]`: behavioral comparison of a reference and a candidate command over a set of cases, with regex normalization of nondeterministic fields, written `expect_*` requirements kept apart from behavior merely observed in the reference, and `[[case]]` suggestions from divergences. Exits 1 on any non-timing difference.
+
 - `beast resume` now continues a rejected run on the next stronger model, under the same opt-in as `beast run` (`model = "auto"`, `max_escalations > 0`, a routed session). A named model is never replaced.
 
 Stagnation:
