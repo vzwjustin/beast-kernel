@@ -35,6 +35,8 @@ With `--provider claude`, BEAST drives the model. Claude Code runs with its buil
 
 `beast bench run <suite.toml>` runs a suite of local tasks in fresh temporary workspaces through the normal run path and records verified pass or fail, turns, tool calls and estimated cost as JSON; `beast bench compare a.json b.json` diffs two results of one suite, and `--ablate key=value` changes an allow-listed setting such as a budget limit. Suites in `bench/` are small and scripted: they are not SWE-bench or Terminal-Bench and produce no external score. `beast package` writes a reproducible tar.gz with the binary, an SBOM and `SHA256SUMS`, and `beast package --verify DIR` rechecks the hashes; nothing is signed. In a run, a model can call the `debug` tool to start an ELF program under `gdb -i dap`, set breakpoints, step, and read the stack and variables; it needs the exec capability, runs under the same confinement as `shell`, and has only been tried with gdb on Linux.
 
+`beast code-search "<task>"` ranks indexed definitions against a task description by lexical word match, and prints why each one ranked where it did. It is not semantic search.
+
 `beast doctor` lists what this build can and cannot do. Unavailable items stay unavailable.
 
 ## Subscriptions

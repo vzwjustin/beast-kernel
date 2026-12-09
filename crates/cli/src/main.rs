@@ -373,6 +373,15 @@ enum Commands {
         /// Symbol name. An empty string is rejected.
         name: String,
     },
+    /// Rank indexed definitions against a task description by word match (lexical, not semantic).
+    CodeSearch {
+        /// The task description, such as "retry failed provider requests with backoff".
+        /// It must hold at least one searchable word.
+        task: String,
+        /// Most hits to print.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
     /// Reduce stdin lines to a subsequence that still contains the needle.
     Reduce {
         /// Text the remaining lines must contain. An empty string is rejected.
@@ -1299,6 +1308,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         }
         Commands::Search { query } => search_workspace(&workspace, &query),
         Commands::Callers { name } => callers_command(&workspace, &name),
+        Commands::CodeSearch { task, limit } => code_search_command(&workspace, &task, limit),
         Commands::TestsFor { files } => tests_for_command(&workspace, &files, cli.json),
         Commands::Reduce { needle } => reduce_command(&needle),
         Commands::Gaps { file } => gaps_command(&workspace, &file),
@@ -1586,6 +1596,25 @@ fn callers_command(workspace: &Path, name: &str) -> beast_kernel::Result<u8> {
     }
     for hit in hits {
         println!("{hit}");
+    }
+    Ok(0)
+}
+
+/// `beast code-search`: print the definitions whose names, paths, or comments
+/// best share words with `task`, each with its score parts. A task with no
+/// searchable word is rejected; no hit prints `(none)`.
+fn code_search_command(workspace: &Path, task: &str, limit: usize) -> beast_kernel::Result<u8> {
+    if limit == 0 {
+        return Err(beast_kernel::BeastError::Invalid(
+            "code-search --limit must be at least 1".into(),
+        ));
+    }
+    let lines = beast_runtime::code_search(workspace, task, limit)?;
+    if lines.is_empty() {
+        println!("(none)");
+    }
+    for line in lines {
+        println!("{line}");
     }
     Ok(0)
 }

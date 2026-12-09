@@ -14,14 +14,20 @@
 //! the rest) and [`Relationship::Parsed`]. If Tree-sitter returns no syntax
 //! tree, that file uses the grammar-light line parser and those symbols stay
 //! [`ParserKind::Line`]. The line parser does not record calls. Import,
-//! `from`, and `use` edges are [`Relationship::Inferred`].
+//! `from`, `require`, and `use` edges are [`Relationship::Inferred`].
 //! This crate does not claim compiler-verified call graphs, and it does not
-//! resolve which definition a call reaches.
+//! resolve which definition a call reaches, with one narrow exception: a call
+//! through a name that a Python `import` or `from pkg import mod`, or a
+//! TypeScript or JavaScript default import, `import * as`, or `require`, binds
+//! to an indexed file (an [`ImportBinding`]) is followed to that file by
+//! [`callers_of`], [`impact`] and [`tests_affected`]. Shadowing of the bound
+//! name, a re-export chain (`__init__.py` or `index.ts` that forwards a name),
+//! `module.exports =` and path aliases are not followed.
 //!
 //! [`search_content`] is a separate literal line scan of the same source files.
 //! A comment or a string can match there without becoming a symbol.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -31,7 +37,13 @@ use tree_sitter::{Node, Parser};
 use walkdir::WalkDir;
 
 mod mutation;
+mod npm_graph;
+mod workspace_glob;
+
 pub use mutation::{mutation_sites, sample_sites, MutationSite};
+mod rank;
+pub use npm_graph::{npm_workspace_graph, NpmDependencyKind, NpmEdge, NpmGraph};
+pub use rank::{query_terms, rank_symbols, RankOptions, RankedSymbol};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Relationship {
@@ -82,7 +94,9 @@ pub enum CallForm {
     /// `math::add()` or `crate::m::add()` in Rust; `calc.add()` in Python,
     /// `math.add()` in TypeScript or JavaScript, and `pkg.Add()` in Go when the
     /// first segment is a module or package the same file imports (Python
-    /// `import calc`, a TypeScript `import * as math`, a Go import). The
+    /// `import calc`, or `from pkg import mod` when `pkg/mod.py` is indexed; a
+    /// TypeScript `import * as math`, or a default import or `require` of an
+    /// indexed relative file; a Go import). The
     /// qualifier is the text before the name, such as `crate::m` or `calc`,
     /// when it is plain names only, else [`None`]. Shadowing of an imported
     /// name by a local variable is not tracked.
@@ -140,11 +154,72 @@ pub struct TestSite {
     pub end_line: u32,
 }
 
+/// How an import statement bound a name that a later call can be made
+/// through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingKind {
+    /// Python `import calc`, `import calc.ops` or `import calc as c`: the bound
+    /// name is a module, whether or not the file is indexed.
+    PythonModule,
+    /// Python `from pkg import mod` or `from pkg import mod as m`. `mod` is a
+    /// module only when an indexed file `pkg/mod.py` or `pkg/mod/__init__.py`
+    /// says so; it may as well be a function, a class or a variable.
+    PythonFrom,
+    /// TypeScript or JavaScript `import * as ns from "./x"`.
+    TsNamespace,
+    /// TypeScript or JavaScript `import foo from "./foo"`: the default export.
+    TsDefault,
+    /// `const x = require("./x")` or `import x = require("./x")`.
+    TsRequire,
+}
+
+impl BindingKind {
+    /// Whether the bound name is a module only if its specifier resolves to an
+    /// indexed file. A call through such a name that does not resolve stays a
+    /// [`CallForm::Method`], as it was before bindings were recorded.
+    fn needs_resolution(self) -> bool {
+        matches!(self, Self::PythonFrom | Self::TsDefault | Self::TsRequire)
+    }
+}
+
+/// A name an import binds that a call can be made through, and the indexed
+/// file it resolves to.
+///
+/// `local` is the text a call's qualifier is compared with: `m` for
+/// `from pkg import mod as m`, or `calc.ops` for `import calc.ops`. `spec` is
+/// the module as written: a dotted Python module path (leading dots for a
+/// relative import; for `from pkg import mod` it is `pkg.mod`), or the
+/// specifier string of a TypeScript or JavaScript import. `resolved` is the
+/// indexed file the module is, set when the index is built: [`None`] for a
+/// package that is not indexed, a non-relative TypeScript specifier, or a name
+/// that matches more than one file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportBinding {
+    pub file: String,
+    pub local: String,
+    pub spec: String,
+    pub kind: BindingKind,
+    pub resolved: Option<String>,
+}
+
+/// The default export of a TypeScript or JavaScript file. `name` is the
+/// function, class or identifier it is declared as, [`None`] when it is
+/// anonymous or an expression other than a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefaultExport {
+    pub file: String,
+    pub name: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CodeIndex {
     pub symbols: Vec<Symbol>,
     pub imports: Vec<ImportEdge>,
     pub tests: Vec<TestSite>,
+    /// Names Python and TypeScript or JavaScript imports bind as modules, with
+    /// the indexed file each resolves to. See [`ImportBinding`].
+    pub bindings: Vec<ImportBinding>,
+    pub default_exports: Vec<DefaultExport>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -155,6 +230,7 @@ pub struct Boundary {
 
 pub fn index_path(root: &Path) -> Result<CodeIndex, String> {
     let mut index = CodeIndex::default();
+    let mut files = Vec::new();
     for entry in WalkDir::new(root).follow_links(false) {
         let entry = entry.map_err(|error| error.to_string())?;
         if !entry.file_type().is_file() {
@@ -170,7 +246,9 @@ pub fn index_path(root: &Path) -> Result<CodeIndex, String> {
         let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
         let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
         parse_file(&relative, kind, &text, &mut index);
+        files.push(relative);
     }
+    link_bindings(&mut index, &files);
     Ok(index)
 }
 
@@ -182,6 +260,8 @@ struct CachedFile {
     symbols: Vec<Symbol>,
     imports: Vec<ImportEdge>,
     tests: Vec<TestSite>,
+    bindings: Vec<ImportBinding>,
+    default_exports: Vec<DefaultExport>,
 }
 
 /// Parsed files kept between calls of [`index_path_cached`], so a file whose
@@ -219,6 +299,7 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
     let mut index = CodeIndex::default();
     let (mut parsed, mut reused) = (0usize, 0usize);
     let mut seen = std::collections::HashSet::new();
+    let mut files = Vec::new();
     for entry in WalkDir::new(root).follow_links(false) {
         let entry = entry.map_err(|error| error.to_string())?;
         if !entry.file_type().is_file() {
@@ -244,6 +325,8 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
                     symbols: fresh.symbols,
                     imports: fresh.imports,
                     tests: fresh.tests,
+                    bindings: fresh.bindings,
+                    default_exports: fresh.default_exports,
                 },
             );
             parsed += 1;
@@ -254,10 +337,14 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
             index.symbols.extend(file.symbols.iter().cloned());
             index.imports.extend(file.imports.iter().cloned());
             index.tests.extend(file.tests.iter().cloned());
+            index.bindings.extend(file.bindings.iter().cloned());
+            index.default_exports.extend(file.default_exports.iter().cloned());
         }
+        files.push(relative.clone());
         seen.insert(relative);
     }
     cache.files.retain(|path, _| seen.contains(path));
+    link_bindings(&mut index, &files);
     Ok(CachedIndex { index, parsed, reused })
 }
 
@@ -375,7 +462,9 @@ fn parse_rust(path: &str, text: &str, index: &mut CodeIndex) {
 fn parse_python(path: &str, text: &str, index: &mut CodeIndex) {
     if let Some(tree) = syntax_tree(text, tree_sitter_python::LANGUAGE.into()) {
         let source = text.as_bytes();
-        let modules = imported_names(tree.root_node(), source, &python_module_bindings);
+        let bindings = python_bindings(path, tree.root_node(), source);
+        let modules = binding_roots(&bindings);
+        index.bindings.extend(bindings);
         collect_definitions_and_calls(
             path,
             source,
@@ -411,7 +500,13 @@ fn parse_typescript_with(
     }
     if let Some(tree) = syntax_tree(text, language) {
         let source = text.as_bytes();
-        let namespaces = imported_names(tree.root_node(), source, &typescript_namespace_bindings);
+        let scan = typescript_import_scan(path, tree.root_node(), source);
+        let namespaces = binding_roots(&scan.bindings);
+        index.bindings.extend(scan.bindings);
+        index.default_exports.extend(scan.default_export);
+        for specifier in scan.requires {
+            push_import(index, path, &format!("require({specifier:?})"));
+        }
         collect_definitions_and_calls(
             path,
             source,
@@ -652,33 +747,261 @@ fn imported_names(
     names
 }
 
-/// The module names a Python `import` statement binds: `calc` for
-/// `import calc` and for `import calc.ops`, `ops` for `import calc as ops`.
-/// `from calc import add` binds no module here, because the imported name may
-/// be a function, a class, or an object.
-fn python_module_bindings(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>) {
-    if node.kind() != "import_statement" {
-        return;
-    }
-    let mut cursor = node.walk();
-    for imported in node.children_by_field_name("name", &mut cursor) {
-        let bound = match imported.kind() {
-            "dotted_name" => imported.named_child(0).and_then(|first| node_text(first, source)),
-            "aliased_import" => field_text(imported, source, "alias"),
-            _ => None,
-        };
-        names.extend(bound);
+/// The first segment of each binding's `local`: the names a call's receiver
+/// may start with for it to be read as a path call.
+fn binding_roots(bindings: &[ImportBinding]) -> BTreeSet<String> {
+    bindings
+        .iter()
+        .filter_map(|binding| binding.local.split('.').next())
+        .filter(|root| !root.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Every node under `node`, depth first, for `visit`.
+fn visit_nodes<'tree>(node: Node<'tree>, visit: &mut impl FnMut(Node<'tree>)) {
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        visit(current);
+        for child_index in (0..current.named_child_count()).rev() {
+            if let Some(child) = current.named_child(child_index) {
+                stack.push(child);
+            }
+        }
     }
 }
 
-/// The name a TypeScript or JavaScript `import * as math from "..."` binds.
-fn typescript_namespace_bindings(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>) {
-    if node.kind() != "namespace_import" {
-        return;
+/// The module names the Python imports in a file bind, in source order.
+///
+/// `import calc.ops` binds `calc` and `calc.ops` (both to the module of that
+/// dotted path), `import calc as c` binds `c`, and `from pkg import mod [as m]`
+/// binds `mod` or `m` as a [`BindingKind::PythonFrom`] whose `spec` is
+/// `pkg.mod`: whether `mod` is a module is decided against the indexed files by
+/// [`link_bindings`]. A relative `from . import mod` has the spec `.mod` and
+/// `from ..pkg import mod` has `..pkg.mod`. `from pkg import *` binds nothing.
+fn python_bindings(path: &str, root: Node<'_>, source: &[u8]) -> Vec<ImportBinding> {
+    let mut bindings = Vec::new();
+    let mut bind = |local: String, spec: String, kind: BindingKind| {
+        if !local.is_empty() && !spec.is_empty() {
+            bindings.push(ImportBinding {
+                file: path.to_string(),
+                local,
+                spec,
+                kind,
+                resolved: None,
+            });
+        }
+    };
+    visit_nodes(root, &mut |node| match node.kind() {
+        "import_statement" => {
+            let mut cursor = node.walk();
+            for imported in node.children_by_field_name("name", &mut cursor) {
+                match imported.kind() {
+                    "dotted_name" => {
+                        let Some(text) = node_text(imported, source) else {
+                            continue;
+                        };
+                        let segments: Vec<&str> = text.split('.').map(str::trim).collect();
+                        for end in 1..=segments.len() {
+                            let prefix = segments[..end].join(".");
+                            bind(prefix.clone(), prefix, BindingKind::PythonModule);
+                        }
+                    }
+                    "aliased_import" => {
+                        if let (Some(spec), Some(alias)) = (
+                            field_text(imported, source, "name"),
+                            field_text(imported, source, "alias"),
+                        ) {
+                            bind(alias, spec, BindingKind::PythonModule);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "import_from_statement" => {
+            let Some(module) = field_text(node, source, "module_name") else {
+                return;
+            };
+            let mut cursor = node.walk();
+            for imported in node.children_by_field_name("name", &mut cursor) {
+                let (member, local) = match imported.kind() {
+                    "dotted_name" => {
+                        let text = node_text(imported, source);
+                        (text.clone(), text)
+                    }
+                    "aliased_import" => (
+                        field_text(imported, source, "name"),
+                        field_text(imported, source, "alias"),
+                    ),
+                    _ => continue,
+                };
+                let (Some(member), Some(local)) = (member, local) else {
+                    continue;
+                };
+                let spec = if module.ends_with('.') {
+                    format!("{module}{member}")
+                } else {
+                    format!("{module}.{member}")
+                };
+                bind(local, spec, BindingKind::PythonFrom);
+            }
+        }
+        _ => {}
+    });
+    bindings
+}
+
+/// What the import statements, `require` calls and default export of one
+/// TypeScript or JavaScript file say.
+struct TypescriptScan {
+    bindings: Vec<ImportBinding>,
+    default_export: Option<DefaultExport>,
+    /// The string of every `require("...")` call, bound to a name or not.
+    requires: Vec<String>,
+}
+
+/// The string a TypeScript string literal node holds, without quotes. A
+/// template string is not read.
+fn string_value(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if node.kind() != "string" {
+        return None;
     }
-    let mut cursor = node.walk();
-    let bound = node.named_children(&mut cursor).find(|child| child.kind() == "identifier");
-    names.extend(bound.and_then(|identifier| node_text(identifier, source)));
+    let text = node_text(node, source)?;
+    let inner = text.get(1..text.len().checked_sub(1)?)?;
+    Some(inner.to_string())
+}
+
+/// The string `require("...")` names when `call` is exactly that: a call of
+/// the identifier `require` with one string literal argument.
+fn require_specifier(call: Node<'_>, source: &[u8]) -> Option<String> {
+    if call.kind() != "call_expression" {
+        return None;
+    }
+    let function = call.child_by_field_name("function")?;
+    if function.kind() != "identifier" || node_text(function, source)? != "require" {
+        return None;
+    }
+    let arguments = call.child_by_field_name("arguments")?;
+    if arguments.named_child_count() != 1 {
+        return None;
+    }
+    string_value(arguments.named_child(0)?, source)
+}
+
+/// The name an `export default` statement exports, when it is a function, a
+/// class, or an identifier. `export default function () {}` and
+/// `export default { ... }` give [`None`].
+fn default_export_name(statement: Node<'_>, source: &[u8]) -> Option<String> {
+    let exported = statement
+        .child_by_field_name("declaration")
+        .or_else(|| statement.child_by_field_name("value"))?;
+    match exported.kind() {
+        "identifier" => node_text(exported, source),
+        _ => exported
+            .child_by_field_name("name")
+            .filter(|name| matches!(name.kind(), "identifier" | "type_identifier"))
+            .and_then(|name| node_text(name, source)),
+    }
+}
+
+/// Bindings, `require` calls and the default export of a TypeScript, TSX or
+/// JavaScript file.
+///
+/// `import foo from "./foo"` binds `foo` ([`BindingKind::TsDefault`]),
+/// `import * as ns from "./x"` binds `ns` ([`BindingKind::TsNamespace`]), and
+/// `const x = require("./x")` or `import x = require("./x")` binds `x`
+/// ([`BindingKind::TsRequire`]). A named import binds nothing, and neither
+/// does a destructuring `require`. The default export is recorded for the
+/// `export default` statement at any depth; a file with two keeps the first.
+fn typescript_import_scan(path: &str, root: Node<'_>, source: &[u8]) -> TypescriptScan {
+    let mut scan =
+        TypescriptScan { bindings: Vec::new(), default_export: None, requires: Vec::new() };
+    let bind = |scan: &mut TypescriptScan, local: Option<String>, spec: Option<String>, kind| {
+        if let (Some(local), Some(spec)) = (local, spec) {
+            scan.bindings.push(ImportBinding {
+                file: path.to_string(),
+                local,
+                spec,
+                kind,
+                resolved: None,
+            });
+        }
+    };
+    visit_nodes(root, &mut |node| match node.kind() {
+        "import_statement" => {
+            let spec = node.child_by_field_name("source").and_then(|s| string_value(s, source));
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                let mut inner = child.walk();
+                match child.kind() {
+                    "import_clause" => {
+                        for part in child.named_children(&mut inner) {
+                            match part.kind() {
+                                "identifier" => bind(
+                                    &mut scan,
+                                    node_text(part, source),
+                                    spec.clone(),
+                                    BindingKind::TsDefault,
+                                ),
+                                "namespace_import" => {
+                                    let name = part
+                                        .named_children(&mut part.walk())
+                                        .find(|name| name.kind() == "identifier");
+                                    bind(
+                                        &mut scan,
+                                        name.and_then(|name| node_text(name, source)),
+                                        spec.clone(),
+                                        BindingKind::TsNamespace,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    "import_require_clause" => {
+                        let name = child.named_child(0).filter(|name| name.kind() == "identifier");
+                        let required = child
+                            .child_by_field_name("source")
+                            .and_then(|s| string_value(s, source));
+                        bind(
+                            &mut scan,
+                            name.and_then(|name| node_text(name, source)),
+                            required,
+                            BindingKind::TsRequire,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "variable_declarator" => {
+            let name = node.child_by_field_name("name").filter(|name| name.kind() == "identifier");
+            let required =
+                node.child_by_field_name("value").and_then(|v| require_specifier(v, source));
+            if let (Some(name), Some(required)) = (name, required) {
+                bind(&mut scan, node_text(name, source), Some(required), BindingKind::TsRequire);
+            }
+        }
+        "call_expression" => {
+            if let Some(required) = require_specifier(node, source) {
+                scan.requires.push(required);
+            }
+        }
+        "export_statement" => {
+            let is_default = (0..node.child_count())
+                .filter_map(|index| node.child(index))
+                .any(|child| child.kind() == "default");
+            if is_default && scan.default_export.is_none() {
+                scan.default_export = Some(DefaultExport {
+                    file: path.to_string(),
+                    name: default_export_name(node, source),
+                });
+            }
+        }
+        _ => {}
+    });
+    scan
 }
 
 /// The package name a Go import spec binds: its alias, else the last segment
@@ -1213,6 +1536,297 @@ fn push_symbol(index: &mut CodeIndex, symbol: Symbol) {
     }
 }
 
+fn directory_of(file: &str) -> &str {
+    file.rsplit_once('/').map_or("", |(directory, _)| directory)
+}
+
+fn in_directory(directory: &str, name: &str) -> String {
+    if directory.is_empty() {
+        name.to_string()
+    } else {
+        format!("{directory}/{name}")
+    }
+}
+
+/// `parts` joined with `/`, `.` segments dropped and `..` removing the segment
+/// before it. [`None`] when a `..` leaves the root.
+fn normalized_path<'a>(parts: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut kept: Vec<&str> = Vec::new();
+    for part in parts {
+        match part {
+            "" | "." => {}
+            ".." => {
+                kept.pop()?;
+            }
+            other => kept.push(other),
+        }
+    }
+    Some(kept.join("/"))
+}
+
+/// The indexed file a TypeScript or JavaScript relative specifier names from
+/// `importer`: the path itself, or with `.ts`, `.tsx`, `.js` or `.jsx` added,
+/// or an `index` file of that name, in that order. A `./foo.js` specifier also
+/// tries `foo.ts`, which is how TypeScript sources are imported. A specifier
+/// that is not relative (a package or a path alias) is not resolved.
+fn resolve_typescript(files: &HashSet<&str>, importer: &str, spec: &str) -> Option<String> {
+    let relative = spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../");
+    if !relative {
+        return None;
+    }
+    let joined = normalized_path(directory_of(importer).split('/').chain(spec.split('/')))?;
+    const EXTENSIONS: [&str; 4] = ["ts", "tsx", "js", "jsx"];
+    let mut candidates = Vec::new();
+    if let Some((stem, extension)) = joined.rsplit_once('.') {
+        if EXTENSIONS.contains(&extension) {
+            candidates.push(joined.clone());
+            candidates.extend(EXTENSIONS.iter().map(|other| format!("{stem}.{other}")));
+        }
+    }
+    candidates.extend(EXTENSIONS.iter().map(|extension| format!("{joined}.{extension}")));
+    candidates.extend(
+        EXTENSIONS.iter().map(|extension| in_directory(&joined, &format!("index.{extension}"))),
+    );
+    candidates.into_iter().find(|candidate| files.contains(candidate.as_str()))
+}
+
+/// The indexed file a Python module path names, or [`None`].
+///
+/// `spec` is dotted; leading dots make it relative to `importer`'s directory
+/// (one dot) or a parent of it. An absolute path `pkg.mod` is looked up as
+/// `pkg/mod.py` or `pkg/mod/__init__.py` from the root of the index first, and
+/// otherwise below any directory, which covers a `src/` layout. More than one
+/// match is ambiguous and gives [`None`]. For `from pkg import mod`
+/// (`from_import`), a function, class or variable named `mod` defined in the
+/// package's `__init__.py` wins over a submodule, as it does at run time, and
+/// gives [`None`]. Names bound in `__init__.py` by an import or an assignment
+/// are not seen, so a re-exported `mod` is still read as the submodule.
+fn resolve_python(
+    files: &HashSet<&str>,
+    defs: &HashSet<(&str, &str)>,
+    importer: &str,
+    spec: &str,
+    from_import: bool,
+) -> Option<String> {
+    let dots = spec.chars().take_while(|ch| *ch == '.').count();
+    let segments: Vec<&str> = spec[dots..].split('.').filter(|part| !part.is_empty()).collect();
+    let module = segments.join("/");
+    let (module_file, package_file) = (format!("{module}.py"), format!("{module}/__init__.py"));
+    if segments.is_empty() {
+        return None;
+    }
+    let mut found: Vec<&str> = Vec::new();
+    if dots == 0 {
+        found.extend(
+            [&module_file, &package_file]
+                .into_iter()
+                .filter(|name| files.contains(name.as_str()))
+                .map(String::as_str),
+        );
+        if found.is_empty() {
+            let below = |name: &String| format!("/{name}");
+            let (module_below, package_below) = (below(&module_file), below(&package_file));
+            found.extend(files.iter().copied().filter(|file| {
+                file.ends_with(module_below.as_str()) || file.ends_with(package_below.as_str())
+            }));
+        }
+    } else {
+        let mut base = directory_of(importer);
+        for _ in 1..dots {
+            if base.is_empty() {
+                return None;
+            }
+            base = directory_of(base);
+        }
+        found.extend(
+            [in_directory(base, &module_file), in_directory(base, &package_file)]
+                .iter()
+                .filter_map(|name| files.get(name.as_str()).copied()),
+        );
+    }
+    let [file] = found.as_slice() else {
+        return None;
+    };
+    let file: &str = file;
+    if from_import {
+        let package = file.strip_suffix("/__init__.py").unwrap_or(file);
+        let init = in_directory(directory_of(package), "__init__.py");
+        let member = segments.last().copied().unwrap_or("");
+        if defs.contains(&(init.as_str(), member)) {
+            return None;
+        }
+    }
+    Some(file.to_string())
+}
+
+/// Resolve each import binding to an indexed file, then demote the calls that
+/// a binding only might have made a path call.
+///
+/// A call recorded as [`CallForm::Path`] through a [`BindingKind::PythonFrom`],
+/// [`BindingKind::TsDefault`] or [`BindingKind::TsRequire`] name is kept as a
+/// path call only when that name resolves to an indexed file. Otherwise it
+/// becomes a [`CallForm::Method`] again: `from pkg import Config` followed by
+/// `Config.load()` calls a method of a class, not a module function. A call
+/// through a name that is also bound by a Python `import` or a TypeScript
+/// `import * as` stays a path call, as it always did.
+fn link_bindings(index: &mut CodeIndex, files: &[String]) {
+    if index.bindings.is_empty() {
+        return;
+    }
+    let (resolved, demoted) = {
+        let file_set: HashSet<&str> = files.iter().map(String::as_str).collect();
+        let defs: HashSet<(&str, &str)> = index
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind != "call")
+            .map(|symbol| (symbol.path.as_str(), symbol.name.as_str()))
+            .collect();
+        let resolved: Vec<Option<String>> = index
+            .bindings
+            .iter()
+            .map(|binding| match binding.kind {
+                BindingKind::PythonModule | BindingKind::PythonFrom => resolve_python(
+                    &file_set,
+                    &defs,
+                    &binding.file,
+                    &binding.spec,
+                    binding.kind == BindingKind::PythonFrom,
+                ),
+                BindingKind::TsNamespace | BindingKind::TsDefault | BindingKind::TsRequire => {
+                    resolve_typescript(&file_set, &binding.file, &binding.spec)
+                }
+            })
+            .collect();
+        let mut by_file: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (position, binding) in index.bindings.iter().enumerate() {
+            by_file.entry(binding.file.as_str()).or_default().push(position);
+        }
+        let demoted: Vec<usize> = index
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| {
+                let Some(CallForm::Path { qualifier: Some(qualifier) }) = &symbol.call_form else {
+                    return false;
+                };
+                let root = qualifier.split('.').next().unwrap_or("");
+                let Some(positions) = by_file.get(symbol.path.as_str()) else {
+                    return false;
+                };
+                let related: Vec<usize> = positions
+                    .iter()
+                    .copied()
+                    .filter(|position| {
+                        index.bindings[*position].local.split('.').next() == Some(root)
+                    })
+                    .collect();
+                !related.is_empty()
+                    && related
+                        .iter()
+                        .all(|position| index.bindings[*position].kind.needs_resolution())
+                    && !related.iter().any(|position| {
+                        index.bindings[*position].local == *qualifier
+                            && resolved[*position].is_some()
+                    })
+            })
+            .map(|(position, _)| position)
+            .collect();
+        (resolved, demoted)
+    };
+    for (binding, resolved) in index.bindings.iter_mut().zip(resolved) {
+        binding.resolved = resolved;
+    }
+    for position in demoted {
+        index.symbols[position].call_form = Some(CallForm::Method);
+    }
+}
+
+/// Where a call resolves to through an import binding.
+struct Link<'a> {
+    /// The indexed file the call reaches.
+    file: &'a str,
+    /// The name the call has in that file. [`None`] for a default import whose
+    /// export is anonymous.
+    name: Option<&'a str>,
+    /// The call is a bare call of a default import's local name.
+    default_import: bool,
+}
+
+/// Import bindings, default exports and definitions of an index, looked up by
+/// file, for the queries that follow a call to the file that defines it.
+struct Linker<'a> {
+    bindings: HashMap<&'a str, Vec<&'a ImportBinding>>,
+    defaults: HashMap<&'a str, Option<&'a str>>,
+    defs: HashSet<(&'a str, &'a str)>,
+}
+
+impl<'a> Linker<'a> {
+    fn new(index: &'a CodeIndex) -> Self {
+        let mut bindings: HashMap<&str, Vec<&ImportBinding>> = HashMap::new();
+        for binding in index.bindings.iter().filter(|binding| binding.resolved.is_some()) {
+            bindings.entry(binding.file.as_str()).or_default().push(binding);
+        }
+        Self {
+            bindings,
+            defaults: index
+                .default_exports
+                .iter()
+                .map(|export| (export.file.as_str(), export.name.as_deref()))
+                .collect(),
+            defs: index
+                .symbols
+                .iter()
+                .filter(|symbol| symbol.kind != "call")
+                .map(|symbol| (symbol.path.as_str(), symbol.name.as_str()))
+                .collect(),
+        }
+    }
+
+    /// The file a call reaches through a resolved binding: `mod.f()` or
+    /// `ns.f()` where `mod` or `ns` is bound to an indexed file, or `foo()`
+    /// where `foo` is a default import. [`None`] for every other call.
+    fn link(&self, call: &'a Symbol) -> Option<Link<'a>> {
+        let bindings = self.bindings.get(call.path.as_str())?;
+        match call.call_form.as_ref()? {
+            CallForm::Path { qualifier: Some(qualifier) } => {
+                let binding = bindings.iter().find(|binding| binding.local == *qualifier)?;
+                Some(Link {
+                    file: binding.resolved.as_deref()?,
+                    name: Some(call.name.as_str()),
+                    default_import: false,
+                })
+            }
+            CallForm::Bare => {
+                let binding = bindings.iter().find(|binding| {
+                    binding.kind == BindingKind::TsDefault && binding.local == call.name
+                })?;
+                let file = binding.resolved.as_deref()?;
+                Some(Link {
+                    file,
+                    name: self.defaults.get(file).copied().flatten(),
+                    default_import: true,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn defines(&self, file: &str, name: &str) -> bool {
+        self.defs.contains(&(file, name))
+    }
+}
+
+/// Files that import `file`: the files whose import statement text names its
+/// stem or path, then the files with an import binding that resolves to it.
+///
+/// The first rule is textual and inferred. A target that merely contains the
+/// stem matches, so a stem such as `lib` or `util` over-selects, and a file
+/// whose stem is `__init__` or `index` is found only by the second rule. The
+/// second rule reads the resolved bindings: Python `from pkg import mod`,
+/// `import pkg.mod` and `import pkg.mod as m`, TypeScript and JavaScript
+/// default, namespace and `require` bindings of a relative path. `require`
+/// calls are also import edges, so a file that requires a module is found by
+/// the first rule too.
 #[must_use]
 pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
     let stem = Path::new(file).file_stem().and_then(|stem| stem.to_str()).unwrap_or(file);
@@ -1224,6 +1838,15 @@ pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
         if (edge.target.contains(stem) || edge.target.contains(file)) && !hits.contains(&edge.from)
         {
             hits.push(edge.from.clone());
+        }
+    }
+    let wanted = file.trim_start_matches("./");
+    for binding in &index.bindings {
+        if binding.file != file
+            && binding.resolved.as_deref() == Some(wanted)
+            && !hits.contains(&binding.file)
+        {
+            hits.push(binding.file.clone());
         }
     }
     hits
@@ -1282,8 +1905,14 @@ pub struct AffectedTest {
 /// `/` separators, and a leading `./` on a changed path is ignored.
 ///
 /// This is static and name-based. A path call's qualifier is shown in the
-/// reason but not checked against the changed file, so `other::add()` matches
-/// an `add` defined in `math.rs`. A call in a macro other than the standard
+/// reason but is checked against the changed file only when the file binds it
+/// by an import that resolves to an indexed file (Python `import calc`,
+/// `import pkg.mod as m`, `from pkg import mod`; TypeScript or JavaScript
+/// `import * as ns`, a default import, or `require`, of a relative path): then
+/// `mod.add()` matches a change to the file `mod` is, and only that one. A
+/// default import called bare, `foo()`, matches a change to the file when it
+/// has a default export. Any other qualifier is not checked, so `other::add()`
+/// matches an `add` defined in `math.rs`. A call in a macro other than the standard
 /// ones [`collect_rust_macro_calls`] reads, or only through a helper, is
 /// missed. A common name defined in a changed file can select tests that call
 /// another function of that name. It reads no coverage data and runs nothing.
@@ -1298,7 +1927,8 @@ pub fn tests_affected(index: &CodeIndex, changed: &[String]) -> Vec<AffectedTest
         .map(|symbol| (symbol.name.as_str(), symbol.path.as_str()))
         .collect();
     defined.sort_unstable();
-    defined.dedup_by_key(|(name, _)| *name);
+    defined.dedup();
+    let linker = Linker::new(index);
     let importers: Vec<(String, &str)> = changed
         .iter()
         .flat_map(|file| impact(index, file).into_iter().map(move |from| (from, *file)))
@@ -1307,7 +1937,7 @@ pub fn tests_affected(index: &CodeIndex, changed: &[String]) -> Vec<AffectedTest
     for test in &index.tests {
         let selected = if changed.contains(test.path.as_str()) {
             Some((AffectedRule::InChangedFile, format!("in changed file {}", test.path)))
-        } else if let Some((call, file)) = index
+        } else if let Some((call, file, default_import)) = index
             .symbols
             .iter()
             .filter(|symbol| {
@@ -1316,13 +1946,35 @@ pub fn tests_affected(index: &CodeIndex, changed: &[String]) -> Vec<AffectedTest
                     && (test.line..=test.end_line).contains(&symbol.line)
             })
             .filter_map(|call| {
-                defined.iter().find(|(name, _)| *name == call.name).map(|(_, file)| (call, *file))
+                // A call through a resolved import binding reaches one file, and
+                // matches only a change to that file. Any other call matches the
+                // first changed file that defines its name.
+                let (file, default_import) = match linker.link(call) {
+                    Some(link) => {
+                        let reached = match link.name {
+                            Some(name) => defined
+                                .iter()
+                                .any(|(known, file)| *known == name && *file == link.file),
+                            None => changed.contains(link.file),
+                        };
+                        (reached.then_some(link.file)?, link.default_import)
+                    }
+                    None => {
+                        let (_, file) = defined.iter().find(|(name, _)| *name == call.name)?;
+                        (*file, false)
+                    }
+                };
+                Some((call, file, default_import))
             })
-            .min_by_key(|(call, _)| call.call_form.as_ref().map_or(0, CallForm::rank))
+            .min_by_key(|(call, _, _)| call.call_form.as_ref().map_or(0, CallForm::rank))
         {
             let name = &call.name;
             let form = call.call_form.clone().unwrap_or(CallForm::Bare);
-            let shown = form.describe(name, &call.path);
+            let shown = if default_import {
+                format!("{name} (default import)")
+            } else {
+                form.describe(name, &call.path)
+            };
             if form == CallForm::Method {
                 Some((
                     AffectedRule::CallsChangedNameAsMethod,
@@ -1384,21 +2036,55 @@ pub fn importers_of(index: &CodeIndex, target_file: &str) -> Vec<String> {
 /// returned once. An unknown name returns an empty vector. Only symbols the
 /// parser stored are read: a missing call is not invented, and a method call
 /// is not resolved to a type.
+///
+/// A path call through an import binding that resolves to an indexed file
+/// (see [`ImportBinding`]) names that file: `file:line add (path m.add,
+/// resolved to pkg/mod.py)`, with `, which defines no add` when that file has
+/// no definition of the name (it may re-export it, which is not followed). A
+/// bare call of a TypeScript or JavaScript default import is listed under its
+/// local name with `(default import from file)`, and also under the name of the
+/// default export when the file declares one: `file:line add (default import
+/// foo from lib/add.ts)`.
 #[must_use]
 pub fn callers_of(index: &CodeIndex, name: &str) -> Vec<String> {
-    let mut calls: Vec<&Symbol> = index
-        .symbols
-        .iter()
-        .filter(|symbol| symbol.kind == "call" && symbol.name == name)
-        .collect();
-    calls.sort_by_key(|symbol| symbol.call_form.as_ref().map_or(0, CallForm::rank));
+    let linker = Linker::new(index);
+    let mut found: Vec<(u8, String)> = Vec::new();
+    for symbol in index.symbols.iter().filter(|symbol| symbol.kind == "call") {
+        let rank = symbol.call_form.as_ref().map_or(0, CallForm::rank);
+        let link = linker.link(symbol);
+        let shown = if symbol.name == name {
+            let mut shown = symbol.call_form.as_ref().map_or_else(
+                || symbol.name.clone(),
+                |form| form.describe(&symbol.name, &symbol.path),
+            );
+            match &link {
+                Some(link) if link.default_import => {
+                    shown = format!("{shown} (default import from {})", link.file);
+                }
+                Some(link) => {
+                    shown.pop();
+                    shown.push_str(&format!(", resolved to {}", link.file));
+                    if !linker.defines(link.file, name) {
+                        shown.push_str(&format!(", which defines no {name}"));
+                    }
+                    shown.push(')');
+                }
+                None => {}
+            }
+            shown
+        } else {
+            match link {
+                Some(link) if link.default_import && link.name == Some(name) => {
+                    format!("{name} (default import {} from {})", symbol.name, link.file)
+                }
+                _ => continue,
+            }
+        };
+        found.push((rank, format!("{}:{} {shown}", symbol.path, symbol.line)));
+    }
+    found.sort_by_key(|(rank, _)| *rank);
     let mut hits = Vec::new();
-    for symbol in calls {
-        let shown = symbol
-            .call_form
-            .as_ref()
-            .map_or_else(|| symbol.name.clone(), |form| form.describe(&symbol.name, &symbol.path));
-        let hit = format!("{}:{} {shown}", symbol.path, symbol.line);
+    for (_, hit) in found {
         if !hits.contains(&hit) {
             hits.push(hit);
         }
@@ -1653,11 +2339,40 @@ pub struct DependencyEdge {
     pub kind: DependencyKind,
 }
 
+/// What one dependency edge declares beyond its existence: whether the
+/// dependency is optional and which of its features the depender turns on.
+///
+/// An edge declared more than once (the same dependency under `[dependencies]`
+/// and under `[target.<cfg>.dependencies]`) is merged: optional only when every
+/// entry is, default features on when any entry leaves them on, and the
+/// features are the union.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeFeatures {
+    pub optional: bool,
+    /// `default-features` is not `false`.
+    pub default_features: bool,
+    pub features: BTreeSet<String>,
+}
+
+impl EdgeFeatures {
+    fn merge(&mut self, other: Self) {
+        self.optional &= other.optional;
+        self.default_features |= other.default_features;
+        self.features.extend(other.features);
+    }
+}
+
 /// The workspace members and the dependency edges between them, sorted.
+///
+/// `features` holds, for each member, the feature names its manifest declares;
+/// `edge_details` holds an [`EdgeFeatures`] for each edge. Both are read from
+/// the manifests only: nothing resolves which features end up enabled.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DependencyGraph {
     pub crates: BTreeSet<String>,
     pub edges: BTreeSet<DependencyEdge>,
+    pub features: BTreeMap<String, BTreeSet<String>>,
+    pub edge_details: BTreeMap<DependencyEdge, EdgeFeatures>,
 }
 
 /// Dependencies of each manifest table kind, including the same tables under
@@ -1704,15 +2419,27 @@ fn dependency_package<'a>(
     key
 }
 
+/// A relative path split into its components, without empty or `.` ones.
+fn path_components(path: &str) -> Vec<String> {
+    path.split('/').filter(|part| !part.is_empty() && *part != ".").map(str::to_string).collect()
+}
+
 /// The directories that may hold workspace members, and the directory named in
 /// an error when there are none.
 ///
-/// A root `Cargo.toml` with `[workspace] members = [...]` decides: each entry
-/// is a directory, or a directory followed by `/*` (every directory directly
-/// under it), minus `exclude` entries. A workspace with no such list falls back
-/// to the directories under `crates/`, or under the workspace itself when there
-/// is no `crates/`. Any other glob (`**`, `?`, `[..]`, or `*` anywhere but the
-/// last segment) and any path that is absolute or contains `..` is an error
+/// A root `Cargo.toml` with `[workspace] members = [...]` decides. Each entry is
+/// a directory, or a glob in the `glob` crate's syntax, the one Cargo expands
+/// `members` with: `*` and `?` within a path component, `[abc]` and `[!abc]`
+/// classes, and `**` as a whole component for the directory and everything
+/// below it (see the `workspace_glob` module). A glob match that has no
+/// `Cargo.toml` is skipped, as Cargo skips it; a plain directory without one is
+/// an error, and so is a glob that matches no directory.
+///
+/// `exclude` is read as Cargo reads it: each entry is a literal path, with no
+/// glob expansion, and drops every member at or under it, unless a `members`
+/// entry names that path literally. A workspace with no `members` list falls
+/// back to the directories under `crates/`, or under the workspace itself when
+/// there is no `crates/`. A path that is absolute or contains `..` is an error
 /// rather than a silent skip, so a baseline never lacks a crate it should have.
 fn member_directories(workspace: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
     let manifest = workspace.join("Cargo.toml");
@@ -1742,66 +2469,133 @@ fn member_directories(workspace: &Path) -> Result<(PathBuf, Vec<PathBuf>), Strin
         let pattern = pattern.strip_prefix("./").unwrap_or(pattern).trim_end_matches('/');
         let unsafe_path =
             Path::new(pattern).is_absolute() || pattern.split('/').any(|part| part == "..");
-        let body = pattern.strip_suffix("/*").unwrap_or(pattern);
-        if unsafe_path || body.contains(['*', '?', '[', '{']) {
+        if unsafe_path {
             return Err(format!(
-                "workspace member pattern {pattern:?} is not supported: use a directory or `dir/*`, inside the workspace"
+                "workspace member pattern {pattern:?} is not supported: use a path inside the workspace, without `..`"
             ));
         }
         Ok(pattern.to_string())
     };
-    let relative = |path: &Path| {
-        path.strip_prefix(workspace)
-            .map(|rest| rest.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default()
-    };
-    // An `exclude` entry is expanded the way a member is, so `tools/*` drops
-    // each directory under `tools/`. An entry that names nothing is harmless.
-    let mut excluded = BTreeSet::<String>::new();
-    for pattern in &exclude {
-        let pattern = clean(pattern)?;
-        match pattern.strip_suffix("/*") {
-            Some(parent) => {
-                for entry in fs::read_dir(workspace.join(parent)).into_iter().flatten().flatten() {
-                    excluded.insert(relative(&entry.path()));
-                }
-            }
-            None => {
-                excluded.insert(pattern);
-            }
-        }
-    }
+    let patterns = members.iter().map(|pattern| clean(pattern)).collect::<Result<Vec<_>, _>>()?;
+    let explicit: Vec<Vec<String>> =
+        patterns.iter().map(|pattern| path_components(pattern)).collect();
+    let excluded: Vec<Vec<String>> = exclude.iter().map(|path| path_components(path)).collect();
     let mut directories = BTreeSet::new();
-    for pattern in &members {
-        let pattern = clean(pattern)?;
-        let found: Vec<PathBuf> = match pattern.strip_suffix("/*") {
-            Some(parent) => {
-                let parent_path = workspace.join(parent);
-                fs::read_dir(&parent_path)
-                    .map_err(|error| format!("could not read {}: {error}", parent_path.display()))?
-                    .flatten()
-                    .map(|entry| entry.path())
-                    .filter(|path| path.is_dir())
-                    .collect()
+    for pattern in &patterns {
+        let found: Vec<PathBuf> = if workspace_glob::has_glob_syntax(pattern) {
+            let matched =
+                workspace_glob::expand(workspace, pattern, workspace_glob::Dialect::Cargo)?;
+            if matched.is_empty() {
+                return Err(format!("workspace member pattern {pattern:?} matches no directory"));
             }
-            None => {
-                let path = workspace.join(&pattern);
-                if !path.join("Cargo.toml").exists() {
-                    return Err(format!(
-                        "workspace member {pattern:?} has no Cargo.toml at {}",
-                        path.display()
-                    ));
-                }
-                vec![path]
+            matched.into_iter().filter(|path| path.join("Cargo.toml").exists()).collect()
+        } else {
+            let path = workspace.join(pattern);
+            if !path.join("Cargo.toml").exists() {
+                return Err(format!(
+                    "workspace member {pattern:?} has no Cargo.toml at {}",
+                    path.display()
+                ));
             }
+            vec![path]
         };
         for path in found {
-            if !excluded.contains(&relative(&path)) {
+            let relative = path
+                .strip_prefix(workspace)
+                .map(|rest| path_components(&rest.to_string_lossy().replace('\\', "/")))
+                .unwrap_or_default();
+            let dropped = excluded.iter().any(|prefix| relative.starts_with(prefix))
+                && !explicit.iter().any(|prefix| relative.starts_with(prefix));
+            if !dropped {
                 directories.insert(path);
             }
         }
     }
     Ok((workspace.to_path_buf(), directories.into_iter().collect()))
+}
+
+/// Whether `workspace` looks like a Cargo workspace: its root `Cargo.toml` has a
+/// `[workspace]` table (or cannot be read as TOML, so the error surfaces where
+/// the graph is built), or a member directory holds a `Cargo.toml`. This only
+/// decides whether the Cargo graph is part of a genome; it checks nothing else.
+#[must_use]
+pub fn has_cargo_workspace(workspace: &Path) -> bool {
+    let root = workspace.join("Cargo.toml");
+    if root.exists() {
+        match fs::read_to_string(&root)
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        {
+            Some(value) if value.get("workspace").is_none() => {}
+            _ => return true,
+        }
+    }
+    fs::read_dir(member_root(workspace))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| entry.path().join("Cargo.toml").exists())
+}
+
+/// The feature names a manifest declares: the keys of `[features]`, and the
+/// implicit feature of each optional dependency that no `dep:` entry names.
+fn declared_features(manifest: &toml::Value) -> BTreeSet<String> {
+    let table = manifest.get("features").and_then(|value| value.as_table());
+    let mut names: BTreeSet<String> =
+        table.map(|table| table.keys().cloned().collect()).unwrap_or_default();
+    let named_by_dep: BTreeSet<&str> = table
+        .into_iter()
+        .flat_map(|table| table.values())
+        .filter_map(|value| value.as_array())
+        .flatten()
+        .filter_map(|item| item.as_str())
+        .filter_map(|item| item.strip_prefix("dep:"))
+        .collect();
+    for (_, dependencies) in dependency_tables(manifest) {
+        for (key, spec) in dependencies {
+            let optional = spec.get("optional").and_then(|flag| flag.as_bool()) == Some(true);
+            if optional && !named_by_dep.contains(key.as_str()) {
+                names.insert(key.clone());
+            }
+        }
+    }
+    names
+}
+
+/// What a dependency entry declares about optionality and features. An entry
+/// with `workspace = true` adds its own `features` to the ones on the
+/// `[workspace.dependencies]` entry and takes `default-features` from that
+/// entry; `optional` is always the member's own.
+fn dependency_features(
+    key: &str,
+    spec: &toml::Value,
+    workspace_deps: &toml::Table,
+) -> EdgeFeatures {
+    let flag = |value: &toml::Value, names: [&str; 2]| {
+        names.iter().find_map(|name| value.get(name).and_then(|flag| flag.as_bool()))
+    };
+    let list = |value: &toml::Value| -> BTreeSet<String> {
+        value
+            .get("features")
+            .and_then(|items| items.as_array())
+            .map(|items| {
+                items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect()
+            })
+            .unwrap_or_default()
+    };
+    const DEFAULT: [&str; 2] = ["default-features", "default_features"];
+    let mut features = list(spec);
+    let mut default_features = flag(spec, DEFAULT).unwrap_or(true);
+    let inherits = spec.get("workspace").and_then(|flag| flag.as_bool()) == Some(true);
+    if let Some(inherited) = workspace_deps.get(key).filter(|_| inherits) {
+        features.extend(list(inherited));
+        default_features = flag(inherited, DEFAULT).unwrap_or(true);
+    }
+    EdgeFeatures {
+        optional: flag(spec, ["optional", "optional"]).unwrap_or(false),
+        default_features,
+        features,
+    }
 }
 
 /// The dependency graph between the crates of a Cargo workspace.
@@ -1816,14 +2610,17 @@ fn member_directories(workspace: &Path) -> Result<(PathBuf, Vec<PathBuf>), Strin
 /// with `workspace = true` is resolved through `[workspace.dependencies]` in the
 /// workspace's own `Cargo.toml` when that table renames the package.
 /// `[dependencies]`, `[dev-dependencies]` and `[build-dependencies]` stay apart
-/// as [`DependencyKind`], including under `[target.<cfg>.*]`. Cargo workspaces
-/// only: `members` patterns beyond a directory or `dir/*` are an error, and
-/// nothing is run.
+/// as [`DependencyKind`], including under `[target.<cfg>.*]`. Each member's
+/// declared feature names and each edge's optional flag and enabled features
+/// are recorded too (see [`EdgeFeatures`]). Nothing is run, and no lock file is
+/// read. Path dependencies outside `members` that Cargo would add as implicit
+/// members are not followed.
 ///
 /// # Errors
-/// When the member directory cannot be read, a manifest cannot be read or is not
-/// valid TOML, or no member has a package name. An unreadable manifest is an
-/// error here, not a skipped crate, so a baseline never silently lacks one.
+/// When the member directory cannot be read, a member pattern is malformed, a
+/// manifest cannot be read or is not valid TOML, or no member has a package
+/// name. An unreadable manifest is an error here, not a skipped crate, so a
+/// baseline never silently lacks one.
 pub fn workspace_dependency_graph(workspace: &Path) -> Result<DependencyGraph, String> {
     let root_manifest = workspace.join("Cargo.toml");
     let workspace_deps = if root_manifest.exists() {
@@ -1865,21 +2662,26 @@ pub fn workspace_dependency_graph(workspace: &Path) -> Result<DependencyGraph, S
     }
     let crates: BTreeSet<String> = members.iter().map(|(name, _)| name.clone()).collect();
     let mut edges = BTreeSet::new();
+    let mut features = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut edge_details = BTreeMap::<DependencyEdge, EdgeFeatures>::new();
     for (name, manifest) in &members {
+        features.entry(name.clone()).or_default().extend(declared_features(manifest));
         for (kind, table) in dependency_tables(manifest) {
             for (key, spec) in table {
                 let target = dependency_package(key, spec, &workspace_deps);
                 if target != name && crates.contains(target) {
-                    edges.insert(DependencyEdge {
-                        from: name.clone(),
-                        to: target.to_string(),
-                        kind,
-                    });
+                    let edge = DependencyEdge { from: name.clone(), to: target.to_string(), kind };
+                    let details = dependency_features(key, spec, &workspace_deps);
+                    edge_details
+                        .entry(edge.clone())
+                        .and_modify(|known| known.merge(details.clone()))
+                        .or_insert(details);
+                    edges.insert(edge);
                 }
             }
         }
     }
-    Ok(DependencyGraph { crates, edges })
+    Ok(DependencyGraph { crates, edges, features, edge_details })
 }
 
 #[must_use]
@@ -1927,11 +2729,11 @@ pub fn unmatched_boundaries(workspace: &Path, rules: &[Boundary]) -> Vec<String>
 mod tests {
     use super::{
         boundary_forbids, callers_of, check_workspace_boundaries, definition_sources,
-        definitions_named, impact, importers_of, index_path, index_path_cached, parse_go_lines,
-        parse_python_lines, parse_rust_lines, parse_typescript_lines, search_content,
-        tests_affected, workspace_dependency_graph, AffectedRule, Boundary, CallForm, CodeIndex,
-        ContentHit, DependencyEdge, DependencyKind, ImportEdge, IndexCache, ParserKind,
-        Relationship, Symbol,
+        definitions_named, has_cargo_workspace, impact, importers_of, index_path,
+        index_path_cached, parse_go_lines, parse_python_lines, parse_rust_lines,
+        parse_typescript_lines, search_content, tests_affected, workspace_dependency_graph,
+        AffectedRule, Boundary, CallForm, CodeIndex, ContentHit, DependencyEdge, DependencyKind,
+        ImportEdge, IndexCache, ParserKind, Relationship, Symbol,
     };
     use std::collections::BTreeSet;
     use std::fs;
@@ -2104,7 +2906,6 @@ mod tests {
         );
         // Not a member: it is not listed.
         write_at(dir.path(), "apps/other", "[package]\nname = \"other\"\n");
-        // A glob in `exclude` drops every directory under it, as the same glob would in `members`.
         write_at(dir.path(), "legacy/a", "[package]\nname = \"legacy-a\"\n");
         write_at(dir.path(), "legacy/b", "[package]\nname = \"legacy-b\"\n");
         let manifest = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
@@ -2112,14 +2913,16 @@ mod tests {
             dir.path().join("Cargo.toml"),
             manifest.replace("\"apps/web\"]", "\"apps/web\", \"legacy/*\"]").replace(
                 "exclude = [\"tools/old\"]",
-                "exclude = [\"tools/old\", \"legacy/*\", \"nowhere/*\"]",
+                "exclude = [\"tools/old\", \"legacy/a\", \"nowhere/*\"]",
             ),
         )
         .unwrap();
+        // `exclude` is a literal path, as in Cargo: `legacy/a` drops that member and
+        // `nowhere/*` (a glob, which Cargo does not expand there) names nothing.
         let graph = workspace_dependency_graph(dir.path()).unwrap();
         assert_eq!(
             graph.crates.iter().map(String::as_str).collect::<Vec<_>>(),
-            ["core", "gen", "web"]
+            ["core", "gen", "legacy-b", "web"]
         );
         let expected: BTreeSet<DependencyEdge> = [
             edge("gen", "core", DependencyKind::Normal),
@@ -2130,15 +2933,140 @@ mod tests {
         assert_eq!(graph.edges, expected);
     }
 
+    fn members_of(dir: &std::path::Path, members: &str, exclude: &str) -> Vec<String> {
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[workspace]\nmembers = [{members}]\nexclude = [{exclude}]\n"),
+        )
+        .unwrap();
+        workspace_dependency_graph(dir).unwrap().crates.into_iter().collect()
+    }
+
+    #[test]
+    fn member_globs_cover_recursive_prefix_suffix_and_class_patterns_and_literal_exclude() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, name) in [
+            ("crates/core", "core"),
+            ("crates/lib-a", "lib-a"),
+            ("crates/lib-b", "lib-b"),
+            ("crates/x-plugin", "x-plugin"),
+            ("deep/one/two/leaf", "leaf"),
+            ("deep/one/mid", "mid"),
+            ("tools/t1", "t1"),
+            ("tools/t2", "t2"),
+        ] {
+            write_at(dir.path(), path, &format!("[package]\nname = \"{name}\"\n"));
+        }
+        // A directory that matches a glob but has no Cargo.toml is skipped, as Cargo skips it.
+        fs::create_dir_all(dir.path().join("crates/no-manifest")).unwrap();
+        fs::create_dir_all(dir.path().join("deep/one/two/empty")).unwrap();
+        let at = dir.path();
+        assert_eq!(members_of(at, "\"crates/lib-*\"", ""), ["lib-a", "lib-b"]);
+        assert_eq!(members_of(at, "\"crates/*-plugin\"", ""), ["x-plugin"]);
+        assert_eq!(members_of(at, "\"crates/lib-?\"", ""), ["lib-a", "lib-b"]);
+        assert_eq!(members_of(at, "\"crates/lib-[a]\"", ""), ["lib-a"]);
+        assert_eq!(members_of(at, "\"crates/lib-[!a]\"", ""), ["lib-b"]);
+        assert_eq!(members_of(at, "\"deep/**\"", ""), ["leaf", "mid"]);
+        assert_eq!(members_of(at, "\"deep/**/leaf\"", ""), ["leaf"]);
+        assert_eq!(members_of(at, "\"**/t?\"", ""), ["t1", "t2"]);
+        assert_eq!(members_of(at, "\"cr*/c*\", \"tools/t1\"", ""), ["core", "t1"]);
+        // `exclude` is a literal path prefix: it drops a directory and what is below it.
+        assert_eq!(members_of(at, "\"deep/**\"", "\"deep/one/two\""), ["mid"]);
+        assert_eq!(members_of(at, "\"crates/lib-*\"", "\"crates/lib-a\""), ["lib-b"]);
+        // A member named literally wins over `exclude`; a glob member does not.
+        assert_eq!(members_of(at, "\"crates/lib-a\"", "\"crates/lib-a\""), ["lib-a"]);
+        // An `exclude` glob is not expanded, so it drops nothing here.
+        assert_eq!(members_of(at, "\"tools/*\"", "\"tools/*\""), ["t1", "t2"]);
+    }
+
+    #[test]
+    fn features_and_per_edge_feature_sets_are_recorded_and_merged() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.dependencies]\n\
+             util = { path = \"crates/util\", features = [\"base\"], default-features = false }\n",
+        )
+        .unwrap();
+        write_member(
+            dir.path(),
+            "util",
+            "[package]\nname = \"util\"\n[features]\nbase = []\nextra = []\n",
+        );
+        write_member(
+            dir.path(),
+            "core",
+            "[package]\nname = \"core\"\n[features]\ndefault = [\"fast\"]\nfast = []\nnet = [\"dep:util\"]\n\
+             [dependencies]\nutil = { path = \"../util\", optional = true, features = [\"extra\"] }\n\
+             serde = { version = \"1\", optional = true }\n",
+        );
+        write_member(
+            dir.path(),
+            "app",
+            "[package]\nname = \"app\"\n[dependencies]\ncore = { path = \"../core\", default-features = false, features = [\"net\", \"fast\"] }\n\
+             util = { workspace = true, features = [\"extra\"] }\n\
+             [target.'cfg(unix)'.dependencies]\ncore = { path = \"../core\", features = [\"fast\"], optional = true }\n\
+             [dev-dependencies]\nutil = { path = \"../util\" }\n",
+        );
+        let graph = workspace_dependency_graph(dir.path()).unwrap();
+        let names = |crate_name: &str| -> Vec<&str> {
+            graph.features[crate_name].iter().map(String::as_str).collect()
+        };
+        assert_eq!(names("util"), ["base", "extra"]);
+        // `net` uses `dep:util`, so `util` is not an implicit feature; `serde` is.
+        assert_eq!(names("core"), ["default", "fast", "net", "serde"]);
+        // An optional entry under `[target.<cfg>.dependencies]` is an implicit feature too.
+        assert_eq!(names("app"), ["core"]);
+        let details = |from: &str, to: &str, kind| &graph.edge_details[&edge(from, to, kind)];
+        let features = |list: &[&str]| -> BTreeSet<String> {
+            list.iter().map(|item| (*item).to_string()).collect()
+        };
+        // Two entries for one edge merge: the second is optional but the first is not,
+        // defaults stay on because one entry leaves them on, and the features are united.
+        let core = details("app", "core", DependencyKind::Normal);
+        assert!(!core.optional && core.default_features);
+        assert_eq!(core.features, features(&["fast", "net"]));
+        // `workspace = true` adds its features to the workspace entry's and takes its default-features.
+        let util = details("app", "util", DependencyKind::Normal);
+        assert!(!util.optional && !util.default_features);
+        assert_eq!(util.features, features(&["base", "extra"]));
+        let dev = details("app", "util", DependencyKind::Dev);
+        assert!(dev.default_features && dev.features.is_empty());
+        let optional = details("core", "util", DependencyKind::Normal);
+        assert!(optional.optional && optional.default_features);
+        assert_eq!(optional.features, features(&["extra"]));
+        assert_eq!(graph.edges.len(), graph.edge_details.len());
+    }
+
+    #[test]
+    fn a_workspace_with_a_package_json_and_cargo_members_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_cargo_workspace(dir.path()));
+        fs::write(dir.path().join("package.json"), "{\"workspaces\":[\"packages/*\"]}").unwrap();
+        fs::create_dir_all(dir.path().join("packages/a")).unwrap();
+        assert!(!has_cargo_workspace(dir.path()), "a bare package.json tree is not Cargo");
+        write_member(dir.path(), "a", "[package]\nname = \"a\"\n");
+        assert!(has_cargo_workspace(dir.path()), "a manifest under crates/");
+        fs::remove_dir_all(dir.path().join("crates")).unwrap();
+        fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"solo\"\n").unwrap();
+        assert!(!has_cargo_workspace(dir.path()), "a lone package is not a workspace");
+        fs::write(dir.path().join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        assert!(has_cargo_workspace(dir.path()));
+        fs::write(dir.path().join("Cargo.toml"), "[workspace\n").unwrap();
+        assert!(has_cargo_workspace(dir.path()), "a broken manifest must surface as an error");
+    }
+
     #[test]
     fn a_member_pattern_it_cannot_expand_or_a_missing_member_is_an_error_not_a_skip() {
         let dir = tempfile::tempdir().unwrap();
         write_member(dir.path(), "core", "[package]\nname = \"core\"\n");
         for (members, wanted) in [
-            ("\"crates/**\"", "not supported"),
-            ("\"cr*/core\"", "not supported"),
             ("\"../outside\"", "not supported"),
+            ("\"/etc\"", "not supported"),
             ("\"crates/missing\"", "has no Cargo.toml"),
+            ("\"crates/nothing-*\"", "matches no directory"),
+            ("\"crates/[core\"", "invalid workspace pattern"),
+            ("\"crates/co**\"", "invalid workspace pattern"),
         ] {
             fs::write(
                 dir.path().join("Cargo.toml"),
@@ -3915,5 +4843,431 @@ fn checks(f: &mut String, value: Option<i32>) {
                 "calls add defined in src/math.ts".to_string()
             )]
         );
+    }
+
+    /// What `local` resolves to in `file`, for the bindings of that name.
+    fn resolved_binding(index: &CodeIndex, file: &str, local: &str) -> Option<String> {
+        index
+            .bindings
+            .iter()
+            .find(|binding| binding.file == file && binding.local == local)
+            .and_then(|binding| binding.resolved.clone())
+    }
+
+    /// [`selected`], keeping only the tests that call a changed definition:
+    /// every test in a file that imports a changed file also matches the
+    /// weaker import rule, which these tests do not look at.
+    fn selected_by_call(
+        dir: &tempfile::TempDir,
+        changed: &[&str],
+    ) -> Vec<(String, AffectedRule, String)> {
+        selected(dir, changed)
+            .into_iter()
+            .filter(|(_, rule, _)| *rule != AffectedRule::ImportsChangedFile)
+            .collect()
+    }
+
+    fn path_form(qualifier: &str) -> CallForm {
+        CallForm::Path { qualifier: Some(qualifier.into()) }
+    }
+
+    #[test]
+    fn python_from_import_of_a_module_makes_its_calls_path_calls_resolved_to_the_file() {
+        let dir = workspace(&[
+            ("pkg/__init__.py", "class Config:\n    pass\n\ndef shadowed():\n    pass\n"),
+            ("pkg/mod.py", "def func():\n    return 1\n"),
+            ("pkg/other.py", "def func():\n    return 2\n"),
+            ("pkg/shadowed.py", "def func():\n    return 3\n"),
+            (
+                "app.py",
+                "from pkg import mod\nfrom pkg import other as o\nfrom pkg import Config, shadowed, missing\n\ndef run():\n    mod.func()\n    o.func()\n    Config.func()\n    shadowed.func()\n    missing.func()\n    mod.sub.func()\n",
+            ),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        // `mod` and `o` are modules. `Config` is a class, `shadowed` is a
+        // function that `pkg/__init__.py` defines (an attribute wins over a
+        // submodule), and `missing` is not indexed: those stay method calls.
+        assert_eq!(
+            call_forms_in(&index, "app.py"),
+            vec![
+                ("func".into(), 6, path_form("mod")),
+                ("func".into(), 7, path_form("o")),
+                ("func".into(), 8, CallForm::Method),
+                ("func".into(), 9, CallForm::Method),
+                ("func".into(), 10, CallForm::Method),
+                ("func".into(), 11, CallForm::Method),
+            ]
+        );
+        assert_eq!(resolved_binding(&index, "app.py", "mod"), Some("pkg/mod.py".into()));
+        assert_eq!(resolved_binding(&index, "app.py", "o"), Some("pkg/other.py".into()));
+        assert_eq!(resolved_binding(&index, "app.py", "Config"), None);
+        assert_eq!(resolved_binding(&index, "app.py", "shadowed"), None);
+        assert_eq!(
+            callers_of(&index, "func"),
+            vec![
+                "app.py:6 func (path mod.func, resolved to pkg/mod.py)".to_string(),
+                "app.py:7 func (path o.func, resolved to pkg/other.py)".to_string(),
+                "app.py:8 func (method, receiver type unknown)".to_string(),
+                "app.py:9 func (method, receiver type unknown)".to_string(),
+                "app.py:10 func (method, receiver type unknown)".to_string(),
+                "app.py:11 func (method, receiver type unknown)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn python_relative_from_imports_and_packages_resolve_from_the_importing_file() {
+        let dir = workspace(&[
+            ("lib/__init__.py", ""),
+            ("lib/util.py", "def helper():\n    pass\n"),
+            ("lib/sub/__init__.py", "def deep():\n    pass\n"),
+            ("lib/sub/leaf.py", "def deep():\n    pass\n"),
+            (
+                "lib/use.py",
+                "from . import util\nfrom .sub import leaf\nfrom .. import util as outer\n\ndef run():\n    util.helper()\n    leaf.deep()\n    outer.helper()\n",
+            ),
+            ("lib/sub/inner.py", "from .. import util\nfrom . import leaf\n\ndef run():\n    util.helper()\n    leaf.deep()\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(resolved_binding(&index, "lib/use.py", "util"), Some("lib/util.py".into()));
+        assert_eq!(resolved_binding(&index, "lib/use.py", "leaf"), Some("lib/sub/leaf.py".into()));
+        // `from .. import util` in `lib/use.py` leaves the index root.
+        assert_eq!(resolved_binding(&index, "lib/use.py", "outer"), None);
+        assert_eq!(
+            resolved_binding(&index, "lib/sub/inner.py", "util"),
+            Some("lib/util.py".into())
+        );
+        assert_eq!(
+            resolved_binding(&index, "lib/sub/inner.py", "leaf"),
+            Some("lib/sub/leaf.py".into())
+        );
+        assert_eq!(
+            call_forms_in(&index, "lib/use.py"),
+            vec![
+                ("helper".into(), 6, path_form("util")),
+                ("deep".into(), 7, path_form("leaf")),
+                ("helper".into(), 8, CallForm::Method),
+            ]
+        );
+    }
+
+    #[test]
+    fn python_from_import_of_a_package_resolves_to_its_init_file_and_a_src_layout_resolves() {
+        let dir = workspace(&[
+            ("src/shop/__init__.py", ""),
+            ("src/shop/cart/__init__.py", "def total():\n    return 0\n"),
+            ("src/shop/prices.py", "def total():\n    return 1\n"),
+            (
+                "tests/test_cart.py",
+                "from shop import cart\nfrom shop import prices\n\ndef test_cart():\n    assert cart.total() == 0\n\ndef test_prices():\n    assert prices.total() == 1\n",
+            ),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(
+            resolved_binding(&index, "tests/test_cart.py", "cart"),
+            Some("src/shop/cart/__init__.py".into())
+        );
+        assert_eq!(
+            resolved_binding(&index, "tests/test_cart.py", "prices"),
+            Some("src/shop/prices.py".into())
+        );
+        // A package's `__init__.py` is the file a change to the package touches.
+        assert_eq!(
+            selected_by_call(&dir, &["src/shop/cart/__init__.py"]),
+            vec![(
+                "tests/test_cart.py::test_cart".to_string(),
+                AffectedRule::CallsChangedSymbol,
+                "calls total (path cart.total) defined in src/shop/cart/__init__.py".to_string()
+            )]
+        );
+        assert_eq!(
+            impact(&index, "src/shop/cart/__init__.py"),
+            vec!["tests/test_cart.py".to_string()]
+        );
+    }
+
+    #[test]
+    fn python_module_names_that_match_more_than_one_file_are_not_resolved() {
+        let dir = workspace(&[
+            ("a/dup.py", "def total():\n    pass\n"),
+            ("b/dup.py", "def total():\n    pass\n"),
+            ("c/test_amb.py", "import dup\nfrom a import dup as first\n\ndef test_amb():\n    dup.total()\n    first.total()\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        // `dup` matches `a/dup.py` and `b/dup.py`. `import dup` stays a path
+        // call, as it always did, but it names no file.
+        assert_eq!(resolved_binding(&index, "c/test_amb.py", "dup"), None);
+        assert_eq!(
+            call_forms_in(&index, "c/test_amb.py"),
+            vec![("total".into(), 5, path_form("dup")), ("total".into(), 6, path_form("first"))]
+        );
+        // `from a import dup` names `a/dup.py` exactly, so it is unique. `a`
+        // has no `__init__.py`; a namespace package is accepted.
+        assert_eq!(resolved_binding(&index, "c/test_amb.py", "first"), Some("a/dup.py".into()));
+    }
+
+    #[test]
+    fn python_import_forms_of_a_module_are_resolved_against_the_defining_file() {
+        let dir = workspace(&[
+            ("pkg/__init__.py", ""),
+            ("pkg/mod.py", "def func():\n    return 1\n"),
+            ("pkg/other.py", "def func():\n    return 2\n"),
+            (
+                "test_forms.py",
+                "import pkg.mod as m\nimport pkg.other\nfrom pkg import mod\n\ndef test_alias():\n    assert m.func() == 1\n\ndef test_dotted():\n    assert pkg.other.func() == 2\n\ndef test_from():\n    assert mod.func() == 1\n",
+            ),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(resolved_binding(&index, "test_forms.py", "m"), Some("pkg/mod.py".into()));
+        assert_eq!(
+            resolved_binding(&index, "test_forms.py", "pkg.other"),
+            Some("pkg/other.py".into())
+        );
+        // `import pkg.other` also binds `pkg`, to `pkg/__init__.py`.
+        assert_eq!(
+            resolved_binding(&index, "test_forms.py", "pkg"),
+            Some("pkg/__init__.py".into())
+        );
+        // `pkg/other.py` changed: only the test that reaches it is selected,
+        // though `pkg/mod.py` defines a `func` too.
+        assert_eq!(
+            selected_by_call(&dir, &["pkg/other.py"]),
+            vec![(
+                "test_forms.py::test_dotted".to_string(),
+                AffectedRule::CallsChangedSymbol,
+                "calls func (path pkg.other.func) defined in pkg/other.py".to_string()
+            )]
+        );
+        assert_eq!(
+            selected_by_call(&dir, &["pkg/mod.py"]),
+            vec![
+                (
+                    "test_forms.py::test_alias".to_string(),
+                    AffectedRule::CallsChangedSymbol,
+                    "calls func (path m.func) defined in pkg/mod.py".to_string()
+                ),
+                (
+                    "test_forms.py::test_from".to_string(),
+                    AffectedRule::CallsChangedSymbol,
+                    "calls func (path mod.func) defined in pkg/mod.py".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn python_from_import_binding_makes_impact_and_tests_affected_follow_it() {
+        let dir = workspace(&[
+            ("pkg/__init__.py", ""),
+            ("pkg/mod.py", "def func():\n    return 1\n"),
+            ("pkg/elsewhere.py", "def func():\n    return 2\n"),
+            ("app.py", "from pkg import mod\n\ndef run():\n    return mod.func()\n"),
+            ("test_app.py", "from pkg import mod\n\ndef test_it():\n    assert mod.func() == 1\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        let mut importers = impact(&index, "pkg/mod.py");
+        importers.sort();
+        assert_eq!(importers, vec!["app.py".to_string(), "test_app.py".to_string()]);
+        // Before bindings, a change to `pkg/elsewhere.py` selected this test by
+        // the name `func` alone. `mod` is `pkg/mod.py`, so it no longer does.
+        assert!(selected(&dir, &["pkg/elsewhere.py"]).is_empty());
+        assert_eq!(selected(&dir, &["pkg/mod.py"]).len(), 1);
+    }
+
+    #[test]
+    fn typescript_default_namespace_and_require_bindings_resolve_to_the_relative_file() {
+        let dir = workspace(&[
+            ("src/foo.ts", "export default function foo() {}\nexport function bar() {}\n"),
+            ("src/ns.ts", "export function f() {}\n"),
+            ("src/cjs.js", "function g() {}\nmodule.exports = { g };\n"),
+            ("src/widgets/index.ts", "export function draw() {}\n"),
+            (
+                "src/app.ts",
+                "import foo from \"./foo\";\nimport * as ns from \"./ns\";\nimport widgets from \"./widgets\";\nimport React from \"react\";\nconst cjs = require(\"./cjs\");\nconst lodash = require(\"lodash\");\n\nfoo.bar();\nfoo();\nns.f();\ncjs.g();\nwidgets.draw();\nReact.useState();\nlodash.map();\nother.bar();\n",
+            ),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(
+            call_forms_in(&index, "src/app.ts"),
+            vec![
+                ("require".into(), 5, CallForm::Bare),
+                ("require".into(), 6, CallForm::Bare),
+                ("bar".into(), 8, path_form("foo")),
+                ("foo".into(), 9, CallForm::Bare),
+                ("f".into(), 10, path_form("ns")),
+                ("g".into(), 11, path_form("cjs")),
+                ("draw".into(), 12, path_form("widgets")),
+                // Not relative, so not an indexed file: a method call as before.
+                ("useState".into(), 13, CallForm::Method),
+                ("map".into(), 14, CallForm::Method),
+                ("bar".into(), 15, CallForm::Method),
+            ]
+        );
+        assert_eq!(resolved_binding(&index, "src/app.ts", "foo"), Some("src/foo.ts".into()));
+        assert_eq!(resolved_binding(&index, "src/app.ts", "ns"), Some("src/ns.ts".into()));
+        assert_eq!(resolved_binding(&index, "src/app.ts", "cjs"), Some("src/cjs.js".into()));
+        assert_eq!(
+            resolved_binding(&index, "src/app.ts", "widgets"),
+            Some("src/widgets/index.ts".into())
+        );
+        assert_eq!(resolved_binding(&index, "src/app.ts", "React"), None);
+        assert_eq!(
+            index.default_exports.iter().map(|export| export.name.clone()).collect::<Vec<_>>(),
+            vec![Some("foo".to_string())]
+        );
+        assert_eq!(
+            callers_of(&index, "bar"),
+            vec![
+                "src/app.ts:8 bar (path foo.bar, resolved to src/foo.ts)".to_string(),
+                "src/app.ts:15 bar (method, receiver type unknown)".to_string(),
+            ]
+        );
+        assert_eq!(
+            callers_of(&index, "g"),
+            vec!["src/app.ts:11 g (path cjs.g, resolved to src/cjs.js)".to_string()]
+        );
+        // `foo()` is a call of the default export, whatever the importer calls it.
+        assert_eq!(
+            callers_of(&index, "foo"),
+            vec!["src/app.ts:9 foo (default import from src/foo.ts)".to_string()]
+        );
+    }
+
+    #[test]
+    fn typescript_default_import_called_bare_reaches_the_default_export_by_name_or_file() {
+        let dir = workspace(&[
+            ("lib/add.ts", "export default function add(a: number, b: number) {\n  return a + b;\n}\n"),
+            ("lib/anon.ts", "export default function () {\n  return 1;\n}\n"),
+            ("lib/klass.ts", "class Widget {}\nexport default Widget;\n"),
+            (
+                "main.ts",
+                "import plus from \"./lib/add\";\nimport anon from \"./lib/anon\";\nimport W from \"./lib/klass\";\n\nplus(1, 2);\nanon();\nnew W();\n",
+            ),
+            ("main.test.ts", "import plus from \"./lib/add\";\nimport anon from \"./lib/anon\";\n\ntest(\"plus\", () => {\n  plus(1, 2);\n});\n\ntest(\"anon\", () => {\n  anon();\n});\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        let mut defaults: Vec<_> = index
+            .default_exports
+            .iter()
+            .map(|export| (export.file.clone(), export.name.clone()))
+            .collect();
+        defaults.sort();
+        assert_eq!(
+            defaults,
+            vec![
+                ("lib/add.ts".to_string(), Some("add".to_string())),
+                ("lib/anon.ts".to_string(), None),
+                ("lib/klass.ts".to_string(), Some("Widget".to_string())),
+            ]
+        );
+        // Files are listed in directory order, so the two hits are sorted.
+        let mut add_callers = callers_of(&index, "add");
+        add_callers.sort();
+        assert_eq!(
+            add_callers,
+            vec![
+                "main.test.ts:5 add (default import plus from lib/add.ts)".to_string(),
+                "main.ts:5 add (default import plus from lib/add.ts)".to_string(),
+            ]
+        );
+        // The file is the test: it matches when a changed file is the default
+        // export's file, by name for a named export and by file for an anonymous one.
+        assert_eq!(
+            selected(&dir, &["lib/add.ts"]),
+            vec![(
+                "main.test.ts::<file>".to_string(),
+                AffectedRule::CallsChangedSymbol,
+                "calls plus (default import) defined in lib/add.ts".to_string()
+            )]
+        );
+        assert_eq!(
+            selected(&dir, &["lib/anon.ts"]),
+            vec![(
+                "main.test.ts::<file>".to_string(),
+                AffectedRule::CallsChangedSymbol,
+                "calls anon (default import) defined in lib/anon.ts".to_string()
+            )]
+        );
+        assert!(selected(&dir, &["lib/klass.ts"]).is_empty());
+    }
+
+    #[test]
+    fn typescript_bindings_pick_the_changed_file_not_a_file_that_shares_a_function_name() {
+        let dir = workspace(&[
+            ("src/a.ts", "export function run() {}\n"),
+            ("src/b.ts", "export function run() {}\n"),
+            ("src/c.ts", "export function run() {}\n"),
+            (
+                "src/all.test.ts",
+                "import a from \"./a\";\nimport * as b from \"./b\";\nconst c = require(\"./c\");\n\ntest(\"a\", () => { a.run(); });\ntest(\"b\", () => { b.run(); });\ntest(\"c\", () => { c.run(); });\n",
+            ),
+        ]);
+        for changed in ["src/a.ts", "src/b.ts", "src/c.ts"] {
+            let hits = selected(&dir, &[changed]);
+            let letter = &changed[4..5];
+            assert_eq!(hits.len(), 1, "{changed}: {hits:?}");
+            assert_eq!(hits[0].1, AffectedRule::CallsChangedSymbol);
+            assert_eq!(
+                hits[0].2,
+                format!("calls run (path {letter}.run) defined in {changed}"),
+                "{changed}"
+            );
+        }
+    }
+
+    #[test]
+    fn require_calls_are_import_edges_and_impact_follows_them() {
+        let dir = workspace(&[
+            ("util.js", "exports.f = function f() {};\n"),
+            ("main.js", "const u = require('./util');\nu.f();\n"),
+            ("side.js", "require(\"./util\");\n"),
+            ("pkg.js", "const fs = require('fs');\nconst dyn = require(name);\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(
+            import_targets(&index),
+            vec![
+                "require(\"./util\")".to_string(),
+                "require(\"./util\")".to_string(),
+                "require(\"fs\")".to_string(),
+            ]
+        );
+        let mut importers = impact(&index, "util.js");
+        importers.sort();
+        assert_eq!(importers, vec!["main.js".to_string(), "side.js".to_string()]);
+    }
+
+    #[test]
+    fn typescript_import_equals_require_binds_like_a_require_call() {
+        let dir = workspace(&[
+            ("util.ts", "export function f() {}\n"),
+            ("legacy.ts", "import util = require(\"./util\");\n\nutil.f();\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(resolved_binding(&index, "legacy.ts", "util"), Some("util.ts".into()));
+        assert_eq!(call_forms_in(&index, "legacy.ts"), vec![("f".into(), 3, path_form("util"))]);
+        assert_eq!(impact(&index, "util.ts"), vec!["legacy.ts".to_string()]);
+    }
+
+    #[test]
+    fn cached_index_links_bindings_like_a_fresh_one_and_relinks_after_an_edit() {
+        let dir = workspace(&[
+            ("pkg/__init__.py", ""),
+            ("app.py", "from pkg import mod\n\nmod.func()\n"),
+        ]);
+        let mut cache = IndexCache::default();
+        let before = index_path_cached(dir.path(), &mut cache).unwrap().index;
+        assert_eq!(call_forms_in(&before, "app.py")[0].2, CallForm::Method);
+        // Adding the module changes what an unchanged `app.py` binds, so the
+        // cache must not keep the link it had.
+        fs::write(dir.path().join("pkg/mod.py"), "def func():\n    pass\n").unwrap();
+        let cached = index_path_cached(dir.path(), &mut cache).unwrap();
+        assert_eq!((cached.parsed, cached.reused), (1, 2));
+        let fresh = index_path(dir.path()).unwrap();
+        assert_eq!(call_forms_in(&cached.index, "app.py"), call_forms_in(&fresh, "app.py"));
+        assert_eq!(call_forms_in(&cached.index, "app.py")[0].2, path_form("mod"));
+        assert_eq!(resolved_binding(&cached.index, "app.py", "mod"), Some("pkg/mod.py".into()));
+        assert_eq!(cached.index.bindings, fresh.bindings);
+        assert_eq!(cached.index.default_exports, fresh.default_exports);
     }
 }
