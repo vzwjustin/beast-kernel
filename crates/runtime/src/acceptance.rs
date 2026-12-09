@@ -1443,6 +1443,52 @@ async fn escalation_stops_when_no_stronger_model_is_left() {
 }
 
 #[tokio::test]
+async fn escalation_stops_when_a_stronger_model_leaves_the_same_findings() {
+    let dir = workspace();
+    let application = escalating_app(dir.path(), 3);
+    // A third tier above the mock cards, so there is somewhere left to go.
+    fs::write(
+        dir.path().join(".beast/models.toml"),
+        "[[models]]\nid = \"mock-premium-plus\"\nprovider = \"mock\"\ncontext_window = 8192\n\
+         input_cost_per_mtok_micros = 900000000\noutput_cost_per_mtok_micros = 900000000\n\
+         supports_tools = true\nsupports_streaming = true\nlocal = true\n\
+         tier = \"premium\"\nverified_limits = false\n",
+    )
+    .unwrap();
+    // The standard model and then the premium one both leave the same bug.
+    let report = application
+        .run(demo_request("return a * b", &["return a * b", "return a + b"]))
+        .await
+        .unwrap();
+    assert_eq!(report.verdict, Verdict::Rejected, "{report:?}");
+    let id = &report.session_id;
+    let escalated = events_of(&application, id, "model_escalated");
+    assert_eq!(escalated.len(), 1, "premium-plus is never asked: {escalated:?}");
+    assert_eq!(escalated[0]["to"], "mock-premium");
+    let stopped = &events_of(&application, id, "escalation_stopped")[0];
+    assert_eq!(stopped["model"], "mock-premium", "{stopped}");
+    assert!(stopped["reason"].as_str().unwrap().contains("same problems"), "{stopped}");
+    assert!(fs::read_to_string(dir.path().join("demo.py")).unwrap().contains("a * b"));
+}
+
+#[test]
+fn findings_that_differ_only_past_the_cut_still_compare_as_different() {
+    use crate::engine::{findings_digest, findings_message};
+    let entry = |label: &str, detail: &str| (label.to_string(), detail.to_string());
+    // Enough long entries to fill the message, then one that differs.
+    let mut first: Vec<(String, String)> =
+        (0..12).map(|n| entry(&format!("- check-{n} Failed: "), &"x".repeat(400))).collect();
+    let mut second = first.clone();
+    first.push(entry("- new failing test: ", "tests::a"));
+    second.push(entry("- new failing test: ", "tests::b"));
+    // What the stronger model is shown is cut, and cut at the same place.
+    assert_eq!(findings_message(&first), findings_message(&second));
+    // What the stop compares is not.
+    assert_ne!(findings_digest(&first), findings_digest(&second));
+    assert_eq!(findings_digest(&first), findings_digest(&first.clone()));
+}
+
+#[tokio::test]
 async fn the_model_can_ask_the_code_index_during_a_run() {
     let dir = workspace();
     fs::create_dir_all(dir.path().join("src")).unwrap();
