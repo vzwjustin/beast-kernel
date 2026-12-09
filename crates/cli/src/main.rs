@@ -148,8 +148,11 @@ enum Commands {
         #[arg(long)]
         contract: Option<PathBuf>,
     },
-    /// List the tasks recorded in this workspace with their status.
-    Tasks,
+    /// List the tasks recorded in this workspace with their status, or plan, run and read a task graph of sub-agents.
+    Tasks {
+        #[command(subcommand)]
+        action: Option<TasksAction>,
+    },
     /// List a session's memories with their class and verification state.
     Memory {
         session: String,
@@ -655,6 +658,22 @@ enum ImproveAction {
 }
 
 #[derive(Subcommand)]
+enum TasksAction {
+    /// Check a task graph file (TOML, or JSON for a `.json` name) and show the order it would
+    /// run in. Cycles, unknown dependencies, repeated work and an oversized queue are refused
+    /// here. No model is called and no session is made.
+    Plan { file: PathBuf },
+    /// Run a task graph file through the sub-agent scheduler: a task starts only after the tasks
+    /// it waits for ended done, higher priority first. Needs `spawn_agent` in `[policy] allow`
+    /// and `budget.max_delegations` of at least the number of tasks in `.beast/config.toml`.
+    /// Exits 0 only when every task ended done.
+    Run { file: PathBuf },
+    /// Show what a task-graph session recorded: each task's state, the order they ended in, and
+    /// any task that never ran with the reason.
+    Status { session: String },
+}
+
+#[derive(Subcommand)]
 enum SessionAction {
     List,
     Show {
@@ -887,11 +906,43 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &application.plan(&task, profile, contract.as_ref())?);
             Ok(0)
         }
-        Commands::Tasks => {
+        Commands::Tasks { action: None } => {
             let application = App::open(&workspace)?;
             let tasks = application.store.tasks_in_workspace(&workspace.display().to_string())?;
             print_value(cli.json, &tasks);
             Ok(0)
+        }
+        Commands::Tasks { action: Some(TasksAction::Plan { file }) } => {
+            let application = App::open(&workspace)?;
+            let graph = read_task_graph(&file)?;
+            let plan = application.plan_task_graph(&graph);
+            if cli.json {
+                print_value(true, &plan);
+            } else {
+                print_task_plan_text(&plan);
+            }
+            Ok(0)
+        }
+        Commands::Tasks { action: Some(TasksAction::Run { file }) } => {
+            let application = App::open(&workspace)?;
+            let graph = read_task_graph(&file)?;
+            let report = application.run_task_graph(&graph).await?;
+            if cli.json {
+                print_value(true, &report);
+            } else {
+                print_task_report_text(&report);
+            }
+            Ok(u8::from(!report.complete))
+        }
+        Commands::Tasks { action: Some(TasksAction::Status { session }) } => {
+            let application = App::open(&workspace)?;
+            let report = application.task_graph_status(&session)?;
+            if cli.json {
+                print_value(true, &report);
+            } else {
+                print_task_report_text(&report);
+            }
+            Ok(u8::from(!report.complete))
         }
         Commands::Memory { session, all } => {
             let application = App::open(&workspace)?;
@@ -2355,6 +2406,69 @@ fn print_agents_text(report: &serde_json::Value) {
             agent["state"].as_str().unwrap_or("?"),
         );
     }
+}
+
+/// Read and check a task graph file. The path is as given, like `--script`.
+fn read_task_graph(file: &Path) -> beast_kernel::Result<beast_runtime::TaskGraph> {
+    let text = fs::read_to_string(file)?;
+    beast_runtime::TaskGraph::from_file(&file.display().to_string(), &text)
+}
+
+fn print_task_plan_text(plan: &beast_runtime::TaskPlan) {
+    println!("{} tasks in {} waves", plan.tasks, plan.waves.len());
+    for (number, wave) in plan.waves.iter().enumerate() {
+        println!("wave {number}:");
+        for task in wave {
+            let waits = if task.after.is_empty() {
+                String::new()
+            } else {
+                format!(" after {}", task.after.join(", "))
+            };
+            println!("  {:<16} {:<13} priority {}{waits}", task.id, task.role, task.priority);
+        }
+    }
+    for joined in &plan.joined {
+        println!("joined: {} repeats {} and will not run separately", joined.id, joined.into);
+    }
+    if plan.cannot_run.is_empty() {
+        println!("this workspace can run the graph");
+    }
+    for reason in &plan.cannot_run {
+        println!("cannot run here: {reason}");
+    }
+}
+
+fn print_task_report_text(report: &beast_runtime::TaskReport) {
+    println!("session {}", report.session_id);
+    for task in &report.tasks {
+        let how = match (&task.status, &task.verdict) {
+            (Some(status), Some(verdict)) => format!(" status {status}, verdict {verdict}"),
+            _ => String::new(),
+        };
+        let change = if task.applied {
+            format!(", applied {}", task.files.join(" "))
+        } else {
+            String::new()
+        };
+        println!("  {:<16} {:<13} {}{how}{change}", task.id, task.role, task.state);
+    }
+    if !report.finished_order.is_empty() {
+        println!("ended in this order: {}", report.finished_order.join(", "));
+    }
+    for joined in &report.joined {
+        println!("joined: {} repeats {}", joined.id, joined.into);
+    }
+    for stuck in &report.stuck {
+        println!("never ran: {} ({}): {}", stuck.task, stuck.kind, stuck.reason);
+    }
+    println!(
+        "{}",
+        if report.complete {
+            "every task ended done (done is the sub-agent's own end state, not a contract check)"
+        } else {
+            "the graph is not complete"
+        }
+    );
 }
 
 fn print_value(json: bool, value: &impl serde::Serialize) {
