@@ -754,6 +754,65 @@ fn callers_labels_path_and_method_calls_and_reads_std_macro_arguments() {
 }
 
 #[test]
+fn code_search_ranks_by_word_match_shows_score_parts_and_rejects_bad_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    init_repo(&repo);
+    std::fs::create_dir_all(repo.join("src/provider")).unwrap();
+    std::fs::create_dir_all(repo.join("src/ui")).unwrap();
+    std::fs::write(
+        repo.join("src/provider/retry.rs"),
+        "/// Retry a failed request with exponential backoff.\npub fn retry_with_backoff() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/provider/client.rs"),
+        "pub fn send_request() {\n    retry_with_backoff();\n}\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("src/provider/notes.rs"), "pub fn unrelated_helper() {}\n").unwrap();
+    std::fs::write(repo.join("src/ui/render.rs"), "pub fn draw_screen() {}\n").unwrap();
+    commit_all(&repo, "sources");
+    // Only the path-only match has an uncommitted change.
+    std::fs::write(repo.join("src/provider/notes.rs"), "pub fn unrelated_helper() {}\n// edited\n")
+        .unwrap();
+
+    let out = beast(&repo, &["code-search", "retry failed provider requests with backoff"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let hits: Vec<&str> = stdout.lines().skip(1).collect();
+    assert!(stdout.lines().next().unwrap().contains("not semantic"), "{stdout}");
+    // Best first; the unrelated file's definition matched only on its path.
+    assert!(
+        hits[0].starts_with("src/provider/retry.rs:2 retry_with_backoff (fn) score "),
+        "{stdout}"
+    );
+    assert!(hits[1].starts_with("src/provider/client.rs:1 send_request (fn)"), "{stdout}");
+    assert!(hits[2].starts_with("src/provider/notes.rs:1 unrelated_helper (fn)"), "{stdout}");
+    assert_eq!(hits.len(), 3, "draw_screen shares no word: {stdout}");
+    // The score parts: the comment matched, the call site counted, the dirty file marked.
+    assert!(hits[0].contains("doc ") && !hits[0].contains("doc 0.00"), "{stdout}");
+    assert!(hits[0].contains("(1 call site(s) by name)"), "{stdout}");
+    assert!(hits[0].contains("dirty 0.00"), "{stdout}");
+    assert!(hits[2].contains("name 0.00") && hits[2].contains("dirty 0.50"), "{stdout}");
+    assert!(hits[2].ends_with("matched provider[path]"), "{stdout}");
+
+    let one = beast(&repo, &["code-search", "--limit", "1", "retry backoff"]);
+    assert!(one.status.success(), "{}", String::from_utf8_lossy(&one.stderr));
+    assert_eq!(String::from_utf8(one.stdout).unwrap().lines().count(), 2);
+
+    let none = beast(&repo, &["code-search", "zebra"]);
+    assert!(none.status.success(), "{}", String::from_utf8_lossy(&none.stderr));
+    assert!(String::from_utf8(none.stdout).unwrap().contains("(none)"));
+
+    let blank = beast(&repo, &["code-search", "the of"]);
+    assert!(!blank.status.success(), "a task with no searchable word should fail");
+    assert!(String::from_utf8_lossy(&blank.stderr).contains("searchable word"));
+    let zero = beast(&repo, &["code-search", "--limit", "0", "retry"]);
+    assert!(!zero.status.success());
+}
+
+#[test]
 fn tests_for_selects_from_git_changes_and_named_files_and_says_when_none() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");

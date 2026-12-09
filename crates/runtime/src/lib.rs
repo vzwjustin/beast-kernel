@@ -18,6 +18,7 @@ pub use bench::{
     Comparison, ProviderMode, Suite, NOT_EXTERNAL,
 };
 mod code_index;
+pub use code_index::code_search;
 mod compete;
 mod engine;
 mod experiment;

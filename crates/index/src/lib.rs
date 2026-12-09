@@ -32,6 +32,8 @@ use walkdir::WalkDir;
 
 mod mutation;
 pub use mutation::{mutation_sites, sample_sites, MutationSite};
+mod rank;
+pub use rank::{query_terms, rank_symbols, RankOptions, RankedSymbol};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Relationship {
