@@ -163,9 +163,53 @@ enum Segment {
     Redacted(String),
 }
 
+/// A non-streamed Messages reply: one JSON object with a `content` array.
+fn parse_anthropic_json_body(body: &str) -> Option<GenerateResponse> {
+    let trimmed = body.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let content = value.get("content")?.as_array()?;
+    let text = |item: &serde_json::Value, key: &str| {
+        item.get(key).and_then(|part| part.as_str()).unwrap_or("").to_string()
+    };
+    let mut segments = Vec::new();
+    for item in content {
+        match item.get("type").and_then(|kind| kind.as_str()) {
+            Some("text") => segments.push(Segment::Text(text(item, "text"))),
+            Some("tool_use") => segments.push(Segment::Tool {
+                id: text(item, "id"),
+                name: text(item, "name"),
+                arguments: item.get("input").map(|input| input.to_string()).unwrap_or_default(),
+            }),
+            Some("thinking") => segments.push(Segment::Thinking {
+                thinking: text(item, "thinking"),
+                signature: text(item, "signature"),
+            }),
+            Some("redacted_thinking") => segments.push(Segment::Redacted(text(item, "data"))),
+            _ => {}
+        }
+    }
+    let count = |pointer: &str| value.pointer(pointer).and_then(|item| item.as_u64());
+    let usage = TokenUsage {
+        input_tokens: count("/usage/input_tokens"),
+        output_tokens: count("/usage/output_tokens"),
+        cached_tokens: count("/usage/cache_read_input_tokens"),
+    };
+    let mut events = vec!["json_body".to_string()];
+    if value.get("stop_reason").and_then(|reason| reason.as_str()) == Some("max_tokens") {
+        events.push(TRUNCATED.into());
+    }
+    Some(finish_segments(segments, usage, events))
+}
+
 pub fn parse_anthropic_sse(body: &str) -> Result<GenerateResponse, String> {
     if let Some(error) = body_error(body) {
         return Err(error);
+    }
+    if let Some(response) = parse_anthropic_json_body(body) {
+        return Ok(response);
     }
     let mut segments: Vec<Segment> = Vec::new();
     let mut usage = TokenUsage::default();
@@ -390,6 +434,24 @@ data: {\"type\":\"content_block_delta\",\"delta\":{\"partial_json\":\"\"}}\n\n";
         assert!(parse_openai_sse(body).unwrap().truncated());
         let whole = r#"{"choices":[{"message":{"content":"all"},"finish_reason":"stop"}]}"#;
         assert!(!parse_openai_sse(whole).unwrap().truncated());
+    }
+
+    #[test]
+    fn a_non_streamed_messages_reply_is_read_with_its_tool_use_and_usage() {
+        let body = r#"{"id":"msg_1","type":"message","role":"assistant","content":[
+            {"type":"text","text":"Reading."},
+            {"type":"tool_use","id":"t1","name":"structured_output","input":{"n":7}}],
+            "stop_reason":"tool_use",
+            "usage":{"input_tokens":12,"cache_read_input_tokens":5,"output_tokens":3}}"#;
+        let reply = super::parse_anthropic_sse(body).unwrap();
+        assert_eq!(reply.message.plain_text(), "Reading.");
+        assert_eq!(*reply.message.tool_calls()[0].arguments, serde_json::json!({"n": 7}));
+        assert_eq!(reply.usage.input_tokens, Some(12));
+        assert_eq!(reply.usage.cached_tokens, Some(5));
+        assert_eq!(reply.usage.output_tokens, Some(3));
+        assert!(!reply.truncated());
+        let cut = body.replace("\"stop_reason\":\"tool_use\"", "\"stop_reason\":\"max_tokens\"");
+        assert!(super::parse_anthropic_sse(&cut).unwrap().truncated());
     }
 
     fn sse(events: &[&str]) -> String {

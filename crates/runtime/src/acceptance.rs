@@ -784,15 +784,12 @@ fn benchmark_and_doctor_report_measured_and_unavailable_capabilities() {
             .unwrap_or_else(|| panic!("missing {name}"));
         assert_eq!(item.available, beast_tools::optional_tool_available(name), "{name}");
     }
-    for name in [
-        "ebpf",
-        "postgresql",
-        "wasmtime",
-        "formal_verification",
-        "gemini",
-        "bedrock",
-        "debug_adapter",
-    ] {
+    // `gemini` is not listed: its preset is implemented now (a generateContent
+    // adapter selected by a model card), so the doctor no longer reports it as
+    // an unavailable preset. Its limits are stated in the provider entry.
+    for name in
+        ["ebpf", "postgresql", "wasmtime", "formal_verification", "bedrock", "debug_adapter"]
+    {
         let item = reports
             .iter()
             .find(|item| item.name == name)
