@@ -71,6 +71,80 @@ pub(crate) fn run_interactive(cockpit: &Cockpit) -> beast_kernel::Result<u8> {
     Ok(0)
 }
 
+/// What `beast watch` was asked to do.
+pub(crate) struct WatchArgs {
+    pub(crate) session: Option<String>,
+    pub(crate) format: Option<beast_tui::LineFormat>,
+    pub(crate) interval: std::time::Duration,
+    pub(crate) timeout: Option<std::time::Duration>,
+}
+
+/// Follow a session through a read-only connection to the workspace database.
+///
+/// No session means the first one created after this call starts. With a line
+/// format the events print to stdout and the end notice goes to stderr; without
+/// one the Ratatui view runs and needs a terminal. Returns when the session ends.
+pub(crate) fn run_watch(workspace: &std::path::Path, args: WatchArgs) -> beast_kernel::Result<u8> {
+    use beast_kernel::BeastError;
+    if args.format.is_none() && !io::stdin().is_terminal() {
+        return Err(BeastError::Other(
+            "no terminal is attached; use --plain or --json-lines".to_string(),
+        ));
+    }
+    let store = beast_store::Store::open_read_only(&beast_store::db_path(workspace))?;
+    let session = match args.session {
+        Some(id) => id,
+        None => {
+            let known = beast_tui::session_ids(&store)?;
+            eprintln!("waiting for a new session");
+            beast_tui::wait_for_new_session(&store, &known, args.interval, args.timeout)?
+                .ok_or_else(|| BeastError::Other("no new session appeared".to_string()))?
+        }
+    };
+    let mut follower = beast_tui::Follower::new(store, &session);
+    if let Some(format) = args.format {
+        let end = beast_tui::follow_lines(
+            &mut follower,
+            &mut io::stdout().lock(),
+            format,
+            args.interval,
+            args.timeout,
+        )?;
+        if end.timed_out {
+            return Err(BeastError::Other(format!(
+                "session {session} was still {} after the timeout",
+                end.status
+            )));
+        }
+        eprintln!("session {session} ended: status {} ({} events)", end.status, end.events);
+        return Ok(0);
+    }
+    let limits = beast_runtime::BeastConfig::load(workspace)
+        .map(|config| beast_tui::WatchLimits {
+            cost_micros: Some(config.budget.max_cost_micros),
+            tool_calls: Some(config.budget.max_tool_calls),
+            requests: Some(config.budget.max_requests),
+        })
+        .unwrap_or_default();
+    let mut terminal = open_terminal()?;
+    let result = beast_tui::watch_loop(
+        &mut terminal,
+        &mut follower,
+        beast_tui::WatchState::new(&session, limits),
+        args.interval,
+        |wait| match crossterm::event::poll(wait)? {
+            true => match crossterm::event::read()? {
+                Event::Key(key) => Ok(Some(key)),
+                _ => Ok(None),
+            },
+            false => Ok(None),
+        },
+    );
+    ratatui::restore();
+    println!("{}", result?.summary());
+    Ok(0)
+}
+
 /// Draw and apply events until the view quits.
 ///
 /// `next_event` supplies the next crossterm event. The interactive command

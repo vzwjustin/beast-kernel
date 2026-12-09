@@ -320,6 +320,27 @@ enum Commands {
         #[arg(long, conflicts_with = "interactive")]
         timeline: Option<usize>,
     },
+    /// Follow a running session live, read-only, until it ends.
+    ///
+    /// Polls the session database from a second connection, so the run does not
+    /// need to cooperate. Without a session id it follows the next session that
+    /// starts. Without `--plain` or `--json-lines` it draws a Ratatui view and
+    /// needs a terminal; `q` leaves without touching the run.
+    Watch {
+        session: Option<String>,
+        /// Print one text line per event instead of drawing the view.
+        #[arg(long, conflicts_with = "json_lines")]
+        plain: bool,
+        /// Print one JSON event per line instead of drawing the view.
+        #[arg(long)]
+        json_lines: bool,
+        /// Milliseconds between polls of the database.
+        #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u64).range(10..))]
+        interval_ms: u64,
+        /// Give up after this many seconds. Without it a run that never writes a final status is followed until you stop it.
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+    },
     /// Index the workspace and print symbol counts.
     Graph {
         /// Print files whose inferred imports reference this path.
@@ -1285,6 +1306,22 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             }
             println!("{}", cockpit_text(&cockpit));
             Ok(0)
+        }
+        Commands::Watch { session, plain, json_lines, interval_ms, timeout_secs } => {
+            let format = if json_lines {
+                Some(beast_tui::LineFormat::JsonLines)
+            } else {
+                plain.then_some(beast_tui::LineFormat::Plain)
+            };
+            mission::run_watch(
+                &workspace,
+                mission::WatchArgs {
+                    session,
+                    format,
+                    interval: std::time::Duration::from_millis(interval_ms),
+                    timeout: timeout_secs.map(std::time::Duration::from_secs),
+                },
+            )
         }
         Commands::Graph { importers, impact, cycles, definitions } => {
             let index = beast_runtime::index_workspace(&workspace)?;

@@ -305,6 +305,31 @@ impl Store {
         Ok(Self { conn: Mutex::new(conn) })
     }
 
+    /// Open an existing database for reading only, for a viewer that follows a
+    /// run it does not own.
+    ///
+    /// The connection is opened with `SQLITE_OPEN_READ_ONLY` and `query_only`, so
+    /// no write can reach the database through it, and it neither creates the
+    /// file nor applies the schema or a migration. A write method of this store
+    /// returns an error. Reading a database in WAL mode may create the `-shm`
+    /// file beside it; that file holds no session data. A writer in another
+    /// process can keep committing while this store reads.
+    ///
+    /// # Errors
+    /// When the file does not exist, is not a database, or records a schema
+    /// version newer than this build reads.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(storage)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(storage)?;
+        stored_schema_version(&conn)?;
+        conn.execute_batch("PRAGMA query_only = ON;").map_err(storage)?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.conn.lock().map_err(|_| BeastError::Storage("store lock poisoned".into()))
     }
@@ -439,14 +464,23 @@ impl Store {
     }
 
     pub fn events(&self, session_id: &str) -> Result<Vec<Event>> {
+        self.events_after(session_id, 0)
+    }
+
+    /// Events of `session_id` whose row id is greater than `after_id`, in order.
+    ///
+    /// Row ids only grow, so a follower that keeps the id of the last event it
+    /// saw reads each event once. `0` returns every event.
+    pub fn events_after(&self, session_id: &str, after_id: u64) -> Result<Vec<Event>> {
+        let after = i64::try_from(after_id).unwrap_or(i64::MAX);
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, session_id, ts, kind, payload, prev_hash, hash FROM events WHERE session_id = ?1 ORDER BY id",
+                "SELECT id, session_id, ts, kind, payload, prev_hash, hash FROM events WHERE session_id = ?1 AND id > ?2 ORDER BY id",
             )
             .map_err(storage)?;
         let rows = stmt
-            .query_map(params![session_id], |row| {
+            .query_map(params![session_id, after], |row| {
                 let payload: String = row.get(4)?;
                 let id: i64 = row.get(0)?;
                 Ok(Event {
@@ -1553,6 +1587,30 @@ mod tests {
     fn recorded_version(path: &std::path::Path) -> String {
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_read_only_store_follows_a_writer_and_refuses_every_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(dir.path());
+        assert!(Store::open_read_only(&path).is_err(), "a missing file must not be created");
+        assert!(!path.exists());
+        let writer = Store::open(&path).unwrap();
+        writer.create_session(&session_row("s1")).unwrap();
+        let first = writer.append_event("s1", "user_instruction", serde_json::json!({})).unwrap();
+        let reader = Store::open_read_only(&path).unwrap();
+        assert_eq!(reader.events_after("s1", 0).unwrap().len(), 1);
+        assert!(reader.events_after("s1", first.id).unwrap().is_empty());
+        // A commit made after the reader opened is seen by the next read.
+        let second = writer.append_event("s1", "model_response", serde_json::json!({})).unwrap();
+        let seen = reader.events_after("s1", first.id).unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].id, second.id);
+        assert!(reader.append_event("s1", "x", serde_json::json!({})).is_err());
+        assert!(reader.update_session("s1", "verified", "m", "p").is_err());
+        assert!(reader.create_session(&session_row("s2")).is_err());
+        assert_eq!(writer.events("s1").unwrap().len(), 2);
+        assert_eq!(writer.session("s1").unwrap().status, "done");
     }
 
     #[test]
