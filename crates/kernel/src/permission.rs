@@ -27,6 +27,16 @@ pub struct Policy {
     /// When true, shell runs only if the OS can isolate the network, or the call is refused.
     pub require_os_network_isolation: bool,
     pub fail_closed: bool,
+    /// Hostnames the `http_request` tool may contact. Empty, the default, allows
+    /// none. It narrows `Capability::Network` and never grants it: a host is
+    /// reachable only when the capability is allowed and the name is listed.
+    #[serde(default)]
+    pub network_hosts: Vec<String>,
+}
+
+/// A hostname as it is compared: ASCII lower case, without a trailing dot.
+fn host_key(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 impl Policy {
@@ -34,6 +44,7 @@ impl Policy {
     pub fn workspace_default(workspace: PathBuf) -> Self {
         Self {
             workspace,
+            network_hosts: Vec::new(),
             allow: vec![
                 Capability::ReadFile,
                 Capability::WriteFile,
@@ -55,6 +66,23 @@ impl Policy {
     #[must_use]
     pub fn allows(&self, capability: &Capability) -> bool {
         !self.deny.contains(capability) && self.allow.contains(capability)
+    }
+
+    /// Whether `host` may be contacted: `Network` is allowed and the exact
+    /// name, compared without case or a trailing dot, is in `network_hosts`.
+    /// An entry with a wildcard, a scheme, a port, or a path equals no host.
+    #[must_use]
+    pub fn allows_host(&self, host: &str) -> bool {
+        let wanted = host_key(host);
+        // Only the characters of a hostname or an IP literal: a wildcard, a
+        // scheme, a port, or a path in a list entry can never equal one.
+        let plain = wanted.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_' | ':' | '[' | ']')
+        });
+        !wanted.is_empty()
+            && plain
+            && self.allows(&Capability::Network)
+            && self.network_hosts.iter().any(|entry| host_key(entry) == wanted)
     }
 }
 
@@ -234,6 +262,30 @@ mod tests {
         }
         assert!(self_improvement_block_reason("src/lib.rs").is_none());
         assert!(self_improvement_block_reason("docs/security.md").is_none());
+    }
+
+    #[test]
+    fn a_host_is_allowed_only_with_the_network_capability_and_an_exact_listed_name() {
+        let mut policy = Policy::workspace_default(std::path::PathBuf::from("/w"));
+        policy.network_hosts = vec!["Example.COM.".into(), "*.wild.test".into(), "".into()];
+        // Listed, but the capability is denied by default.
+        assert!(!policy.allows_host("example.com"));
+        policy.deny.retain(|capability| *capability != Capability::Network);
+        policy.allow.push(Capability::Network);
+        assert!(policy.allows_host("example.com"));
+        assert!(policy.allows_host("EXAMPLE.com."));
+        assert!(!policy.allows_host("evil-example.com"));
+        assert!(!policy.allows_host("sub.example.com"));
+        assert!(!policy.allows_host("a.wild.test"));
+        assert!(!policy.allows_host("*.wild.test"));
+        assert!(!policy.allows_host(""));
+        // The capability with no listed host reaches nothing.
+        policy.network_hosts.clear();
+        assert!(!policy.allows_host("example.com"));
+        // A denial wins over the list.
+        policy.network_hosts.push("example.com".into());
+        policy.deny.push(Capability::Network);
+        assert!(!policy.allows_host("example.com"));
     }
 
     #[test]

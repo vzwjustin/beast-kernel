@@ -175,6 +175,17 @@ pub struct BeastConfig {
 /// `read_secret`, `write_policy`, `write_eval_criteria`, and `spawn_agent`.
 /// A name in both lists is denied. The file is the user's: the agent cannot
 /// write it through a file tool, and a shell change to it is undone.
+///
+/// `network_hosts` lists the hostnames the `http_request` tool may contact. It
+/// does not grant `network`: a host is reachable only when `network` is
+/// allowed and the exact name is listed. A wildcard or a URL in it matches
+/// nothing.
+///
+/// ```toml
+/// [policy]
+/// allow = ["network"]
+/// network_hosts = ["docs.example.com"]
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
@@ -182,6 +193,8 @@ pub struct PolicyConfig {
     pub allow: Vec<Capability>,
     #[serde(default)]
     pub deny: Vec<Capability>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_hosts: Vec<String>,
 }
 
 /// Sub-agent settings in `.beast/config.toml`:
@@ -296,6 +309,7 @@ impl BeastConfig {
                 policy.allow.push(capability.clone());
             }
         }
+        policy.network_hosts = self.policy.network_hosts.clone();
         // A denial is applied last, so it wins over a grant of the same name.
         for capability in &self.policy.deny {
             policy.allow.retain(|allowed| allowed != capability);

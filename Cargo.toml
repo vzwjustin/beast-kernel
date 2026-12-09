@@ -56,6 +56,7 @@ crossterm = "0.29"
 walkdir = "2"
 tempfile = "3"
 nix = { version = "0.32", default-features = false, features = ["signal"] }
+portable-pty = "0.9"
 petgraph = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

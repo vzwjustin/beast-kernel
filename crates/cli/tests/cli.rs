@@ -69,6 +69,122 @@ fn debug_names_the_stop_of_a_stalled_session_and_fails_on_an_unknown_one() {
     assert!(!beast(dir.path(), &["debug", "no-such-session"]).status.success());
 }
 
+/// The `tool_result` events of a session, in order, through the `export` command.
+fn tool_results(dir: &std::path::Path, session: &str) -> Vec<serde_json::Value> {
+    let export = beast(dir, &["export", session]);
+    assert!(export.status.success(), "{}", String::from_utf8_lossy(&export.stderr));
+    json_of(&export)["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "tool_result")
+        .map(|event| event["payload"].clone())
+        .collect()
+}
+
+/// A server on 127.0.0.1 that counts the requests it gets.
+fn counting_server() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = std::sync::Arc::clone(&count);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = [0u8; 1024];
+            let _ = stream.read(&mut head);
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+    (port, count)
+}
+
+#[test]
+fn the_default_policy_denies_http_request_and_pty_is_denied_without_exec_through_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    // Both tools are offered to a standard task and not to a lightweight one.
+    let standard = beast(dir.path(), &["tools", "--profile", "standard", "--json"]);
+    let offered = String::from_utf8_lossy(&standard.stdout).to_string();
+    assert!(offered.contains("\"pty\"") && offered.contains("\"http_request\""), "{offered}");
+    let light =
+        String::from_utf8_lossy(&beast(dir.path(), &["tools", "--json"]).stdout).to_string();
+    assert!(!light.contains("\"pty\"") && !light.contains("\"http_request\""), "{light}");
+
+    let (port, requests) = counting_server();
+    // The default policy: no network, so nothing is fetched, even from this
+    // machine. `exec` is taken away as well.
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("deny = []"), "{text}");
+    std::fs::write(&config, text.replace("deny = []", "deny = [\"exec\"]")).unwrap();
+    let script = dir.path().join("script.json");
+    let fetch = format!(
+        r#"{{"type":"tool","name":"http_request","arguments":{{"url":"http://127.0.0.1:{port}/"}}}}"#
+    );
+    let terminal = r#"{"type":"tool","name":"pty","arguments":{"action":"start","command":"echo ran > ran.txt"}}"#;
+    std::fs::write(&script, format!("[{fetch},{terminal}]")).unwrap();
+    let run = beast(
+        dir.path(),
+        &[
+            "run",
+            "--task",
+            "fetch and open a terminal",
+            "--script",
+            script.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let session = json_of(&run)["session_id"].as_str().unwrap().to_string();
+    let results = tool_results(dir.path(), &session);
+    assert_eq!(results.len(), 2, "{results:?}");
+    for (result, tool, expected) in
+        [(&results[0], "http_request", "Network"), (&results[1], "pty", "Exec")]
+    {
+        assert_eq!(result["is_error"], true, "{tool}: {result}");
+        let output = result["output"].as_str().unwrap();
+        assert!(output.contains("denied") && output.contains(expected), "{tool}: {output}");
+    }
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!dir.path().join("ran.txt").exists());
+
+    // Granting `network` is still not enough without a listed host.
+    let granted =
+        std::fs::read_to_string(&config).unwrap().replace("allow = []", "allow = [\"network\"]");
+    std::fs::write(&config, &granted).unwrap();
+    let run = beast(
+        dir.path(),
+        &["run", "--task", "fetch again", "--script", script.to_str().unwrap(), "--json"],
+    );
+    let session = json_of(&run)["session_id"].as_str().unwrap().to_string();
+    let results = tool_results(dir.path(), &session);
+    assert!(results[0]["output"].as_str().unwrap().contains("network_hosts"), "{}", results[0]);
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // With the host listed the same call goes through.
+    std::fs::write(
+        &config,
+        granted.replace(
+            "allow = [\"network\"]",
+            "allow = [\"network\"]\nnetwork_hosts = [\"127.0.0.1\"]",
+        ),
+    )
+    .unwrap();
+    let run = beast(
+        dir.path(),
+        &["run", "--task", "fetch once more", "--script", script.to_str().unwrap(), "--json"],
+    );
+    let session = json_of(&run)["session_id"].as_str().unwrap().to_string();
+    let results = tool_results(dir.path(), &session);
+    assert_eq!(results[0]["is_error"], false, "{}", results[0]);
+    assert!(results[0]["output"].as_str().unwrap().ends_with("ok"), "{}", results[0]);
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // `exec` is still denied, so the terminal was still refused.
+    assert_eq!(results[1]["is_error"], true, "{}", results[1]);
+}
+
 #[test]
 fn intent_lists_the_task_as_version_one_and_flags_a_stray_file() {
     let dir = tempfile::tempdir().unwrap();
