@@ -1,0 +1,185 @@
+# Labelled queries for `crates/index/tests/rank_eval.rs`.
+#
+# Each query is a task description written the way a developer would say what
+# they want to change, with the definitions a person would want to open first.
+# The corpus is this repository's own source, so every `expect` entry is
+# `path::name` of a definition that exists today (the test fails when one is
+# gone, so a rename shows up as a fixture to fix rather than as a silent miss).
+# A name that is defined more than once in the same file counts as one entry.
+#
+# Labels were written by reading the code, before any scorer change, and are
+# not changed to suit the scorer. `split` was fixed by one rule before the
+# first measurement: every third query (positions 3, 6, 9, ...) is
+# `validation`, the others are `train`. Only `train` is used to choose scorer
+# weights; `validation` is read to see whether a change carried over.
+#
+# This is a self-labelled smoke test: 27 queries, one repository, one labeller.
+# It cannot show that the ranking is good in general.
+
+[[query]]
+id = "private-key-files"
+split = "train"
+text = "stop the agent from touching private key files and credential dotfiles"
+expect = ["crates/tools/src/secret_paths.rs::secret_path"]
+
+[[query]]
+id = "risky-shell"
+split = "train"
+text = "refuse risky shell commands such as forced pushes or wiping the disk before they run"
+expect = ["crates/tools/src/shell_policy.rs::shell_refused"]
+
+[[query]]
+id = "chat-stream"
+split = "validation"
+text = "decode the incremental event stream returned by an OpenAI compatible chat endpoint"
+expect = ["crates/provider/src/parse.rs::parse_openai_sse"]
+
+[[query]]
+id = "model-price-limit"
+split = "train"
+text = "choose a model whose price stays under a spending limit"
+expect = ["crates/provider/src/route.rs::route_under_ceiling"]
+
+[[query]]
+id = "scrub-secrets"
+split = "train"
+text = "scrub API keys and passwords out of text before it is logged"
+expect = ["crates/kernel/src/redact.rs::redact"]
+
+[[query]]
+id = "allow-tool-action"
+split = "validation"
+text = "decide whether a requested tool action is allowed by policy"
+expect = ["crates/kernel/src/permission.rs::authorize"]
+
+[[query]]
+id = "event-hash-link"
+split = "train"
+text = "link each recorded event to the previous one with a hash so tampering shows up"
+expect = ["crates/kernel/src/event.rs::chain_hash", "crates/store/src/lib.rs::verify_chain"]
+
+[[query]]
+id = "assertion-free-tests"
+split = "train"
+text = "find test functions that never assert anything"
+expect = [
+    "crates/verify/src/assert_gap.rs::tests_without_assertions",
+    "crates/verify/src/weak_diff.rs::added_tests_without_assertions",
+]
+
+[[query]]
+id = "shrink-failing-input"
+split = "validation"
+text = "shrink a failing input down to the smallest lines that still fail"
+expect = ["crates/verify/src/ddmin.rs::ddmin"]
+
+[[query]]
+id = "throwaway-checkout"
+split = "train"
+text = "create a throwaway checkout of the repository for trying out a change"
+expect = ["crates/tools/src/worktree.rs::create_experiment_worktree"]
+
+[[query]]
+id = "uncommitted-files"
+split = "train"
+text = "which files have uncommitted changes"
+expect = ["crates/tools/src/lib.rs::dirty_paths", "crates/tools/src/git_status.rs::git_status"]
+
+[[query]]
+id = "apply-patch"
+split = "validation"
+text = "apply a patch in unified diff format to files in the workspace"
+expect = ["crates/tools/src/lib.rs::apply_unified_diff"]
+
+[[query]]
+id = "bill-of-materials"
+split = "train"
+text = "produce a software bill of materials from the lockfile"
+expect = ["crates/runtime/src/sbom.rs::sbom_from_lock", "crates/runtime/src/sbom.rs::sbom"]
+
+[[query]]
+id = "single-driver"
+split = "train"
+text = "make sure only one process drives a session at a time"
+expect = ["crates/store/src/lib.rs::acquire_session_lease"]
+
+[[query]]
+id = "rewind-files"
+split = "validation"
+text = "put the workspace files back the way they were at a saved checkpoint"
+expect = ["crates/store/src/lib.rs::restore_checkpoint", "crates/runtime/src/lib.rs::restore"]
+
+[[query]]
+id = "read-skill-folder"
+split = "train"
+text = "read skill definitions from a folder"
+expect = ["crates/context/src/skills.rs::load_skills"]
+
+[[query]]
+id = "repeated-components"
+split = "train"
+text = "report context components that repeat the same text"
+expect = ["crates/context/src/duplicates.rs::duplicate_bodies"]
+
+[[query]]
+id = "compare-bench-runs"
+split = "validation"
+text = "compare two benchmark runs to see what changed"
+expect = ["crates/runtime/src/bench.rs::compare_results", "crates/runtime/src/bench.rs::render_comparison"]
+
+[[query]]
+id = "child-budget"
+split = "train"
+text = "split what is left of the parent budget among delegated child agents"
+expect = ["crates/runtime/src/agents.rs::carve_budget"]
+
+[[query]]
+id = "orphaned-agents"
+split = "train"
+text = "clean up delegated agents whose parent run died"
+expect = [
+    "crates/runtime/src/agents.rs::reap_crashed_agents",
+    "crates/store/src/lib.rs::mark_crashed_agents",
+]
+
+[[query]]
+id = "debug-adapter-frame"
+split = "validation"
+text = "frame a message for the debug adapter protocol with a length header"
+expect = ["crates/tools/src/dap_client.rs::encode_message"]
+
+[[query]]
+id = "bubblewrap"
+split = "train"
+text = "run a command inside a bubblewrap sandbox where only the working directory can be written"
+expect = ["crates/tools/src/sandbox.rs::run_sandboxed"]
+
+[[query]]
+id = "session-usage"
+split = "train"
+text = "how many tokens and how much money did a session use"
+expect = ["crates/runtime/src/report.rs::token_report"]
+
+[[query]]
+id = "shorten-conversation"
+split = "validation"
+text = "shorten a long conversation but keep the mandatory requirements word for word"
+expect = ["crates/context/src/lib.rs::compact_transcript", "crates/context/src/lib.rs::compact"]
+
+[[query]]
+id = "count-tokens"
+split = "train"
+text = "roughly count the tokens in a piece of text"
+expect = ["crates/kernel/src/message.rs::estimate_tokens", "crates/context/src/lib.rs::message_tokens"]
+
+[[query]]
+id = "protected-paths"
+split = "train"
+text = "refuse edits to protected paths when the agent modifies its own code"
+expect = ["crates/kernel/src/permission.rs::self_improvement_block_reason"]
+
+[[query]]
+id = "identifier-words"
+split = "validation"
+text = "break an identifier into lowercase words at underscores and capital letters"
+expect = ["crates/index/src/rank.rs::tokenize"]
