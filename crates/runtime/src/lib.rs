@@ -51,7 +51,10 @@ pub use fingerprint::{
     Case as FingerprintCase, Divergence, FingerprintReport, FingerprintSpec, NormalizeRule,
     Observation, StoredFingerprint,
 };
-pub use genome::{genome_drift, genome_snapshot, AddedEdge, GenomeDrift, GenomeSnapshotInfo};
+pub use genome::{
+    genome_drift, genome_snapshot, AddedEdge, EdgeFeatureChange, FeatureChange, GenomeDrift,
+    GenomeSnapshotInfo, NpmDrift,
+};
 pub use package::{
     package, verify as package_verify, Checksum, PackageOptions, PackageReport, BUILD_TARGET,
 };
