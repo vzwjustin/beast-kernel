@@ -1739,6 +1739,77 @@ fn contracts_names_a_rule_that_matches_no_crate() {
     assert!(matched.stderr.is_empty(), "{}", String::from_utf8_lossy(&matched.stderr));
 }
 
+fn write_crate(root: &std::path::Path, name: &str, extra: &str) {
+    let dir = root.join("crates").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\n{extra}"))
+        .unwrap();
+}
+
+#[test]
+fn genome_snapshot_then_drift_reports_a_new_dependency_and_exits_nonzero() {
+    let dir = tempfile::tempdir().unwrap();
+    write_crate(dir.path(), "lib", "");
+    write_crate(dir.path(), "app", "");
+
+    // No baseline yet: a clear failure, not a pass.
+    let missing = beast(dir.path(), &["genome", "drift"]);
+    assert_eq!(missing.status.code(), Some(2));
+    let message = String::from_utf8_lossy(&missing.stderr);
+    assert!(message.contains("beast genome snapshot"), "{message}");
+
+    let snapshot = beast(dir.path(), &["genome", "snapshot", "--json"]);
+    assert!(snapshot.status.success(), "{}", String::from_utf8_lossy(&snapshot.stderr));
+    let info = json_of(&snapshot);
+    assert_eq!(info["path"], ".beast/genome.json");
+    assert_eq!((info["crates"].as_u64(), info["edges"].as_u64()), (Some(2), Some(0)));
+    let file = dir.path().join(".beast/genome.json");
+    let baseline = std::fs::read(&file).unwrap();
+
+    let clean = beast(dir.path(), &["genome", "drift"]);
+    assert!(clean.status.success());
+    assert!(String::from_utf8_lossy(&clean.stdout).contains("no drift"));
+
+    // The baseline is a person's approval: a second snapshot is refused and changes nothing.
+    write_crate(dir.path(), "app", "\n[dependencies]\nlib = { path = \"../lib\" }\n");
+    let refused = beast(dir.path(), &["genome", "snapshot"]);
+    assert_eq!(refused.status.code(), Some(8));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--overwrite"));
+    assert_eq!(std::fs::read(&file).unwrap(), baseline);
+
+    let drifted = beast(dir.path(), &["genome", "drift", "--json"]);
+    assert_eq!(drifted.status.code(), Some(1));
+    let drift = json_of(&drifted);
+    assert_eq!(drift["edges_added"].as_array().unwrap().len(), 1);
+    assert_eq!(drift["edges_added"][0]["from"], "app");
+    assert_eq!(drift["edges_added"][0]["to"], "lib");
+    assert_eq!(drift["edges_added"][0]["kind"], "normal");
+    assert_eq!(drift["edges_added"][0]["forbidden"], false);
+    assert!(drift["edges_removed"].as_array().unwrap().is_empty());
+
+    // A declared boundary that forbids the new edge is named in the report.
+    std::fs::create_dir_all(dir.path().join(".beast")).unwrap();
+    std::fs::write(
+        dir.path().join(".beast/architecture.toml"),
+        "[[boundary]]\ncrate_name = \"app\"\nforbidden_dependencies = [\"lib\"]\n",
+    )
+    .unwrap();
+    let text = beast(dir.path(), &["genome", "drift"]);
+    assert_eq!(text.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("edge added: app -> lib (normal) FORBIDDEN"), "{text}");
+
+    // Approving the new graph with --overwrite makes the drift go away.
+    assert!(beast(dir.path(), &["genome", "snapshot", "--overwrite"]).status.success());
+    assert!(beast(dir.path(), &["genome", "drift"]).status.success());
+
+    // Removing a dependency is drift too, and a dev edge is not a normal edge.
+    write_crate(dir.path(), "app", "\n[dev-dependencies]\nlib = { path = \"../lib\" }\n");
+    let moved = json_of(&beast(dir.path(), &["genome", "drift", "--json"]));
+    assert_eq!(moved["edges_added"][0]["kind"], "dev");
+    assert_eq!(moved["edges_removed"][0]["kind"], "normal");
+}
+
 #[test]
 fn two_beast_processes_writing_one_file_the_second_is_refused() {
     let dir = tempfile::tempdir().unwrap();

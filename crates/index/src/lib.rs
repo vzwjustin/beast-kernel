@@ -17,11 +17,12 @@
 //! [`search_content`] is a separate literal line scan of the same source files.
 //! A comment or a string can match there without becoming a symbol.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use petgraph::graph::DiGraph;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 use walkdir::WalkDir;
 
@@ -844,10 +845,34 @@ pub fn import_cycles(index: &CodeIndex) -> Vec<Vec<String>> {
     cycles
 }
 
+/// The directory whose children are the workspace's crates: `crates/` when it
+/// exists, else the workspace itself. Boundary checks and the dependency graph
+/// both discover members here, one directory level deep.
+fn member_root(workspace: &Path) -> PathBuf {
+    let crates = workspace.join("crates");
+    if crates.is_dir() {
+        crates
+    } else {
+        workspace.to_path_buf()
+    }
+}
+
+/// Whether a declared boundary forbids `from` depending on `to`.
+///
+/// As in [`check_workspace_boundaries`], only the first rule naming `from`
+/// applies, and `to` must be in its forbidden list. A test holds the two to the
+/// same answer, so a caller that already knows an edge need not re-read manifests.
+#[must_use]
+pub fn boundary_forbids(rules: &[Boundary], from: &str, to: &str) -> bool {
+    rules
+        .iter()
+        .find(|rule| rule.crate_name == from)
+        .is_some_and(|rule| rule.forbidden_dependencies.iter().any(|name| name == to))
+}
+
 pub fn check_workspace_boundaries(workspace: &Path, rules: &[Boundary]) -> Vec<String> {
     let mut violations = Vec::new();
-    let crates = workspace.join("crates");
-    let root = if crates.is_dir() { crates } else { workspace.to_path_buf() };
+    let root = member_root(workspace);
     let entries = fs::read_dir(&root).ok();
     let Some(entries) = entries else {
         return vec![format!("could not read {}", root.display())];
@@ -895,6 +920,165 @@ fn dependency_names(manifest: &toml::Value) -> Vec<String> {
     names
 }
 
+/// The manifest table a dependency edge was declared in.
+///
+/// The variants are ordered normal, dev, build, and the names serialize in
+/// lower case. An edge in two tables is two edges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DependencyKind {
+    Normal,
+    Dev,
+    Build,
+}
+
+impl DependencyKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Dev => "dev",
+            Self::Build => "build",
+        }
+    }
+}
+
+/// One workspace crate depending on another workspace crate.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DependencyEdge {
+    pub from: String,
+    pub to: String,
+    pub kind: DependencyKind,
+}
+
+/// The workspace members and the dependency edges between them, sorted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DependencyGraph {
+    pub crates: BTreeSet<String>,
+    pub edges: BTreeSet<DependencyEdge>,
+}
+
+/// Dependencies of each manifest table kind, including the same tables under
+/// `[target.<cfg>.*]`.
+fn dependency_tables(manifest: &toml::Value) -> Vec<(DependencyKind, &toml::Table)> {
+    const KINDS: [(&str, DependencyKind); 3] = [
+        ("dependencies", DependencyKind::Normal),
+        ("dev-dependencies", DependencyKind::Dev),
+        ("build-dependencies", DependencyKind::Build),
+    ];
+    let mut tables = Vec::new();
+    let mut scopes = vec![manifest];
+    if let Some(targets) = manifest.get("target").and_then(|value| value.as_table()) {
+        scopes.extend(targets.values());
+    }
+    for scope in scopes {
+        for (key, kind) in KINDS {
+            if let Some(table) = scope.get(key).and_then(|value| value.as_table()) {
+                tables.push((kind, table));
+            }
+        }
+    }
+    tables
+}
+
+/// The package a dependency entry names: its `package = "..."` rename, else the
+/// rename on the `[workspace.dependencies]` entry it inherits with
+/// `workspace = true`, else the entry's key.
+fn dependency_package<'a>(
+    key: &'a str,
+    spec: &'a toml::Value,
+    workspace_deps: &'a toml::Table,
+) -> &'a str {
+    let rename = |value: &'a toml::Value| value.get("package").and_then(|name| name.as_str());
+    if let Some(name) = rename(spec) {
+        return name;
+    }
+    let inherits = spec.get("workspace").and_then(|flag| flag.as_bool()) == Some(true);
+    if inherits {
+        if let Some(name) = workspace_deps.get(key).and_then(rename) {
+            return name;
+        }
+    }
+    key
+}
+
+/// The dependency graph between the crates of a Cargo workspace.
+///
+/// Members are found the way [`check_workspace_boundaries`] finds them: each
+/// directory under `crates/` (or under the workspace, when it has no `crates/`)
+/// that holds a `Cargo.toml` with a `[package]` name. A dependency becomes an
+/// edge only when the package it names is one of those members, so a registry
+/// crate adds nothing. A `path` dependency is matched by the same name; an entry
+/// with `workspace = true` is resolved through `[workspace.dependencies]` in the
+/// workspace's own `Cargo.toml` when that table renames the package.
+/// `[dependencies]`, `[dev-dependencies]` and `[build-dependencies]` stay apart
+/// as [`DependencyKind`], including under `[target.<cfg>.*]`. Cargo workspaces
+/// only: the `members` list is not read, and nothing is run.
+///
+/// # Errors
+/// When the member directory cannot be read, a manifest cannot be read or is not
+/// valid TOML, or no member has a package name. An unreadable manifest is an
+/// error here, not a skipped crate, so a baseline never silently lacks one.
+pub fn workspace_dependency_graph(workspace: &Path) -> Result<DependencyGraph, String> {
+    let root_manifest = workspace.join("Cargo.toml");
+    let workspace_deps = if root_manifest.exists() {
+        let text = fs::read_to_string(&root_manifest)
+            .map_err(|error| format!("could not read {}: {error}", root_manifest.display()))?;
+        let value = toml::from_str::<toml::Value>(&text)
+            .map_err(|error| format!("{} is not valid TOML: {error}", root_manifest.display()))?;
+        value
+            .get("workspace")
+            .and_then(|table| table.get("dependencies"))
+            .and_then(|table| table.as_table())
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        toml::Table::new()
+    };
+    let root = member_root(workspace);
+    let entries = fs::read_dir(&root)
+        .map_err(|error| format!("could not read {}: {error}", root.display()))?;
+    let mut members = Vec::<(String, toml::Value)>::new();
+    for entry in entries.flatten() {
+        let manifest = entry.path().join("Cargo.toml");
+        if !manifest.exists() {
+            continue;
+        }
+        let text = fs::read_to_string(&manifest)
+            .map_err(|error| format!("could not read {}: {error}", manifest.display()))?;
+        let value = toml::from_str::<toml::Value>(&text)
+            .map_err(|error| format!("{} is not valid TOML: {error}", manifest.display()))?;
+        let name = value
+            .get("package")
+            .and_then(|package| package.get("name"))
+            .and_then(|name| name.as_str())
+            .map(str::to_string);
+        if let Some(name) = name {
+            members.push((name, value));
+        }
+    }
+    if members.is_empty() {
+        return Err(format!("no crate with a [package] name found under {}", root.display()));
+    }
+    let crates: BTreeSet<String> = members.iter().map(|(name, _)| name.clone()).collect();
+    let mut edges = BTreeSet::new();
+    for (name, manifest) in &members {
+        for (kind, table) in dependency_tables(manifest) {
+            for (key, spec) in table {
+                let target = dependency_package(key, spec, &workspace_deps);
+                if target != name && crates.contains(target) {
+                    edges.insert(DependencyEdge {
+                        from: name.clone(),
+                        to: target.to_string(),
+                        kind,
+                    });
+                }
+            }
+        }
+    }
+    Ok(DependencyGraph { crates, edges })
+}
+
 #[must_use]
 pub fn relative_manifest(root: &Path, crate_name: &str) -> PathBuf {
     root.join("crates").join(crate_name).join("Cargo.toml")
@@ -913,8 +1097,7 @@ fn package_name(manifest: &Path) -> Option<String> {
 /// declares a different package.
 #[must_use]
 pub fn unmatched_boundaries(workspace: &Path, rules: &[Boundary]) -> Vec<String> {
-    let crates = workspace.join("crates");
-    let root = if crates.is_dir() { crates } else { workspace.to_path_buf() };
+    let root = member_root(workspace);
     let mut scanned: Option<Vec<String>> = None;
     let mut unmatched = Vec::new();
     for rule in rules {
@@ -940,11 +1123,13 @@ pub fn unmatched_boundaries(workspace: &Path, rules: &[Boundary]) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::{
-        callers_of, check_workspace_boundaries, definitions_named, impact, importers_of,
-        index_path, index_path_cached, parse_go_lines, parse_python_lines, parse_rust_lines,
-        parse_typescript_lines, search_content, Boundary, CodeIndex, ContentHit, ImportEdge,
-        IndexCache, ParserKind, Relationship, Symbol,
+        boundary_forbids, callers_of, check_workspace_boundaries, definitions_named, impact,
+        importers_of, index_path, index_path_cached, parse_go_lines, parse_python_lines,
+        parse_rust_lines, parse_typescript_lines, search_content, workspace_dependency_graph,
+        Boundary, CodeIndex, ContentHit, DependencyEdge, DependencyKind, ImportEdge, IndexCache,
+        ParserKind, Relationship, Symbol,
     };
+    use std::collections::BTreeSet;
     use std::fs;
     #[cfg(unix)]
     use std::path::{Component, Path};
@@ -1035,6 +1220,98 @@ mod tests {
         );
         assert_eq!(violations.len(), 1);
         assert!(violations[0].contains("beast-cli"));
+    }
+
+    fn write_member(root: &std::path::Path, dir: &str, manifest: &str) {
+        let path = root.join("crates").join(dir);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("Cargo.toml"), manifest).unwrap();
+    }
+
+    fn edge(from: &str, to: &str, kind: DependencyKind) -> DependencyEdge {
+        DependencyEdge { from: from.into(), to: to.into(), kind }
+    }
+
+    #[test]
+    fn dependency_graph_keeps_normal_dev_and_build_apart_and_ignores_outsiders() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.dependencies]\n\
+             core-lib = { package = \"core\", path = \"crates/core\" }\nrenamed = { package = \"util\", path = \"crates/util\" }\n\
+             serde = \"1\"\n",
+        )
+        .unwrap();
+        write_member(
+            dir.path(),
+            "core",
+            "[package]\nname = \"core\"\n\n[dependencies]\nserde = \"1\"\n",
+        );
+        write_member(dir.path(), "util", "[package]\nname = \"util\"\n");
+        write_member(
+            dir.path(),
+            "app",
+            "[package]\nname = \"app\"\n\n[dependencies]\ncore-lib.workspace = true\n\
+             renamed.workspace = true\nserde = \"1\"\n\n[dev-dependencies]\nutil = { path = \"../util\" }\n\
+             core = { path = \"../core\" }\n\n[build-dependencies]\nutil = { path = \"../util\" }\n\n\
+             [target.'cfg(unix)'.dependencies]\ncore = { path = \"../core\" }\n",
+        );
+        let graph = workspace_dependency_graph(dir.path()).unwrap();
+        assert_eq!(
+            graph.crates.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["app", "core", "util"]
+        );
+        // `core-lib.workspace = true` and `renamed.workspace = true` resolve through the
+        // `package` rename in `[workspace.dependencies]`; `serde` is not a member, and the
+        // `[target.'cfg(unix)'.dependencies]` entry repeats an edge already recorded.
+        let expected: BTreeSet<DependencyEdge> = [
+            edge("app", "util", DependencyKind::Normal),
+            edge("app", "util", DependencyKind::Dev),
+            edge("app", "util", DependencyKind::Build),
+            edge("app", "core", DependencyKind::Normal),
+            edge("app", "core", DependencyKind::Dev),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(graph.edges, expected);
+    }
+
+    #[test]
+    fn dependency_graph_errors_name_the_problem_instead_of_dropping_a_crate() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(workspace_dependency_graph(dir.path()).unwrap_err().contains("no crate"));
+        write_member(dir.path(), "good", "[package]\nname = \"good\"\n");
+        write_member(dir.path(), "bad", "[package\nname = ");
+        let error = workspace_dependency_graph(dir.path()).unwrap_err();
+        assert!(error.contains("bad") && error.contains("not valid TOML"), "{error}");
+    }
+
+    #[test]
+    fn boundary_forbids_agrees_with_the_boundary_check() {
+        let dir = tempfile::tempdir().unwrap();
+        write_member(
+            dir.path(),
+            "a",
+            "[package]\nname = \"a\"\n\n[dependencies]\nb = \"1\"\n\n[dev-dependencies]\nc = \"1\"\n",
+        );
+        let rules = [
+            Boundary {
+                crate_name: "a".into(),
+                forbidden_dependencies: vec!["b".into(), "z".into()],
+            },
+            Boundary { crate_name: "a".into(), forbidden_dependencies: vec!["c".into()] },
+        ];
+        let violations = check_workspace_boundaries(dir.path(), &rules);
+        for to in ["b", "c", "z"] {
+            let reported =
+                violations.iter().any(|line| line.contains(&format!("depends on {to},")));
+            let declared = ["b", "c"].contains(&to);
+            // The check reports a declared dependency that the first rule forbids.
+            assert_eq!(reported, declared && boundary_forbids(&rules, "a", to), "{to}");
+        }
+        assert!(boundary_forbids(&rules, "a", "b"));
+        assert!(!boundary_forbids(&rules, "a", "c"), "only the first rule for a crate applies");
+        assert!(!boundary_forbids(&rules, "other", "b"));
     }
 
     #[test]

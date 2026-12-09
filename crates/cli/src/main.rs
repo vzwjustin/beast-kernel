@@ -347,6 +347,11 @@ enum Commands {
     },
     /// Check declared crate boundaries.
     Contracts,
+    /// Record the crate dependency graph as a baseline, or report drift from it. Cargo workspaces only.
+    Genome {
+        #[command(subcommand)]
+        action: GenomeAction,
+    },
     /// Write a file at once, unless it is under a protected path.
     ///
     /// There is no evaluation gate and no review: the only check is that the path is not
@@ -422,6 +427,18 @@ enum SessionAction {
         id: String,
         model: String,
     },
+}
+
+#[derive(Subcommand)]
+enum GenomeAction {
+    /// Write `.beast/genome.json`, the dependency graph between the workspace's crates.
+    Snapshot {
+        /// Replace an existing baseline. Without it an existing baseline is kept and the command fails.
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Print edges and crates added or removed since the baseline, and which added edges a declared boundary forbids. Exits 1 on any drift.
+    Drift,
 }
 
 #[derive(Subcommand)]
@@ -1062,6 +1079,20 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             }
             print_value(cli.json, &violations);
             Ok(u8::from(!violations.is_empty()))
+        }
+        Commands::Genome { action: GenomeAction::Snapshot { overwrite } } => {
+            let info = beast_runtime::genome_snapshot(&workspace, overwrite)?;
+            print_value(cli.json, &info);
+            Ok(0)
+        }
+        Commands::Genome { action: GenomeAction::Drift } => {
+            let drift = beast_runtime::genome_drift(&workspace)?;
+            if cli.json {
+                print_value(true, &drift);
+            } else {
+                println!("{}", drift.render());
+            }
+            Ok(u8::from(!drift.is_clean()))
         }
         Commands::Evolve { path, content } => {
             beast_runtime::apply_improvement(&workspace, &path, content.as_bytes())?;
