@@ -26,7 +26,10 @@ mod raw_output;
 mod report;
 mod sbom;
 pub use agents::reap_crashed_agents;
-pub use compete::{compete, Candidate as CompeteCandidate, CandidateResult, CompeteReport};
+pub use compete::{
+    compete, conflicts, Candidate as CompeteCandidate, CandidateResult, CompeteReport,
+    ConflictReport, MergeStep,
+};
 pub use experiment::{commit_experiment_result, run_checked_experiment};
 pub use fingerprint::{
     check as fingerprint_check, compare_commands as fingerprint_compare, load as fingerprint_load,
@@ -630,6 +633,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "competing_patches",
         true,
         "beast compete --test-command CMD a.diff b.diff ... applies each diff in its own detached git worktree of HEAD, through the run's applier and policy (a protected path is refused), runs the command in each, and ranks them: verified (applies, exits 0, fails no test the base passed) first, by change size, then the rest. Each result lists the file:symbol places it touches (the nearest definition above each changed line, an approximation) and the report lists candidates that touch the same place. Nothing is applied to the workspace and the worktrees are removed. Candidates run one after another. Only tests and change size are scored, not maintainability, performance or security; nothing generates the candidates. The test command is run as written by whoever runs the command. Tested with sh scripts on a throwaway git repository",
+    ));
+    reports.push(report(
+        "diff_conflict_check",
+        true,
+        "beast conflicts a.diff b.diff ... applies the diffs in the order given to one scratch copy of HEAD, through the run's applier and policy, and reports which diff does not apply after the earlier ones and which pairs touch the same file or symbol (the nearest definition above each changed line in the base, an approximation). It runs no test, applies nothing to the workspace, and exits 1 unless every diff applies and no two overlap. A clean result is a text check, not proof the combined code builds or passes. It merges nothing: it does not produce a combined diff, and nothing calls it on its own between sub-agents or parallel runs. The order given matters; a different order can apply differently. Tested on a throwaway git repository",
     ));
     reports.push(report(
         "behavioral_fingerprint",

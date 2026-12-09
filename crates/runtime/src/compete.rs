@@ -214,15 +214,21 @@ fn touches(diff: &str, index: &beast_index::CodeIndex) -> Vec<String> {
 
 /// Pairs of candidates with a place in common.
 fn overlaps(results: &[CandidateResult]) -> Vec<Overlap> {
+    let named: Vec<(&str, &[String])> =
+        results.iter().map(|result| (result.name.as_str(), result.touches.as_slice())).collect();
+    overlap_pairs(&named)
+}
+
+/// Pairs of named places lists that share a place.
+fn overlap_pairs(items: &[(&str, &[String])]) -> Vec<Overlap> {
     let mut pairs = Vec::new();
-    for (i, first) in results.iter().enumerate() {
-        for second in &results[i + 1..] {
+    for (i, (first_name, first_touches)) in items.iter().enumerate() {
+        for (second_name, second_touches) in &items[i + 1..] {
             // A bare file entry also overlaps any symbol entry of that file.
-            let shared: Vec<String> = first
-                .touches
+            let shared: Vec<String> = first_touches
                 .iter()
                 .filter(|place| {
-                    second.touches.iter().any(|other| {
+                    second_touches.iter().any(|other| {
                         place == &other
                             || other
                                 .strip_prefix(place.as_str())
@@ -235,7 +241,11 @@ fn overlaps(results: &[CandidateResult]) -> Vec<Overlap> {
                 .cloned()
                 .collect();
             if !shared.is_empty() {
-                pairs.push(Overlap { a: first.name.clone(), b: second.name.clone(), shared });
+                pairs.push(Overlap {
+                    a: (*first_name).to_string(),
+                    b: (*second_name).to_string(),
+                    shared,
+                });
             }
         }
     }
@@ -352,6 +362,87 @@ pub fn compete(
         winner,
         note: NOTE,
     })
+}
+
+/// One diff of a batch, applied after the ones before it.
+#[derive(Clone, Debug, Serialize)]
+pub struct MergeStep {
+    pub name: String,
+    pub files: Vec<String>,
+    /// As in `CandidateResult::touches`, read against the base.
+    pub touches: Vec<String>,
+    /// Whether the diff applied on top of the diffs before it that applied.
+    pub applies: bool,
+    pub apply_error: Option<String>,
+}
+
+/// Whether a batch of diffs can be applied one after another, and which pairs
+/// touch the same place.
+#[derive(Clone, Debug, Serialize)]
+pub struct ConflictReport {
+    pub base_revision: String,
+    pub steps: Vec<MergeStep>,
+    pub overlaps: Vec<Overlap>,
+    /// Every diff applied in order and no two touch the same place.
+    pub clean: bool,
+    pub note: &'static str,
+}
+
+const CONFLICT_NOTE: &str = "diffs were applied in the order given to one scratch copy of HEAD, \
+                             and nothing was applied to the workspace. Applying cleanly is a \
+                             text check, not proof the combined code builds or passes tests. \
+                             Touched symbols are the nearest definition above each changed line \
+                             in the base, an approximation";
+
+/// Apply `diffs` in order to a scratch copy of the workspace's HEAD, through
+/// the run's applier and policy, and report which ones conflict with the
+/// ones before them and which pairs touch the same file or symbol. No test is
+/// run, so this is cheap enough to ask of every batch from sub-agents or
+/// parallel runs before they are combined.
+pub fn conflicts(
+    workspace: &Path,
+    config: &BeastConfig,
+    diffs: &[Candidate],
+) -> Result<ConflictReport> {
+    if diffs.len() < 2 {
+        return Err(BeastError::Invalid("conflicts needs at least two diffs".into()));
+    }
+    let mut names = BTreeSet::new();
+    for item in diffs {
+        if item.name.trim().is_empty() || !names.insert(item.name.clone()) {
+            return Err(BeastError::Invalid(format!(
+                "diff names must be non-empty and unique: {:?}",
+                item.name
+            )));
+        }
+        if item.diff.trim().is_empty() {
+            return Err(BeastError::Invalid(format!("diff {:?} is empty", item.name)));
+        }
+    }
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    let (tree, revision) = scratch(workspace, &format!("conflicts-{}", &run[..8]))?;
+    let index = beast_index::index_path(&tree.path).map_err(BeastError::Other)?;
+    let policy = config.policy_for(&tree.path);
+    let mut steps = Vec::new();
+    for item in diffs {
+        let (applies, apply_error) =
+            match apply_unified_diff(&policy, "conflicts", &HashMap::new(), &item.diff) {
+                Ok(_) => (true, None),
+                Err(error) => (false, Some(error)),
+            };
+        steps.push(MergeStep {
+            name: item.name.clone(),
+            files: patch_target_paths(&item.diff),
+            touches: touches(&item.diff, &index),
+            applies,
+            apply_error,
+        });
+    }
+    let named: Vec<(&str, &[String])> =
+        steps.iter().map(|step| (step.name.as_str(), step.touches.as_slice())).collect();
+    let overlaps = overlap_pairs(&named);
+    let clean = overlaps.is_empty() && steps.iter().all(|step| step.applies);
+    Ok(ConflictReport { base_revision: revision, steps, overlaps, clean, note: CONFLICT_NOTE })
 }
 
 #[cfg(test)]
@@ -482,6 +573,83 @@ mod tests {
         let pair = &report.overlaps[0];
         assert_eq!((pair.a.as_str(), pair.b.as_str()), ("a", "c"));
         assert_eq!(pair.shared, ["lib.rs:one"]);
+    }
+
+    /// A committed `lib.rs` with two functions, one and two, on lines 1 and 5.
+    fn lib_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        fs::write(
+            dir.path().join("lib.rs"),
+            "pub fn one() -> i32 {\n    1\n}\n\npub fn two() -> i32 {\n    2\n}\n",
+        )
+        .unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(
+            dir.path(),
+            &[
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        dir
+    }
+
+    fn edit(line: u32, from: &str, to: &str) -> String {
+        format!("--- a/lib.rs\n+++ b/lib.rs\n@@ -{line} +{line} @@\n-    {from}\n+    {to}\n")
+    }
+
+    #[test]
+    fn conflicts_applies_in_order_and_names_the_diff_that_collides_and_the_shared_symbol() {
+        let dir = lib_repo();
+        let batch = [
+            Candidate { name: "a".into(), diff: edit(2, "1", "10") },
+            Candidate { name: "b".into(), diff: edit(6, "2", "20") },
+            // Replaces the line `a` already replaced, so it cannot apply after `a`.
+            Candidate { name: "c".into(), diff: edit(2, "1", "11") },
+        ];
+        let report = conflicts(dir.path(), &config(dir.path()), &batch).unwrap();
+        let applies: Vec<(&str, bool)> =
+            report.steps.iter().map(|step| (step.name.as_str(), step.applies)).collect();
+        assert_eq!(applies, [("a", true), ("b", true), ("c", false)], "{report:?}");
+        assert!(report.steps[2].apply_error.is_some());
+        assert_eq!(report.steps[0].touches, ["lib.rs:one"]);
+        assert_eq!(report.steps[1].touches, ["lib.rs:two"]);
+        assert_eq!(report.overlaps.len(), 1, "{:?}", report.overlaps);
+        assert_eq!(report.overlaps[0].shared, ["lib.rs:one"]);
+        assert!(!report.clean);
+        // The workspace is as it was and no scratch copy is left.
+        assert!(fs::read_to_string(dir.path().join("lib.rs")).unwrap().contains("    1\n"));
+        let leftovers = fs::read_dir(dir.path().join(".beast/worktrees"))
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn disjoint_diffs_are_clean_and_a_short_or_empty_batch_is_refused() {
+        let dir = lib_repo();
+        let batch = [
+            Candidate { name: "a".into(), diff: edit(2, "1", "10") },
+            Candidate { name: "b".into(), diff: edit(6, "2", "20") },
+        ];
+        let report = conflicts(dir.path(), &config(dir.path()), &batch).unwrap();
+        assert!(report.clean, "{report:?}");
+        assert!(report.overlaps.is_empty());
+        let alone = &batch[..1];
+        assert!(conflicts(dir.path(), &config(dir.path()), alone).is_err());
+        let empty = [batch[0].clone(), Candidate { name: "e".into(), diff: " \n".into() }];
+        assert!(conflicts(dir.path(), &config(dir.path()), &empty).is_err());
+        let same = [batch[0].clone(), batch[0].clone()];
+        assert!(conflicts(dir.path(), &config(dir.path()), &same).is_err());
     }
 
     #[test]

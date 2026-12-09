@@ -29,3 +29,4 @@
 
 Do not start a swarm, a vector database, or a Kubernetes runner for these tasks.
 26. `beast intent` flags changed files that no instruction names, from text alone. Run it on a real session before trusting the flags: count how many are true strays and how many are side effects. Whether a contract requirement should gate on it, and a version diff between two requirement versions, are open; neither is built.
+27. `beast conflicts` is run by hand on diff files. Whether the sub-agent batch path (`agents.rs`) or a parallel-run coordinator should call it before combining work is open; it needs a case where two sub-agents collided and the file claims did not catch it. Producing a merged diff from a clean batch is not built.

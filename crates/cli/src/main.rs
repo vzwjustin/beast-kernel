@@ -388,6 +388,15 @@ enum Commands {
         #[arg(required = true, num_args = 2..)]
         diffs: Vec<PathBuf>,
     },
+    /// Check whether diffs can be combined: apply them in the order given to a scratch copy of
+    /// HEAD and report which one fails to apply after the earlier ones, and which pairs touch
+    /// the same file or symbol. Runs no test; nothing is applied to the workspace. Exits 1 unless
+    /// every diff applies and no two touch the same place.
+    Conflicts {
+        /// Unified diff files, at least two. Each is named by its file stem.
+        #[arg(required = true, num_args = 2..)]
+        diffs: Vec<PathBuf>,
+    },
     /// Change one file in small ways and report whether a test command notices each change.
     ///
     /// The file must be tracked by git and unmodified. It is backed up under
@@ -1149,6 +1158,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Compete { test_command, diffs } => {
             compete_command(&workspace, &test_command, &diffs, cli.json)
         }
+        Commands::Conflicts { diffs } => conflicts_command(&workspace, &diffs, cli.json),
         Commands::Mutate { file, test_command, max, timeout_secs } => {
             let args = mutate::MutateArgs { file, test_command, max, timeout_secs, json: cli.json };
             mutate::mutate_command(&workspace, args).await
@@ -1261,6 +1271,39 @@ fn search_workspace(workspace: &Path, query: &str) -> beast_kernel::Result<u8> {
 ///
 /// An empty name is rejected before the workspace is indexed.
 /// A name with no recorded call site prints `(none)`.
+/// `beast conflicts`: apply diffs in order to a scratch copy and report collisions.
+fn conflicts_command(workspace: &Path, diffs: &[PathBuf], json: bool) -> beast_kernel::Result<u8> {
+    let mut batch = Vec::new();
+    for path in diffs {
+        let full = workspace.join(path);
+        let diff = std::fs::read_to_string(&full).map_err(|error| {
+            beast_kernel::BeastError::Invalid(format!("{}: {error}", full.display()))
+        })?;
+        let name = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("diff");
+        batch.push(beast_runtime::CompeteCandidate { name: name.to_string(), diff });
+    }
+    let config = beast_runtime::BeastConfig::load(workspace)?;
+    let report = beast_runtime::conflicts(workspace, &config, &batch)?;
+    if json {
+        print_value(true, &report);
+    } else {
+        println!("base {}", report.base_revision);
+        for step in &report.steps {
+            let state = match &step.apply_error {
+                None => "applies".to_string(),
+                Some(error) => format!("does not apply after the earlier ones: {error}"),
+            };
+            println!("- {}: {state} ({})", step.name, step.touches.join(", "));
+        }
+        for pair in &report.overlaps {
+            println!("overlap: {} and {} both touch {}", pair.a, pair.b, pair.shared.join(", "));
+        }
+        println!("{}", if report.clean { "clean" } else { "not clean" });
+        println!("{}", report.note);
+    }
+    Ok(u8::from(!report.clean))
+}
+
 /// `beast compete`: rank candidate diffs by what a test command says in a worktree of each.
 fn compete_command(
     workspace: &Path,
