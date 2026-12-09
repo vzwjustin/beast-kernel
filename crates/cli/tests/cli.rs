@@ -3106,6 +3106,174 @@ fn compete_ranks_candidate_diffs_by_a_test_command_and_applies_nothing() {
     assert!(!output.status.success());
 }
 
+/// A repository whose `answer.txt` holds `0`, and a helper that writes a
+/// candidate diff setting it to a value.
+fn compete_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join("answer.txt"), "0\n").unwrap();
+    commit_all(dir.path(), "base");
+    assert!(beast(dir.path(), &["init"]).status.success());
+    dir
+}
+
+fn write_candidate(dir: &std::path::Path, name: &str, value: &str) {
+    std::fs::write(
+        dir.join(format!("{name}.diff")),
+        format!("--- a/answer.txt\n+++ b/answer.txt\n@@ -1 +1 @@\n-0\n+{value}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn compete_stop_at_first_verified_cancels_a_running_candidate_and_skips_the_rest() {
+    let dir = compete_repo();
+    // `slow` would pass after 20 seconds; `quick` passes at once; the rest never start.
+    for (name, value) in [("slow", "slow"), ("quick", "quick"), ("later", "quick"), ("last", "x")] {
+        write_candidate(dir.path(), name, value);
+    }
+    let command =
+        "case \"$(cat answer.txt)\" in slow) sleep 20; exit 0;; quick) exit 0;; esac; exit 1";
+    let args = |json: bool| {
+        let mut args = vec!["compete", "--jobs", "2", "--stop-at-first-verified"];
+        if json {
+            args.insert(0, "--json");
+        }
+        args.extend([
+            "--test-command",
+            command,
+            "slow.diff",
+            "quick.diff",
+            "later.diff",
+            "last.diff",
+        ]);
+        args
+    };
+    let began = std::time::Instant::now();
+    let output = beast(dir.path(), &args(true));
+    assert!(began.elapsed() < std::time::Duration::from_secs(15), "slow was not cancelled");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["winner"], "quick", "{report}");
+    assert_eq!(report["stop_at_first_verified"], true);
+    assert_eq!(report["cancelled"], serde_json::json!(["slow"]), "{report}");
+    assert_eq!(report["skipped"], serde_json::json!(["later", "last"]), "{report}");
+    let status = |name: &str| {
+        let ranking = report["ranking"].as_array().unwrap();
+        ranking.iter().find(|r| r["name"] == name).unwrap()["status"].clone()
+    };
+    assert_eq!(status("quick"), "verified");
+    assert_eq!(status("slow"), "cancelled");
+    assert_eq!(status("later"), "skipped");
+    // Cancelled and skipped are reported apart from failures and rank after the verified one.
+    assert_eq!(report["ranking"][0]["name"], "quick");
+    assert!(report["ranking"][0]["duration_ms"].is_u64(), "{report}");
+    assert!(report["ranking"][1]["new_failures"].as_array().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(dir.path().join("answer.txt")).unwrap(), "0\n");
+
+    let text = beast(dir.path(), &args(false));
+    assert_eq!(text.status.code(), Some(0), "{text:?}");
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("- slow: cancelled"), "{text}");
+    assert!(text.contains("- later: skipped"), "{text}");
+    assert!(text.contains("winner: quick"), "{text}");
+}
+
+#[test]
+fn compete_without_stop_runs_every_candidate_and_shows_each_test_duration() {
+    let dir = compete_repo();
+    for (name, value) in [("slow", "slow"), ("quick", "quick")] {
+        write_candidate(dir.path(), name, value);
+    }
+    let command =
+        "case \"$(cat answer.txt)\" in slow) sleep 1; exit 0;; quick) exit 0;; esac; exit 1";
+    let output = beast(
+        dir.path(),
+        &["--json", "compete", "--test-command", command, "slow.diff", "quick.diff"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_of(&output);
+    // Equal size: the shorter test run ranks first, though it was given second.
+    assert_eq!(report["ranking"][0]["name"], "quick", "{report}");
+    assert_eq!(report["ranking"][1]["name"], "slow");
+    let quick = report["ranking"][0]["duration_ms"].as_u64().unwrap();
+    let slow = report["ranking"][1]["duration_ms"].as_u64().unwrap();
+    assert!(slow >= 900 && quick < slow, "{report}");
+    assert_eq!(report["cancelled"], serde_json::json!([]));
+    assert_eq!(report["skipped"], serde_json::json!([]));
+    let text =
+        beast(dir.path(), &["compete", "--test-command", command, "slow.diff", "quick.diff"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains(" ms)"), "{text:?}");
+}
+
+#[test]
+fn compete_repeat_marks_a_candidate_whose_runs_disagree_as_flaky() {
+    let dir = compete_repo();
+    let counters = tempfile::tempdir().unwrap();
+    let counter = counters.path().join("count");
+    write_candidate(dir.path(), "flaky", "43");
+    write_candidate(dir.path(), "steady", "42");
+    write_candidate(dir.path(), "wrong", "41");
+    // `43` passes on even calls and fails on odd ones, counted in a file outside the worktree.
+    let command = format!(
+        "a=$(cat answer.txt); C='{}'; case \"$a\" in 42) exit 0;; \
+         43) n=$(cat \"$C\" 2>/dev/null || echo 0); echo $((n+1)) > \"$C\"; \
+         [ $((n % 2)) = 0 ] && exit 0;; esac; echo 'FAILED t'; exit 1",
+        counter.display()
+    );
+    let run = |extra: &[&str], files: &[&str]| {
+        let mut args = vec!["--json", "compete", "--test-command", command.as_str()];
+        args.extend(extra);
+        args.extend(files);
+        beast(dir.path(), &args)
+    };
+
+    let output = run(&["--repeat", "3"], &["flaky.diff", "steady.diff", "wrong.diff"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["repeat"], 3);
+    assert_eq!(report["winner"], "steady", "{report}");
+    let order: Vec<&str> =
+        report["ranking"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(order, ["steady", "flaky", "wrong"], "{report}");
+    let flaky = &report["ranking"][1];
+    assert_eq!(flaky["status"], "flaky");
+    assert_eq!(flaky["flaky"], true);
+    assert_eq!(flaky["verified"], false);
+    assert_eq!(flaky["run_exit_codes"], serde_json::json!([0, 1, 0]), "{flaky}");
+    assert_eq!(report["ranking"][0]["run_exit_codes"], serde_json::json!([0, 0, 0]));
+    // A failing candidate runs once however many repeats are asked for.
+    assert_eq!(report["ranking"][2]["runs"], 1);
+    assert_eq!(std::fs::read_to_string(counter).unwrap().trim(), "3");
+
+    // With nothing else verified, a flaky candidate is not a winner: exit 1, and the text says why.
+    std::fs::write(counters.path().join("count"), "0").unwrap();
+    let output = beast(
+        dir.path(),
+        &[
+            "compete",
+            "--repeat",
+            "2",
+            "--test-command",
+            command.as_str(),
+            "flaky.diff",
+            "wrong.diff",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("- flaky: flaky:") && text.contains("not verified"), "{text}");
+    assert!(text.contains("no candidate was verified"), "{text}");
+
+    // One run cannot see the flakiness, and zero repeats is refused.
+    std::fs::write(counters.path().join("count"), "0").unwrap();
+    let report = json_of(&run(&[], &["flaky.diff", "wrong.diff"]));
+    assert_eq!(report["ranking"][0]["status"], "verified", "{report}");
+    assert_eq!(report["repeat"], 1);
+    let refused = run(&["--repeat", "0"], &["flaky.diff", "wrong.diff"]);
+    assert!(!refused.status.success());
+}
+
 #[test]
 fn conflicts_exits_zero_for_disjoint_diffs_and_names_the_collision_otherwise() {
     let dir = tempfile::tempdir().unwrap();

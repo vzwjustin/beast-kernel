@@ -30,6 +30,9 @@ pub use guard::Guard;
 mod secret_paths;
 use secret_paths::secret_path;
 
+mod cancellable;
+pub use cancellable::{run_shell_cancellable, CancellableRun};
+
 mod shell_limits;
 pub use shell_limits::ShellLimits;
 
