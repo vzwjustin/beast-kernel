@@ -26,8 +26,10 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 
 use crate::agent_graph::{valid_label, Graph, Node, MAX_LABEL};
+use crate::compete::Candidate as CompeteCandidate;
 use crate::engine::{execute, keep_lease, workspace_diff_with, RunReport, RunRequest};
 use crate::extensions::{claim_before_write, run_with_hooks, Extensions, PreClaim};
+use crate::merge::check_diffs;
 use crate::{BeastConfig, RoleConfig};
 
 pub(crate) const SPAWN_AGENT: &str = "spawn_agent";
@@ -513,7 +515,7 @@ async fn run_waves(
     let mut settled: Vec<Option<Settled>> = children.iter().map(|_| None).collect();
     // The agents whose change was applied, with their files, and their diffs,
     // both in the order they were applied to the parent.
-    let mut applied: Vec<(String, Vec<String>)> = Vec::new();
+    let mut applied: Vec<Landed> = Vec::new();
     let mut applied_diffs: Vec<(usize, String)> = Vec::new();
     let mut halted: Option<String> = None;
 
@@ -1006,7 +1008,7 @@ async fn settle_all(
     ended: Vec<Ended>,
     removed: &[std::result::Result<(), String>],
     breach: &[String],
-    applied: &mut Vec<(String, Vec<String>)>,
+    applied: &mut Vec<Landed>,
 ) -> Result<Vec<(ToolOutput, Settled)>> {
     let store = parent.store;
     let batch = active.len() > 1;
@@ -1051,12 +1053,18 @@ async fn settle_all(
                 let paths = diff.as_ref().map(|diff| patch_target_paths(diff)).unwrap_or_default();
                 let text = diff.as_ref().ok().cloned().unwrap_or_default();
                 // A change of a call this one waited for was never hidden from it.
-                let hidden: Vec<(String, Vec<String>)> = applied
+                let hidden_changes: Vec<&Landed> = applied
                     .iter()
-                    .filter(|(who, _)| !child.closure.iter().any(|&d| children[d].agent == *who))
-                    .cloned()
+                    .filter(|landed| {
+                        !child.closure.iter().any(|&d| children[d].agent == landed.agent)
+                    })
+                    .collect();
+                let hidden: Vec<(String, Vec<String>)> = hidden_changes
+                    .iter()
+                    .map(|landed| (landed.agent.clone(), landed.paths.clone()))
                     .collect();
                 let change = settle(parent, role, &report, state, diff, &hidden).await?;
+                let mut merge_note = None;
                 let mut outcome = Settled {
                     satisfied: state == AgentState::Done,
                     why_not: format!(
@@ -1071,8 +1079,14 @@ async fn settle_all(
                 match &change {
                     Change::Applied(files) => {
                         outcome.changes = format!("applied to the workspace: {}", file_list(files));
+                        merge_note = merge_note_for(parent, child, &text, &hidden_changes);
+                        applied.push(Landed {
+                            agent: agent.to_string(),
+                            paths,
+                            diff: text.clone(),
+                            seeded: child.base.is_some(),
+                        });
                         outcome.applied = Some(text);
-                        applied.push((agent.to_string(), paths));
                     }
                     Change::NotApplied { reason, .. } => {
                         outcome.satisfied = false;
@@ -1097,6 +1111,7 @@ async fn settle_all(
                         removed: removed.clone(),
                         breach: breach.to_vec(),
                         batch,
+                        merge_note,
                     },
                 )?;
                 (output, outcome)
@@ -1338,6 +1353,86 @@ async fn settle(
     })
 }
 
+/// A change of one agent that was applied to the parent earlier in the turn.
+struct Landed {
+    agent: String,
+    /// The files it changed.
+    paths: Vec<String>,
+    diff: String,
+    /// Whether it was made in a worktree seeded with other agents' changes, so
+    /// its diff is not against the worktree's commit.
+    seeded: bool,
+}
+
+/// What a three-way merge says about `diff`, the change `child` just had
+/// applied, and the changes of `earlier` agents of the turn that changed a
+/// file it also changed, which neither could see. `None` when there is nothing
+/// to say: no shared file, or the merge is clean.
+///
+/// A diff is merged against the commit its agent's worktree was made at, so a
+/// change made on top of other agents' changes is not checked, and the note
+/// says so. Both changes were already applied; this only tells the parent that
+/// they edit the same definition (or the same lines) and should be read together.
+fn merge_note_for(
+    parent: &Parent<'_>,
+    child: &Child,
+    diff: &str,
+    earlier: &[&Landed],
+) -> Option<String> {
+    let mine = patch_target_paths(diff);
+    let sharing: Vec<&&Landed> = earlier
+        .iter()
+        .filter(|landed| landed.paths.iter().any(|path| mine.contains(path)))
+        .collect();
+    if sharing.is_empty() {
+        return None;
+    }
+    let Ok(worktree) = &child.worktree else { return None };
+    let (checkable, seeded): (Vec<&&Landed>, Vec<&&Landed>) =
+        sharing.into_iter().partition(|landed| !landed.seeded);
+    if child.base.is_some() || checkable.is_empty() {
+        let who: Vec<&str> = seeded.iter().map(|landed| landed.agent.as_str()).collect();
+        return Some(format!(
+            "not done for {}: a diff made on top of other sub-agents' changes is not against \
+             one commit, so the two cannot be merged here",
+            if who.is_empty() { "this change".to_string() } else { who.join(", ") }
+        ));
+    }
+    let mut items = vec![CompeteCandidate { name: child.agent.clone(), diff: diff.to_string() }];
+    items.extend(
+        checkable.iter().map(|landed| CompeteCandidate {
+            name: landed.agent.clone(),
+            diff: landed.diff.clone(),
+        }),
+    );
+    let check = check_diffs(parent.workspace, parent.policy, &worktree.revision, &items);
+    if let Some(error) = &check.error {
+        return Some(format!("could not run: {error}"));
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for item in &check.unchecked {
+        lines.push(format!(
+            "{} could not be checked alone against the commit ({})",
+            item.name, item.reason
+        ));
+    }
+    for pair in check.pairs.iter().filter(|pair| !pair.clean) {
+        let other = if pair.a == child.agent { &pair.b } else { &pair.a };
+        for found in &pair.conflicts {
+            let place = found.symbol.as_ref().map_or_else(
+                || format!("the same lines of {}", found.file),
+                |symbol| format!("`{symbol}` in {}", found.file),
+            );
+            lines.push(format!(
+                "this change and agent {other}'s both edit {place} ({}); the two sub-agents \
+                 could not see each other's change, and both were applied, so read the combined code",
+                found.kind
+            ));
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("; "))
+}
+
 /// A note naming the agents of the same batch that already changed a file
 /// `diff` changes, or `None`.
 fn overlap_note(diff: &str, earlier: &[(String, Vec<String>)]) -> Option<String> {
@@ -1482,11 +1577,14 @@ struct FinishedChild<'a> {
     breach: Vec<String>,
     /// Whether the child ran with others, so a breach cannot be put on it alone.
     batch: bool,
+    /// What the merge check found about its change and an earlier agent's.
+    merge_note: Option<String>,
 }
 
 /// Record the end of a child that ran and build the parent's tool result.
 fn finish(parent: Parent<'_>, ended: FinishedChild<'_>) -> Result<ToolOutput> {
-    let FinishedChild { role, agent, report, state, change, removed, breach, batch } = ended;
+    let FinishedChild { role, agent, report, state, change, removed, breach, batch, merge_note } =
+        ended;
     let status = crate::status_name(&report.status);
     let verdict = report.verdict.to_string();
     let files: Vec<String> = match &change {
@@ -1519,6 +1617,7 @@ fn finish(parent: Parent<'_>, ended: FinishedChild<'_>) -> Result<ToolOutput> {
             "verdict": verdict,
             "applied": applied,
             "files": files,
+            "merge_check": merge_note,
             "usage": usage_json(&report.usage),
         }),
     )?;
@@ -1542,6 +1641,9 @@ fn finish(parent: Parent<'_>, ended: FinishedChild<'_>) -> Result<ToolOutput> {
              yourself if you want it:\n{}\n",
             cap(diff, DIFF_CHARS)
         )),
+    }
+    if let Some(note) = &merge_note {
+        text.push_str(&format!("Merge check: {note}\n"));
     }
     if let Err(error) = &removed {
         text.push_str(&format!("Its worktree could not be removed: {error}\n"));

@@ -327,6 +327,23 @@ pub fn index_path(root: &Path) -> Result<CodeIndex, String> {
     Ok(index)
 }
 
+/// The symbols and imports of one file's text, as [`index_path`] would record
+/// them for a file at `path` (a path relative to the root, which only its
+/// extension decides the language by). An unknown extension gives an empty
+/// index. Imports are not resolved to other files, since no other file is read.
+///
+/// Used to read definition extents (`line..=end_line`) out of text that is not on
+/// disk, such as a file at a git revision.
+#[must_use]
+pub fn index_text(path: &str, text: &str) -> CodeIndex {
+    let mut index = CodeIndex::default();
+    if let Some(kind) = language(Path::new(path)) {
+        parse_file(path, kind, text, &mut index);
+        index.files.push(path.to_string());
+    }
+    index
+}
+
 /// What one file contributed to an index, kept with a hash of the text it was
 /// parsed from.
 #[derive(Debug)]
@@ -3253,6 +3270,20 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::path::{Component, Path};
+
+    #[test]
+    fn index_text_gives_the_extent_of_each_definition_without_a_file_on_disk() {
+        let text = "pub fn one() -> i32 {\n    1\n}\n\nstruct Point {\n    x: i32,\n}\n";
+        let index = super::index_text("src/lib.rs", text);
+        let extent = |name: &str| {
+            let symbol = index.symbols.iter().find(|s| s.name == name && s.kind != "call").unwrap();
+            (symbol.path.as_str(), symbol.line, symbol.end_line)
+        };
+        assert_eq!(extent("one"), ("src/lib.rs", 1, 3));
+        assert_eq!(extent("Point"), ("src/lib.rs", 5, 7));
+        // An extension the index does not read has no symbols.
+        assert!(super::index_text("notes.txt", text).symbols.is_empty());
+    }
 
     #[test]
     fn indexes_symbols_and_inferred_impact() {

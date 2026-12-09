@@ -4882,6 +4882,78 @@ async fn two_children_that_change_different_lines_of_one_file_both_apply() {
     );
 }
 
+/// `lib.rs` with `one` (lines 1-13) and `two` (lines 15-17), far enough apart
+/// that two diffs to different lines both apply.
+fn lib_source(a: &str, z: &str, c: &str) -> String {
+    let filler: String = (1..=9).map(|n| format!("    // filler {n}\n")).collect();
+    format!(
+        "pub fn one() -> i32 {{\n    let a = {a};\n{filler}    let z = {z};\n    a + z\n}}\n\n\
+         pub fn two() -> i32 {{\n    let c = {c};\n    c\n}}\n"
+    )
+}
+
+#[tokio::test]
+async fn two_children_that_edit_one_function_are_flagged_and_two_that_edit_different_ones_are_not()
+{
+    let base = lib_source("1", "26", "3");
+    let batch = |first: String, second: String| {
+        parent_request(
+            vec![spawns(&[("implementer", "first"), ("implementer", "second")]), done()],
+            vec![
+                vec![write_step("lib.rs", &first), done()],
+                vec![write_step("lib.rs", &second), done()],
+            ],
+        )
+    };
+
+    // Different lines of `one`: git alone merges them, and both apply, but the
+    // parent is told they edit the same definition without running anything by hand.
+    let dir = git_workspace();
+    fs::write(dir.path().join("lib.rs"), &base).unwrap();
+    git_in(dir.path(), &["add", "lib.rs"]);
+    git_in(dir.path(), &["commit", "-qm", "lib"]);
+    let application = parallel_app(dir.path(), 2, 2);
+    let report = application
+        .run(batch(lib_source("10", "26", "3"), lib_source("1", "260", "3")))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
+        lib_source("10", "260", "3"),
+        "both changes were applied"
+    );
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    let (first, second) =
+        (results[0]["output"].as_str().unwrap(), results[1]["output"].as_str().unwrap());
+    assert!(first.contains("APPLIED") && !first.contains("Merge check"), "{first}");
+    assert!(second.contains("APPLIED") && second.contains("Merge check:"), "{second}");
+    assert!(second.contains("`one` in lib.rs") && second.contains(&agents[0].id), "{second}");
+    let finished = events_of(&application, &report.session_id, "agent_finished");
+    assert!(finished[0]["merge_check"].is_null(), "{finished:?}");
+    assert!(finished[1]["merge_check"].as_str().unwrap().contains("same_definition"));
+    assert_eq!(worktrees_listed(dir.path()), 1, "the check left no worktree behind");
+
+    // `one` and `two`: nothing to say.
+    let dir = git_workspace();
+    fs::write(dir.path().join("lib.rs"), &base).unwrap();
+    git_in(dir.path(), &["add", "lib.rs"]);
+    git_in(dir.path(), &["commit", "-qm", "lib"]);
+    let application = parallel_app(dir.path(), 2, 2);
+    let report = application
+        .run(batch(lib_source("10", "26", "3"), lib_source("1", "26", "30")))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
+        lib_source("10", "26", "30")
+    );
+    for result in events_of(&application, &report.session_id, "tool_result") {
+        let text = result["output"].as_str().unwrap();
+        assert!(text.contains("APPLIED") && !text.contains("Merge check"), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn a_batch_splits_the_remaining_budget_evenly_and_the_parent_is_charged_for_all() {
     let dir = git_workspace();
