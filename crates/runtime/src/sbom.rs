@@ -30,7 +30,9 @@ struct Package {
     dependencies: Vec<String>,
 }
 
-const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+/// The two ways a lockfile names crates.io: the git index and the sparse one.
+const CRATES_IO: [&str; 2] =
+    ["registry+https://github.com/rust-lang/crates.io-index", "sparse+https://index.crates.io/"];
 
 /// The bill of materials for the workspace's `Cargo.lock`.
 ///
@@ -126,8 +128,9 @@ fn component(package: &Package, reference: &str) -> Value {
         value["hashes"] = json!([{"alg": "SHA-256", "content": checksum}]);
     }
     if package.source.is_none() {
-        // A package with no source is a member of this workspace.
-        value["properties"] = json!([{"name": "beast:workspace_member", "value": "true"}]);
+        // The lockfile gives a workspace member and a path dependency outside
+        // the workspace the same entry: no source. Say only what it shows.
+        value["properties"] = json!([{"name": "beast:local_path_package", "value": "true"}]);
     }
     value
 }
@@ -137,9 +140,11 @@ fn component(package: &Package, reference: &str) -> Value {
 fn purl(package: &Package) -> Option<String> {
     let source = package.source.as_deref()?;
     let base = format!("pkg:cargo/{}@{}", package.name, package.version);
-    if source == CRATES_IO {
+    if CRATES_IO.contains(&source) {
         Some(base)
-    } else if let Some(url) = source.strip_prefix("registry+") {
+    } else if let Some(url) =
+        source.strip_prefix("registry+").or_else(|| source.strip_prefix("sparse+"))
+    {
         Some(format!("{base}?repository_url={url}"))
     } else if let Some(url) = source.strip_prefix("git+") {
         // The lockfile ends a git source with `#<commit>`. The query that
@@ -209,6 +214,18 @@ checksum = "cccc"
 name = "gitdep"
 version = "2.0.0"
 source = "git+https://example.com/gitdep.git?rev=abc#0123456789"
+
+[[package]]
+name = "sparsed"
+version = "3.0.0"
+source = "sparse+https://registry.example.com/index/"
+checksum = "dddd"
+
+[[package]]
+name = "sparse-io"
+version = "4.0.0"
+source = "sparse+https://index.crates.io/"
+checksum = "eeee"
 "#;
 
     fn component_named<'a>(bom: &'a Value, name: &str, version: &str) -> &'a Value {
@@ -225,7 +242,7 @@ source = "git+https://example.com/gitdep.git?rev=abc#0123456789"
         let bom = sbom_from_lock(LOCK).unwrap();
         assert_eq!(bom["bomFormat"], "CycloneDX");
         assert_eq!(bom["specVersion"], "1.5");
-        assert_eq!(bom["components"].as_array().unwrap().len(), 5);
+        assert_eq!(bom["components"].as_array().unwrap().len(), 7);
 
         // A registry package has a package URL and the lockfile's checksum.
         let itoa = component_named(&bom, "itoa", "1.0.0");
@@ -242,10 +259,23 @@ source = "git+https://example.com/gitdep.git?rev=abc#0123456789"
             "pkg:cargo/gitdep@2.0.0?vcs_url=git+https://example.com/gitdep.git"
         );
         assert!(git.get("hashes").is_none());
-        // A workspace member has no URL and no hash, and says what it is.
+        // A sparse registry is handled like a registry, and the sparse index
+        // of crates.io needs no repository URL.
+        let sparse = component_named(&bom, "sparsed", "3.0.0");
+        assert_eq!(
+            sparse["purl"],
+            "pkg:cargo/sparsed@3.0.0?repository_url=https://registry.example.com/index/"
+        );
+        assert_eq!(
+            component_named(&bom, "sparse-io", "4.0.0")["purl"],
+            "pkg:cargo/sparse-io@4.0.0"
+        );
+        // A package with no source has no URL and no hash. It is labelled only
+        // as local: the lockfile cannot say whether it is a workspace member.
         let app = component_named(&bom, "app", "0.1.0");
         assert!(app.get("purl").is_none() && app.get("hashes").is_none());
-        assert_eq!(app["properties"][0]["name"], "beast:workspace_member");
+        assert_eq!(app["properties"][0]["name"], "beast:local_path_package");
+        assert!(!app.to_string().contains("workspace_member"));
     }
 
     #[test]
@@ -309,6 +339,6 @@ source = "git+https://example.com/dup.git#abc"
         let broken = sbom(dir.path()).unwrap_err().to_string();
         assert!(broken.contains("does not parse"), "{broken}");
         std::fs::write(dir.path().join("Cargo.lock"), LOCK).unwrap();
-        assert_eq!(sbom(dir.path()).unwrap()["components"].as_array().unwrap().len(), 5);
+        assert_eq!(sbom(dir.path()).unwrap()["components"].as_array().unwrap().len(), 7);
     }
 }
