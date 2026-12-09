@@ -1471,6 +1471,23 @@ async fn escalation_stops_when_a_stronger_model_leaves_the_same_findings() {
     assert!(fs::read_to_string(dir.path().join("demo.py")).unwrap().contains("a * b"));
 }
 
+#[test]
+fn findings_that_differ_only_past_the_cut_still_compare_as_different() {
+    use crate::engine::{findings_digest, findings_message};
+    let entry = |label: &str, detail: &str| (label.to_string(), detail.to_string());
+    // Enough long entries to fill the message, then one that differs.
+    let mut first: Vec<(String, String)> =
+        (0..12).map(|n| entry(&format!("- check-{n} Failed: "), &"x".repeat(400))).collect();
+    let mut second = first.clone();
+    first.push(entry("- new failing test: ", "tests::a"));
+    second.push(entry("- new failing test: ", "tests::b"));
+    // What the stronger model is shown is cut, and cut at the same place.
+    assert_eq!(findings_message(&first), findings_message(&second));
+    // What the stop compares is not.
+    assert_ne!(findings_digest(&first), findings_digest(&second));
+    assert_eq!(findings_digest(&first), findings_digest(&first.clone()));
+}
+
 #[tokio::test]
 async fn the_model_can_ask_the_code_index_during_a_run() {
     let dir = workspace();
