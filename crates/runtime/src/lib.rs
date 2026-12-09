@@ -624,7 +624,36 @@ pub fn apply_config_improvement(workspace: &Path, bytes: &[u8]) -> Result<()> {
             "{IMPROVABLE_CONFIG} does not exist; run `beast init` in the workspace first"
         )));
     }
-    fs::write(path, bytes)?;
+    write_replacing(&path, bytes)?;
+    Ok(())
+}
+
+/// Replace `path` with `bytes` so a reader sees the old file or the new one,
+/// never a half-written one: the bytes go to `<path>.tmp` beside it, are
+/// synced, take the old file's permissions, and are renamed over it. A stale
+/// temporary file from a crashed write is removed first, and the temporary
+/// file is removed again if any step fails.
+fn write_replacing(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".tmp");
+    let temporary = PathBuf::from(name);
+    match fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let written = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::set_permissions(&temporary, fs::metadata(path)?.permissions())?;
+        fs::rename(&temporary, path)
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
     Ok(())
 }
 

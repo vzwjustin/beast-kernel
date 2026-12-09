@@ -1234,6 +1234,33 @@ mod tests {
     }
 
     #[test]
+    fn a_config_write_that_fails_leaves_the_old_file_and_a_good_one_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let beast = dir.path().join(".beast");
+        fs::create_dir_all(&beast).unwrap();
+        let config = beast.join("config.toml");
+        fs::write(&config, "old = 1\n").unwrap();
+        // A directory where the temporary file goes makes the write fail
+        // part way. The config must be exactly what it was.
+        fs::create_dir(beast.join("config.toml.tmp")).unwrap();
+        assert!(apply_config_improvement(dir.path(), b"new = 2\n").is_err());
+        assert_eq!(fs::read_to_string(&config).unwrap(), "old = 1\n");
+        fs::remove_dir(beast.join("config.toml.tmp")).unwrap();
+        // A stale temporary file from a crashed write does not block the next one.
+        fs::write(beast.join("config.toml.tmp"), "half").unwrap();
+        apply_config_improvement(dir.path(), b"new = 2\n").unwrap();
+        assert_eq!(fs::read_to_string(&config).unwrap(), "new = 2\n");
+        assert!(!beast.join("config.toml.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+            apply_config_improvement(dir.path(), b"new = 3\n").unwrap();
+            assert_eq!(fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
     fn report_and_suite_paths_in_protected_places_are_refused() {
         for path in ["eval/holdout/s.toml", "security/s.toml", "contracts/protected/s.toml"] {
             assert!(suite_path_refusal(Path::new(path)).is_some(), "{path}");
