@@ -9,7 +9,7 @@ use beast_filters::{apply, FilterMode, FilterPack};
 use beast_kernel::{
     delegation_ceiling, infer_profile, now_ms, now_rfc3339, redact, sha256_hex, BeastError, Budget,
     CheckResult, ContentBlock, EvidenceCertificate, ExecutionProfile, MemoryClass, MemoryRecord,
-    Message, Policy, Result, Role, Task, TaskStatus, ToolEvidence, Usage, Verdict,
+    Message, Policy, Result, Role, Task, TaskStatus, Tightened, ToolEvidence, Usage, Verdict,
     VerificationState,
 };
 use beast_provider::{
@@ -443,6 +443,8 @@ pub async fn execute(
     };
     let mut budget = request.budget.clone().unwrap_or_else(|| config.budget.clone());
     budget.max_delegations = delegation_ceiling(&profile, &budget);
+    // The contract that binds this run can lower its limits, never raise them.
+    let (budget, tightened) = tighten_for_contract(&budget, request.contract.as_ref());
     let policy = request.policy_override.clone().unwrap_or_else(|| config.policy_for(&workspace));
     let row = crate::new_session_row(&workspace, &config.provider, &config.model);
     let session_id = row.id.clone();
@@ -452,7 +454,7 @@ pub async fn execute(
     // that sees the new session cannot resume it ahead of this run.
     let lease_owner = Uuid::new_v4().to_string();
     store.acquire_session_lease(&session_id, &lease_owner, now_ms(), LEASE_TTL_MS)?;
-    let recorded = record_new_session(store, &request, &row, &task_id, &profile, &now)
+    let recorded = record_new_session(store, &request, &row, &task_id, &profile, &now, &tightened)
         .and_then(|()| match (&baseline_run, &request.test_command) {
             (Some(run), Some(command)) => {
                 record_test_run(store, &session_id, "baseline", command, run)
@@ -753,6 +755,7 @@ fn record_new_session(
     task_id: &str,
     profile: &ExecutionProfile,
     now: &str,
+    tightened: &[Tightened],
 ) -> Result<()> {
     let session_id = row.id.as_str();
     store.create_session(row)?;
@@ -781,7 +784,7 @@ fn record_new_session(
         now,
     ))?;
     if let Some(contract) = &request.contract {
-        bind_contract(store, session_id, contract, now)?;
+        bind_contract(store, session_id, contract, now, tightened)?;
     }
     record_verification_inputs(store, session_id, request)
 }
@@ -952,12 +955,27 @@ fn restore_verification_inputs(
     Ok(())
 }
 
-/// Record the contract a session must satisfy, with a hash of its content.
+/// `budget` with the limits of `contract` applied, and the limits that were
+/// lowered. The contract's `[budget]` table and its standing contracts' tables
+/// count; a value above the run's limit changes nothing.
+fn tighten_for_contract(
+    budget: &Budget,
+    contract: Option<&beast_verify::Contract>,
+) -> (Budget, Vec<Tightened>) {
+    match contract {
+        Some(contract) => contract.budget_limits().tightened(budget),
+        None => (budget.clone(), Vec::new()),
+    }
+}
+
+/// Record the contract a session must satisfy, with a hash of its content,
+/// and the budget limits it lowered (`tightened`, empty when none).
 fn bind_contract(
     store: &Store,
     session_id: &str,
     contract: &beast_verify::Contract,
     now: &str,
+    tightened: &[Tightened],
 ) -> Result<()> {
     store.append_event(
         session_id,
@@ -966,6 +984,7 @@ fn bind_contract(
             "id": contract.id,
             "sha256": contract_hash(contract),
             "contract": contract,
+            "budget_tightened": tightened,
         }),
     )?;
     store.put_memory(&memory(
@@ -981,16 +1000,19 @@ fn bind_contract(
 ///
 /// A session that was bound to a contract keeps it. A supplied contract must
 /// have the same content hash, so a resume cannot swap in a weaker one. A
-/// session with no bound contract is bound to the supplied one.
+/// session with no bound contract is bound to the supplied one, and the
+/// limits it lowers in `budget`, the budget of this resume, are recorded.
 fn resolve_contract(
     store: &Store,
     session_id: &str,
     events: &[beast_kernel::Event],
     supplied: Option<&beast_verify::Contract>,
+    budget: &Budget,
 ) -> Result<Option<beast_verify::Contract>> {
     let Some(bound) = events.iter().rev().find(|event| event.kind == "contract_bound") else {
         if let Some(contract) = supplied {
-            bind_contract(store, session_id, contract, &now_rfc3339())?;
+            let (_, tightened) = tighten_for_contract(budget, Some(contract));
+            bind_contract(store, session_id, contract, &now_rfc3339(), &tightened)?;
         }
         return Ok(supplied.cloned());
     };
@@ -1080,9 +1102,13 @@ fn prepare_resume(
     let task = store.task_for_session(session_id)?;
     let events = store.events(session_id)?;
     let recorded = rebuild_transcript(&events)?;
-    let contract = resolve_contract(store, session_id, &events, request.contract.as_ref())?;
     let mut budget = request.budget.clone().unwrap_or_else(|| config.budget.clone());
     budget.max_delegations = delegation_ceiling(&task.profile, &budget);
+    let contract =
+        resolve_contract(store, session_id, &events, request.contract.as_ref(), &budget)?;
+    // The contract the session is bound to lowers the budget of every resume,
+    // so the tightening it had on the first run is not lost.
+    let (budget, tightened) = tighten_for_contract(&budget, contract.as_ref());
     let policy = request.policy_override.clone().unwrap_or_else(|| config.policy_for(&workspace));
 
     let ends_with_assistant =
@@ -1132,6 +1158,7 @@ fn prepare_resume(
             "continuation": continuation,
             "model": config.model,
             "provider": config.provider,
+            "budget_tightened": tightened,
         }),
     )?;
     let objective = task.objective.clone();

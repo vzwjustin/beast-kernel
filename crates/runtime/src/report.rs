@@ -493,6 +493,11 @@ impl App {
         let profile = infer_profile(task, profile.or(self.config.profile.clone()));
         let mut budget = self.config.budget.clone();
         budget.max_delegations = delegation_ceiling(&profile, &budget);
+        // The budget the run would have under the contract's `[budget]` table.
+        let (budget, tightened) = match contract {
+            Some(contract) => contract.budget_limits().tightened(&budget),
+            None => (budget, Vec::new()),
+        };
         let decision = self.route_decision(
             profile.clone(),
             beast_kernel::estimate_tokens(task).saturating_add(512),
@@ -503,6 +508,7 @@ impl App {
             "profile": profile,
             "tools": visible_tool_names(&profile),
             "budget": budget,
+            "contract_budget_tightened": tightened,
             "transcript_token_budget": self.transcript_budget(),
             "configured_model": {"provider": self.config.provider, "model": self.config.model},
             "router_suggestion": match decision {
