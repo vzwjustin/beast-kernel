@@ -16,15 +16,15 @@
 //! evaluation criterion.
 
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use beast_kernel::{now_rfc3339, sha256_hex, BeastError, Result};
 use beast_store::{db_path, SessionRow, Store};
 use serde::Serialize;
 
 use crate::bench::{
-    load_suite, parse_ablation, results_path_refusal, run_suite, Ablation, BenchOptions, Suite,
-    Summary, NOT_EXTERNAL,
+    load_suite, parse_ablation, resolve_for_write, results_path_refusal, run_suite, Ablation,
+    BenchOptions, Suite, Summary, NOT_EXTERNAL,
 };
 use crate::{apply_config_improvement, BeastConfig, IMPROVABLE_CONFIG};
 
@@ -322,40 +322,6 @@ pub struct SweepOptions {
 }
 
 // -------------------------------------------------------------------- paths
-
-/// `path` made absolute and normalised without touching the filesystem, with
-/// its longest existing ancestor resolved through links.
-fn resolve_for_write(path: &Path) -> PathBuf {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_default().join(path)
-    };
-    let mut normal = PathBuf::new();
-    for part in absolute.components() {
-        match part {
-            Component::ParentDir => {
-                normal.pop();
-            }
-            Component::CurDir => {}
-            other => normal.push(other.as_os_str()),
-        }
-    }
-    let mut existing = normal.clone();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name().map(ToOwned::to_owned) else { break };
-        tail.push(name);
-        if !existing.pop() {
-            break;
-        }
-    }
-    let mut resolved = existing.canonicalize().unwrap_or(existing);
-    for name in tail.into_iter().rev() {
-        resolved.push(name);
-    }
-    resolved
-}
 
 /// Why a suite file may not be used as train or validate: the protected paths
 /// of the self-improvement rules, checked on the name and on the file it leads

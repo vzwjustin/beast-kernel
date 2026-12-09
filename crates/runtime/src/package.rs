@@ -151,11 +151,11 @@ pub fn package(options: &PackageOptions<'_>) -> Result<PackageReport> {
         },
     ];
     files.sort_by(|a, b| a.name.cmp(&b.name));
-    fs::write(options.out_dir.join(&archive_name), &archive)?;
-    fs::write(options.out_dir.join(SBOM_FILE), sbom_text.as_bytes())?;
+    write_output(&options.out_dir.join(&archive_name), &archive)?;
+    write_output(&options.out_dir.join(SBOM_FILE), sbom_text.as_bytes())?;
     let sums: String =
         files.iter().map(|file| format!("{}  {}\n", file.sha256, file.name)).collect();
-    fs::write(options.out_dir.join(SUMS_FILE), sums)?;
+    write_output(&options.out_dir.join(SUMS_FILE), sums.as_bytes())?;
 
     let mut archive_entries = vec![format!("{top}/")];
     archive_entries.extend(entries.into_iter().map(|entry| entry.name));
@@ -166,6 +166,23 @@ pub fn package(options: &PackageOptions<'_>) -> Result<PackageReport> {
         files,
         archive_entries,
     })
+}
+
+/// Write one output file. An existing link or other non-regular file at the
+/// path is refused, so a link planted in the output directory cannot make the
+/// write truncate a file somewhere else. (Not atomic against a link planted
+/// between this check and the write.)
+fn write_output(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_file() {
+            return Err(BeastError::Invalid(format!(
+                "{} exists and is not a regular file; remove it and run again",
+                path.display()
+            )));
+        }
+    }
+    fs::write(path, bytes)?;
+    Ok(())
 }
 
 /// Names of the license files at the root of `workspace`: regular files named
@@ -259,7 +276,21 @@ pub fn verify(dir: &Path) -> Result<Vec<Checksum>> {
         if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
             return Err(bad("the name must be a file directly inside the directory"));
         }
-        match fs::read(dir.join(name)) {
+        let file = dir.join(name);
+        // A link could lead anywhere, and a FIFO or a device would block the
+        // read, so only a regular file inside the directory is hashed.
+        match fs::symlink_metadata(&file) {
+            Err(error) => {
+                failures.push(format!("{name}: cannot read: {error}"));
+                continue;
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                failures.push(format!("{name}: not a regular file in the directory"));
+                continue;
+            }
+            Ok(_) => {}
+        }
+        match fs::read(&file) {
             Err(error) => failures.push(format!("{name}: cannot read: {error}")),
             Ok(bytes) => {
                 let actual = sha256_hex(&bytes);
@@ -319,6 +350,41 @@ mod tests {
             licenses: false,
         })
         .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_refuses_a_link_and_package_does_not_write_through_one() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace(dir.path());
+        let report = run(dir.path(), &root, "out");
+        let out = dir.path().join("out");
+        // Replace a listed file with a link to a file elsewhere: verification
+        // must not read through it.
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, b"secret").unwrap();
+        let listed = &report.files[0].name;
+        fs::remove_file(out.join(listed)).unwrap();
+        symlink(&outside, out.join(listed)).unwrap();
+        let error = verify(&out).unwrap_err().to_string();
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(!error.contains(&sha256_hex(b"secret")), "the link's target was hashed: {error}");
+        // A link planted at an output name is refused and its target untouched.
+        let again = dir.path().join("again");
+        fs::create_dir_all(&again).unwrap();
+        symlink(&outside, again.join(SBOM_FILE)).unwrap();
+        let error = package(&PackageOptions {
+            workspace: &root,
+            binary: &dir.path().join("beast-bin"),
+            out_dir: &again,
+            target: "x86_64-unknown-linux-gnu",
+            licenses: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("not a regular file"), "{error}");
+        assert_eq!(fs::read(&outside).unwrap(), b"secret");
     }
 
     struct TarEntry {

@@ -13,6 +13,7 @@
 //! dataset is downloaded, and no external score is produced or implied.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -719,7 +720,25 @@ pub async fn run_suite(
 /// paths of the self-improvement rules (`security/`, `eval/holdout`,
 /// `contracts/protected`). The path is normalised first, so `a/../security`
 /// cannot hide.
+///
+/// The check runs twice: on the name as written, and on where the path leads
+/// once every link in it is followed, so a symlink into a protected directory
+/// (`alias/report.json` with `alias -> security/`, or `link/../report.json`)
+/// is refused too. A path inside the current directory is judged by its
+/// position below it, so a checkout that itself sits under a directory called
+/// `security` is not refused for that.
 pub fn results_path_refusal(path: &Path) -> Option<&'static str> {
+    lexical_refusal(path).or_else(|| {
+        let resolved = resolve_for_write(path);
+        let below = std::env::current_dir()
+            .and_then(|cwd| cwd.canonicalize())
+            .ok()
+            .and_then(|cwd| resolved.strip_prefix(&cwd).ok().map(Path::to_path_buf));
+        lexical_refusal(below.as_deref().unwrap_or(&resolved))
+    })
+}
+
+fn lexical_refusal(path: &Path) -> Option<&'static str> {
     let mut normal: Vec<String> = Vec::new();
     for part in path.components() {
         match part {
@@ -731,6 +750,57 @@ pub fn results_path_refusal(path: &Path) -> Option<&'static str> {
         }
     }
     beast_kernel::self_improvement_block_reason(&normal.join("/"))
+}
+
+/// Where a write to `path` would land: made absolute, and walked one component
+/// at a time with every link followed, so `link/..` is the parent of the link's
+/// target and not of the link. A link whose target does not exist yet is
+/// followed too, by reading it: a write through it creates the target. The part
+/// of the path that does not exist yet is kept as written.
+pub(crate) fn resolve_for_write(path: &Path) -> PathBuf {
+    /// Links followed before giving up, so a loop of links ends the walk.
+    const MAX_LINKS: usize = 40;
+    // Parts are taken from the back, so a path is pushed in reverse.
+    fn push_parts(pending: &mut Vec<OsString>, path: &Path) {
+        let parts: Vec<OsString> = path
+            .components()
+            .map(|part| match part {
+                Component::ParentDir => OsString::from(".."),
+                Component::CurDir => OsString::from("."),
+                other => other.as_os_str().to_os_string(),
+            })
+            .collect();
+        pending.extend(parts.into_iter().rev());
+    }
+
+    let mut resolved = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir().and_then(|cwd| cwd.canonicalize()).unwrap_or_default()
+    };
+    let mut pending = Vec::new();
+    push_parts(&mut pending, path);
+    let mut links = 0;
+    while let Some(part) = pending.pop() {
+        if part == ".." {
+            resolved.pop();
+        } else if part != "." {
+            resolved.push(&part);
+            if let Ok(real) = resolved.canonicalize() {
+                resolved = real;
+            } else if links < MAX_LINKS {
+                if let Ok(target) = fs::read_link(&resolved) {
+                    links += 1;
+                    resolved.pop();
+                    if target.is_absolute() {
+                        resolved = PathBuf::new();
+                    }
+                    push_parts(&mut pending, &target);
+                }
+            }
+        }
+    }
+    resolved
 }
 
 /// Write `results` as pretty JSON, creating parent directories. A path under a
@@ -1051,6 +1121,70 @@ pub fn render_comparison(comparison: &Comparison) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_a_protected_directory_does_not_hide_it() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("security/sub")).unwrap();
+        fs::create_dir_all(root.join("eval/holdout")).unwrap();
+        fs::create_dir_all(root.join("open")).unwrap();
+        symlink(root.join("security"), root.join("alias")).unwrap();
+        symlink(root.join("security/sub"), root.join("deep")).unwrap();
+        symlink(root.join("eval/holdout"), root.join("open/h")).unwrap();
+        // The name looks harmless; where it leads is not.
+        for path in [
+            "alias/report.json",
+            "deep/../report.json",
+            "open/h/report.json",
+            "alias/new-dir/report.json",
+        ] {
+            let full = root.join(path);
+            assert!(results_path_refusal(&full).is_some(), "{path}");
+            let results = results("t", "h", Vec::new());
+            assert!(write_results(&full, &results).is_err(), "{path}");
+        }
+        assert!(!root.join("security/report.json").exists());
+        assert!(!root.join("security/sub/report.json").exists());
+        assert!(!root.join("eval/holdout/report.json").exists());
+        // An ordinary path next to them is still open.
+        assert!(results_path_refusal(&root.join("open/report.json")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_into_a_protected_directory_does_not_hide_it() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("security")).unwrap();
+        fs::create_dir_all(root.join("eval/holdout")).unwrap();
+        fs::create_dir_all(root.join("open")).unwrap();
+        // Targets that do not exist yet: a write through the link creates them.
+        symlink("security/new.json", root.join("rel")).unwrap();
+        symlink(root.join("security/made-later"), root.join("abs")).unwrap();
+        symlink("../eval/holdout/new.json", root.join("open/up")).unwrap();
+        // A chain of two dangling links ends in the protected directory.
+        symlink("security/chain.json", root.join("second")).unwrap();
+        symlink("second", root.join("first")).unwrap();
+        for path in ["rel", "abs", "open/up", "first"] {
+            let full = root.join(path);
+            assert!(results_path_refusal(&full).is_some(), "{path}");
+            let results = results("t", "h", Vec::new());
+            assert!(write_results(&full, &results).is_err(), "{path}");
+        }
+        assert_eq!(fs::read_dir(root.join("security")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(root.join("eval/holdout")).unwrap().count(), 0);
+        // A dangling link to an ordinary place is still open, and a link loop
+        // does not hang the check.
+        symlink("open/fresh.json", root.join("fine")).unwrap();
+        assert!(results_path_refusal(&root.join("fine")).is_none());
+        symlink("loop-b", root.join("loop-a")).unwrap();
+        symlink("loop-a", root.join("loop-b")).unwrap();
+        let _ = results_path_refusal(&root.join("loop-a"));
+    }
 
     #[test]
     fn ablations_accept_the_allow_list_and_refuse_everything_else() {
