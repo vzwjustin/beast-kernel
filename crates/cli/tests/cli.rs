@@ -1167,6 +1167,44 @@ fn graph_impact_follows_reexports_to_the_importers_of_the_package_or_directory()
 }
 
 #[test]
+fn callers_and_impact_follow_a_rust_pub_use_chain_in_a_real_project() {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, text) in [
+        ("src/lib.rs", "mod util;\nmod facade;\nmod other;\nmod app;\nmod near;\n"),
+        ("src/util.rs", "pub fn helper() -> i32 {\n    1\n}\n"),
+        ("src/facade.rs", "pub use crate::util::helper as assist;\n"),
+        // Same name as the real definition, reached by no `use`.
+        ("src/other.rs", "pub fn helper() -> i32 {\n    2\n}\npub fn util_note() {}\n"),
+        ("src/app.rs", "use crate::facade::assist;\n\npub fn run() -> i32 {\n    assist()\n}\n"),
+        ("src/near.rs", "use crate::other::util_note;\n"),
+    ] {
+        let full = dir.path().join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    // The call is `assist()`; the definition is `helper` in `src/util.rs`.
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "helper"])),
+        vec!["src/app.rs:4 helper (imported as assist from src/util.rs)"]
+    );
+    let impact = |file: &str| {
+        let mut files: Vec<String> =
+            json_of(&beast(dir.path(), &["graph", "--impact", file, "--json"]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_string())
+                .collect();
+        files.sort();
+        files
+    };
+    // `app.rs` reaches `util.rs` through `facade.rs`. `near.rs` names `util` in
+    // its text (`util_note`) but resolves to `other.rs`, so it is not selected.
+    assert_eq!(impact("src/util.rs"), vec!["src/app.rs", "src/facade.rs"]);
+    assert_eq!(impact("src/other.rs"), vec!["src/near.rs"]);
+}
+
+#[test]
 fn tests_for_selects_by_the_defining_file_through_reexports_and_a_rust_module_qualifier() {
     let dir = tempfile::tempdir().unwrap();
     write_reexport_workspace(dir.path());
