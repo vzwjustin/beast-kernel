@@ -81,7 +81,7 @@ pub struct Suite {
     /// The suite file's own path, as given.
     pub path: PathBuf,
     /// Directory fixtures are resolved against.
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     /// SHA-256 over the suite file and every fixture file, so two results
     /// files are comparable only when the same tasks and files produced them.
     pub content_sha256: String,

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New: `beast improve sweep`. It grid-searches allow-listed settings (the same list `bench --ablate` accepts) on a train suite, checks the best candidate on a separate validate suite, and with `--apply` writes a strict-improvement winner to `.beast/config.toml` through a guarded path that records a `config_improvement` event. Suites, fixtures, scorers, policy and security paths are read-only to it. New suites in `bench/improve/`. Scripted suites only exercise budget-like limits; no live suite was run.
+
 - New: the `debug` tool. A DAP client in `beast-tools` starts an ELF program in the workspace under `gdb -i dap`, sets breakpoints (file:line or function), steps, and reads the stack, locals and expressions, under the same exec gate and sandbox as `shell`. Tested with the scripted provider against a compiled C program (`a=42`, `result=84`), with and without the bubblewrap sandbox. Only gdb on Linux; no attach, watchpoints or perf.
 - New: `beast bench run` and `beast bench compare`. Local benchmark suites (`bench/smoke.toml`, `bench/multistep.toml`) run through `App::run` in fresh temp workspaces, with allow-listed `--ablate` overrides, JSON results, a text summary, and a comparison that ignores wall time and refuses different suites. These are local suites, not SWE-bench or Terminal-Bench; no external score is claimed.
 - New: `beast package` (a reproducible tar.gz with the binary, README, LICENSE files and SBOM, plus `SHA256SUMS`) and `beast package --verify`; a schema-version check when the store opens (a newer database is refused); `beast:license-file` in the SBOM for packages that name only a license file; and `.github/workflows/release.yml`, which has not run. Adds the `flate2` dependency (pure Rust backend). Nothing is signed.

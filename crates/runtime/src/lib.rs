@@ -25,6 +25,11 @@ mod extensions;
 mod fingerprint;
 mod genome;
 mod hypotheses;
+mod improve;
+pub use improve::{
+    apply_sweep_winner, parse_sweep_params, render_sweep, run_sweep, AppliedImprovement,
+    CandidateVerdict, SweepOptions, SweepParam, SweepReport, MAX_SWEEP_GRID,
+};
 mod intent;
 mod mcp;
 mod mcp_server;
@@ -577,7 +582,10 @@ pub fn authorize_mcp_tool(policy: &Policy, tool: &str) -> Decision {
     authorize(policy, &AuthRequest { capability, path: None, detail: format!("mcp:{tool}") })
 }
 
-pub fn apply_improvement(workspace: &Path, relative: &str, bytes: &[u8]) -> Result<()> {
+/// Resolve `relative` inside the workspace and apply the self-improvement block
+/// rules to both the name given and the file it leads to. Returns the resolved
+/// path and that path relative to the workspace.
+fn guarded_target(workspace: &Path, relative: &str) -> Result<(PathBuf, String)> {
     if let Some(reason) = self_improvement_block_reason(relative) {
         return Err(BeastError::Protected(reason.to_string()));
     }
@@ -589,6 +597,39 @@ pub fn apply_improvement(workspace: &Path, relative: &str, bytes: &[u8]) -> Resu
     if let Some(reason) = self_improvement_block_reason(&real) {
         return Err(BeastError::Protected(reason.to_string()));
     }
+    Ok((path, real))
+}
+
+/// The only harness file a self-improvement may write, and only through
+/// [`apply_config_improvement`].
+pub const IMPROVABLE_CONFIG: &str = ".beast/config.toml";
+
+/// Write `bytes` to the workspace's `.beast/config.toml` and to no other file.
+///
+/// `apply_improvement` refuses all of `.beast/`; this is the one exception, for
+/// the parameter sweep (`beast improve sweep --apply`). It runs the same block
+/// rules on the name and on the file the name leads to, and then requires that
+/// file to be the config itself, so a link that leads elsewhere is refused. The
+/// file must already exist: a sweep improves a configuration, it does not
+/// create one.
+pub fn apply_config_improvement(workspace: &Path, bytes: &[u8]) -> Result<()> {
+    let (path, real) = guarded_target(workspace, IMPROVABLE_CONFIG)?;
+    if real != IMPROVABLE_CONFIG {
+        return Err(BeastError::Protected(format!(
+            "{IMPROVABLE_CONFIG} leads to {real}; only the config file itself may be written"
+        )));
+    }
+    if !path.is_file() {
+        return Err(BeastError::Invalid(format!(
+            "{IMPROVABLE_CONFIG} does not exist; run `beast init` in the workspace first"
+        )));
+    }
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+pub fn apply_improvement(workspace: &Path, relative: &str, bytes: &[u8]) -> Result<()> {
+    let (path, real) = guarded_target(workspace, relative)?;
     if beast_tools::harness_state_path(&real) || beast_tools::repository_state_path(&real) {
         return Err(BeastError::Protected(
             ".beast/ and .git/ are protected from self-improvement".into(),
@@ -794,6 +835,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "release_packaging",
         true,
         "beast package writes a reproducible Linux tar.gz with the binary, README, LICENSE files and a CycloneDX SBOM, plus SHA256SUMS; beast package --verify rechecks it. The archive bytes are reproducible for the same binary and flate2 version. Nothing is signed, so SHA256SUMS detects change, not origin. There is no installer and no Windows or macOS package; it was run on Linux x86_64 only. The SBOM covers Cargo only and has no vulnerability data or suppliers. The release workflow in .github/workflows has never run. The store refuses a database from a newer schema; no migration beyond layout 1 exists yet",
+    ));
+    reports.push(report(
+        "self_improvement_sweep",
+        true,
+        "beast improve sweep tries values of a few settings that bench --ablate allows (budgets, max_escalations, token and output limits, model) on a train suite, checks the best on a different validate suite, and with --apply writes a strict-improvement winner to .beast/config.toml only, recording an event. It is exhaustive grid search over at most 16 combinations. It does not use a model to write changes and does not touch prompts, code, policy, security paths, suites, fixtures or scorers. The shipped suites are scripted, so a win is mostly about budgets and is narrow. No live suite has been run",
     ));
     reports.push(report(
         "escalate_on_rejection",
