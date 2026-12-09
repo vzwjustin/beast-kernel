@@ -1901,6 +1901,46 @@ fn genome_snapshot_then_drift_reports_a_new_dependency_and_exits_nonzero() {
 }
 
 #[test]
+fn a_contract_command_requirement_can_gate_a_run_on_architecture_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    write_crate(dir.path(), "lib", "");
+    write_crate(dir.path(), "app", "");
+    assert!(beast(dir.path(), &["init"]).status.success());
+    assert!(beast(dir.path(), &["genome", "snapshot"]).status.success());
+    // The contract runs the binary itself, in the workspace, so the check needs
+    // nothing on PATH.
+    let contract = dir.path().join("gate.toml");
+    std::fs::write(
+        &contract,
+        format!(
+            "id = \"gate\"\nprotect_tests = false\n[[requirements]]\ntype = \"command\"\nid = \"no-architecture-drift\"\ncommand = \"'{}' --workspace . genome drift\"\nexpect_exit = 0\n",
+            env!("CARGO_BIN_EXE_beast")
+        ),
+    )
+    .unwrap();
+    let arguments = ["verify", "--contract", contract.to_str().unwrap(), "--json"];
+
+    let clean = json_of(&beast(dir.path(), &arguments));
+    assert_eq!(clean["verdict"], "verified", "{clean}");
+
+    // A new crate-to-crate dependency is drift: the contract no longer holds.
+    write_crate(dir.path(), "app", "\n[dependencies]\nlib = { path = \"../lib\" }\n");
+    let drifted = json_of(&beast(dir.path(), &arguments));
+    assert_eq!(drifted["verdict"], "rejected", "{drifted}");
+    let detail = drifted["checks"][0]["detail"].as_str().unwrap_or_default().to_string();
+    assert!(detail.contains("exit 1, expected 0"), "{drifted}");
+
+    // No baseline is not a pass either: `genome drift` exits 2.
+    std::fs::remove_file(dir.path().join(".beast/genome.json")).unwrap();
+    let missing = json_of(&beast(dir.path(), &arguments));
+    assert_eq!(missing["verdict"], "rejected", "{missing}");
+    assert!(
+        missing["checks"][0]["detail"].as_str().unwrap_or_default().contains("exit 2, expected 0"),
+        "{missing}"
+    );
+}
+
+#[test]
 fn two_beast_processes_writing_one_file_the_second_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     assert!(beast(dir.path(), &["init"]).status.success());

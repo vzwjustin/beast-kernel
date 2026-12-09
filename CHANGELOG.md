@@ -13,6 +13,7 @@ Limits:
 
 Architecture:
 
+- A contract can now gate a run on architecture drift: a `command` requirement that runs `beast genome drift` with `expect_exit = 0` is satisfied while the dependency graph matches the baseline, rejected on a new or removed edge (exit 1), and rejected when there is no baseline (exit 2). No new requirement kind: the existing one is exercised by a CLI test through the real binary.
 - New: `beast genome snapshot [--overwrite]` and `beast genome drift`. The snapshot records the workspace's crate dependency graph (normal, dev and build edges kept apart; an edge is a dependency whose package name matches a workspace member, with `package =` renames and `workspace = true` resolved) in `.beast/genome.json`, sorted and with no timestamp. Drift lists crates and edges added or removed since the baseline and marks an added edge that a declared `architecture.toml` boundary forbids (the same first-rule semantics as the boundary check). Exit 1 on any drift, 2 with no or a broken baseline, 8 when `snapshot` would replace an existing baseline without `--overwrite`. Run on this repository: 11 crates, 21 edges, no drift against its own snapshot. Index, runtime and CLI tests, including one through the real binary on a two-crate workspace.
 - The shell write guard now watches `.beast/genome.json`, so a shell command cannot rewrite, delete or plant the baseline (the file tools already refused `.beast/` writes). Tested, and the test fails without the entry.
 
