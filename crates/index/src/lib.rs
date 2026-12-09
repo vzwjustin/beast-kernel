@@ -1672,8 +1672,27 @@ fn member_directories(workspace: &Path) -> Result<(PathBuf, Vec<PathBuf>), Strin
         }
         Ok(pattern.to_string())
     };
-    let excluded: BTreeSet<String> =
-        exclude.iter().map(|pattern| clean(pattern)).collect::<Result<_, _>>()?;
+    let relative = |path: &Path| {
+        path.strip_prefix(workspace)
+            .map(|rest| rest.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default()
+    };
+    // An `exclude` entry is expanded the way a member is, so `tools/*` drops
+    // each directory under `tools/`. An entry that names nothing is harmless.
+    let mut excluded = BTreeSet::<String>::new();
+    for pattern in &exclude {
+        let pattern = clean(pattern)?;
+        match pattern.strip_suffix("/*") {
+            Some(parent) => {
+                for entry in fs::read_dir(workspace.join(parent)).into_iter().flatten().flatten() {
+                    excluded.insert(relative(&entry.path()));
+                }
+            }
+            None => {
+                excluded.insert(pattern);
+            }
+        }
+    }
     let mut directories = BTreeSet::new();
     for pattern in &members {
         let pattern = clean(pattern)?;
@@ -1699,11 +1718,7 @@ fn member_directories(workspace: &Path) -> Result<(PathBuf, Vec<PathBuf>), Strin
             }
         };
         for path in found {
-            let relative = path
-                .strip_prefix(workspace)
-                .map(|rest| rest.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            if !excluded.contains(&relative) {
+            if !excluded.contains(&relative(&path)) {
                 directories.insert(path);
             }
         }
@@ -2010,6 +2025,18 @@ mod tests {
         );
         // Not a member: it is not listed.
         write_at(dir.path(), "apps/other", "[package]\nname = \"other\"\n");
+        // A glob in `exclude` drops every directory under it, as the same glob would in `members`.
+        write_at(dir.path(), "legacy/a", "[package]\nname = \"legacy-a\"\n");
+        write_at(dir.path(), "legacy/b", "[package]\nname = \"legacy-b\"\n");
+        let manifest = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            manifest.replace("\"apps/web\"]", "\"apps/web\", \"legacy/*\"]").replace(
+                "exclude = [\"tools/old\"]",
+                "exclude = [\"tools/old\", \"legacy/*\", \"nowhere/*\"]",
+            ),
+        )
+        .unwrap();
         let graph = workspace_dependency_graph(dir.path()).unwrap();
         assert_eq!(
             graph.crates.iter().map(String::as_str).collect::<Vec<_>>(),
