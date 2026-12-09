@@ -12,10 +12,15 @@ pub use acp::{handle_acp_request, AcpState};
 mod agent_graph;
 mod agents;
 mod bench;
+mod bisect;
 pub use bench::{
     ablatable_keys, compare_results, load_suite, parse_ablations, read_results, render_comparison,
     render_summary, results_path_refusal, run_suite, write_results, BenchOptions, BenchResults,
     Comparison, ProviderMode, Suite, NOT_EXTERNAL,
+};
+pub use bisect::{
+    bisect, BisectOptions, BisectReport, CommitInfo, Outcome as BisectOutcome, TestedCommit,
+    Verdict as BisectVerdict,
 };
 mod code_index;
 pub use code_index::code_search;
