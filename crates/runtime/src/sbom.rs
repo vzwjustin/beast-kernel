@@ -354,7 +354,10 @@ fn is_spdx_expression(expression: &str) -> bool {
     for word in padded.split_whitespace() {
         match word {
             "(" if expect_term => depth += 1,
-            ")" if !expect_term && !expect_exception && depth > 0 => depth -= 1,
+            // `WITH` follows a single id, never a closed group.
+            ")" if !expect_term && !expect_exception && depth > 0 => {
+                (depth, after_id) = (depth - 1, false)
+            }
             "AND" | "OR" if !expect_term && !expect_exception => {
                 (expect_term, after_id) = (true, false);
             }
@@ -449,6 +452,8 @@ mod tests {
             "",
             "mit",
             "Apache-2.0 WITH Nonsense",
+            "(MIT OR Apache-2.0) WITH LLVM-exception",
+            "(MIT) WITH LLVM-exception",
         ] {
             assert_eq!(license_entry(text)[0]["license"]["name"], text, "{text:?}");
         }
