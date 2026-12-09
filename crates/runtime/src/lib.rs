@@ -43,6 +43,7 @@ mod package;
 mod raw_output;
 mod report;
 mod sbom;
+mod taskgraph;
 mod test_failures;
 pub use agents::reap_crashed_agents;
 pub use compete::{
@@ -66,6 +67,7 @@ pub use package::{
 };
 pub use report::agents_report;
 pub use sbom::{add_licenses, sbom, sbom_from_lock, sbom_with_licenses};
+pub use taskgraph::{TaskGraph, TaskPlan, TaskReport};
 mod lsp;
 pub use lsp::handle_lsp_request;
 

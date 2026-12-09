@@ -108,7 +108,19 @@ fn permitted(policy: &Policy) -> std::result::Result<(), String> {
     }
 }
 
-fn unavailable(policy: &Policy, budget: &Budget) -> String {
+/// What a sub-agent needs of the workspace: the top of a git checkout with a
+/// commit, because a child runs in a git worktree of it.
+pub(crate) const NEEDS_CHECKOUT: &str =
+    "spawn_agent needs the workspace to be the top of a git checkout with at least one commit: a \
+     sub-agent runs in a git worktree of it.";
+
+/// Whether `workspace` is that checkout.
+pub(crate) fn has_checkout(workspace: &Path) -> bool {
+    workspace.join(".git").exists() && worktree_base(workspace).is_ok()
+}
+
+/// Why `spawn_agent` is not offered to a run with this policy and budget.
+pub(crate) fn unavailable(policy: &Policy, budget: &Budget) -> String {
     let mut missing = Vec::new();
     if let Err(reason) = permitted(policy) {
         missing.push(format!(
@@ -858,14 +870,10 @@ fn plan_batch(
     }
     // The worktrees are made from the parent's HEAD, so the parent must be the
     // top of a git checkout with a commit. Nothing is recorded before this.
-    if !runnable.is_empty()
-        && (!parent.workspace.join(".git").exists() || worktree_base(parent.workspace).is_err())
-    {
+    if !runnable.is_empty() && !has_checkout(parent.workspace) {
         for (call, ..) in runnable {
-            answered[call] = Some(ToolOutput::error(
-                "spawn_agent needs the workspace to be the top of a git checkout with at least \
-                 one commit: a sub-agent runs in a git worktree of it. No agent was started.",
-            ));
+            answered[call] =
+                Some(ToolOutput::error(format!("{NEEDS_CHECKOUT} No agent was started.")));
         }
         return Ok(Planned::nothing_to_run(answered, repeats));
     }

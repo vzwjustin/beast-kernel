@@ -2941,6 +2941,308 @@ fn agents_text_says_how_many_run_at_a_time_and_the_json_carries_the_limit() {
     assert_eq!(value["max_parallel"], 0);
 }
 
+/// A committed git workspace with `a.txt`, initialised for `beast`. With
+/// `delegations` above 0 the config grants `spawn_agent` and that many sub-agents.
+fn task_graph_workspace(delegations: u32) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+    commit_all(dir.path(), "seed");
+    if delegations > 0 {
+        let config = dir.path().join(".beast/config.toml");
+        let text = std::fs::read_to_string(&config)
+            .unwrap()
+            .replace("max_delegations = 0", &format!("max_delegations = {delegations}"))
+            .replace("allow = []", "allow = [\"spawn_agent\"]");
+        std::fs::write(&config, text).unwrap();
+    }
+    dir
+}
+
+fn three_task_graph() -> String {
+    // `lint` comes first in the file, `build` has the higher priority, and `report`
+    // waits for both. `lint-again` is `lint` in other case, spacing and file order.
+    r#"
+[[task]]
+id = "lint"
+role = "reviewer"
+task = "read a.txt and report what it holds"
+files = ["./a.txt"]
+priority = 1
+[[task.script]]
+type = "tool"
+name = "read_file"
+arguments = { path = "a.txt" }
+[[task.script]]
+type = "text"
+text = "lint: a.txt read"
+
+[[task]]
+id = "build"
+role = "implementer"
+task = "write out.txt"
+priority = 9
+[[task.script]]
+type = "tool"
+name = "write_file"
+arguments = { path = "out.txt", content = "built by build\n" }
+[[task.script]]
+type = "text"
+text = "build: wrote out.txt"
+
+[[task]]
+id = "lint-again"
+role = "reviewer"
+task = "  READ a.txt   and report what it HOLDS "
+files = ["a.txt"]
+
+[[task]]
+id = "report"
+role = "reviewer"
+task = "read out.txt, which build made"
+after = ["lint-again", "build"]
+[[task.script]]
+type = "tool"
+name = "read_file"
+arguments = { path = "out.txt" }
+[[task.script]]
+type = "text"
+text = "report: saw the build output"
+"#
+    .to_string()
+}
+
+#[test]
+fn a_task_graph_runs_in_dependency_and_priority_order_and_its_results_are_stored() {
+    let dir = task_graph_workspace(3);
+    let graph = dir.path().join("graph.toml");
+    std::fs::write(&graph, three_task_graph()).unwrap();
+    let graph = graph.to_str().unwrap();
+
+    // The plan makes no session and shows the order, and the repeated task joined.
+    let plan = beast(dir.path(), &["tasks", "plan", graph, "--json"]);
+    assert!(plan.status.success(), "{}", String::from_utf8_lossy(&plan.stderr));
+    let plan = json_of(&plan);
+    let wave_ids = |wave: &serde_json::Value| -> Vec<String> {
+        wave.as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(wave_ids(&plan["waves"][0]), ["build", "lint"]);
+    assert_eq!(wave_ids(&plan["waves"][1]), ["report"]);
+    assert_eq!(plan["joined"][0]["id"], "lint-again");
+    assert_eq!(plan["joined"][0]["into"], "lint");
+    assert_eq!(plan["cannot_run"].as_array().unwrap().len(), 0, "{plan}");
+    assert_eq!(json_of(&beast(dir.path(), &["agents", "--json"]))["agents"], serde_json::json!([]));
+
+    let run = beast(dir.path(), &["tasks", "run", graph, "--json"]);
+    assert!(
+        run.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let report = json_of(&run);
+    assert_eq!(report["complete"], true, "{report}");
+    let ids = |key: &str| -> Vec<String> {
+        report[key].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
+    };
+    // Handed over by wave and priority; ended in the same order, report last.
+    let handed: Vec<&str> =
+        report["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert_eq!(handed, ["build", "lint", "report"]);
+    assert_eq!(ids("finished_order"), ["build", "lint", "report"]);
+    assert_eq!(report["joined"][0]["into"], "lint");
+    for task in report["tasks"].as_array().unwrap() {
+        assert_eq!(task["state"], "done", "{task}");
+        assert_eq!(task["status"], "unverified", "done is not verified: {task}");
+    }
+    let build = &report["tasks"][0];
+    assert_eq!(build["applied"], true);
+    assert_eq!(build["files"][0], "out.txt");
+    assert_eq!(report["tasks"][2]["after"], serde_json::json!(["lint", "build"]));
+    assert!(report["tasks"][2]["result"]
+        .as_str()
+        .unwrap()
+        .contains("report: saw the build output"));
+    assert_eq!(std::fs::read_to_string(dir.path().join("out.txt")).unwrap(), "built by build\n");
+
+    // The dependent started from the change of the task it waited for.
+    let child = report["tasks"][2]["session"].as_str().unwrap();
+    let replay = String::from_utf8(beast(dir.path(), &["replay", child]).stdout).unwrap();
+    assert!(replay.contains("built by build"), "{replay}");
+    assert!(replay.contains("build"), "{replay}");
+
+    // The agent rows and the session are in the store, three agents, none for the duplicate.
+    let agents = json_of(&beast(dir.path(), &["agents", "--json"]));
+    let rows = agents["agents"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{agents}");
+    assert!(rows.iter().all(|row| row["state"] == "done"));
+    let session = report["session_id"].as_str().unwrap();
+    let status = beast(dir.path(), &["tasks", "status", session, "--json"]);
+    assert!(status.status.success());
+    let status = json_of(&status);
+    assert_eq!(status["finished_order"], report["finished_order"]);
+    assert_eq!(status["tasks"][1]["agent"], report["tasks"][1]["agent"]);
+    let text = beast(dir.path(), &["tasks", "status", session]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("ended in this order: build, lint, report"), "{text}");
+    assert!(beast(dir.path(), &["inspect", session]).status.success());
+    // The bare command still lists the workspace's recorded tasks.
+    assert!(beast(dir.path(), &["tasks", "--json"]).status.success());
+}
+
+#[test]
+fn a_task_graph_does_not_run_unless_the_policy_and_budget_enable_sub_agents() {
+    let graph = three_task_graph();
+    // Default config: the policy denies spawn_agent and max_delegations is 0.
+    let dir = task_graph_workspace(0);
+    let file = dir.path().join("graph.toml");
+    std::fs::write(&file, &graph).unwrap();
+    let file = file.to_str().unwrap();
+    let plan = json_of(&beast(dir.path(), &["tasks", "plan", file, "--json"]));
+    assert!(plan["cannot_run"][0].as_str().unwrap().contains("spawn_agent"), "{plan}");
+    let run = beast(dir.path(), &["tasks", "run", file]);
+    assert_eq!(run.status.code(), Some(3), "{}", String::from_utf8_lossy(&run.stderr));
+    let error = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        error.contains("spawn_agent is not available")
+            && error.contains("allow = [\"spawn_agent\"]"),
+        "{error}"
+    );
+    assert!(!dir.path().join("out.txt").exists());
+    assert_eq!(json_of(&beast(dir.path(), &["agents", "--json"]))["agents"], serde_json::json!([]));
+
+    // Enabled, but the budget covers fewer sub-agents than the graph has tasks.
+    let small = task_graph_workspace(2);
+    std::fs::write(small.path().join("graph.toml"), &graph).unwrap();
+    let file = small.path().join("graph.toml");
+    let run = beast(small.path(), &["tasks", "run", file.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(4), "{}", String::from_utf8_lossy(&run.stderr));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("max_delegations is 2"));
+    assert!(!small.path().join("out.txt").exists());
+    assert_eq!(
+        json_of(&beast(small.path(), &["agents", "--json"]))["agents"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn a_task_graph_with_a_cycle_a_missing_dependency_or_a_capability_key_is_refused_at_submit() {
+    let dir = task_graph_workspace(3);
+    let check = |name: &str, text: &str| -> String {
+        let file = dir.path().join(name);
+        std::fs::write(&file, text).unwrap();
+        let out = beast(dir.path(), &["tasks", "plan", file.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(2), "{name}: {}", String::from_utf8_lossy(&out.stdout));
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+    let task = |id: &str, after: &str| {
+        format!("[[task]]\nid = \"{id}\"\nrole = \"reviewer\"\ntask = \"look at {id}\"\nafter = [{after}]\n")
+    };
+    let cycle = check(
+        "cycle.toml",
+        &format!("{}{}{}", task("a", "\"c\""), task("b", "\"a\""), task("c", "\"b\"")),
+    );
+    assert!(cycle.contains("a dependency cycle: a -> c -> b -> a"), "{cycle}");
+    let missing = check("missing.toml", &task("a", "\"nope\""));
+    assert!(missing.contains("`a` waits for `nope`"), "{missing}");
+    let widen = check(
+        "widen.toml",
+        "[[task]]\nid = \"a\"\nrole = \"reviewer\"\ntask = \"x\"\nallow = [\"network\"]\n",
+    );
+    assert!(widen.contains("unknown field"), "{widen}");
+    let over = check(
+        "over.toml",
+        &format!("max_queue = 2\n{}{}{}", task("a", ""), task("b", ""), task("c", "")),
+    );
+    assert!(over.contains("holds 3 tasks") && over.contains("at most 2"), "{over}");
+    // Nothing was recorded by the refused files.
+    assert_eq!(json_of(&beast(dir.path(), &["agents", "--json"]))["agents"], serde_json::json!([]));
+}
+
+#[test]
+fn a_failed_task_blocks_what_waits_for_it_and_the_run_reports_it_instead_of_hanging() {
+    let dir = task_graph_workspace(4);
+    let file = dir.path().join("graph.toml");
+    std::fs::write(
+        &file,
+        r#"
+[[task]]
+id = "first"
+role = "investigator"
+task = "look at a.txt"
+[[task.script]]
+type = "fail"
+message = "model unavailable"
+
+[[task]]
+id = "second"
+role = "reviewer"
+task = "review what first found"
+after = ["first"]
+[[task.script]]
+type = "text"
+text = "never runs"
+
+[[task]]
+id = "third"
+role = "reviewer"
+task = "summarise"
+after = ["second"]
+[[task.script]]
+type = "text"
+text = "never runs"
+
+[[task]]
+id = "writer"
+role = "reviewer"
+task = "try to deface a.txt"
+[[task.script]]
+type = "tool"
+name = "write_file"
+arguments = { path = "a.txt", content = "defaced\n" }
+[[task.script]]
+type = "text"
+text = "tried"
+"#,
+    )
+    .unwrap();
+    let run = beast(dir.path(), &["tasks", "run", file.to_str().unwrap(), "--json"]);
+    // Not complete, so a non-zero exit, and the JSON still comes out.
+    assert_eq!(run.status.code(), Some(1), "{}", String::from_utf8_lossy(&run.stderr));
+    let report = json_of(&run);
+    assert_eq!(report["complete"], false);
+    let state = |id: &str| -> String {
+        let task = report["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap();
+        task["state"].as_str().unwrap().to_string()
+    };
+    assert_eq!(state("first"), "failed");
+    assert_eq!(state("second"), "cancelled");
+    assert_eq!(state("third"), "cancelled");
+    let stuck = report["stuck"].as_array().unwrap();
+    let why = |id: &str| -> String {
+        let entry =
+            stuck.iter().find(|s| s["task"] == id).unwrap_or_else(|| panic!("{id}: {report}"));
+        assert_eq!(entry["kind"], "blocked");
+        entry["reason"].as_str().unwrap().to_string()
+    };
+    assert!(
+        why("second").contains("`first`") && why("second").contains("failed"),
+        "{}",
+        why("second")
+    );
+    assert!(why("third").contains("`second` -> `first`"), "{}", why("third"));
+    // A task graph cannot widen a role: the reviewer's write was refused by policy.
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\ntwo\n");
+    let writer = report["tasks"].as_array().unwrap().iter().find(|t| t["id"] == "writer").unwrap();
+    let replay = String::from_utf8(
+        beast(dir.path(), &["replay", writer["session"].as_str().unwrap()]).stdout,
+    )
+    .unwrap();
+    assert!(replay.contains("WriteFile"), "{replay}");
+}
+
 #[test]
 fn output_to_a_reader_that_left_ends_quietly_without_a_panic() {
     let dir = tempfile::tempdir().unwrap();
