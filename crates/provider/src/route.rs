@@ -106,8 +106,8 @@ pub fn builtin_registry() -> Vec<ModelCard> {
             id: "mock-standard",
             provider: "mock",
             window: 32_000,
-            input: 100,
-            output: 200,
+            input: 100_000,
+            output: 200_000,
             tier: "standard",
             local: true,
             verified: true,
@@ -116,8 +116,8 @@ pub fn builtin_registry() -> Vec<ModelCard> {
             id: "mock-premium",
             provider: "mock",
             window: 128_000,
-            input: 5_000,
-            output: 15_000,
+            input: 5_000_000,
+            output: 15_000_000,
             tier: "premium",
             local: true,
             verified: true,
@@ -126,8 +126,8 @@ pub fn builtin_registry() -> Vec<ModelCard> {
             id: "openai-small",
             provider: "openai",
             window: 128_000,
-            input: 150,
-            output: 600,
+            input: 150_000,
+            output: 600_000,
             tier: "standard",
             local: false,
             verified: false,
@@ -136,8 +136,8 @@ pub fn builtin_registry() -> Vec<ModelCard> {
             id: "openai-premium",
             provider: "openai",
             window: 128_000,
-            input: 5_000,
-            output: 15_000,
+            input: 5_000_000,
+            output: 15_000_000,
             tier: "premium",
             local: false,
             verified: false,
@@ -146,8 +146,8 @@ pub fn builtin_registry() -> Vec<ModelCard> {
             id: "anthropic-messages",
             provider: "anthropic",
             window: 200_000,
-            input: 3_000,
-            output: 15_000,
+            input: 3_000_000,
+            output: 15_000_000,
             tier: "premium",
             local: false,
             verified: false,
@@ -406,7 +406,10 @@ fn score(card: &ModelCard, stats: &HashMap<String, ModelStat>) -> f64 {
         Some(stat) if stat.attempts > 0 => f64::from(stat.successes) / f64::from(stat.attempts),
         _ => 0.5,
     };
-    let cost = f64::from(u32::try_from(card.input_cost_per_mtok_micros / 100).unwrap_or(u32::MAX));
+    // A $5 per million card costs 50 points against the 1000 a perfect record
+    // earns. The divisor stays tied to the card unit (micros per million).
+    let cost =
+        f64::from(u32::try_from(card.input_cost_per_mtok_micros / 100_000).unwrap_or(u32::MAX));
     success * 1000.0 - cost
 }
 
@@ -582,7 +585,7 @@ verified_limits = true
         let decision = route_under_ceiling(
             &builtin_registry(),
             &request(ExecutionProfile::Standard, HashMap::new()),
-            100,
+            100_000,
         )
         .unwrap();
         assert_eq!(decision.model_id, "mock-standard");
@@ -831,9 +834,52 @@ verified_limits = true
     }
 
     #[test]
+    fn seed_prices_are_micros_of_a_dollar_per_million_tokens() {
+        let find = |id: &str| builtin_registry().into_iter().find(|card| card.id == id).unwrap();
+        // $0.15 in and $0.60 out per million tokens.
+        assert_eq!(estimate_cost_micros(&find("openai-small"), 1_000_000, 1_000_000), 750_000);
+        // $3 in and $15 out per million tokens.
+        assert_eq!(
+            estimate_cost_micros(&find("anthropic-messages"), 1_000_000, 1_000_000),
+            18_000_000
+        );
+    }
+
+    #[test]
+    fn a_card_priced_in_real_units_does_not_lose_a_critical_choice_on_price_alone() {
+        // The README's example card: $2 per million in. A perfect record must
+        // beat a free card that failed nine times in ten.
+        let card = |id: &str, input: u64| ModelCard {
+            id: id.into(),
+            provider: "mock".into(),
+            context_window: 128_000,
+            input_cost_per_mtok_micros: input,
+            output_cost_per_mtok_micros: input,
+            supports_tools: true,
+            supports_streaming: true,
+            local: false,
+            tier: "premium".into(),
+            verified_limits: false,
+            max_output_tokens: None,
+        };
+        let cards = vec![card("paid-reliable", 2_000_000), card("free-flaky", 0)];
+        let mut stats = HashMap::new();
+        stats.insert(
+            "paid-reliable".into(),
+            ModelStat { attempts: 10, successes: 10, avg_latency_ms: 20 },
+        );
+        stats.insert(
+            "free-flaky".into(),
+            ModelStat { attempts: 10, successes: 1, avg_latency_ms: 5 },
+        );
+        let decision = route(&cards, &request(ExecutionProfile::Critical, stats)).unwrap();
+        assert_eq!(decision.model_id, "paid-reliable");
+    }
+
+    #[test]
     fn cost_uses_the_card_not_a_hardcoded_model_name() {
         let card = builtin_registry().into_iter().find(|card| card.id == "mock-standard").unwrap();
-        assert_eq!(estimate_cost_micros(&card, 1_000_000, 0), 100);
-        assert_eq!(estimate_cost_micros(&card, 2_000_000, 1_000_000), 400);
+        assert_eq!(estimate_cost_micros(&card, 1_000_000, 0), 100_000);
+        assert_eq!(estimate_cost_micros(&card, 2_000_000, 1_000_000), 400_000);
     }
 }
