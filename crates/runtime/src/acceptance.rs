@@ -1750,6 +1750,35 @@ async fn the_model_can_ask_the_code_index_during_a_run() {
 }
 
 #[tokio::test]
+async fn the_model_can_read_a_definitions_source_from_the_code_index() {
+    let dir = workspace();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("src/math.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+    )
+    .unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("read add");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        tool("code_index", serde_json::json!({"query": "source", "name": "add"})),
+        tool("code_index", serde_json::json!({"query": "source", "name": "no_such_name"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    let first = results[0]["output"].as_str().unwrap();
+    assert_eq!(
+        first, "src/math.rs:1-3 add\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}",
+        "{first}"
+    );
+    // Only the one definition came back, not the function after it.
+    assert!(!first.contains("sub"), "{first}");
+    assert!(results[1]["output"].as_str().unwrap().contains("no match"), "{}", results[1]);
+}
+
+#[tokio::test]
 async fn the_code_index_sees_a_file_written_between_two_questions_in_one_run() {
     let dir = workspace();
     fs::create_dir(dir.path().join("src")).unwrap();

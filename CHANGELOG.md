@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The code index records where each Tree-sitter definition ends (`Symbol::end_line`; `0` for a call and for a definition the line parser found). Two uses: the `code_index` tool has a `source` query that returns the text of each definition of a name from its first line to the last line of its node (at most 120 lines each and five definitions, doc comment not included), so a model can read one function without reading the file; and `beast compete` / `beast conflicts` attribute a changed line to the innermost definition that contains it, so a change in the gap between two functions touches the file and no longer the function above it. Tests on the recorded ends, the cut, a definition with no end, a file that is gone, the tool through a scripted run, and the gap case.
+
 - Checked, no code change: the output of `beast sbom` and `beast sbom --licenses` on this repository (387 components, 954 dependency edges) validates against the CycloneDX 1.5 strict JSON schema with `cyclonedx-python-lib` 11.14.0. Two copies with a deliberate fault (an unknown component type, a missing `bomFormat`) failed the same check, so it does reject bad input. The check is a manual one and is not run in CI.
 
 - A shell command that fails under `shell_memory_mb` and prints a phrase an allocator or runtime uses when memory runs out (`Cannot allocate memory`, `MemoryError`, `std::bad_alloc`, `JavaScript heap out of memory`, ...) now has a `[harness]` note naming the limit, worded as "may have": the status alone cannot say, and a command that fails for another reason and prints the phrase gets the note too. A CPU or file-size limit's own signal keeps its own note. Tested on a real Python allocation under a 100 MB limit.

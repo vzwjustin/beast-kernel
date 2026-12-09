@@ -43,9 +43,10 @@ pub struct CandidateResult {
     pub lines_added: usize,
     pub lines_removed: usize,
     /// What the diff touches, as `file:symbol` where the base's index has a
-    /// definition at or before the changed line, else the bare file. The symbol
-    /// is the nearest definition above the line, which is wrong for a change in
-    /// the gap after a function's end and for code that is not a definition.
+    /// definition whose syntax node contains the changed line (the innermost
+    /// one), else the bare file. A definition the line parser found has no
+    /// recorded end, so for it the nearest one above the line is used, which is
+    /// wrong for a change after its end.
     pub touches: Vec<String>,
     pub exit_code: Option<i32>,
     /// Tests that failed here and passed on the base.
@@ -192,19 +193,25 @@ fn old_side_lines(diff: &str) -> std::collections::BTreeMap<String, Vec<u32>> {
 fn touches(diff: &str, index: &beast_index::CodeIndex) -> Vec<String> {
     let mut found = BTreeSet::new();
     for (file, lines) in old_side_lines(diff) {
-        let mut definitions: Vec<(u32, &str)> = index
+        let mut definitions: Vec<(u32, u32, &str)> = index
             .symbols
             .iter()
             .filter(|symbol| symbol.kind != "call" && symbol.path == file)
-            .map(|symbol| (symbol.line, symbol.name.as_str()))
+            .map(|symbol| (symbol.line, symbol.end_line, symbol.name.as_str()))
             .collect();
         definitions.sort_unstable();
         if lines.is_empty() {
             found.insert(file.clone());
         }
         for line in lines {
-            match definitions.iter().rev().find(|(start, _)| *start <= line) {
-                Some((_, name)) => found.insert(format!("{file}:{name}")),
+            // The innermost definition that contains the line. One with no
+            // recorded end (the line parser's) is taken to run to the next one.
+            let containing = definitions
+                .iter()
+                .rev()
+                .find(|(start, end, _)| *start <= line && (*end == 0 || line <= *end));
+            match containing {
+                Some((_, _, name)) => found.insert(format!("{file}:{name}")),
                 None => found.insert(file.clone()),
             };
         }
@@ -686,6 +693,22 @@ mod tests {
         )
         .unwrap();
         assert!(one.ranking.iter().all(|result| result.verified), "{one:?}");
+    }
+
+    #[test]
+    fn a_change_between_definitions_touches_the_file_not_the_function_above() {
+        let dir = lib_repo();
+        // Line 4 is the blank line between `one` (lines 1-3) and `two` (5-7).
+        let gap = "--- a/lib.rs\n+++ b/lib.rs\n@@ -4 +4 @@\n-\n+// note\n".to_string();
+        let batch = [
+            Candidate { name: "gap".into(), diff: gap },
+            Candidate { name: "inside".into(), diff: edit(2, "1", "10") },
+        ];
+        let report = conflicts(dir.path(), &config(dir.path()), &batch).unwrap();
+        assert_eq!(report.steps[0].touches, ["lib.rs"], "{report:?}");
+        assert_eq!(report.steps[1].touches, ["lib.rs:one"], "{report:?}");
+        // The bare file still overlaps any symbol of that file.
+        assert_eq!(report.overlaps.len(), 1, "{:?}", report.overlaps);
     }
 
     #[test]
