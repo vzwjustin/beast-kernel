@@ -1488,6 +1488,15 @@ fn findings_that_differ_only_past_the_cut_still_compare_as_different() {
     assert_eq!(findings_digest(&first), findings_digest(&first.clone()));
 }
 
+#[test]
+fn one_finding_that_holds_a_newline_does_not_match_two_findings() {
+    use crate::engine::findings_digest;
+    let entry = |label: &str, detail: &str| (label.to_string(), detail.to_string());
+    let one = vec![entry("- check-a Failed: ", "boom\n- check-b Failed: bang")];
+    let two = vec![entry("- check-a Failed: ", "boom"), entry("- check-b Failed: ", "bang")];
+    assert_ne!(findings_digest(&one), findings_digest(&two));
+}
+
 #[tokio::test]
 async fn the_model_can_ask_the_code_index_during_a_run() {
     let dir = workspace();
