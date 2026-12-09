@@ -634,22 +634,27 @@ async fn escalate(
 /// The most characters of checker output kept in a candidate's root cause.
 const CANDIDATE_CAUSE_LIMIT: usize = 1_000;
 
-/// The check id of the first unsatisfied requirement. A label reads
-/// `- <id> <Status>: `, so the id is its first word after the dash; the
-/// `- new failing test: ` entries name no check and cannot be a signature.
+/// The check id a candidate is named for: the first check the contract found
+/// `Unmet`, else the first it found `Blocked`. A label reads `- <id> <Status>: `.
+/// A `Skipped` or `NotApplicable` check did not fail, and a `- new failing
+/// test: ` entry names no check, so neither can be a signature. An id with a
+/// space cannot be a one-word signature, and its first word could be a common
+/// phrase that attaches the lesson to unrelated failures, so it names none.
 fn candidate_signature(entries: &[(String, String)]) -> Option<String> {
-    entries
+    let parsed: Vec<(&str, &str)> = entries
         .iter()
-        .filter(|(label, _)| !label.starts_with("- new failing test"))
-        .find_map(|(label, _)| label.trim_start_matches("- ").split_whitespace().next())
-        .map(str::to_string)
+        .filter_map(|(label, _)| label.strip_prefix("- ")?.strip_suffix(": ")?.rsplit_once(' '))
+        .collect();
+    ["Unmet", "Blocked"].iter().find_map(|wanted| {
+        let (id, _) = parsed.iter().find(|(_, status)| status == wanted)?;
+        (!id.is_empty() && !id.contains(char::is_whitespace)).then(|| id.to_string())
+    })
 }
 
 /// Record what a rejected-then-fixed run found, for a person to read.
 ///
-/// The signature is the id of the first check the contract did not accept
-/// (its first word, if the id holds a space). The root cause is the redacted checker output. The invariant
-/// is empty, so the candidate reaches no prompt and no tool result until a
+/// The signature is the id of the first check the contract found unmet. The
+/// root cause is the redacted checker output. The invariant is empty, so the candidate reaches no prompt and no tool result until a
 /// person promotes it. A signature that already has a lesson is left alone.
 fn record_lesson_candidate(
     store: &Store,
@@ -665,10 +670,10 @@ fn record_lesson_candidate(
     let cause: String = findings_message(entries).chars().take(CANDIDATE_CAUSE_LIMIT).collect();
     let lesson = beast_store::Lesson {
         id: format!("candidate:{session_id}:{signature}"),
-        root_cause: format!(
+        root_cause: beast_kernel::redact(&format!(
             "Session {session_id} was rejected by the contract and a stronger model then fixed it. \
              What the first rejection found: {cause}"
-        ),
+        )),
         invariant_text: String::new(),
         signature: signature.clone(),
         test_name: None,
@@ -3189,16 +3194,42 @@ fn tool_definitions(names: &[&str]) -> Vec<ToolSpec> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_candidate_is_named_for_the_first_check_and_never_for_a_new_failing_test() {
+    fn a_candidate_is_named_for_the_first_unmet_check_and_for_nothing_else() {
         let check = |label: &str| (label.to_string(), String::new());
+        // A skipped or not applicable check did not fail, and a new failing
+        // test names no check: the unmet check names the candidate.
         let entries = vec![
             check("- new failing test: "),
-            check("- body Unsatisfied: "),
-            check("- other Unsatisfied: "),
+            check("- lint Skipped: "),
+            check("- docs NotApplicable: "),
+            check("- body Unmet: "),
+            check("- other Unmet: "),
         ];
         assert_eq!(super::candidate_signature(&entries).as_deref(), Some("body"));
-        assert_eq!(super::candidate_signature(&entries[..1]), None);
+        // With nothing unmet, the first blocked check names it.
+        let blocked = vec![check("- lint Skipped: "), check("- build Blocked: ")];
+        assert_eq!(super::candidate_signature(&blocked).as_deref(), Some("build"));
+        // Nothing failed or blocked, or only a new failing test: no name.
+        assert_eq!(super::candidate_signature(&entries[..3]), None);
         assert_eq!(super::candidate_signature(&[]), None);
+        // An id with a space is not cut to a first word.
+        let spaced = vec![check("- double borrow Unmet: "), check("- body Unmet: ")];
+        assert_eq!(super::candidate_signature(&spaced), None);
+    }
+
+    #[test]
+    fn a_candidate_cause_is_redacted_and_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let entries =
+            vec![("- body Unmet: ".to_string(), format!("token {secret} {}", "x".repeat(3_000)))];
+        super::record_lesson_candidate(&store, "s1", &entries).unwrap();
+        let lessons = store.lessons().unwrap();
+        assert_eq!(lessons.len(), 1);
+        assert!(!lessons[0].root_cause.contains(secret), "{}", lessons[0].root_cause);
+        assert!(lessons[0].root_cause.contains("[REDACTED]"), "{}", lessons[0].root_cause);
+        assert!(lessons[0].root_cause.len() < 1_500, "{}", lessons[0].root_cause.len());
     }
 
     use beast_store::{db_path, Lesson, Store};
