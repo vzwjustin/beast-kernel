@@ -279,6 +279,12 @@ enum Commands {
     },
     /// Run the local filter benchmark.
     Benchmark,
+    /// Run local benchmark suites and compare their results. These are not SWE-bench or
+    /// Terminal-Bench, and no external score is produced.
+    Bench {
+        #[command(subcommand)]
+        action: BenchAction,
+    },
     /// Report available and unavailable capabilities.
     Doctor,
     /// Probe official subscription CLIs on PATH.
@@ -488,6 +494,45 @@ enum Commands {
     Dap,
     /// Print shell completions.
     Completions { shell: String },
+}
+
+#[derive(Subcommand)]
+enum BenchAction {
+    /// Run every task of a suite file in a fresh temporary workspace copied from its fixture,
+    /// through the same run path as `beast run`, and record one result per task and repeat.
+    ///
+    /// A task passes only when its contract check gives the verified verdict. Tasks in
+    /// `script` mode replay recorded replies offline; tasks in `live` mode call the configured
+    /// provider, may spend money, and are refused unless `--live` is given. Exits 0 when the
+    /// suite ran, whatever the pass rate; `--require-all-pass` exits 1 when any run failed.
+    Run {
+        /// Suite file (TOML), such as bench/smoke.toml.
+        suite: PathBuf,
+        /// Allow tasks with `mode = "live"`. This calls the provider in `.beast/config.toml` and may spend money.
+        #[arg(long)]
+        live: bool,
+        /// Runs per task.
+        #[arg(long, default_value_t = 1)]
+        repeat: u32,
+        /// Results file. Default: `.beast/bench/<suite>-<unix ms>.json` in the workspace.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Override one setting for every run, as key=value. Repeatable. Only budget limits,
+        /// max_escalations, transcript_token_budget, max_output_tokens, raw_output_bytes, model,
+        /// and contract.protect_tests are accepted; policy, security, evaluation and network
+        /// settings are refused.
+        #[arg(long = "ablate")]
+        ablate: Vec<String>,
+        /// Leave each run's workspace on disk and record its path.
+        #[arg(long)]
+        keep_workspaces: bool,
+        /// Exit 1 when any run did not pass.
+        #[arg(long)]
+        require_all_pass: bool,
+    },
+    /// Print the per-task and aggregate difference between two results files of the same suite.
+    /// Wall time is not compared. Results of different suites are refused.
+    Compare { left: PathBuf, right: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -1073,6 +1118,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &report);
             Ok(0)
         }
+        Commands::Bench { action } => bench_command(&workspace, cli.json, action).await,
         Commands::Doctor => {
             let reports = doctor(&workspace);
             print_value(cli.json, &reports);
@@ -1580,6 +1626,65 @@ fn reduce_command(needle: &str) -> beast_kernel::Result<u8> {
         println!("{line}");
     }
     Ok(0)
+}
+
+async fn bench_command(
+    workspace: &Path,
+    json: bool,
+    action: BenchAction,
+) -> beast_kernel::Result<u8> {
+    match action {
+        BenchAction::Run {
+            suite,
+            live,
+            repeat,
+            out,
+            ablate,
+            keep_workspaces,
+            require_all_pass,
+        } => {
+            let ablations = beast_runtime::parse_ablations(&ablate)?;
+            let loaded = beast_runtime::load_suite(&suite)?;
+            // Refuse a protected results path before spending anything.
+            let out = out.unwrap_or_else(|| {
+                workspace.join(".beast/bench").join(format!(
+                    "{}-{}.json",
+                    loaded.id,
+                    beast_kernel::now_ms()
+                ))
+            });
+            if let Some(reason) = beast_runtime::results_path_refusal(&out) {
+                return Err(beast_kernel::BeastError::Protected(format!(
+                    "{}: {reason}",
+                    out.display()
+                )));
+            }
+            let options = beast_runtime::BenchOptions { live, repeat, ablations, keep_workspaces };
+            let results = beast_runtime::run_suite(&loaded, &options, workspace).await?;
+            beast_runtime::write_results(&out, &results)?;
+            if json {
+                print_value(true, &results);
+                eprintln!("results written to {}", out.display());
+            } else {
+                println!("{}", beast_runtime::render_summary(&results));
+                println!();
+                println!("results written to {}", out.display());
+            }
+            Ok(u8::from(require_all_pass && results.summary.passed != results.summary.runs))
+        }
+        BenchAction::Compare { left, right } => {
+            let comparison = beast_runtime::compare_results(
+                &beast_runtime::read_results(&left)?,
+                &beast_runtime::read_results(&right)?,
+            )?;
+            if json {
+                print_value(true, &comparison);
+            } else {
+                println!("{}", beast_runtime::render_comparison(&comparison));
+            }
+            Ok(0)
+        }
+    }
 }
 
 fn experiment_command(

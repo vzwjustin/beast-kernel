@@ -2822,3 +2822,350 @@ fn mutate_killed_outright_leaves_a_backup_and_the_next_run_refuses_until_restore
     std::fs::remove_file(&backup).unwrap();
     assert_restored(dir.path());
 }
+
+// ---- beast bench: local suites, ablations, compare -------------------------
+
+fn suite_path(name: &str) -> String {
+    format!("{}/../../bench/{name}.toml", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The fields of a run that come from the event record, never from the clock.
+fn bench_fingerprint(results: &serde_json::Value) -> Vec<serde_json::Value> {
+    results["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| {
+            let mut kept = run.clone();
+            let object = kept.as_object_mut().unwrap();
+            // Times and ids differ between runs by design.
+            for field in ["wall_ms", "session_id", "workspace"] {
+                object.remove(field);
+            }
+            kept
+        })
+        .collect()
+}
+
+fn bench_run(
+    dir: &std::path::Path,
+    suite: &str,
+    out: &str,
+    extra: &[&str],
+) -> std::process::Output {
+    let suite = suite_path(suite);
+    let mut args = vec!["bench", "run", suite.as_str(), "--out", out, "--json"];
+    args.extend_from_slice(extra);
+    beast(dir, &args)
+}
+
+#[test]
+fn bench_smoke_suite_runs_through_the_real_run_path_with_exact_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("smoke.json");
+    let run = bench_run(dir.path(), "smoke", out.to_str().unwrap(), &["--keep-workspaces"]);
+    // The suite ran; one task fails on purpose, so there is no failure exit status.
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let stdout = json_of(&run);
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(stdout["runs"], written["runs"]);
+
+    assert_eq!(written["schema"], "beast-bench-results/1");
+    assert!(written["note"].as_str().unwrap().contains("not SWE-bench or Terminal-Bench"));
+    assert_eq!(written["summary"]["runs"], 3);
+    assert_eq!(written["summary"]["passed"], 2);
+    assert_eq!(written["summary"]["failed"], 1);
+    assert_eq!(written["summary"]["errored"], 0);
+    let verdicts: Vec<(String, String, bool)> = written["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| {
+            (
+                run["task"].as_str().unwrap().to_string(),
+                run["verdict"].as_str().unwrap().to_string(),
+                run["passed"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        verdicts,
+        vec![
+            ("fix-greeting".to_string(), "verified".to_string(), true),
+            ("fix-sum".to_string(), "verified".to_string(), true),
+            ("wrong-fix".to_string(), "rejected".to_string(), false),
+        ]
+    );
+    for run in written["runs"].as_array().unwrap() {
+        assert_eq!(run["turns"], 2, "{run}");
+        assert_eq!(run["tool_calls"], 1, "{run}");
+        assert!(run["events"].as_u64().unwrap() > 5);
+        // A scripted provider's token counts are placeholders and are not recorded as reported.
+        assert!(run["input_tokens_reported"].is_null());
+    }
+
+    // The session id is real: the kept workspace's store holds it with an intact chain.
+    let first = &written["runs"][0];
+    let workspace = first["workspace"].as_str().unwrap().to_string();
+    let inspect = json_of(&beast(
+        std::path::Path::new(&workspace),
+        &["inspect", first["session_id"].as_str().unwrap(), "--json"],
+    ));
+    assert_eq!(inspect["event_chain"]["intact"], true);
+    assert_eq!(inspect["certificate"]["body"]["verdict"], "verified");
+    // The change was made in the temporary workspace, never in the suite's fixture.
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(&workspace).join("greeting.txt")).unwrap(),
+        "Hello, world\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            suite_path("smoke").replace("smoke.toml", "fixtures/greeting/greeting.txt")
+        )
+        .unwrap(),
+        "Helo, world\n"
+    );
+    for run in written["runs"].as_array().unwrap() {
+        std::fs::remove_dir_all(run["workspace"].as_str().unwrap()).unwrap();
+    }
+
+    // The text summary and the exit status for a caller that wants every run to pass.
+    let text = beast(
+        dir.path(),
+        &[
+            "bench",
+            "run",
+            &suite_path("smoke"),
+            "--out",
+            out.to_str().unwrap(),
+            "--require-all-pass",
+        ],
+    );
+    assert_eq!(text.status.code(), Some(1));
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("2 passed, 1 failed, 0 errored of 3"), "{text}");
+    assert!(text.contains("not SWE-bench or Terminal-Bench"), "{text}");
+    assert!(text.contains("mode: script (offline"), "{text}");
+    assert!(text.contains("wrong-fix") && text.contains("FAIL"), "{text}");
+
+    // The second suite passes completely, and the default results path is under .beast/bench/.
+    let multistep =
+        beast(dir.path(), &["bench", "run", &suite_path("multistep"), "--require-all-pass"]);
+    assert!(multistep.status.success(), "{}", String::from_utf8_lossy(&multistep.stderr));
+    let stored: Vec<_> = std::fs::read_dir(dir.path().join(".beast/bench")).unwrap().collect();
+    assert_eq!(stored.len(), 1);
+    assert!(String::from_utf8(multistep.stdout)
+        .unwrap()
+        .contains("2 passed, 0 failed, 0 errored of 2"));
+}
+
+#[test]
+fn bench_script_runs_are_deterministic_apart_from_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.json"), dir.path().join("b.json"));
+    for out in [&a, &b] {
+        let run = bench_run(dir.path(), "smoke", out.to_str().unwrap(), &["--repeat", "2"]);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    }
+    let read = |path: &std::path::Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let (first, second) = (read(&a), read(&b));
+    assert_eq!(first["runs"].as_array().unwrap().len(), 6);
+    assert_eq!(bench_fingerprint(&first), bench_fingerprint(&second));
+    // Sessions are new each time.
+    assert_ne!(first["runs"][0]["session_id"], second["runs"][0]["session_id"]);
+
+    let compare = beast(
+        dir.path(),
+        &["bench", "compare", a.to_str().unwrap(), b.to_str().unwrap(), "--json"],
+    );
+    let compare = json_of(&compare);
+    assert_eq!(compare["identical"], true);
+    assert_eq!(compare["tasks_changed"], 0);
+}
+
+#[test]
+fn bench_compare_reports_the_difference_an_ablation_makes_and_refuses_other_suites() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, ablated, other) = (
+        dir.path().join("base.json"),
+        dir.path().join("ablated.json"),
+        dir.path().join("other.json"),
+    );
+    assert!(bench_run(dir.path(), "smoke", base.to_str().unwrap(), &[]).status.success());
+    // One request allows the first model reply and then stops the run before it can finish.
+    let run = bench_run(
+        dir.path(),
+        "smoke",
+        ablated.to_str().unwrap(),
+        &["--ablate", "budget.max_requests=1"],
+    );
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let results = json_of(&run);
+    assert_eq!(results["ablations"][0]["key"], "budget.max_requests");
+    assert_eq!(results["summary"]["passed"], 0);
+    assert!(results["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|run| run["verdict"] == "budget_exhausted"));
+
+    let compare = json_of(&beast(
+        dir.path(),
+        &["bench", "compare", base.to_str().unwrap(), ablated.to_str().unwrap(), "--json"],
+    ));
+    assert_eq!(compare["identical"], false);
+    assert_eq!(compare["outcomes_changed"], 2);
+    assert_eq!(compare["right_ablations"][0]["value"], "1");
+    let changed: Vec<&str> = compare["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|task| task["outcome_changed"] == true)
+        .map(|task| task["task"].as_str().unwrap())
+        .collect();
+    assert_eq!(changed, ["fix-greeting", "fix-sum"]);
+
+    let text = String::from_utf8(
+        beast(dir.path(), &["bench", "compare", base.to_str().unwrap(), ablated.to_str().unwrap()])
+            .stdout,
+    )
+    .unwrap();
+    assert!(text.contains("OUTCOME CHANGED"), "{text}");
+    assert!(text.contains("pass rate 66.7% -> 0.0%"), "{text}");
+    assert!(text.contains("B ablations: budget.max_requests=1"), "{text}");
+
+    // A different suite cannot be compared.
+    assert!(bench_run(dir.path(), "multistep", other.to_str().unwrap(), &[]).status.success());
+    let refused =
+        beast(dir.path(), &["bench", "compare", base.to_str().unwrap(), other.to_str().unwrap()]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("different suites"));
+}
+
+#[test]
+fn bench_refuses_unsafe_ablations_protected_output_and_live_without_the_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("never.json");
+    for key in [
+        "policy.allow=network",
+        "require_os_network_isolation=false",
+        "eval.holdout=off",
+        "contracts.protected=off",
+        "security.paths=none",
+        "unknown_key=1",
+        "budget.max_requests=lots",
+    ] {
+        let run = bench_run(dir.path(), "smoke", out.to_str().unwrap(), &["--ablate", key]);
+        assert!(!run.status.success(), "{key}");
+        assert!(!out.exists(), "{key}");
+    }
+    let refused = bench_run(
+        dir.path(),
+        "smoke",
+        out.to_str().unwrap(),
+        &["--ablate", "policy.allow=network"],
+    );
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("touches policy"));
+
+    // Results are never written under a protected directory.
+    for protected in ["eval/holdout/r.json", "security/r.json", "contracts/protected/r.json"] {
+        let path = dir.path().join(protected);
+        let run = bench_run(dir.path(), "smoke", path.to_str().unwrap(), &[]);
+        assert!(!run.status.success(), "{protected}");
+        assert!(!path.exists(), "{protected}");
+    }
+
+    // A suite with a live task is refused as a whole unless --live is passed, before any run.
+    let suite_dir = dir.path().join("suite");
+    std::fs::create_dir_all(suite_dir.join("fx")).unwrap();
+    std::fs::write(suite_dir.join("fx/a.txt"), "a\n").unwrap();
+    let task = |id: &str, mode: &str, script: &str| {
+        format!(
+            "[[tasks]]\nid = \"{id}\"\nfixture = \"fx\"\ntask = \"make a.txt say b\"\nmode = \"{mode}\"\n\
+             [tasks.contract]\nid = \"c\"\n[[tasks.contract.requirements]]\ntype = \"file_contains\"\nid = \"r\"\npath = \"a.txt\"\ntext = \"b\"\n{script}"
+        )
+    };
+    let script = "[[tasks.script]]\ntype = \"tool\"\nname = \"write_file\"\narguments = { path = \"a.txt\", content = \"b\\n\" }\n";
+    let suite = suite_dir.join("mixed.toml");
+    std::fs::write(
+        &suite,
+        format!(
+            "id = \"mixed\"\n{}\n{}",
+            task("scripted", "script", script),
+            task("live-one", "live", "")
+        ),
+    )
+    .unwrap();
+    let gated = beast(
+        dir.path(),
+        &["bench", "run", suite.to_str().unwrap(), "--out", out.to_str().unwrap()],
+    );
+    assert!(!gated.status.success());
+    let stderr = String::from_utf8_lossy(&gated.stderr);
+    assert!(stderr.contains("--live") && stderr.contains("spend money"), "{stderr}");
+    assert!(!out.exists());
+
+    // With --live in a workspace that has no configuration, the live task is a recorded error and the
+    // scripted task still runs. The run does not crash.
+    let live = beast(
+        dir.path(),
+        &[
+            "bench",
+            "run",
+            suite.to_str().unwrap(),
+            "--live",
+            "--out",
+            out.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(live.status.success(), "{}", String::from_utf8_lossy(&live.stderr));
+    let results = json_of(&live);
+    assert_eq!(results["live"], true);
+    assert_eq!(results["summary"]["passed"], 1);
+    assert_eq!(results["summary"]["errored"], 1);
+    assert_eq!(results["runs"][1]["verdict"], "error");
+    assert!(results["runs"][1]["error"].as_str().unwrap().contains("beast init"));
+    assert!(String::from_utf8(
+        beast(
+            dir.path(),
+            &["bench", "run", suite.to_str().unwrap(), "--live", "--out", out.to_str().unwrap()]
+        )
+        .stdout
+    )
+    .unwrap()
+    .contains("LIVE: tasks in mode live called the configured provider and may have spent money"));
+
+    // With a configured (mock) provider, a live task has no script: it ends unverified, never passed.
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let live = json_of(&beast(
+        dir.path(),
+        &[
+            "bench",
+            "run",
+            suite.to_str().unwrap(),
+            "--live",
+            "--out",
+            out.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(live["runs"][1]["mode"], "live");
+    assert_eq!(live["runs"][1]["passed"], false);
+    assert_ne!(live["runs"][1]["verdict"], "error");
+    assert_eq!(live["summary"]["passed"], 1);
+
+    // A suite whose contract is empty is refused when it loads.
+    std::fs::write(
+        suite_dir.join("empty.toml"),
+        "id = \"e\"\n[[tasks]]\nid = \"t\"\nfixture = \"fx\"\ntask = \"x\"\nmode = \"script\"\n[tasks.contract]\nid = \"c\"\n[[tasks.script]]\ntype = \"text\"\ntext = \"done\"\n",
+    )
+    .unwrap();
+    let empty =
+        beast(dir.path(), &["bench", "run", suite_dir.join("empty.toml").to_str().unwrap()]);
+    assert!(!empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("no requirement"));
+}

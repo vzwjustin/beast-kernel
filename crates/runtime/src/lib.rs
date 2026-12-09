@@ -11,6 +11,12 @@ mod acp;
 pub use acp::{handle_acp_request, AcpState};
 mod agent_graph;
 mod agents;
+mod bench;
+pub use bench::{
+    ablatable_keys, compare_results, load_suite, parse_ablations, read_results, render_comparison,
+    render_summary, results_path_refusal, run_suite, write_results, BenchOptions, BenchResults,
+    Comparison, ProviderMode, Suite, NOT_EXTERNAL,
+};
 mod code_index;
 mod compete;
 mod engine;
