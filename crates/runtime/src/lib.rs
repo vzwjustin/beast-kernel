@@ -778,7 +778,22 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "debug_adapter",
         false,
-        "beast dap answers DAP-style JSON-RPC lines and refuses every request that would debug (breakpoints, launch, attach, stepping, stack, evaluate) as unsupported, without spawning a process. There is no debugger, no listener, and no perf adapter",
+        "beast dap answers DAP-style JSON-RPC lines and refuses every request that would debug (breakpoints, launch, attach, stepping, stack, evaluate) as unsupported, without spawning a process. It is the server side only: there is no listener and no perf adapter. The model-facing debug tool is listed separately as debug_tool",
+    ));
+    reports.push(report(
+        "debug_tool",
+        true,
+        "The model can call debug (start, set_breakpoint, continue, step_over, step_into, step_out, stack, locals, evaluate, stop) to run an ELF program in the workspace under gdb -i dap and read real stack frames and variable values. It needs the exec capability and runs under shell's confinement: the bubblewrap sandbox when filesystem_sandbox = true (refused if bwrap cannot start), otherwise the network cut off and the debugger on the host. Only gdb 15.1 on Linux was tested. There is no attach, remote debugging, watchpoints or conditions, and no perf. start stops at the start of main. evaluate can call the program's functions, so it runs arbitrary code in the debuggee. The beast dap server still refuses every request",
+    ));
+    reports.push(report(
+        "bench_suites",
+        true,
+        "beast bench run runs local TOML suites of tasks in fresh temporary workspaces through the normal run path and records verified-verdict pass/fail, turns, tool calls, estimated tokens and cost, and session ids as JSON; beast bench compare diffs two result files of the same suite, and --ablate changes allow-listed settings such as budget limits. Script-mode tasks are offline and deterministic. These are local suites, not SWE-bench or Terminal-Bench: no dataset is downloaded, no external score is produced, live-mode tasks (which spend money) need --live and have not been run against a real provider, and the shipped suites are small scripted tasks, so a pass is not a measure of any model",
+    ));
+    reports.push(report(
+        "release_packaging",
+        true,
+        "beast package writes a reproducible Linux tar.gz with the binary, README, LICENSE files and a CycloneDX SBOM, plus SHA256SUMS; beast package --verify rechecks it. The archive bytes are reproducible for the same binary and flate2 version. Nothing is signed, so SHA256SUMS detects change, not origin. There is no installer and no Windows or macOS package; it was run on Linux x86_64 only. The SBOM covers Cargo only and has no vulnerability data or suppliers. The release workflow in .github/workflows has never run. The store refuses a database from a newer schema; no migration beyond layout 1 exists yet",
     ));
     reports.push(report(
         "escalate_on_rejection",
