@@ -172,6 +172,7 @@ dependencies = [
  "beast-kernel",
  "beast-provider",
  "beast-runtime",
+ "beast-store",
  "beast-tools",
  "beast-tui",
  "beast-verify",
@@ -312,9 +313,13 @@ dependencies = [
 name = "beast-tui"
 version = "0.1.0"
 dependencies = [
+ "beast-kernel",
  "beast-runtime",
+ "beast-store",
  "crossterm",
  "ratatui",
+ "serde_json",
+ "tempfile",
  "unicode-width",
 ]
 

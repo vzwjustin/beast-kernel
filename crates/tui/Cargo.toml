@@ -8,10 +8,16 @@ description = "Terminal mission control for BEAST sessions"
 publish.workspace = true
 
 [dependencies]
+beast-kernel.workspace = true
 beast-runtime.workspace = true
+beast-store.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
+serde_json.workspace = true
 unicode-width.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

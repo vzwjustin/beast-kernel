@@ -5705,3 +5705,79 @@ fn model_route_excludes_cards_that_lack_a_required_capability_and_says_why() {
     assert!(!none.status.success());
     assert!(String::from_utf8_lossy(&none.stderr).contains("vision"));
 }
+
+#[test]
+fn watch_follows_a_background_run_in_order_and_exits_when_the_session_ends() {
+    use std::io::{BufRead, Read};
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let init = beast(dir.path(), &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let script = dir.path().join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"type":"tool","name":"write_file","arguments":{"path":"a.txt","content":"x"}},
+            {"type":"tool","name":"shell","arguments":{"command":"sleep 1"}},
+            {"type":"text","text":"all done"}]"#,
+    )
+    .unwrap();
+
+    // No session id: watch follows the first session created after it starts.
+    let mut watch = Command::new(env!("CARGO_BIN_EXE_beast"))
+        .arg("--workspace")
+        .arg(dir.path())
+        .args(["watch", "--plain", "--interval-ms", "20", "--timeout-secs", "60"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("beast watch");
+    let mut stderr = std::io::BufReader::new(watch.stderr.take().unwrap());
+    let mut ready = String::new();
+    stderr.read_line(&mut ready).unwrap();
+    assert!(ready.contains("waiting for a new session"), "{ready}");
+
+    let run = Command::new(env!("CARGO_BIN_EXE_beast"))
+        .arg("--workspace")
+        .arg(dir.path())
+        .args(["run", "--task", "write a file", "--script", script.to_str().unwrap(), "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("background run");
+    let output = wait_for_child(watch, std::time::Duration::from_secs(60));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).unwrap();
+    assert!(rest.contains("ended: status"), "{rest}");
+    let run = wait_for_child(run, std::time::Duration::from_secs(60));
+    let session = json_string_field(&String::from_utf8(run.stdout).unwrap(), "session_id");
+
+    // The printed lines are exactly the stored events, in row order, and the
+    // view ended after the last one: the verification.
+    let store = beast_store::Store::open_read_only(&beast_store::db_path(dir.path())).unwrap();
+    let stored = store.events(&session).unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let printed: Vec<Vec<&str>> = text.lines().map(|line| line.splitn(4, ' ').collect()).collect();
+    let ids: Vec<u64> = printed.iter().map(|parts| parts[0].parse().unwrap()).collect();
+    assert_eq!(ids, stored.iter().map(|event| event.id).collect::<Vec<_>>(), "{text}");
+    let kinds: Vec<&str> = printed.iter().map(|parts| parts[2]).collect();
+    assert_eq!(kinds.first(), Some(&"user_instruction"), "{text}");
+    assert_eq!(kinds.last(), Some(&"verification"), "{text}");
+    assert_eq!(kinds.iter().filter(|kind| **kind == "tool_result").count(), 2, "{text}");
+    assert!(text.contains("write_file exit_code 0"), "{text}");
+
+    // Following a finished session prints it and returns; the follow wrote nothing.
+    let again = beast(dir.path(), &["watch", &session, "--json-lines"]);
+    assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stderr));
+    let lines: Vec<String> =
+        String::from_utf8(again.stdout).unwrap().lines().map(str::to_string).collect();
+    assert_eq!(lines.len(), stored.len());
+    let last: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+    assert_eq!(last["kind"], "verification");
+    assert_eq!(store.events(&session).unwrap().len(), stored.len());
+
+    // Without a terminal and without a line mode, watch refuses instead of hanging.
+    let refused = beast(dir.path(), &["watch", &session]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("no terminal"), "refused");
+}

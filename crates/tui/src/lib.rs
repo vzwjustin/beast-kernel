@@ -5,11 +5,17 @@
 mod chat;
 mod markdown;
 mod prompt;
+mod watch;
 pub use chat::{
     draw_chat, handle_chat_key, handle_chat_mouse, handle_chat_paste, ChatAction, ChatView, Entry,
     MenuItem, Mode, Status, COMMANDS,
 };
 pub use prompt::Prompt;
+pub use watch::{
+    draw_watch, event_line, follow_lines, is_quit_key, meter_lines, session_ids, session_over,
+    wait_for_new_session, watch_loop, Batch, FollowEnd, Follower, LineFormat, WatchLimits,
+    WatchState,
+};
 
 use beast_runtime::Cockpit;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
