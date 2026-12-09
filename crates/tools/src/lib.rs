@@ -28,7 +28,7 @@ pub use git_status::{git_in, git_mutation_refused, git_status};
 pub use guard::Guard;
 
 mod secret_paths;
-use secret_paths::secret_path;
+pub use secret_paths::secret_path;
 
 mod cancellable;
 pub use cancellable::{run_shell_cancellable, CancellableRun};
