@@ -74,18 +74,20 @@ impl ShellLimits {
     }
 
     /// What the limits can say about a finished command: a note naming the
-    /// limit when the exit status shows one was hit. Only a signal that the
-    /// limit itself sends is reported. A failed allocation under the memory
-    /// limit looks like any other error, so none is reported for it.
+    /// limit when the exit status is the one a limit's signal produces. The
+    /// status is all that is known here: a command, or a shell that ran it,
+    /// can exit 152 or 153 for its own reasons, so the note says "most likely"
+    /// and says so. A failed allocation under the memory limit looks like any
+    /// other error, so none is reported for it.
     #[must_use]
     pub fn explain(&self, exit: i32) -> Option<String> {
         match exit {
             SIGXCPU_EXIT if self.cpu_seconds > 0 => Some(format!(
-                "the command was stopped by SIGXCPU, which the CPU time limit (shell_cpu_seconds = {}) sends to a process that has used that many seconds of CPU time",
+                "exit {SIGXCPU_EXIT} is what SIGXCPU gives, which the CPU time limit (shell_cpu_seconds = {}) sends to a process that has used that many seconds of CPU time. The command was most likely stopped by it; a command that exits {SIGXCPU_EXIT} by itself looks the same",
                 self.cpu_seconds
             )),
             SIGXFSZ_EXIT if self.file_mb > 0 => Some(format!(
-                "the command was stopped by SIGXFSZ, which the file size limit (shell_file_mb = {}) sends to a process that writes a larger file; the file was cut at the limit",
+                "exit {SIGXFSZ_EXIT} is what SIGXFSZ gives, which the file size limit (shell_file_mb = {}) sends to a process that writes a larger file. The command was most likely stopped by it, and the file was cut at the limit; a command that exits {SIGXFSZ_EXIT} by itself looks the same",
                 self.file_mb
             )),
             _ => None,
@@ -159,7 +161,10 @@ mod tests {
     #[test]
     fn only_the_signals_a_limit_sends_are_explained() {
         let cpu = ShellLimits { cpu_seconds: 2, ..ShellLimits::default() };
-        assert!(cpu.explain(152).unwrap().contains("shell_cpu_seconds = 2"));
+        let note = cpu.explain(152).unwrap();
+        assert!(note.contains("shell_cpu_seconds = 2"));
+        // The status cannot prove a signal, so the note must not claim one.
+        assert!(note.contains("most likely") && note.contains("exits 152 by itself"), "{note}");
         assert!(cpu.explain(153).is_none());
         assert!(cpu.explain(137).is_none());
         let file = ShellLimits { file_mb: 1, ..ShellLimits::default() };

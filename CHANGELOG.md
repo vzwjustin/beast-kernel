@@ -4,7 +4,7 @@
 
 Limits:
 
-- New: opt-in per-command resource limits for the shell tool. `shell_cpu_seconds`, `shell_memory_mb` and `shell_file_mb` in `.beast/config.toml` (0 or absent means no limit) wrap each shell command in `ulimit` before it runs. A command that hits the CPU limit exits 152 and one that hits the file-size limit exits 153, and the tool result says which limit it was. A limit that cannot be applied refuses the command (exit 125). A process killed by a signal now reports 128 plus the signal number instead of 1. Acceptance test with a CPU-bound command and a large write.
+- New: opt-in per-command resource limits for the shell tool. `shell_cpu_seconds`, `shell_memory_mb` and `shell_file_mb` in `.beast/config.toml` (0 or absent means no limit) wrap each shell command in `ulimit` before it runs. A command that hits the CPU limit exits 152 and one that hits the file-size limit exits 153, and the tool result says which limit it most likely was (the number alone cannot prove a signal). A limit that cannot be applied refuses the command (exit 125). A process killed by a signal now reports 128 plus the signal number instead of 1. Acceptance test with a CPU-bound command and a large write.
 - New: a contract's optional `[budget]` table (`max_input_tokens`, `max_output_tokens`, `max_requests`, `max_cost_micros`, `max_tool_calls`, `max_wall_ms`, `max_loop_turns`, each at least 1; unknown fields refused). It can only tighten: the effective budget is the field-wise minimum of the run's budget and every bound contract's, standing contracts under `contracts/protected` included. `contract_bound` and `session_resumed` events carry `budget_tightened` (field, from, to), and `beast plan` shows the effective budget. Seven acceptance tests.
 
 Architecture:
