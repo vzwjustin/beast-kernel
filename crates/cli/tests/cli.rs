@@ -2444,6 +2444,100 @@ fn sbom_licenses_come_from_cargo_metadata_and_cargo_does_not_touch_the_lockfile(
 }
 
 #[test]
+fn version_flag_prints_the_package_version() {
+    let output = Command::new(env!("CARGO_BIN_EXE_beast")).arg("--version").output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        format!("beast {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn package_writes_a_reproducible_archive_and_verify_catches_a_tampered_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("README.md"), "# demo\n").unwrap();
+    std::fs::write(root.join("LICENSE"), "terms\n").unwrap();
+
+    let out1 = root.join("out1");
+    let out2 = root.join("out2");
+    let first = beast(
+        root,
+        &["package", "--out", out1.to_str().unwrap(), "--target", "demo-target", "--json"],
+    );
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    let report = json_of(&first);
+    let version = env!("CARGO_PKG_VERSION");
+    let archive_name = format!("beast-{version}-demo-target.tar.gz");
+    assert_eq!(report["files"][0]["name"], archive_name.as_str());
+    assert_eq!(report["files"][1]["name"], "sbom.cdx.json");
+    assert!(out1.join("SHA256SUMS").exists(), "{out1:?}");
+    // The first run packed this very executable (the default). Naming it
+    // explicitly the second time must give the same bytes.
+    let second = beast(
+        root,
+        &[
+            "package",
+            "--out",
+            out2.to_str().unwrap(),
+            "--target",
+            "demo-target",
+            "--binary",
+            env!("CARGO_BIN_EXE_beast"),
+        ],
+    );
+    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    for file in [archive_name.as_str(), "sbom.cdx.json", "SHA256SUMS"] {
+        assert_eq!(
+            std::fs::read(out1.join(file)).unwrap(),
+            std::fs::read(out2.join(file)).unwrap()
+        );
+    }
+
+    // The archive holds the binary that ran, byte for byte. Skipped only on a
+    // machine with no `tar`.
+    if let Ok(extracted) = Command::new("tar")
+        .args(["-xzOf"])
+        .arg(out1.join(&archive_name))
+        .arg(format!("beast-{version}-demo-target/beast"))
+        .output()
+    {
+        assert!(extracted.status.success());
+        assert_eq!(extracted.stdout, std::fs::read(env!("CARGO_BIN_EXE_beast")).unwrap());
+    }
+    // The checksum file is the format `sha256sum -c` reads.
+    if let Ok(checked) =
+        Command::new("sha256sum").args(["-c", "SHA256SUMS"]).current_dir(&out1).output()
+    {
+        assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
+    }
+
+    let ok = beast(root, &["package", "--verify", out1.to_str().unwrap()]);
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    // One changed byte in the SBOM fails the check and names the file.
+    let mut bytes = std::fs::read(out1.join("sbom.cdx.json")).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(out1.join("sbom.cdx.json"), bytes).unwrap();
+    let bad = beast(root, &["package", "--verify", out1.to_str().unwrap()]);
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("sbom.cdx.json") && stderr.contains("failed verification"), "{stderr}");
+    // Packaging and verifying in one call is refused.
+    assert!(!beast(root, &["package", "--verify", "x", "--out", "y"]).status.success());
+    // Without a README the package is not built.
+    std::fs::remove_file(root.join("README.md")).unwrap();
+    let no_readme = beast(root, &["package", "--out", out2.to_str().unwrap()]);
+    assert!(!no_readme.status.success());
+    assert!(String::from_utf8_lossy(&no_readme.stderr).contains("README.md"));
+}
+
+#[test]
 fn a_lesson_without_an_invariant_is_promoted_by_a_person_and_nothing_else_changes() {
     let dir = tempfile::tempdir().unwrap();
     assert!(beast(dir.path(), &["init"]).status.success());

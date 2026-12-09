@@ -22,6 +22,7 @@ mod hypotheses;
 mod intent;
 mod mcp;
 mod mcp_server;
+mod package;
 mod raw_output;
 mod report;
 mod sbom;
@@ -40,6 +41,9 @@ pub use fingerprint::{
     Observation, StoredFingerprint,
 };
 pub use genome::{genome_drift, genome_snapshot, AddedEdge, GenomeDrift, GenomeSnapshotInfo};
+pub use package::{
+    package, verify as package_verify, Checksum, PackageOptions, PackageReport, BUILD_TARGET,
+};
 pub use report::agents_report;
 pub use sbom::{add_licenses, sbom, sbom_from_lock, sbom_with_licenses};
 mod lsp;

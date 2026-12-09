@@ -1,0 +1,82 @@
+name: release
+
+# On a `v*` tag: build the release binary, package it with `beast package`,
+# check the checksums and the SBOM, keep the files as workflow artifacts, and
+# open a DRAFT GitHub release for a person to review and publish.
+#
+# Nothing here is signed. There is no signing key, and no step publishes a
+# release without a person pressing the button. The archive is built for Linux
+# x86_64 only, because that is the one runner used.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show
+      - name: Build
+        run: cargo build --release --locked -p beast-cli
+      # The tag must name the version the binary reports, so a release can not
+      # carry the wrong number.
+      - name: Tag matches the binary version
+        run: |
+          version="$(target/release/beast --version | awk '{print $2}')"
+          echo "binary reports $version; tag is $GITHUB_REF_NAME"
+          test "v$version" = "$GITHUB_REF_NAME"
+      # `--licenses` runs `cargo metadata --offline`, which needs every package
+      # of the lockfile in Cargo's cache, including other platforms' packages.
+      - name: Fetch every locked package
+        run: cargo fetch --locked
+      - name: Package
+        run: target/release/beast package --out dist --licenses
+      - name: Verify the checksums
+        run: |
+          target/release/beast package --verify dist
+          (cd dist && sha256sum -c SHA256SUMS)
+      - name: Validate the SBOM
+        run: |
+          python3 -m venv "$RUNNER_TEMP/sbom-venv"
+          "$RUNNER_TEMP/sbom-venv/bin/pip" install --quiet 'cyclonedx-python-lib[json-validation]==11.14.0'
+          "$RUNNER_TEMP/sbom-venv/bin/python" -I .github/scripts/validate_sbom.py dist/sbom.cdx.json
+      - name: Upload the files
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
+
+  draft-release:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: dist
+      - name: Check the downloaded files again
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: Create a draft release
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --draft --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes "Unsigned Linux x86_64 build. Check the files against SHA256SUMS. sbom.cdx.json lists the locked Cargo packages; it holds no vulnerability data."

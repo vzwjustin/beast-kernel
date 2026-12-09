@@ -220,6 +220,17 @@ struct MetadataPackage {
     name: String,
     version: String,
     license: Option<String>,
+    /// The `license-file` key of `Cargo.toml`, used by a package that names a
+    /// file instead of an SPDX expression.
+    license_file: Option<String>,
+}
+
+/// What one package declares: an SPDX-style text, or only a license file.
+#[derive(Clone, Copy)]
+enum Declared<'a> {
+    Text(&'a str),
+    FileOnly(&'a str),
+    Nothing,
 }
 
 /// Put the license of each component that has one into `bom`, from the JSON
@@ -227,23 +238,35 @@ struct MetadataPackage {
 /// packages with the same name and version (from different sources) are
 /// skipped on both sides, because the match could pick the wrong one. Returns
 /// how many components got a license; `metadata.properties` records that count
-/// against the total, because a package with only a `license-file` has none here.
+/// against the total. A package with only a `license-file` gets no license: its
+/// component gets a `beast:license-file` property with the file's name, and
+/// `metadata.properties` counts those too.
 ///
 /// # Errors
 /// When the text is not `cargo metadata` JSON.
 pub fn add_licenses(bom: &mut Value, metadata: &str) -> Result<usize> {
     let metadata: Metadata = serde_json::from_str(metadata)
         .map_err(|error| BeastError::Invalid(format!("cargo metadata output: {error}")))?;
-    let mut declared = std::collections::HashMap::<(&str, &str), Vec<Option<&str>>>::new();
+    let mut declared = std::collections::HashMap::<(&str, &str), Vec<Declared>>::new();
     for package in &metadata.packages {
         let license = package.license.as_deref().map(str::trim).filter(|text| !text.is_empty());
-        declared
-            .entry((package.name.as_str(), package.version.as_str()))
-            .or_default()
-            .push(license);
+        // Only the file's name is kept: cargo may give a path on this machine.
+        let file = package
+            .license_file
+            .as_deref()
+            .and_then(|path| Path::new(path).file_name())
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty());
+        let entry = match (license, file) {
+            (Some(text), _) => Declared::Text(text),
+            (None, Some(file)) => Declared::FileOnly(file),
+            (None, None) => Declared::Nothing,
+        };
+        declared.entry((package.name.as_str(), package.version.as_str())).or_default().push(entry);
     }
     let total = bom["components"].as_array().map_or(0, Vec::len);
     let mut matched = 0;
+    let mut file_only = 0;
     let mut seen = std::collections::HashMap::<(String, String), usize>::new();
     if let Some(components) = bom["components"].as_array() {
         for component in components {
@@ -262,21 +285,40 @@ pub fn add_licenses(bom: &mut Value, metadata: &str) -> Result<usize> {
                 continue;
             };
             let count = seen.get(&(name.to_string(), version.to_string())).copied().unwrap_or(0);
-            let Some([Some(license)]) = declared.get(&(name, version)).map(Vec::as_slice) else {
+            let Some([entry]) = declared.get(&(name, version)).map(Vec::as_slice) else {
                 continue;
             };
             if count != 1 {
                 continue;
             }
-            component["licenses"] = license_entry(license);
-            matched += 1;
+            match *entry {
+                Declared::Text(license) => {
+                    component["licenses"] = license_entry(license);
+                    matched += 1;
+                }
+                // The file's name is recorded, but no license is claimed: its
+                // text is not read here, so the license stays unknown.
+                Declared::FileOnly(file) => {
+                    let mut properties =
+                        component["properties"].as_array().cloned().unwrap_or_default();
+                    properties.push(json!({"name": "beast:license-file", "value": file}));
+                    component["properties"] = json!(properties);
+                    file_only += 1;
+                }
+                Declared::Nothing => {}
+            }
         }
     }
-    let note =
-        json!({"name": "beast:licenses", "value": format!("{matched} of {total} components")});
+    let notes = [
+        json!({"name": "beast:licenses", "value": format!("{matched} of {total} components")}),
+        json!({
+            "name": "beast:license-file-only",
+            "value": format!("{file_only} components name a license file and no license"),
+        }),
+    ];
     match bom["metadata"]["properties"].as_array_mut() {
-        Some(properties) => properties.push(note),
-        None => bom["metadata"]["properties"] = json!([note]),
+        Some(properties) => properties.extend(notes),
+        None => bom["metadata"]["properties"] = json!(notes),
     }
     Ok(matched)
 }
@@ -408,7 +450,7 @@ mod tests {
         let metadata = r#"{"packages":[
             {"name":"app","version":"0.1.0","license":"MIT/Apache-2.0"},
             {"name":"itoa","version":"1.0.0","license":"(MIT OR Apache-2.0) AND Unicode-3.0"},
-            {"name":"nolic","version":"2.0.0","license":null,"license_file":"LICENSE"},
+            {"name":"nolic","version":"2.0.0","license":null,"license_file":"/home/x/.cargo/registry/nolic-2.0.0/LICENSE.txt"},
             {"name":"unrelated","version":"9.9.9","license":"MIT"}]}"#;
         assert_eq!(add_licenses(&mut bom, metadata).unwrap(), 2);
         let by = |name: &str| {
@@ -424,10 +466,50 @@ mod tests {
         assert_eq!(by("app")["licenses"][0]["expression"], "MIT OR Apache-2.0");
         assert_eq!(by("itoa")["licenses"][0]["expression"], "(MIT OR Apache-2.0) AND Unicode-3.0");
         // A package with only a license file gets no license, and is counted out.
+        // Its file is recorded by name only, with no path from this machine.
         assert!(by("nolic").get("licenses").is_none());
+        assert_eq!(by("nolic")["properties"][0]["name"], "beast:license-file");
+        assert_eq!(by("nolic")["properties"][0]["value"], "LICENSE.txt");
         assert_eq!(bom["metadata"]["properties"][0]["value"], "2 of 3 components");
+        assert_eq!(
+            bom["metadata"]["properties"][1]["value"],
+            "1 components name a license file and no license"
+        );
         // A second call on text that is not cargo metadata fails and changes nothing.
         assert!(add_licenses(&mut bom, "not json").is_err());
+    }
+
+    /// Runs the real `cargo metadata` on a throwaway crate that names a license
+    /// file and no license, so the field's shape comes from cargo, not from a
+    /// hand-written sample.
+    #[test]
+    fn a_crate_with_only_a_license_file_gets_the_file_name_from_real_cargo_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+        std::fs::write(dir.path().join("LICENSE-CUSTOM"), "Custom terms.\n").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.3.0\"\nedition = \"2021\"\n\
+             license-file = \"LICENSE-CUSTOM\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"fixture\"\nversion = \"0.3.0\"\n",
+        )
+        .unwrap();
+        let bom = sbom_with_licenses(dir.path()).unwrap();
+        let component = component_named(&bom, "fixture", "0.3.0");
+        assert!(component.get("licenses").is_none(), "{component}");
+        let properties = component["properties"].as_array().unwrap();
+        assert!(
+            properties
+                .iter()
+                .any(|p| p["name"] == "beast:license-file" && p["value"] == "LICENSE-CUSTOM"),
+            "{properties:?}"
+        );
+        assert!(!bom.to_string().contains(&dir.path().display().to_string()));
     }
 
     #[test]
