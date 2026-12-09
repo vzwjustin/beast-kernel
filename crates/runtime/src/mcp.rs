@@ -4,6 +4,7 @@
 //! `authorize_mcp_tool` allows it. Tool result text is untrusted and is never
 //! applied to the caller's policy.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -49,6 +50,18 @@ pub fn mcp_call_tool(
     tool_name: &str,
     arguments_json: &str,
 ) -> Result<McpCall> {
+    mcp_call_tool_with_env(program, args, &BTreeMap::new(), policy, tool_name, arguments_json)
+}
+
+/// [`mcp_call_tool`] with `env` added to the server's environment.
+pub fn mcp_call_tool_with_env(
+    program: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    policy: &Policy,
+    tool_name: &str,
+    arguments_json: &str,
+) -> Result<McpCall> {
     if let Decision::Deny { reason } = authorize_mcp_tool(policy, tool_name) {
         return Ok(McpCall {
             denied: true,
@@ -70,7 +83,7 @@ pub fn mcp_call_tool(
         }
     });
 
-    let mut session = McpSession::spawn(program, args)?;
+    let mut session = McpSession::spawn(program, args, env)?;
     session.send_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)?;
     let initialize = session.response_line()?;
     parse_rpc_message(&initialize)?;
@@ -99,7 +112,16 @@ pub fn mcp_call_tool(
 /// child is stopped when this returns, so a server that keeps reading stdin or
 /// never answers cannot hold the caller.
 pub fn mcp_list_tools(program: &str, args: &[String]) -> Result<Vec<String>> {
-    let mut session = McpSession::spawn(program, args)?;
+    mcp_list_tools_with_env(program, args, &BTreeMap::new())
+}
+
+/// [`mcp_list_tools`] with `env` added to the server's environment.
+pub fn mcp_list_tools_with_env(
+    program: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    let mut session = McpSession::spawn(program, args, env)?;
     session.send_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)?;
     parse_rpc_message(&session.response_line()?)?;
     session.send_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)?;
@@ -131,9 +153,10 @@ struct McpSession {
 }
 
 impl McpSession {
-    fn spawn(program: &str, args: &[String]) -> Result<Self> {
+    fn spawn(program: &str, args: &[String], env: &BTreeMap<String, String>) -> Result<Self> {
         let mut child = Command::new(program)
             .args(args)
+            .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

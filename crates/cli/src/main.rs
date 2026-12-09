@@ -530,8 +530,11 @@ enum Commands {
     /// Call one tool on an MCP server started as a child process. The policy decides first.
     McpCall {
         /// Server program.
+        #[arg(long, required_unless_present = "server", conflicts_with = "server")]
+        program: Option<String>,
+        /// A server from `.beast/mcp.toml` instead of `--program`.
         #[arg(long)]
-        program: String,
+        server: Option<String>,
         #[arg(long = "arg", allow_hyphen_values = true)]
         args: Vec<String>,
         #[arg(long)]
@@ -542,10 +545,22 @@ enum Commands {
     },
     /// List the tools an MCP server started as a child process offers.
     McpTools {
+        #[arg(long, required_unless_present = "server", conflicts_with = "server")]
+        program: Option<String>,
+        /// A server from `.beast/mcp.toml` instead of `--program`.
         #[arg(long)]
-        program: String,
+        server: Option<String>,
         #[arg(long = "arg", allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// Signed extension manifests, the trust list, and the `.mcp.json` importer.
+    ///
+    /// A signature proves who vouched for a manifest, not that it is safe: a
+    /// signed manifest is still held to the policy. There is no revocation
+    /// list, key rotation, or timestamping.
+    Ext {
+        #[command(subcommand)]
+        action: ExtAction,
     },
     /// Read ACP JSON-RPC from stdin and write one response line per request.
     ///
@@ -1407,9 +1422,12 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             let policy = mcp_serve::load_policy(&workspace)?;
             mcp_serve::serve_stdio(&policy)
         }
-        Commands::McpCall { program, args, tool, arguments } => {
+        Commands::McpCall { program, server, args, tool, arguments } => {
             let policy = mcp_serve::load_policy(&workspace)?;
-            let call = beast_runtime::mcp_call_tool(&program, &args, &policy, &tool, &arguments)?;
+            let (program, args, env) = mcp_target(&workspace, &policy, program, server, args)?;
+            let call = beast_runtime::mcp_call_tool_with_env(
+                &program, &args, &env, &policy, &tool, &arguments,
+            )?;
             print_value(
                 cli.json,
                 &serde_json::json!({
@@ -1420,10 +1438,13 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             );
             Ok(u8::from(call.denied) * 3)
         }
-        Commands::McpTools { program, args } => {
-            print_value(cli.json, &beast_runtime::mcp_list_tools(&program, &args)?);
+        Commands::McpTools { program, server, args } => {
+            let policy = mcp_serve::load_policy(&workspace)?;
+            let (program, args, env) = mcp_target(&workspace, &policy, program, server, args)?;
+            print_value(cli.json, &beast_runtime::mcp_list_tools_with_env(&program, &args, &env)?);
             Ok(0)
         }
+        Commands::Ext { action } => ext_command(&workspace, cli.json, action),
         Commands::Acp => {
             let policy = mcp_serve::load_policy(&workspace)?;
             let mut state = beast_runtime::AcpState::default();
@@ -1939,6 +1960,160 @@ async fn improve_command(
         }
         if let Some(out) = &out {
             println!("report written to {}", out.display());
+        }
+    }
+    Ok(0)
+}
+
+/// The program, arguments and environment of an MCP server named on the
+/// command line or in `.beast/mcp.toml`.
+fn mcp_target(
+    workspace: &Path,
+    policy: &beast_kernel::Policy,
+    program: Option<String>,
+    server: Option<String>,
+    args: Vec<String>,
+) -> beast_kernel::Result<(String, Vec<String>, std::collections::BTreeMap<String, String>)> {
+    match (program, server) {
+        (_, Some(name)) => {
+            let require = BeastConfig::load(workspace)
+                .map(|config| config.extensions.require_signature)
+                .unwrap_or(false);
+            let entry = beast_runtime::mcp_server_for(workspace, require, policy, &name)?;
+            Ok((entry.program, entry.args, entry.env))
+        }
+        (Some(program), None) => Ok((program, args, std::collections::BTreeMap::new())),
+        (None, None) => Err(beast_kernel::BeastError::Invalid("give --program or --server".into())),
+    }
+}
+
+#[derive(Subcommand)]
+enum ExtAction {
+    /// Write a new private key (mode 600) and print its public key.
+    Keygen {
+        /// Where to write the private key. An existing file is not overwritten.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Write `<manifest>.sig`. The private key comes from a mode-600 file or from
+    /// an environment variable you name, never from the command line.
+    Sign {
+        manifest: PathBuf,
+        #[arg(long, conflicts_with = "key_env", required_unless_present = "key_env")]
+        key_file: Option<PathBuf>,
+        /// The NAME of an environment variable that holds the private key.
+        #[arg(long)]
+        key_env: Option<String>,
+        /// hooks, mcp, filters, plugins, or skills. Inferred from the path when omitted.
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// Check a manifest's signature against the trust list. Exits 1 unless it is good and trusted.
+    Verify {
+        manifest: PathBuf,
+        #[arg(long)]
+        kind: Option<String>,
+        /// Trust only this public key (hex) instead of the trust list.
+        #[arg(long)]
+        public_key: Option<String>,
+    },
+    /// Add a public key (hex, or a file holding it) to `.beast/trust/`.
+    Trust {
+        key: String,
+        #[arg(long, default_value = "")]
+        label: String,
+    },
+    /// Remove a key from the trust list by id or public key.
+    Untrust { key: String },
+    /// List trusted keys and the signature state of each manifest.
+    List,
+    /// Convert a `.mcp.json` file to `.beast/mcp.toml` entries. Shows a preview
+    /// unless `--write` is given. Secret-looking environment values are skipped.
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        write: bool,
+    },
+}
+
+fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel::Result<u8> {
+    use beast_kernel::BeastError;
+    use beast_runtime::ManifestKind;
+    let kind_of = |kind: Option<String>| kind.as_deref().map(ManifestKind::parse).transpose();
+    match action {
+        ExtAction::Keygen { out } => {
+            let public_key = beast_runtime::generate_key(&out)?;
+            print_value(
+                json,
+                &serde_json::json!({"public_key": public_key, "private_key_file": out}),
+            );
+        }
+        ExtAction::Sign { manifest, key_file, key_env, kind } => {
+            let key = match (key_file, key_env) {
+                (Some(path), _) => beast_runtime::load_signing_key_file(&path)?,
+                (None, Some(name)) => beast_runtime::load_signing_key_env(&name)?,
+                (None, None) => {
+                    return Err(BeastError::Invalid("give --key-file or --key-env".into()))
+                }
+            };
+            let signature = beast_runtime::sign_manifest(&manifest, kind_of(kind)?, &key)?;
+            print_value(json, &serde_json::json!({"signature_file": signature}));
+        }
+        ExtAction::Verify { manifest, kind, public_key } => {
+            let state = beast_runtime::signature_state(
+                workspace,
+                &manifest,
+                kind_of(kind)?,
+                public_key.as_deref(),
+            )?;
+            print_value(json, &state);
+            return Ok(u8::from(!state.is_trusted()));
+        }
+        ExtAction::Trust { key, label } => {
+            let key = std::fs::read_to_string(&key).unwrap_or(key);
+            let id = beast_runtime::trust_key(workspace, &key, &label)?;
+            print_value(json, &serde_json::json!({"trusted": id}));
+        }
+        ExtAction::Untrust { key } => {
+            let removed = beast_runtime::untrust_key(workspace, &key)?;
+            print_value(json, &serde_json::json!({"removed": removed}));
+            return Ok(u8::from(!removed));
+        }
+        ExtAction::List => {
+            let require = BeastConfig::load(workspace)
+                .map(|config| config.extensions.require_signature)
+                .unwrap_or(false);
+            let keys: Vec<_> = beast_runtime::trusted_keys(workspace)
+                .into_iter()
+                .map(|key| serde_json::json!({"id": key.id(), "label": key.label}))
+                .collect();
+            print_value(
+                json,
+                &serde_json::json!({
+                    "require_signature": require,
+                    "trusted_keys": keys,
+                    "manifests": beast_runtime::list_manifests(workspace),
+                }),
+            );
+        }
+        ExtAction::Import { file, write } => {
+            let existing: Vec<String> = beast_runtime::load_mcp_servers(workspace, false)?
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect();
+            let report =
+                beast_runtime::import_mcp_json(&std::fs::read_to_string(&file)?, &existing)?;
+            let stale =
+                if write { beast_runtime::write_imported(workspace, &report)? } else { false };
+            print_value(
+                json,
+                &serde_json::json!({
+                    "written": write,
+                    "imported": report.imported,
+                    "skipped": report.skipped,
+                    "signature_stale": stale,
+                }),
+            );
         }
     }
     Ok(0)

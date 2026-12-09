@@ -315,6 +315,23 @@ impl App {
             return Ok(json!([]));
         }
         let policy = self.config.policy_for(workspace);
+        // shortcut: one unsigned skill refuses the whole listing, because
+        // `load_skills` reads the directory as one unit; split it per file
+        // when skills are loaded into runs.
+        if self.config.extensions.require_signature {
+            for entry in std::fs::read_dir(&dir)?.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|extension| extension == "toml") {
+                    crate::ext::enforce_signature(
+                        workspace,
+                        &path,
+                        crate::ext::ManifestKind::Skills,
+                        true,
+                    )
+                    .map_err(BeastError::PermissionDenied)?;
+                }
+            }
+        }
         let skills = beast_context::load_skills(&dir).map_err(BeastError::Invalid)?;
         Ok(skills
             .iter()
@@ -465,6 +482,16 @@ impl App {
         let mut listed = Vec::new();
         for path in files {
             let file = path.file_name().map(|name| name.to_string_lossy().to_string());
+            let signed = crate::ext::enforce_signature(
+                workspace,
+                &path,
+                crate::ext::ManifestKind::Plugins,
+                self.config.extensions.require_signature,
+            );
+            if let Err(reason) = signed {
+                listed.push(json!({"file": file, "refused": reason, "runs": false}));
+                continue;
+            }
             let manifest: crate::PluginManifest = toml::from_str(&std::fs::read_to_string(&path)?)
                 .map_err(|error| BeastError::Invalid(format!("{}: {error}", path.display())))?;
             listed.push(match self.load_plugin(&manifest) {

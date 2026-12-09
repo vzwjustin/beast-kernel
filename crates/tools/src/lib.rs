@@ -18,6 +18,7 @@ pub use debug::{debug_session_count, end_debug_sessions};
 
 mod hooks;
 pub use hooks::{load_hooks, run_hook, Hook};
+pub use shell_policy::shell_refused;
 
 mod landlock;
 pub use landlock::{landlock_probe, optional_tool_available, LandlockProbe, LANDLOCK_MARKER_NAME};
