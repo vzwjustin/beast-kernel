@@ -27,7 +27,7 @@
 //! [`search_content`] is a separate literal line scan of the same source files.
 //! A comment or a string can match there without becoming a symbol.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -37,8 +37,12 @@ use tree_sitter::{Node, Parser};
 use walkdir::WalkDir;
 
 mod mutation;
+mod npm_graph;
+mod workspace_glob;
+
 pub use mutation::{mutation_sites, sample_sites, MutationSite};
 mod rank;
+pub use npm_graph::{npm_workspace_graph, NpmDependencyKind, NpmEdge, NpmGraph};
 pub use rank::{query_terms, rank_symbols, RankOptions, RankedSymbol};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2335,11 +2339,40 @@ pub struct DependencyEdge {
     pub kind: DependencyKind,
 }
 
+/// What one dependency edge declares beyond its existence: whether the
+/// dependency is optional and which of its features the depender turns on.
+///
+/// An edge declared more than once (the same dependency under `[dependencies]`
+/// and under `[target.<cfg>.dependencies]`) is merged: optional only when every
+/// entry is, default features on when any entry leaves them on, and the
+/// features are the union.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeFeatures {
+    pub optional: bool,
+    /// `default-features` is not `false`.
+    pub default_features: bool,
+    pub features: BTreeSet<String>,
+}
+
+impl EdgeFeatures {
+    fn merge(&mut self, other: Self) {
+        self.optional &= other.optional;
+        self.default_features |= other.default_features;
+        self.features.extend(other.features);
+    }
+}
+
 /// The workspace members and the dependency edges between them, sorted.
+///
+/// `features` holds, for each member, the feature names its manifest declares;
+/// `edge_details` holds an [`EdgeFeatures`] for each edge. Both are read from
+/// the manifests only: nothing resolves which features end up enabled.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DependencyGraph {
     pub crates: BTreeSet<String>,
     pub edges: BTreeSet<DependencyEdge>,
+    pub features: BTreeMap<String, BTreeSet<String>>,
+    pub edge_details: BTreeMap<DependencyEdge, EdgeFeatures>,
 }
 
 /// Dependencies of each manifest table kind, including the same tables under
@@ -2386,15 +2419,27 @@ fn dependency_package<'a>(
     key
 }
 
+/// A relative path split into its components, without empty or `.` ones.
+fn path_components(path: &str) -> Vec<String> {
+    path.split('/').filter(|part| !part.is_empty() && *part != ".").map(str::to_string).collect()
+}
+
 /// The directories that may hold workspace members, and the directory named in
 /// an error when there are none.
 ///
-/// A root `Cargo.toml` with `[workspace] members = [...]` decides: each entry
-/// is a directory, or a directory followed by `/*` (every directory directly
-/// under it), minus `exclude` entries. A workspace with no such list falls back
-/// to the directories under `crates/`, or under the workspace itself when there
-/// is no `crates/`. Any other glob (`**`, `?`, `[..]`, or `*` anywhere but the
-/// last segment) and any path that is absolute or contains `..` is an error
+/// A root `Cargo.toml` with `[workspace] members = [...]` decides. Each entry is
+/// a directory, or a glob in the `glob` crate's syntax, the one Cargo expands
+/// `members` with: `*` and `?` within a path component, `[abc]` and `[!abc]`
+/// classes, and `**` as a whole component for the directory and everything
+/// below it (see the `workspace_glob` module). A glob match that has no
+/// `Cargo.toml` is skipped, as Cargo skips it; a plain directory without one is
+/// an error, and so is a glob that matches no directory.
+///
+/// `exclude` is read as Cargo reads it: each entry is a literal path, with no
+/// glob expansion, and drops every member at or under it, unless a `members`
+/// entry names that path literally. A workspace with no `members` list falls
+/// back to the directories under `crates/`, or under the workspace itself when
+/// there is no `crates/`. A path that is absolute or contains `..` is an error
 /// rather than a silent skip, so a baseline never lacks a crate it should have.
 fn member_directories(workspace: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
     let manifest = workspace.join("Cargo.toml");
@@ -2424,66 +2469,133 @@ fn member_directories(workspace: &Path) -> Result<(PathBuf, Vec<PathBuf>), Strin
         let pattern = pattern.strip_prefix("./").unwrap_or(pattern).trim_end_matches('/');
         let unsafe_path =
             Path::new(pattern).is_absolute() || pattern.split('/').any(|part| part == "..");
-        let body = pattern.strip_suffix("/*").unwrap_or(pattern);
-        if unsafe_path || body.contains(['*', '?', '[', '{']) {
+        if unsafe_path {
             return Err(format!(
-                "workspace member pattern {pattern:?} is not supported: use a directory or `dir/*`, inside the workspace"
+                "workspace member pattern {pattern:?} is not supported: use a path inside the workspace, without `..`"
             ));
         }
         Ok(pattern.to_string())
     };
-    let relative = |path: &Path| {
-        path.strip_prefix(workspace)
-            .map(|rest| rest.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default()
-    };
-    // An `exclude` entry is expanded the way a member is, so `tools/*` drops
-    // each directory under `tools/`. An entry that names nothing is harmless.
-    let mut excluded = BTreeSet::<String>::new();
-    for pattern in &exclude {
-        let pattern = clean(pattern)?;
-        match pattern.strip_suffix("/*") {
-            Some(parent) => {
-                for entry in fs::read_dir(workspace.join(parent)).into_iter().flatten().flatten() {
-                    excluded.insert(relative(&entry.path()));
-                }
-            }
-            None => {
-                excluded.insert(pattern);
-            }
-        }
-    }
+    let patterns = members.iter().map(|pattern| clean(pattern)).collect::<Result<Vec<_>, _>>()?;
+    let explicit: Vec<Vec<String>> =
+        patterns.iter().map(|pattern| path_components(pattern)).collect();
+    let excluded: Vec<Vec<String>> = exclude.iter().map(|path| path_components(path)).collect();
     let mut directories = BTreeSet::new();
-    for pattern in &members {
-        let pattern = clean(pattern)?;
-        let found: Vec<PathBuf> = match pattern.strip_suffix("/*") {
-            Some(parent) => {
-                let parent_path = workspace.join(parent);
-                fs::read_dir(&parent_path)
-                    .map_err(|error| format!("could not read {}: {error}", parent_path.display()))?
-                    .flatten()
-                    .map(|entry| entry.path())
-                    .filter(|path| path.is_dir())
-                    .collect()
+    for pattern in &patterns {
+        let found: Vec<PathBuf> = if workspace_glob::has_glob_syntax(pattern) {
+            let matched =
+                workspace_glob::expand(workspace, pattern, workspace_glob::Dialect::Cargo)?;
+            if matched.is_empty() {
+                return Err(format!("workspace member pattern {pattern:?} matches no directory"));
             }
-            None => {
-                let path = workspace.join(&pattern);
-                if !path.join("Cargo.toml").exists() {
-                    return Err(format!(
-                        "workspace member {pattern:?} has no Cargo.toml at {}",
-                        path.display()
-                    ));
-                }
-                vec![path]
+            matched.into_iter().filter(|path| path.join("Cargo.toml").exists()).collect()
+        } else {
+            let path = workspace.join(pattern);
+            if !path.join("Cargo.toml").exists() {
+                return Err(format!(
+                    "workspace member {pattern:?} has no Cargo.toml at {}",
+                    path.display()
+                ));
             }
+            vec![path]
         };
         for path in found {
-            if !excluded.contains(&relative(&path)) {
+            let relative = path
+                .strip_prefix(workspace)
+                .map(|rest| path_components(&rest.to_string_lossy().replace('\\', "/")))
+                .unwrap_or_default();
+            let dropped = excluded.iter().any(|prefix| relative.starts_with(prefix))
+                && !explicit.iter().any(|prefix| relative.starts_with(prefix));
+            if !dropped {
                 directories.insert(path);
             }
         }
     }
     Ok((workspace.to_path_buf(), directories.into_iter().collect()))
+}
+
+/// Whether `workspace` looks like a Cargo workspace: its root `Cargo.toml` has a
+/// `[workspace]` table (or cannot be read as TOML, so the error surfaces where
+/// the graph is built), or a member directory holds a `Cargo.toml`. This only
+/// decides whether the Cargo graph is part of a genome; it checks nothing else.
+#[must_use]
+pub fn has_cargo_workspace(workspace: &Path) -> bool {
+    let root = workspace.join("Cargo.toml");
+    if root.exists() {
+        match fs::read_to_string(&root)
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        {
+            Some(value) if value.get("workspace").is_none() => {}
+            _ => return true,
+        }
+    }
+    fs::read_dir(member_root(workspace))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| entry.path().join("Cargo.toml").exists())
+}
+
+/// The feature names a manifest declares: the keys of `[features]`, and the
+/// implicit feature of each optional dependency that no `dep:` entry names.
+fn declared_features(manifest: &toml::Value) -> BTreeSet<String> {
+    let table = manifest.get("features").and_then(|value| value.as_table());
+    let mut names: BTreeSet<String> =
+        table.map(|table| table.keys().cloned().collect()).unwrap_or_default();
+    let named_by_dep: BTreeSet<&str> = table
+        .into_iter()
+        .flat_map(|table| table.values())
+        .filter_map(|value| value.as_array())
+        .flatten()
+        .filter_map(|item| item.as_str())
+        .filter_map(|item| item.strip_prefix("dep:"))
+        .collect();
+    for (_, dependencies) in dependency_tables(manifest) {
+        for (key, spec) in dependencies {
+            let optional = spec.get("optional").and_then(|flag| flag.as_bool()) == Some(true);
+            if optional && !named_by_dep.contains(key.as_str()) {
+                names.insert(key.clone());
+            }
+        }
+    }
+    names
+}
+
+/// What a dependency entry declares about optionality and features. An entry
+/// with `workspace = true` adds its own `features` to the ones on the
+/// `[workspace.dependencies]` entry and takes `default-features` from that
+/// entry; `optional` is always the member's own.
+fn dependency_features(
+    key: &str,
+    spec: &toml::Value,
+    workspace_deps: &toml::Table,
+) -> EdgeFeatures {
+    let flag = |value: &toml::Value, names: [&str; 2]| {
+        names.iter().find_map(|name| value.get(name).and_then(|flag| flag.as_bool()))
+    };
+    let list = |value: &toml::Value| -> BTreeSet<String> {
+        value
+            .get("features")
+            .and_then(|items| items.as_array())
+            .map(|items| {
+                items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect()
+            })
+            .unwrap_or_default()
+    };
+    const DEFAULT: [&str; 2] = ["default-features", "default_features"];
+    let mut features = list(spec);
+    let mut default_features = flag(spec, DEFAULT).unwrap_or(true);
+    let inherits = spec.get("workspace").and_then(|flag| flag.as_bool()) == Some(true);
+    if let Some(inherited) = workspace_deps.get(key).filter(|_| inherits) {
+        features.extend(list(inherited));
+        default_features = flag(inherited, DEFAULT).unwrap_or(true);
+    }
+    EdgeFeatures {
+        optional: flag(spec, ["optional", "optional"]).unwrap_or(false),
+        default_features,
+        features,
+    }
 }
 
 /// The dependency graph between the crates of a Cargo workspace.
@@ -2498,14 +2610,17 @@ fn member_directories(workspace: &Path) -> Result<(PathBuf, Vec<PathBuf>), Strin
 /// with `workspace = true` is resolved through `[workspace.dependencies]` in the
 /// workspace's own `Cargo.toml` when that table renames the package.
 /// `[dependencies]`, `[dev-dependencies]` and `[build-dependencies]` stay apart
-/// as [`DependencyKind`], including under `[target.<cfg>.*]`. Cargo workspaces
-/// only: `members` patterns beyond a directory or `dir/*` are an error, and
-/// nothing is run.
+/// as [`DependencyKind`], including under `[target.<cfg>.*]`. Each member's
+/// declared feature names and each edge's optional flag and enabled features
+/// are recorded too (see [`EdgeFeatures`]). Nothing is run, and no lock file is
+/// read. Path dependencies outside `members` that Cargo would add as implicit
+/// members are not followed.
 ///
 /// # Errors
-/// When the member directory cannot be read, a manifest cannot be read or is not
-/// valid TOML, or no member has a package name. An unreadable manifest is an
-/// error here, not a skipped crate, so a baseline never silently lacks one.
+/// When the member directory cannot be read, a member pattern is malformed, a
+/// manifest cannot be read or is not valid TOML, or no member has a package
+/// name. An unreadable manifest is an error here, not a skipped crate, so a
+/// baseline never silently lacks one.
 pub fn workspace_dependency_graph(workspace: &Path) -> Result<DependencyGraph, String> {
     let root_manifest = workspace.join("Cargo.toml");
     let workspace_deps = if root_manifest.exists() {
@@ -2547,21 +2662,26 @@ pub fn workspace_dependency_graph(workspace: &Path) -> Result<DependencyGraph, S
     }
     let crates: BTreeSet<String> = members.iter().map(|(name, _)| name.clone()).collect();
     let mut edges = BTreeSet::new();
+    let mut features = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut edge_details = BTreeMap::<DependencyEdge, EdgeFeatures>::new();
     for (name, manifest) in &members {
+        features.entry(name.clone()).or_default().extend(declared_features(manifest));
         for (kind, table) in dependency_tables(manifest) {
             for (key, spec) in table {
                 let target = dependency_package(key, spec, &workspace_deps);
                 if target != name && crates.contains(target) {
-                    edges.insert(DependencyEdge {
-                        from: name.clone(),
-                        to: target.to_string(),
-                        kind,
-                    });
+                    let edge = DependencyEdge { from: name.clone(), to: target.to_string(), kind };
+                    let details = dependency_features(key, spec, &workspace_deps);
+                    edge_details
+                        .entry(edge.clone())
+                        .and_modify(|known| known.merge(details.clone()))
+                        .or_insert(details);
+                    edges.insert(edge);
                 }
             }
         }
     }
-    Ok(DependencyGraph { crates, edges })
+    Ok(DependencyGraph { crates, edges, features, edge_details })
 }
 
 #[must_use]
@@ -2609,11 +2729,11 @@ pub fn unmatched_boundaries(workspace: &Path, rules: &[Boundary]) -> Vec<String>
 mod tests {
     use super::{
         boundary_forbids, callers_of, check_workspace_boundaries, definition_sources,
-        definitions_named, impact, importers_of, index_path, index_path_cached, parse_go_lines,
-        parse_python_lines, parse_rust_lines, parse_typescript_lines, search_content,
-        tests_affected, workspace_dependency_graph, AffectedRule, Boundary, CallForm, CodeIndex,
-        ContentHit, DependencyEdge, DependencyKind, ImportEdge, IndexCache, ParserKind,
-        Relationship, Symbol,
+        definitions_named, has_cargo_workspace, impact, importers_of, index_path,
+        index_path_cached, parse_go_lines, parse_python_lines, parse_rust_lines,
+        parse_typescript_lines, search_content, tests_affected, workspace_dependency_graph,
+        AffectedRule, Boundary, CallForm, CodeIndex, ContentHit, DependencyEdge, DependencyKind,
+        ImportEdge, IndexCache, ParserKind, Relationship, Symbol,
     };
     use std::collections::BTreeSet;
     use std::fs;
@@ -2786,7 +2906,6 @@ mod tests {
         );
         // Not a member: it is not listed.
         write_at(dir.path(), "apps/other", "[package]\nname = \"other\"\n");
-        // A glob in `exclude` drops every directory under it, as the same glob would in `members`.
         write_at(dir.path(), "legacy/a", "[package]\nname = \"legacy-a\"\n");
         write_at(dir.path(), "legacy/b", "[package]\nname = \"legacy-b\"\n");
         let manifest = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
@@ -2794,14 +2913,16 @@ mod tests {
             dir.path().join("Cargo.toml"),
             manifest.replace("\"apps/web\"]", "\"apps/web\", \"legacy/*\"]").replace(
                 "exclude = [\"tools/old\"]",
-                "exclude = [\"tools/old\", \"legacy/*\", \"nowhere/*\"]",
+                "exclude = [\"tools/old\", \"legacy/a\", \"nowhere/*\"]",
             ),
         )
         .unwrap();
+        // `exclude` is a literal path, as in Cargo: `legacy/a` drops that member and
+        // `nowhere/*` (a glob, which Cargo does not expand there) names nothing.
         let graph = workspace_dependency_graph(dir.path()).unwrap();
         assert_eq!(
             graph.crates.iter().map(String::as_str).collect::<Vec<_>>(),
-            ["core", "gen", "web"]
+            ["core", "gen", "legacy-b", "web"]
         );
         let expected: BTreeSet<DependencyEdge> = [
             edge("gen", "core", DependencyKind::Normal),
@@ -2812,15 +2933,140 @@ mod tests {
         assert_eq!(graph.edges, expected);
     }
 
+    fn members_of(dir: &std::path::Path, members: &str, exclude: &str) -> Vec<String> {
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[workspace]\nmembers = [{members}]\nexclude = [{exclude}]\n"),
+        )
+        .unwrap();
+        workspace_dependency_graph(dir).unwrap().crates.into_iter().collect()
+    }
+
+    #[test]
+    fn member_globs_cover_recursive_prefix_suffix_and_class_patterns_and_literal_exclude() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, name) in [
+            ("crates/core", "core"),
+            ("crates/lib-a", "lib-a"),
+            ("crates/lib-b", "lib-b"),
+            ("crates/x-plugin", "x-plugin"),
+            ("deep/one/two/leaf", "leaf"),
+            ("deep/one/mid", "mid"),
+            ("tools/t1", "t1"),
+            ("tools/t2", "t2"),
+        ] {
+            write_at(dir.path(), path, &format!("[package]\nname = \"{name}\"\n"));
+        }
+        // A directory that matches a glob but has no Cargo.toml is skipped, as Cargo skips it.
+        fs::create_dir_all(dir.path().join("crates/no-manifest")).unwrap();
+        fs::create_dir_all(dir.path().join("deep/one/two/empty")).unwrap();
+        let at = dir.path();
+        assert_eq!(members_of(at, "\"crates/lib-*\"", ""), ["lib-a", "lib-b"]);
+        assert_eq!(members_of(at, "\"crates/*-plugin\"", ""), ["x-plugin"]);
+        assert_eq!(members_of(at, "\"crates/lib-?\"", ""), ["lib-a", "lib-b"]);
+        assert_eq!(members_of(at, "\"crates/lib-[a]\"", ""), ["lib-a"]);
+        assert_eq!(members_of(at, "\"crates/lib-[!a]\"", ""), ["lib-b"]);
+        assert_eq!(members_of(at, "\"deep/**\"", ""), ["leaf", "mid"]);
+        assert_eq!(members_of(at, "\"deep/**/leaf\"", ""), ["leaf"]);
+        assert_eq!(members_of(at, "\"**/t?\"", ""), ["t1", "t2"]);
+        assert_eq!(members_of(at, "\"cr*/c*\", \"tools/t1\"", ""), ["core", "t1"]);
+        // `exclude` is a literal path prefix: it drops a directory and what is below it.
+        assert_eq!(members_of(at, "\"deep/**\"", "\"deep/one/two\""), ["mid"]);
+        assert_eq!(members_of(at, "\"crates/lib-*\"", "\"crates/lib-a\""), ["lib-b"]);
+        // A member named literally wins over `exclude`; a glob member does not.
+        assert_eq!(members_of(at, "\"crates/lib-a\"", "\"crates/lib-a\""), ["lib-a"]);
+        // An `exclude` glob is not expanded, so it drops nothing here.
+        assert_eq!(members_of(at, "\"tools/*\"", "\"tools/*\""), ["t1", "t2"]);
+    }
+
+    #[test]
+    fn features_and_per_edge_feature_sets_are_recorded_and_merged() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.dependencies]\n\
+             util = { path = \"crates/util\", features = [\"base\"], default-features = false }\n",
+        )
+        .unwrap();
+        write_member(
+            dir.path(),
+            "util",
+            "[package]\nname = \"util\"\n[features]\nbase = []\nextra = []\n",
+        );
+        write_member(
+            dir.path(),
+            "core",
+            "[package]\nname = \"core\"\n[features]\ndefault = [\"fast\"]\nfast = []\nnet = [\"dep:util\"]\n\
+             [dependencies]\nutil = { path = \"../util\", optional = true, features = [\"extra\"] }\n\
+             serde = { version = \"1\", optional = true }\n",
+        );
+        write_member(
+            dir.path(),
+            "app",
+            "[package]\nname = \"app\"\n[dependencies]\ncore = { path = \"../core\", default-features = false, features = [\"net\", \"fast\"] }\n\
+             util = { workspace = true, features = [\"extra\"] }\n\
+             [target.'cfg(unix)'.dependencies]\ncore = { path = \"../core\", features = [\"fast\"], optional = true }\n\
+             [dev-dependencies]\nutil = { path = \"../util\" }\n",
+        );
+        let graph = workspace_dependency_graph(dir.path()).unwrap();
+        let names = |crate_name: &str| -> Vec<&str> {
+            graph.features[crate_name].iter().map(String::as_str).collect()
+        };
+        assert_eq!(names("util"), ["base", "extra"]);
+        // `net` uses `dep:util`, so `util` is not an implicit feature; `serde` is.
+        assert_eq!(names("core"), ["default", "fast", "net", "serde"]);
+        // An optional entry under `[target.<cfg>.dependencies]` is an implicit feature too.
+        assert_eq!(names("app"), ["core"]);
+        let details = |from: &str, to: &str, kind| &graph.edge_details[&edge(from, to, kind)];
+        let features = |list: &[&str]| -> BTreeSet<String> {
+            list.iter().map(|item| (*item).to_string()).collect()
+        };
+        // Two entries for one edge merge: the second is optional but the first is not,
+        // defaults stay on because one entry leaves them on, and the features are united.
+        let core = details("app", "core", DependencyKind::Normal);
+        assert!(!core.optional && core.default_features);
+        assert_eq!(core.features, features(&["fast", "net"]));
+        // `workspace = true` adds its features to the workspace entry's and takes its default-features.
+        let util = details("app", "util", DependencyKind::Normal);
+        assert!(!util.optional && !util.default_features);
+        assert_eq!(util.features, features(&["base", "extra"]));
+        let dev = details("app", "util", DependencyKind::Dev);
+        assert!(dev.default_features && dev.features.is_empty());
+        let optional = details("core", "util", DependencyKind::Normal);
+        assert!(optional.optional && optional.default_features);
+        assert_eq!(optional.features, features(&["extra"]));
+        assert_eq!(graph.edges.len(), graph.edge_details.len());
+    }
+
+    #[test]
+    fn a_workspace_with_a_package_json_and_cargo_members_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_cargo_workspace(dir.path()));
+        fs::write(dir.path().join("package.json"), "{\"workspaces\":[\"packages/*\"]}").unwrap();
+        fs::create_dir_all(dir.path().join("packages/a")).unwrap();
+        assert!(!has_cargo_workspace(dir.path()), "a bare package.json tree is not Cargo");
+        write_member(dir.path(), "a", "[package]\nname = \"a\"\n");
+        assert!(has_cargo_workspace(dir.path()), "a manifest under crates/");
+        fs::remove_dir_all(dir.path().join("crates")).unwrap();
+        fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"solo\"\n").unwrap();
+        assert!(!has_cargo_workspace(dir.path()), "a lone package is not a workspace");
+        fs::write(dir.path().join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        assert!(has_cargo_workspace(dir.path()));
+        fs::write(dir.path().join("Cargo.toml"), "[workspace\n").unwrap();
+        assert!(has_cargo_workspace(dir.path()), "a broken manifest must surface as an error");
+    }
+
     #[test]
     fn a_member_pattern_it_cannot_expand_or_a_missing_member_is_an_error_not_a_skip() {
         let dir = tempfile::tempdir().unwrap();
         write_member(dir.path(), "core", "[package]\nname = \"core\"\n");
         for (members, wanted) in [
-            ("\"crates/**\"", "not supported"),
-            ("\"cr*/core\"", "not supported"),
             ("\"../outside\"", "not supported"),
+            ("\"/etc\"", "not supported"),
             ("\"crates/missing\"", "has no Cargo.toml"),
+            ("\"crates/nothing-*\"", "matches no directory"),
+            ("\"crates/[core\"", "invalid workspace pattern"),
+            ("\"crates/co**\"", "invalid workspace pattern"),
         ] {
             fs::write(
                 dir.path().join("Cargo.toml"),

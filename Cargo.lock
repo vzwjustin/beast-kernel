@@ -214,6 +214,7 @@ version = "0.1.0"
 dependencies = [
  "petgraph",
  "serde",
+ "serde_json",
  "tempfile",
  "toml",
  "tree-sitter",

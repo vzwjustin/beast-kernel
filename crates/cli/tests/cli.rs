@@ -2129,6 +2129,229 @@ fn genome_snapshot_then_drift_reports_a_new_dependency_and_exits_nonzero() {
     assert_eq!(moved["edges_removed"][0]["kind"], "normal");
 }
 
+fn write_manifest(root: &std::path::Path, dir: &str, manifest: &str) {
+    let path = root.join(dir);
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("Cargo.toml"), manifest).unwrap();
+}
+
+fn write_package_json(root: &std::path::Path, dir: &str, json: &str) {
+    let path = root.join(dir);
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("package.json"), json).unwrap();
+}
+
+fn strings(value: &serde_json::Value) -> Vec<String> {
+    value.as_array().unwrap().iter().map(|item| item.as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn genome_follows_recursive_prefix_and_suffix_member_globs_and_literal_exclude() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"deep/**\", \"libs/lib-*\", \"libs/*-ext\"]\nexclude = [\"deep/one/skip\"]\n",
+    )
+    .unwrap();
+    for (path, name) in [
+        ("deep/one/a", "a"),
+        ("deep/one/two/b", "b"),
+        ("deep/one/skip", "skipped"),
+        ("libs/lib-x", "libx"),
+        ("libs/y-ext", "yext"),
+        ("libs/unlisted", "unlisted"),
+    ] {
+        write_manifest(dir.path(), path, &format!("[package]\nname = \"{name}\"\n"));
+    }
+    let snapshot = beast(dir.path(), &["genome", "snapshot", "--json"]);
+    assert!(snapshot.status.success(), "{}", String::from_utf8_lossy(&snapshot.stderr));
+    let info = json_of(&snapshot);
+    assert_eq!(info["crates"], 4);
+    assert_eq!(strings(&info["ecosystems"]), ["cargo"]);
+    let file: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join(".beast/genome.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(strings(&file["crates"]), ["a", "b", "libx", "yext"]);
+    assert!(beast(dir.path(), &["genome", "drift"]).status.success());
+
+    // A new directory under a recursive glob is a new crate; an excluded one is not.
+    write_manifest(dir.path(), "deep/one/two/three/c", "[package]\nname = \"c\"\n");
+    write_manifest(dir.path(), "deep/one/skip/inner", "[package]\nname = \"inner\"\n");
+    let drifted = beast(dir.path(), &["genome", "drift", "--json"]);
+    assert_eq!(drifted.status.code(), Some(1));
+    assert_eq!(strings(&json_of(&drifted)["crates_added"]), ["c"]);
+
+    // A pattern that matches nothing is an error, not an empty graph.
+    std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\nmembers = [\"libs/nothing-*\"]\n")
+        .unwrap();
+    let broken = beast(dir.path(), &["genome", "drift"]);
+    assert_eq!(broken.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&broken.stderr).contains("matches no directory"));
+}
+
+#[test]
+fn genome_reports_feature_drift_and_still_reads_a_baseline_without_features() {
+    let dir = tempfile::tempdir().unwrap();
+    write_crate(dir.path(), "lib", "\n[features]\nfast = []\nslow = []\n");
+    write_crate(
+        dir.path(),
+        "app",
+        "\n[dependencies]\nlib = { path = \"../lib\", features = [\"fast\"] }\n",
+    );
+    let snapshot = json_of(&beast(dir.path(), &["genome", "snapshot", "--json"]));
+    assert_eq!((snapshot["features"].as_u64(), snapshot["edges"].as_u64()), (Some(2), Some(1)));
+    assert!(beast(dir.path(), &["genome", "drift"]).status.success());
+
+    write_crate(dir.path(), "lib", "\n[features]\nfast = []\nextra = []\n");
+    write_crate(
+        dir.path(),
+        "app",
+        "\n[dependencies]\nlib = { path = \"../lib\", features = [\"slow\"], default-features = false, optional = true }\n",
+    );
+    let drifted = beast(dir.path(), &["genome", "drift", "--json"]);
+    assert_eq!(drifted.status.code(), Some(1));
+    let drift = json_of(&drifted);
+    assert_eq!(drift["features_added"][1], serde_json::json!({"crate": "lib", "feature": "extra"}));
+    assert_eq!(
+        drift["features_removed"][0],
+        serde_json::json!({"crate": "lib", "feature": "slow"})
+    );
+    let change = &drift["edge_features_changed"][0];
+    assert_eq!((change["from"].as_str(), change["to"].as_str()), (Some("app"), Some("lib")));
+    assert_eq!(change["before"]["optional"], false);
+    assert_eq!(change["after"]["optional"], true);
+    assert_eq!(change["after"]["default_features"], false);
+    assert_eq!(strings(&change["after"]["features"]), ["slow"]);
+    assert!(drift["edges_added"].as_array().unwrap().is_empty());
+    let text = String::from_utf8_lossy(&beast(dir.path(), &["genome", "drift"]).stdout).to_string();
+    assert!(text.contains("feature removed: lib/slow"), "{text}");
+    assert!(
+        text.contains("edge features changed: app -> lib (normal): optional false -> true"),
+        "{text}"
+    );
+
+    // A baseline written before features were recorded: absent means unknown, so
+    // the feature changes above are not drift against it.
+    let baseline = dir.path().join(".beast/genome.json");
+    std::fs::write(
+        &baseline,
+        "{\n  \"version\": 1,\n  \"crates\": [\"app\", \"lib\"],\n  \"edges\": [\n    {\"from\": \"app\", \"to\": \"lib\", \"kind\": \"normal\"}\n  ]\n}\n",
+    )
+    .unwrap();
+    let old = beast(dir.path(), &["genome", "drift"]);
+    assert!(old.status.success(), "{}", String::from_utf8_lossy(&old.stdout));
+    assert!(String::from_utf8_lossy(&old.stdout).contains("no drift"));
+    // It still catches what it recorded: removing the edge is drift.
+    write_crate(dir.path(), "app", "");
+    let removed = json_of(&beast(dir.path(), &["genome", "drift", "--json"]));
+    assert_eq!(removed["edges_removed"].as_array().unwrap().len(), 1);
+    assert!(removed["features_added"].as_array().unwrap().is_empty());
+    // Replacing it records features, and they count from then on.
+    assert!(beast(dir.path(), &["genome", "snapshot", "--overwrite"]).status.success());
+    write_crate(dir.path(), "lib", "\n[features]\nfast = []\n");
+    let after = json_of(&beast(dir.path(), &["genome", "drift", "--json"]));
+    assert_eq!(after["features_removed"][0]["feature"], "extra");
+}
+
+#[test]
+fn genome_snapshots_an_npm_workspace_and_reports_drift_by_section() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        "{\"name\":\"root\",\"private\":true,\"workspaces\":[\"packages/*\"]}",
+    )
+    .unwrap();
+    write_package_json(dir.path(), "packages/core", "{\"name\":\"@acme/core\"}");
+    write_package_json(
+        dir.path(),
+        "packages/app",
+        "{\"name\":\"app\",\"dependencies\":{\"@acme/core\":\"^1\",\"left-pad\":\"1\"}}",
+    );
+    let snapshot = beast(dir.path(), &["genome", "snapshot", "--json"]);
+    assert!(snapshot.status.success(), "{}", String::from_utf8_lossy(&snapshot.stderr));
+    let info = json_of(&snapshot);
+    assert_eq!(
+        (info["crates"].as_u64(), info["npm_packages"].as_u64(), info["npm_edges"].as_u64()),
+        (Some(0), Some(2), Some(1))
+    );
+    assert_eq!(strings(&info["ecosystems"]), ["npm"]);
+    assert!(beast(dir.path(), &["genome", "drift"]).status.success());
+
+    // The same dependency under another section is a different edge; a new package is drift.
+    write_package_json(
+        dir.path(),
+        "packages/app",
+        "{\"name\":\"app\",\"devDependencies\":{\"@acme/core\":\"^1\"}}",
+    );
+    write_package_json(
+        dir.path(),
+        "packages/ui",
+        "{\"name\":\"ui\",\"peerDependencies\":{\"app\":\"*\"}}",
+    );
+    let drifted = beast(dir.path(), &["genome", "drift", "--json"]);
+    assert_eq!(drifted.status.code(), Some(1));
+    let drift = json_of(&drifted);
+    let npm = &drift["npm"];
+    assert_eq!(strings(&npm["packages_added"]), ["ui"]);
+    let kinds = |list: &serde_json::Value| -> Vec<String> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|edge| {
+                format!("{}>{}:{}", edge["from"], edge["to"], edge["kind"]).replace('"', "")
+            })
+            .collect()
+    };
+    assert_eq!(kinds(&npm["edges_added"]), ["app>@acme/core:dev", "ui>app:peer"]);
+    assert_eq!(kinds(&npm["edges_removed"]), ["app>@acme/core:dependencies"]);
+    let text = String::from_utf8_lossy(&beast(dir.path(), &["genome", "drift"]).stdout).to_string();
+    assert!(text.contains("npm edge added: app -> @acme/core (dev)"), "{text}");
+    assert!(text.contains("npm edge removed: app -> @acme/core (dependencies)"), "{text}");
+    assert!(text.contains("npm package added: ui"), "{text}");
+
+    // A broken package.json is an error, not an empty graph.
+    std::fs::write(dir.path().join("package.json"), "{ not json").unwrap();
+    let broken = beast(dir.path(), &["genome", "drift"]);
+    assert_eq!(broken.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&broken.stderr).contains("not valid JSON"));
+}
+
+#[test]
+fn genome_snapshots_a_mixed_cargo_and_npm_repository_and_labels_each_ecosystem() {
+    let dir = tempfile::tempdir().unwrap();
+    write_crate(dir.path(), "lib", "");
+    write_crate(dir.path(), "app", "");
+    std::fs::write(dir.path().join("package.json"), "{\"workspaces\":{\"packages\":[\"web/*\"]}}")
+        .unwrap();
+    write_package_json(dir.path(), "web/a", "{\"name\":\"a\"}");
+    write_package_json(dir.path(), "web/b", "{\"name\":\"b\"}");
+    let info = json_of(&beast(dir.path(), &["genome", "snapshot", "--json"]));
+    assert_eq!(strings(&info["ecosystems"]), ["cargo", "npm"]);
+    assert_eq!((info["crates"].as_u64(), info["npm_packages"].as_u64()), (Some(2), Some(2)));
+    assert!(beast(dir.path(), &["genome", "drift"]).status.success());
+
+    write_crate(dir.path(), "app", "\n[dependencies]\nlib = { path = \"../lib\" }\n");
+    write_package_json(dir.path(), "web/b", "{\"name\":\"b\",\"dependencies\":{\"a\":\"1\"}}");
+    let drifted = beast(dir.path(), &["genome", "drift", "--json"]);
+    assert_eq!(drifted.status.code(), Some(1));
+    let drift = json_of(&drifted);
+    assert_eq!(drift["edges_added"][0]["from"], "app");
+    assert_eq!(drift["npm"]["edges_added"][0]["from"], "b");
+    let text = String::from_utf8_lossy(&beast(dir.path(), &["genome", "drift"]).stdout).to_string();
+    assert!(text.contains("edge added: app -> lib (normal)"), "{text}");
+    assert!(text.contains("npm edge added: b -> a (dependencies)"), "{text}");
+
+    // A Cargo-only baseline gains an npm workspace later: that is drift.
+    let cargo_only = tempfile::tempdir().unwrap();
+    write_crate(cargo_only.path(), "lib", "");
+    assert!(beast(cargo_only.path(), &["genome", "snapshot"]).status.success());
+    std::fs::write(cargo_only.path().join("package.json"), "{\"workspaces\":[\"p/*\"]}").unwrap();
+    write_package_json(cargo_only.path(), "p/x", "{\"name\":\"x\"}");
+    let gained = json_of(&beast(cargo_only.path(), &["genome", "drift", "--json"]));
+    assert_eq!(strings(&gained["npm"]["packages_added"]), ["x"]);
+}
+
 #[test]
 fn a_contract_command_requirement_can_gate_a_run_on_architecture_drift() {
     let dir = tempfile::tempdir().unwrap();
