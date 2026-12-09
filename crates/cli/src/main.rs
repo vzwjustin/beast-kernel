@@ -285,6 +285,13 @@ enum Commands {
         #[command(subcommand)]
         action: BenchAction,
     },
+    /// Self-improvement by parameter sweep: try values of a few allow-listed settings on a
+    /// train suite, check the best on a separate validate suite, and optionally write the winner
+    /// to `.beast/config.toml`. Grid search only; no model writes any change.
+    Improve {
+        #[command(subcommand)]
+        action: ImproveAction,
+    },
     /// Report available and unavailable capabilities.
     Doctor,
     /// Probe official subscription CLIs on PATH.
@@ -533,6 +540,51 @@ enum BenchAction {
     /// Print the per-task and aggregate difference between two results files of the same suite.
     /// Wall time is not compared. Results of different suites are refused.
     Compare { left: PathBuf, right: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum ImproveAction {
+    /// Run the TRAIN suite for a baseline and for every combination of the swept values, rank
+    /// the combinations (pass rate, then lower estimated cost, then fewer turns), and run the
+    /// best on the VALIDATE suite.
+    ///
+    /// A combination is proposed only if it beats the baseline on train by at least --min-gain
+    /// and scores no lower than the baseline on validate. The baseline is the workspace's
+    /// current value of each swept key (the built-in default when there is no config). Without
+    /// --apply nothing in the workspace changes. With --apply the winning values are written to
+    /// `.beast/config.toml`, and only there; the change is recorded as an event.
+    ///
+    /// Scripted suites replay recorded replies, so results on them are mostly about budgets and
+    /// a win is narrow. Suites, fixtures, scorers and contracts are never written. Train and
+    /// validate must be different suites with no shared task ids and may not be under
+    /// `eval/holdout`, `security/` or `contracts/protected`. Only keys that `beast bench
+    /// --ablate` allows may be swept, and `contract.protect_tests` is refused. At most 16
+    /// combinations.
+    Sweep {
+        /// Suite the candidates are ranked on.
+        #[arg(long)]
+        train: PathBuf,
+        /// A different suite a candidate must not regress on.
+        #[arg(long)]
+        validate: PathBuf,
+        /// A setting and the values to try, as key=v1,v2,... Repeatable.
+        #[arg(long = "param")]
+        param: Vec<String>,
+        /// Runs per task.
+        #[arg(long, default_value_t = 1)]
+        repeat: u32,
+        /// The least gain on train, as a fraction of pass rate (0.25 is 25 points).
+        /// Default: one task of the train suite.
+        #[arg(long)]
+        min_gain: Option<f64>,
+        /// Write the winning values to `.beast/config.toml`. Refused unless the winner is a
+        /// strict improvement.
+        #[arg(long)]
+        apply: bool,
+        /// Also write the full report as JSON to this path.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1119,6 +1171,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             Ok(0)
         }
         Commands::Bench { action } => bench_command(&workspace, cli.json, action).await,
+        Commands::Improve { action } => improve_command(&workspace, cli.json, action).await,
         Commands::Doctor => {
             let reports = doctor(&workspace);
             print_value(cli.json, &reports);
@@ -1685,6 +1738,64 @@ async fn bench_command(
             Ok(0)
         }
     }
+}
+
+async fn improve_command(
+    workspace: &Path,
+    json: bool,
+    action: ImproveAction,
+) -> beast_kernel::Result<u8> {
+    let ImproveAction::Sweep { train, validate, param, repeat, min_gain, apply, out } = action;
+    let params = beast_runtime::parse_sweep_params(&param)?;
+    // `--apply` needs a config to improve; say so before spending any run.
+    if apply && !workspace.join(beast_runtime::IMPROVABLE_CONFIG).is_file() {
+        return Err(beast_kernel::BeastError::Invalid(format!(
+            "--apply needs {} in the workspace; run `beast init` first",
+            beast_runtime::IMPROVABLE_CONFIG
+        )));
+    }
+    let options = beast_runtime::SweepOptions { repeat, min_gain, report_path: out.clone() };
+    let report = beast_runtime::run_sweep(workspace, &train, &validate, &params, &options).await?;
+    // The report is printed before --apply is tried, so a refusal still shows its reasons.
+    let applied = if apply {
+        match beast_runtime::apply_sweep_winner(workspace, &report) {
+            Ok(applied) => Some(applied),
+            Err(error) => {
+                if json {
+                    print_value(true, &serde_json::json!({ "report": report, "applied": null }));
+                } else {
+                    println!("{}", beast_runtime::render_sweep(&report));
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    if json {
+        print_value(true, &serde_json::json!({ "report": report, "applied": applied }));
+    } else {
+        println!("{}", beast_runtime::render_sweep(&report));
+        if let Some(applied) = &applied {
+            println!();
+            for change in &applied.changes {
+                println!(
+                    "applied to {}: {} {} -> {}",
+                    applied.path, change.key, change.from, change.to
+                );
+            }
+            println!("recorded as event config_improvement in session {}", applied.session_id);
+        } else {
+            println!();
+            println!(
+                "nothing was written to the workspace (pass --apply to write a proposed change)"
+            );
+        }
+        if let Some(out) = &out {
+            println!("report written to {}", out.display());
+        }
+    }
+    Ok(0)
 }
 
 fn experiment_command(
