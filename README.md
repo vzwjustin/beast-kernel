@@ -31,6 +31,8 @@ With `--provider claude`, BEAST drives the model. Claude Code runs with its buil
 
 `beast tokens`, `inspect`, `compare`, `memory`, `tasks`, `compact`, and `skills` read stored state and change nothing.
 
+`beast index`, `impact`, `callers <name>` and `tests-for [files]` read the symbol index. Calls are matched by name, so a method call matches on any type, and `tests-for` ranks a test reached only by a method call as inferred; it runs nothing and is no substitute for the full suite. `beast genome snapshot` and `genome drift` baseline the Cargo workspace's crate dependency graph in `.beast/genome.json` and report what changed; a contract gates on it with a `command` requirement that runs `beast genome drift`. `beast sbom [--licenses]` prints a CycloneDX 1.5 bill of materials from `Cargo.lock`. `beast debug <session>` explains how a stored session ended without asking a model. `beast lessons list --candidates` shows what a run recorded without an invariant, and `lessons promote` makes one reach later prompts.
+
 `beast doctor` lists what this build can and cannot do. Unavailable items stay unavailable.
 
 ## Subscriptions

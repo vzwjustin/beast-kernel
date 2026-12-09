@@ -696,7 +696,7 @@ async fn escalate(
                 .get(usize::try_from(attempt - 1).unwrap_or(usize::MAX))
                 .cloned()
         });
-        report = resume(store, &config, &report.session_id, again).await?;
+        report = resume_leg(store, &config, &report.session_id, again).await?;
     }
     if report.verdict == Verdict::Verified {
         if let Some(entries) = first_rejection {
@@ -894,6 +894,33 @@ fn release_after(store: &Store, session_id: &str, owner: &str, error: BeastError
 /// The session lease is held for the whole call. A session that another run
 /// holds is refused before anything is written.
 pub async fn resume(
+    store: &Store,
+    config: &BeastConfig,
+    session_id: &str,
+    request: RunRequest,
+) -> Result<RunReport> {
+    let report = resume_leg(store, config, session_id, request.clone()).await?;
+    // Same opt-in as a new run: the configuration asks for the router and for
+    // escalations, and the session was routed to a model of its own. A session
+    // on a named model is never replaced.
+    if config.model != AUTO_MODEL || config.max_escalations == 0 {
+        return Ok(report);
+    }
+    let session = store.session(session_id)?;
+    if session.model == AUTO_MODEL {
+        return Ok(report);
+    }
+    let chosen = BeastConfig { model: session.model, ..config.clone() };
+    let root = request
+        .extensions_root
+        .clone()
+        .or_else(|| request.workspace_override.clone())
+        .unwrap_or_else(|| PathBuf::from(&chosen.workspace));
+    escalate(store, &chosen, &root, &request, report).await
+}
+
+/// One continuation of a stored session, without any escalation.
+async fn resume_leg(
     store: &Store,
     config: &BeastConfig,
     session_id: &str,

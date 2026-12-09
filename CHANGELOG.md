@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `beast resume` now continues a rejected run on the next stronger model, under the same opt-in as `beast run` (`model = "auto"`, `max_escalations > 0`, a routed session). A named model is never replaced.
+
 Stagnation:
 
 - New: a file edited back to content it held earlier is counted. The second return adds a note to the tool result (`stagnation_warning` with `oscillating_file` and `returns`, and the note is put back when a session is rebuilt), and the fourth stops the run as blocked. Writing the same content again, or new content each time, is not counted. Only what a file holds after each of the run's writes is compared, so restoring the content it had before the run's first write is not seen. Unit test, and two acceptance tests (an edit-revert loop and a run of new content each time).
