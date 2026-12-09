@@ -351,10 +351,6 @@ fn start(context: &ToolContext, arguments: &Value, name: &str) -> ToolOutput {
         relative(workspace, &program)
     );
     if let Outcome::Stopped { .. } = outcome {
-        // The configuration is complete once the program is stopped at main.
-        if let Err(error) = session.client.request("configurationDone", None, REQUEST_TIMEOUT) {
-            return failure(format!("debug start: {error}"));
-        }
         text.push('\n');
         text.push_str(&describe(&mut session, &outcome));
     } else {
@@ -414,9 +410,15 @@ fn spawn_adapter(context: &ToolContext) -> Result<Child, String> {
     })
 }
 
-/// `initialize` and `launch`. gdb runs the program as soon as it is launched,
-/// so the launch asks it to stop at the start of `main`: breakpoints can then
-/// be set before any of the program's code has run.
+/// `initialize`, `launch` and `configurationDone`. The launch asks gdb to stop
+/// at the start of `main`, so breakpoints can be set before any of the
+/// program's code has run.
+///
+/// gdb 15 runs the program as soon as `launch` arrives and answers it at the
+/// stop; gdb 16 and later hold the launch until `configurationDone` and answer
+/// it then. Sending `configurationDone` straight after `launch`, before
+/// waiting for either response, works for both: this tool sets no breakpoints
+/// before the program starts, so there is no configuration to wait for.
 fn launch(
     client: &mut DapClient,
     program: &str,
@@ -434,7 +436,7 @@ fn launch(
         })),
         START_TIMEOUT,
     )?;
-    client.request(
+    let launched = client.send(
         "launch",
         Some(json!({
             "program": program,
@@ -443,8 +445,10 @@ fn launch(
             "stopOnEntry": false,
             "stopAtBeginningOfMainSubprogram": true,
         })),
-        START_TIMEOUT,
     )?;
+    let configured = client.send("configurationDone", None)?;
+    client.await_response(configured, "configurationDone", START_TIMEOUT)?;
+    client.await_response(launched, "launch", START_TIMEOUT)?;
     Ok(())
 }
 

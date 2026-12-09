@@ -7,7 +7,7 @@
 //! silent or hung adapter ends a call with [`DapError::Timeout`] instead of
 //! blocking the run. Dropping the client kills the adapter and its group.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -189,6 +189,10 @@ pub struct DapClient {
     incoming: Receiver<Item>,
     next_seq: i64,
     events: VecDeque<Event>,
+    /// Requests sent with [`send`](DapClient::send) whose response has not been taken.
+    outstanding: BTreeSet<i64>,
+    /// Responses that arrived while another response was awaited.
+    answers: BTreeMap<i64, Value>,
     stderr: Arc<Mutex<Vec<u8>>>,
     closed: bool,
 }
@@ -227,6 +231,8 @@ impl DapClient {
             incoming,
             next_seq: 0,
             events: VecDeque::new(),
+            outstanding: BTreeSet::new(),
+            answers: BTreeMap::new(),
             stderr: kept,
             closed: false,
         })
@@ -265,6 +271,18 @@ impl DapClient {
         arguments: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, DapError> {
+        let seq = self.send(command, arguments)?;
+        self.await_response(seq, command, timeout)
+    }
+
+    /// Send `command` without waiting. Some adapters answer a request only
+    /// after a later one (gdb 16 and later answers `launch` once
+    /// `configurationDone` arrives), so the caller takes the response with
+    /// [`await_response`](Self::await_response).
+    ///
+    /// # Errors
+    /// The write errors.
+    pub fn send(&mut self, command: &str, arguments: Option<Value>) -> Result<i64, DapError> {
         self.next_seq += 1;
         let seq = self.next_seq;
         let mut message = json!({"seq": seq, "type": "request", "command": command});
@@ -272,29 +290,42 @@ impl DapClient {
             message["arguments"] = arguments;
         }
         self.write(&message)?;
+        self.outstanding.insert(seq);
+        Ok(seq)
+    }
+
+    /// The response to request `seq`, sent as `command`. Responses to other
+    /// outstanding requests that arrive first are kept for their own call.
+    ///
+    /// # Errors
+    /// [`DapError::Failed`] when the adapter refused the request, and the
+    /// timeout, closed, and protocol errors.
+    pub fn await_response(
+        &mut self,
+        seq: i64,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<Value, DapError> {
         let deadline = Instant::now() + timeout;
         loop {
+            if let Some(message) = self.answers.remove(&seq) {
+                self.outstanding.remove(&seq);
+                return answer(command, &message);
+            }
             let message = self.receive(deadline, &format!("the {command} response"))?;
             match message.get("type").and_then(Value::as_str) {
-                Some("response")
-                    if message.get("request_seq").and_then(Value::as_i64) == Some(seq) =>
-                {
-                    return if message.get("success").and_then(Value::as_bool) == Some(true) {
-                        Ok(message.get("body").cloned().unwrap_or(Value::Null))
-                    } else {
-                        Err(DapError::Failed {
-                            command: command.to_string(),
-                            message: message
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("no reason given")
-                                .to_string(),
-                        })
-                    };
+                Some("response") => {
+                    let to = message.get("request_seq").and_then(Value::as_i64);
+                    if to == Some(seq) {
+                        self.outstanding.remove(&seq);
+                        return answer(command, &message);
+                    }
+                    if let Some(other) = to.filter(|other| self.outstanding.contains(other)) {
+                        self.answers.insert(other, message);
+                    }
                 }
                 Some("event") => self.events.push_back(event_of(&message)),
-                // A response to a request that was given up on, or a request
-                // from the adapter, which this client does not serve.
+                // A request from the adapter, which this client does not serve.
                 _ => {}
             }
         }
@@ -358,6 +389,21 @@ impl DapClient {
             }
             Err(RecvTimeoutError::Timeout) => Err(DapError::Timeout(what.to_string())),
         }
+    }
+}
+
+fn answer(command: &str, message: &Value) -> Result<Value, DapError> {
+    if message.get("success").and_then(Value::as_bool) == Some(true) {
+        Ok(message.get("body").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(DapError::Failed {
+            command: command.to_string(),
+            message: message
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("no reason given")
+                .to_string(),
+        })
     }
 }
 
@@ -489,6 +535,26 @@ mod tests {
         let event = client.next_event(Duration::from_secs(1)).unwrap();
         assert_eq!(event.name, "output");
         assert_eq!(event.body["output"], "hi");
+    }
+
+    #[test]
+    fn a_response_that_arrives_ahead_of_its_turn_is_kept_for_its_own_await() {
+        // gdb 16 and later answer `configurationDone` (seq 2) first and the
+        // deferred `launch` (seq 1) after it.
+        let mut wire = frame(&json!({"type": "response", "request_seq": 2, "success": true}));
+        wire.extend(frame(&json!({
+            "type": "response", "request_seq": 1, "success": true, "body": {"ok": true}
+        })));
+        let mut client = replaying(&wire);
+        let launched = client.send("launch", None).unwrap();
+        let configured = client.send("configurationDone", None).unwrap();
+        assert_eq!((launched, configured), (1, 2));
+        client.await_response(launched, "launch", Duration::from_secs(5)).unwrap();
+        // The answer to the second request was set aside while the first was
+        // awaited, so this does not wait for the wire.
+        let started = std::time::Instant::now();
+        client.await_response(configured, "configurationDone", Duration::from_secs(5)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
