@@ -1626,10 +1626,97 @@ fn dependency_package<'a>(
     key
 }
 
+/// The directories that may hold workspace members, and the directory named in
+/// an error when there are none.
+///
+/// A root `Cargo.toml` with `[workspace] members = [...]` decides: each entry
+/// is a directory, or a directory followed by `/*` (every directory directly
+/// under it), minus `exclude` entries. A workspace with no such list falls back
+/// to the directories under `crates/`, or under the workspace itself when there
+/// is no `crates/`. Any other glob (`**`, `?`, `[..]`, or `*` anywhere but the
+/// last segment) and any path that is absolute or contains `..` is an error
+/// rather than a silent skip, so a baseline never lacks a crate it should have.
+fn member_directories(workspace: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let manifest = workspace.join("Cargo.toml");
+    let declared = fs::read_to_string(&manifest)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .and_then(|value| value.get("workspace").cloned())
+        .and_then(|table| {
+            let strings = |key: &str| {
+                table.get(key).and_then(|list| list.as_array()).map(|list| {
+                    list.iter().filter_map(|item| item.as_str().map(str::to_string)).collect()
+                })
+            };
+            let members: Option<Vec<String>> = strings("members");
+            members
+                .filter(|list| !list.is_empty())
+                .map(|list| (list, strings("exclude").unwrap_or_default()))
+        });
+    let Some((members, exclude)) = declared else {
+        let root = member_root(workspace);
+        let entries = fs::read_dir(&root)
+            .map_err(|error| format!("could not read {}: {error}", root.display()))?;
+        let directories = entries.flatten().map(|entry| entry.path()).collect();
+        return Ok((root, directories));
+    };
+    let clean = |pattern: &str| -> Result<String, String> {
+        let pattern = pattern.strip_prefix("./").unwrap_or(pattern).trim_end_matches('/');
+        let unsafe_path =
+            Path::new(pattern).is_absolute() || pattern.split('/').any(|part| part == "..");
+        let body = pattern.strip_suffix("/*").unwrap_or(pattern);
+        if unsafe_path || body.contains(['*', '?', '[', '{']) {
+            return Err(format!(
+                "workspace member pattern {pattern:?} is not supported: use a directory or `dir/*`, inside the workspace"
+            ));
+        }
+        Ok(pattern.to_string())
+    };
+    let excluded: BTreeSet<String> =
+        exclude.iter().map(|pattern| clean(pattern)).collect::<Result<_, _>>()?;
+    let mut directories = BTreeSet::new();
+    for pattern in &members {
+        let pattern = clean(pattern)?;
+        let found: Vec<PathBuf> = match pattern.strip_suffix("/*") {
+            Some(parent) => {
+                let parent_path = workspace.join(parent);
+                fs::read_dir(&parent_path)
+                    .map_err(|error| format!("could not read {}: {error}", parent_path.display()))?
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect()
+            }
+            None => {
+                let path = workspace.join(&pattern);
+                if !path.join("Cargo.toml").exists() {
+                    return Err(format!(
+                        "workspace member {pattern:?} has no Cargo.toml at {}",
+                        path.display()
+                    ));
+                }
+                vec![path]
+            }
+        };
+        for path in found {
+            let relative = path
+                .strip_prefix(workspace)
+                .map(|rest| rest.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if !excluded.contains(&relative) {
+                directories.insert(path);
+            }
+        }
+    }
+    Ok((workspace.to_path_buf(), directories.into_iter().collect()))
+}
+
 /// The dependency graph between the crates of a Cargo workspace.
 ///
-/// Members are found the way [`check_workspace_boundaries`] finds them: each
-/// directory under `crates/` (or under the workspace, when it has no `crates/`)
+/// Members are the directories the root `Cargo.toml`'s `[workspace] members`
+/// names (see `member_directories`), or, with no such list, each directory under
+/// `crates/` (or under the workspace, when it has no `crates/`), as
+/// [`check_workspace_boundaries`] finds them. A member is a directory
 /// that holds a `Cargo.toml` with a `[package]` name. A dependency becomes an
 /// edge only when the package it names is one of those members, so a registry
 /// crate adds nothing. A `path` dependency is matched by the same name; an entry
@@ -1637,7 +1724,8 @@ fn dependency_package<'a>(
 /// workspace's own `Cargo.toml` when that table renames the package.
 /// `[dependencies]`, `[dev-dependencies]` and `[build-dependencies]` stay apart
 /// as [`DependencyKind`], including under `[target.<cfg>.*]`. Cargo workspaces
-/// only: the `members` list is not read, and nothing is run.
+/// only: `members` patterns beyond a directory or `dir/*` are an error, and
+/// nothing is run.
 ///
 /// # Errors
 /// When the member directory cannot be read, a manifest cannot be read or is not
@@ -1659,12 +1747,10 @@ pub fn workspace_dependency_graph(workspace: &Path) -> Result<DependencyGraph, S
     } else {
         toml::Table::new()
     };
-    let root = member_root(workspace);
-    let entries = fs::read_dir(&root)
-        .map_err(|error| format!("could not read {}: {error}", root.display()))?;
+    let (root, directories) = member_directories(workspace)?;
     let mut members = Vec::<(String, toml::Value)>::new();
-    for entry in entries.flatten() {
-        let manifest = entry.path().join("Cargo.toml");
+    for directory in directories {
+        let manifest = directory.join("Cargo.toml");
         if !manifest.exists() {
             continue;
         }
@@ -1898,6 +1984,64 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(graph.edges, expected);
+    }
+
+    fn write_at(root: &std::path::Path, dir: &str, manifest: &str) {
+        let path = root.join(dir);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("Cargo.toml"), manifest).unwrap();
+    }
+
+    #[test]
+    fn dependency_graph_follows_the_declared_members_beyond_crates_and_honors_exclude() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\", \"tools/*\", \"apps/web\"]\nexclude = [\"tools/old\"]\n",
+        )
+        .unwrap();
+        write_member(dir.path(), "core", "[package]\nname = \"core\"\n");
+        write_at(dir.path(), "tools/gen", "[package]\nname = \"gen\"\n\n[dependencies]\ncore = { path = \"../../crates/core\" }\n");
+        write_at(dir.path(), "tools/old", "[package]\nname = \"old\"\n");
+        write_at(
+            dir.path(),
+            "apps/web",
+            "[package]\nname = \"web\"\n\n[dependencies]\ngen = { path = \"../../tools/gen\" }\n",
+        );
+        // Not a member: it is not listed.
+        write_at(dir.path(), "apps/other", "[package]\nname = \"other\"\n");
+        let graph = workspace_dependency_graph(dir.path()).unwrap();
+        assert_eq!(
+            graph.crates.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["core", "gen", "web"]
+        );
+        let expected: BTreeSet<DependencyEdge> = [
+            edge("gen", "core", DependencyKind::Normal),
+            edge("web", "gen", DependencyKind::Normal),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(graph.edges, expected);
+    }
+
+    #[test]
+    fn a_member_pattern_it_cannot_expand_or_a_missing_member_is_an_error_not_a_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        write_member(dir.path(), "core", "[package]\nname = \"core\"\n");
+        for (members, wanted) in [
+            ("\"crates/**\"", "not supported"),
+            ("\"cr*/core\"", "not supported"),
+            ("\"../outside\"", "not supported"),
+            ("\"crates/missing\"", "has no Cargo.toml"),
+        ] {
+            fs::write(
+                dir.path().join("Cargo.toml"),
+                format!("[workspace]\nmembers = [{members}]\n"),
+            )
+            .unwrap();
+            let error = workspace_dependency_graph(dir.path()).unwrap_err();
+            assert!(error.contains(wanted), "{members}: {error}");
+        }
     }
 
     #[test]

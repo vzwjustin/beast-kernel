@@ -622,7 +622,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "architecture_genome",
         true,
-        "beast genome snapshot records a deterministic baseline of the Cargo workspace's crate-to-crate dependency graph in .beast/genome.json, and beast genome drift reports crates and edges added or removed since, flagging added edges a declared boundary forbids. Manifests only: no features, versions, or symbol-level graph; crates one level under crates/; a manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
+        "beast genome snapshot records a deterministic baseline of the Cargo workspace's crate-to-crate dependency graph in .beast/genome.json, and beast genome drift reports crates and edges added or removed since, flagging added edges a declared boundary forbids. Manifests only: no features, versions, or symbol-level graph; members are the root Cargo.toml's [workspace] members (a directory or dir/*, minus exclude; any other glob is an error), else the directories under crates/; a manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
     ));
     reports.push(report(
         "mutation_testing",
