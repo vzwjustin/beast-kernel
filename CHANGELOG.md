@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Failure immunity:
+
+- A run that the contract rejected and a stronger model then fixed (verdict Verified after at least one escalation) records a candidate lesson: signature is the id of the first check found `Unmet` (else the first `Blocked`; a skipped or not applicable check, a new failing test, or an id with a space names none), root cause is the checker output of the first rejection cut to 1,000 characters and redacted as a whole, and the invariant is empty. A `lesson_candidate` event names it. One candidate is kept for each signature, so a later fixed run on the same check adds none, and a run that was never rejected adds none.
+- A candidate has no invariant, so it reaches no prompt and no tool result: `lesson_notes` skips any lesson whose invariant is empty. A person writes the text with the new `beast lessons promote <id> --invariant "<text>"`, which refuses an empty invariant and an unknown id and redacts what it stores. Model text cannot promote a lesson.
+- Tested through the run loop (candidate recorded with the first rejection's cause, no duplicate for the same signature, nothing recorded for a clean run, an empty-invariant lesson naming a failure adds no note) and through the CLI (`lessons add` with an empty invariant, `promote` refusing empty and unknown, then success). No live model has been asked to act on a promoted lesson.
+
 Release:
 
 - New: `beast sbom` prints a CycloneDX 1.5 JSON bill of materials for the workspace's `Cargo.lock`: one component for each locked package with its package URL and the SHA-256 checksum the lockfile holds, packages with no source marked `beast:local_path_package` (the lockfile cannot tell a workspace member from a path dependency outside the workspace), and the dependency edges. It carries no timestamp, so one lockfile gives the same bytes every time. It reads the lockfile and writes nothing. It has no licenses, suppliers, vulnerability data or signature, because the lockfile has none. Registry, sparse registry (the crates.io sparse index needs no repository URL), and git sources get a package URL. Tested on small lockfiles (registry, other registry, sparse, git, local path package, two versions of one crate, a name clash) and through the CLI; run on this repository's lockfile it listed all 387 packages and every dependency reference resolved.

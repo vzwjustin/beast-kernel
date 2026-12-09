@@ -1177,6 +1177,16 @@ impl Store {
         Ok(())
     }
 
+    /// Set the invariant text of a stored lesson. `false` when no lesson has
+    /// that id. Nothing else of the lesson changes.
+    pub fn set_lesson_invariant(&self, id: &str, invariant: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute("UPDATE lessons SET invariant_text = ?1 WHERE id = ?2", params![invariant, id])
+            .map_err(storage)?;
+        Ok(changed > 0)
+    }
+
     pub fn relevant_lessons(&self, text: &str) -> Result<Vec<Lesson>> {
         let conn = self.lock()?;
         let mut stmt = conn

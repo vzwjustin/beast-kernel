@@ -2155,3 +2155,40 @@ fn sbom_prints_a_bill_of_materials_from_the_lockfile_and_fails_without_one() {
     // The command only reads: nothing was written beside the lockfile.
     assert!(!dir.path().join(".beast").exists());
 }
+
+#[test]
+fn a_lesson_without_an_invariant_is_promoted_by_a_person_and_nothing_else_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let added = beast(
+        dir.path(),
+        &[
+            "lessons",
+            "add",
+            "--signature",
+            "bounds",
+            "--invariant",
+            "",
+            "--root-cause",
+            "seen",
+            "--json",
+        ],
+    );
+    assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    let id = json_of(&added)["id"].as_str().unwrap().to_string();
+
+    let empty = beast(dir.path(), &["lessons", "promote", &id, "--invariant", " "]);
+    assert!(!empty.status.success());
+    let unknown = beast(dir.path(), &["lessons", "promote", "no-such", "--invariant", "x"]);
+    assert!(!unknown.status.success());
+
+    let promoted =
+        beast(dir.path(), &["lessons", "promote", &id, "--invariant", "check bounds", "--json"]);
+    assert!(promoted.status.success(), "{}", String::from_utf8_lossy(&promoted.stderr));
+    let lesson = json_of(&promoted);
+    assert_eq!(lesson["invariant_text"], "check bounds");
+    assert_eq!(lesson["signature"], "bounds");
+    assert_eq!(lesson["root_cause"], "seen");
+    let listed = json_of(&beast(dir.path(), &["lessons", "list", "--json"]));
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+}

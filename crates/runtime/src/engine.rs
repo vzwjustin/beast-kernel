@@ -566,13 +566,16 @@ async fn escalate(
 ) -> Result<RunReport> {
     let mut config = chosen.clone();
     let mut last_findings: Option<String> = None;
+    let mut first_rejection: Option<Vec<(String, String)>> = None;
     for attempt in 1..=chosen.max_escalations {
         if report.verdict != Verdict::Rejected {
             break;
         }
         // The stronger model was given these findings and the contract found
         // the same ones again. Another tier would be paid for the same result.
-        let digest = findings_digest(&rejection_entries(&report));
+        let entries = rejection_entries(&report);
+        let digest = findings_digest(&entries);
+        first_rejection.get_or_insert(entries);
         if last_findings.as_deref() == Some(digest.as_str()) {
             store.append_event(
                 &report.session_id,
@@ -620,7 +623,68 @@ async fn escalate(
         });
         report = resume(store, &config, &report.session_id, again).await?;
     }
+    if report.verdict == Verdict::Verified {
+        if let Some(entries) = first_rejection {
+            record_lesson_candidate(store, &report.session_id, &entries)?;
+        }
+    }
     Ok(report)
+}
+
+/// The most characters of checker output kept in a candidate's root cause.
+const CANDIDATE_CAUSE_LIMIT: usize = 1_000;
+
+/// The check id a candidate is named for: the first check the contract found
+/// `Unmet`, else the first it found `Blocked`. A label reads `- <id> <Status>: `.
+/// A `Skipped` or `NotApplicable` check did not fail, and a `- new failing
+/// test: ` entry names no check, so neither can be a signature. An id with a
+/// space cannot be a one-word signature, and its first word could be a common
+/// phrase that attaches the lesson to unrelated failures, so it names none.
+fn candidate_signature(entries: &[(String, String)]) -> Option<String> {
+    let parsed: Vec<(&str, &str)> = entries
+        .iter()
+        .filter_map(|(label, _)| label.strip_prefix("- ")?.strip_suffix(": ")?.rsplit_once(' '))
+        .collect();
+    ["Unmet", "Blocked"].iter().find_map(|wanted| {
+        let (id, _) = parsed.iter().find(|(_, status)| status == wanted)?;
+        (!id.is_empty() && !id.contains(char::is_whitespace)).then(|| id.to_string())
+    })
+}
+
+/// Record what a rejected-then-fixed run found, for a person to read.
+///
+/// The signature is the id of the first check the contract found unmet. The
+/// root cause is the redacted checker output. The invariant is empty, so the candidate reaches no prompt and no tool result until a
+/// person promotes it. A signature that already has a lesson is left alone.
+fn record_lesson_candidate(
+    store: &Store,
+    session_id: &str,
+    entries: &[(String, String)],
+) -> Result<()> {
+    let Some(signature) = candidate_signature(entries) else {
+        return Ok(());
+    };
+    if !store.lessons_by_signature(&signature)?.is_empty() {
+        return Ok(());
+    }
+    let cause: String = findings_message(entries).chars().take(CANDIDATE_CAUSE_LIMIT).collect();
+    let lesson = beast_store::Lesson {
+        id: format!("candidate:{session_id}:{signature}"),
+        root_cause: beast_kernel::redact(&format!(
+            "Session {session_id} was rejected by the contract and a stronger model then fixed it. \
+             What the first rejection found: {cause}"
+        )),
+        invariant_text: String::new(),
+        signature: signature.clone(),
+        test_name: None,
+    };
+    store.put_lesson(&lesson)?;
+    store.append_event(
+        session_id,
+        "lesson_candidate",
+        serde_json::json!({"lesson": lesson.id, "signature": signature}),
+    )?;
+    Ok(())
 }
 
 /// The model name that asks the router to choose.
@@ -2571,7 +2635,12 @@ fn lesson_notes(
         .map(String::from)
         .collect();
     let mut notes = Vec::new();
-    for lesson in matched.into_iter().filter(|lesson| !shown.contains(&lesson.id)) {
+    // A candidate a run recorded has no invariant until a person writes one.
+    for lesson in matched
+        .into_iter()
+        .filter(|lesson| !lesson.invariant_text.trim().is_empty())
+        .filter(|lesson| !shown.contains(&lesson.id))
+    {
         let invariant: String = lesson.invariant_text.chars().take(LESSON_NOTE_LIMIT).collect();
         let note = redact(&format!(
             "\n[harness] This failure matches a lesson recorded from an earlier one ({}): {invariant}",
@@ -3124,6 +3193,45 @@ fn tool_definitions(names: &[&str]) -> Vec<ToolSpec> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_candidate_is_named_for_the_first_unmet_check_and_for_nothing_else() {
+        let check = |label: &str| (label.to_string(), String::new());
+        // A skipped or not applicable check did not fail, and a new failing
+        // test names no check: the unmet check names the candidate.
+        let entries = vec![
+            check("- new failing test: "),
+            check("- lint Skipped: "),
+            check("- docs NotApplicable: "),
+            check("- body Unmet: "),
+            check("- other Unmet: "),
+        ];
+        assert_eq!(super::candidate_signature(&entries).as_deref(), Some("body"));
+        // With nothing unmet, the first blocked check names it.
+        let blocked = vec![check("- lint Skipped: "), check("- build Blocked: ")];
+        assert_eq!(super::candidate_signature(&blocked).as_deref(), Some("build"));
+        // Nothing failed or blocked, or only a new failing test: no name.
+        assert_eq!(super::candidate_signature(&entries[..3]), None);
+        assert_eq!(super::candidate_signature(&[]), None);
+        // An id with a space is not cut to a first word.
+        let spaced = vec![check("- double borrow Unmet: "), check("- body Unmet: ")];
+        assert_eq!(super::candidate_signature(&spaced), None);
+    }
+
+    #[test]
+    fn a_candidate_cause_is_redacted_and_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let entries =
+            vec![("- body Unmet: ".to_string(), format!("token {secret} {}", "x".repeat(3_000)))];
+        super::record_lesson_candidate(&store, "s1", &entries).unwrap();
+        let lessons = store.lessons().unwrap();
+        assert_eq!(lessons.len(), 1);
+        assert!(!lessons[0].root_cause.contains(secret), "{}", lessons[0].root_cause);
+        assert!(lessons[0].root_cause.contains("[REDACTED]"), "{}", lessons[0].root_cause);
+        assert!(lessons[0].root_cause.len() < 1_500, "{}", lessons[0].root_cause.len());
+    }
+
     use beast_store::{db_path, Lesson, Store};
 
     use super::compile_context;
