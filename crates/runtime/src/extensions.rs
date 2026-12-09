@@ -387,6 +387,8 @@ pub(crate) struct FileEffects {
     pub claim_conflicts: Vec<String>,
     /// Memory ids invalidated because their source file changed.
     pub invalidated: Vec<String>,
+    /// Each file the call touched that still exists, with its content hash.
+    pub touched: Vec<(String, String)>,
 }
 
 /// Record what a finished tool call means for claims and memory.
@@ -406,9 +408,12 @@ pub(crate) fn record_file_effects(
     claim: bool,
 ) -> Result<FileEffects> {
     let mut effects = FileEffects::default();
-    for path in output.files_touched.iter().filter(|_| claim) {
-        let hash = file_hash(workspace, path).unwrap_or_default();
-        if store.claim_file(session_id, path, &hash).is_err() {
+    for path in &output.files_touched {
+        let hash = file_hash(workspace, path);
+        if let Some(hash) = &hash {
+            effects.touched.push((path.clone(), hash.clone()));
+        }
+        if claim && store.claim_file(session_id, path, &hash.unwrap_or_default()).is_err() {
             let holder = store.claim_holder(path)?.unwrap_or_else(|| "unknown".to_string());
             effects.claim_conflicts.push(format!("{path} (held by {holder})"));
         }

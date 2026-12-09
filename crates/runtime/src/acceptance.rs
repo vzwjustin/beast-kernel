@@ -2888,6 +2888,102 @@ fn errors_that_differ_only_in_numbers_count_as_the_same_error_but_other_text_doe
     }
 }
 
+#[test]
+fn a_file_going_back_to_earlier_content_is_counted_and_a_rewrite_or_new_content_is_not() {
+    use crate::engine::{CycleSignal, FileCycles};
+    let touch = |path: &str, hash: &str| vec![(path.to_string(), hash.to_string())];
+    let mut cycles = FileCycles::default();
+    // New content each time, and the same content written twice in a row.
+    for hash in ["a", "b", "c", "c", "d"] {
+        assert_eq!(cycles.observe_all(&touch("x.rs", hash)), None);
+    }
+    // b -> c -> b: the first return is not yet a signal.
+    let mut cycles = FileCycles::default();
+    for hash in ["a", "b", "a"] {
+        assert_eq!(cycles.observe_all(&touch("x.rs", hash)), None);
+    }
+    let second = cycles.observe_all(&touch("x.rs", "b")).unwrap();
+    assert_eq!(
+        (second.signal, second.path.as_str(), second.returns),
+        (CycleSignal::Warn, "x.rs", 2)
+    );
+    assert_eq!(cycles.observe_all(&touch("x.rs", "a")), None);
+    let fourth = cycles.observe_all(&touch("x.rs", "b")).unwrap();
+    assert_eq!((fourth.signal, fourth.returns), (CycleSignal::Stop, 4));
+    // Another file keeps its own count, and the strongest of one call's files wins.
+    let mut cycles = FileCycles::default();
+    for hash in ["a", "b", "a", "b"] {
+        cycles.observe_all(&touch("one.rs", hash));
+    }
+    let both =
+        vec![("two.rs".to_string(), "p".to_string()), ("one.rs".to_string(), "a".to_string())];
+    assert_eq!(cycles.observe_all(&both), None, "the third return of one.rs is below the stop");
+}
+
+#[tokio::test]
+async fn a_file_edited_back_and_forth_is_warned_about_once_and_then_stops_the_run() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let write =
+        |text: &str| tool("write_file", serde_json::json!({"path": "flip.txt", "content": text}));
+    let mut request = RunRequest::task("make flip.txt right");
+    request.script = Some(
+        ["one", "two", "one", "two", "one", "two", "one", "two"]
+            .into_iter()
+            .map(write)
+            .chain([done()])
+            .collect(),
+    );
+    let report = application.run(request).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Blocked);
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results.len(), 6, "the fourth return is the sixth write");
+    let warnings = events_of(&application, &report.session_id, "stagnation_warning");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["id"], results[3]["id"]);
+    assert_eq!(warnings[0]["oscillating_file"], "flip.txt");
+    assert_eq!(warnings[0]["returns"], 2);
+    let stops = events_of(&application, &report.session_id, "stagnation");
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0]["returns"], 4);
+    // A resume rebuilds the transcript with the note on the fourth result only.
+    let events = application.store.events(&report.session_id).unwrap();
+    let recorded = crate::engine::rebuild_transcript(&events).unwrap();
+    let noted: Vec<bool> = recorded
+        .messages
+        .iter()
+        .filter_map(|message| match &message.blocks[0] {
+            beast_kernel::ContentBlock::ToolResult { output, .. } => {
+                Some(output.contains("[harness] flip.txt has now gone back"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(noted, [false, false, false, true, false, false]);
+}
+
+#[tokio::test]
+async fn writing_new_content_each_time_is_not_a_cycle() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("edit a file several times");
+    request.script = Some(
+        (1..=8)
+            .map(|n| {
+                tool(
+                    "write_file",
+                    serde_json::json!({"path": "grow.txt", "content": format!("v{n}")}),
+                )
+            })
+            .chain([done()])
+            .collect(),
+    );
+    let report = application.run(request).await.unwrap();
+    assert!(events_of(&application, &report.session_id, "stagnation_warning").is_empty());
+    assert!(events_of(&application, &report.session_id, "stagnation").is_empty());
+    assert_eq!(events_of(&application, &report.session_id, "tool_result").len(), 8);
+}
+
 #[tokio::test]
 async fn output_a_filter_shortened_is_stored_and_the_model_can_read_it_back() {
     let dir = workspace();

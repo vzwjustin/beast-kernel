@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -334,6 +334,79 @@ impl ErrorStreak {
             _ => ErrorSignal::Fine,
         }
     }
+}
+
+/// What a file that keeps going back to an earlier content calls for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CycleSignal {
+    Fine,
+    /// A file went back to an earlier content `CYCLE_WARN_AT` times. The model is told once.
+    Warn,
+    /// It went back `CYCLE_STOP_AT` times. The run stops as blocked.
+    Stop,
+}
+
+const CYCLE_WARN_AT: u32 = 2;
+const CYCLE_STOP_AT: u32 = 4;
+
+/// The file that tripped a [`CycleSignal`], and how often it went back.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CycleHit {
+    pub signal: CycleSignal,
+    pub path: String,
+    pub returns: u32,
+}
+
+/// Watches the content of files a run writes. A file whose new content equals
+/// one it held before, but not the one it held just before, was edited and then
+/// edited back: that is a return. Writing the same content again is not.
+///
+/// The content a file had before the run's first write to it is not seen, so
+/// writing a file and then restoring the original is not counted.
+#[derive(Debug, Default)]
+pub(crate) struct FileCycles {
+    seen: HashMap<String, Vec<String>>,
+    returns: HashMap<String, u32>,
+}
+
+impl FileCycles {
+    /// The strongest signal over the files one tool call touched, the first
+    /// file naming it.
+    pub(crate) fn observe_all(&mut self, touched: &[(String, String)]) -> Option<CycleHit> {
+        let mut worst: Option<CycleHit> = None;
+        for (path, hash) in touched {
+            let signal = self.observe(path, hash);
+            if signal > worst.as_ref().map_or(CycleSignal::Fine, |hit| hit.signal) {
+                let returns = self.returns.get(path).copied().unwrap_or(0);
+                worst = Some(CycleHit { signal, path: path.clone(), returns });
+            }
+        }
+        worst
+    }
+
+    fn observe(&mut self, path: &str, hash: &str) -> CycleSignal {
+        let history = self.seen.entry(path.to_string()).or_default();
+        if history.last().is_some_and(|last| last == hash) {
+            return CycleSignal::Fine;
+        }
+        let returned = history.iter().any(|earlier| earlier == hash);
+        history.push(hash.to_string());
+        if !returned {
+            return CycleSignal::Fine;
+        }
+        let returns = self.returns.entry(path.to_string()).or_insert(0);
+        *returns += 1;
+        match *returns {
+            CYCLE_WARN_AT => CycleSignal::Warn,
+            count if count >= CYCLE_STOP_AT => CycleSignal::Stop,
+            _ => CycleSignal::Fine,
+        }
+    }
+}
+
+/// The note added to the tool result that triggers [`CycleSignal::Warn`].
+fn cycle_note(path: &str, returns: u32) -> String {
+    format!("\n[harness] {path} has now gone back to content it held before {returns} times. Editing it back and forth is not working. Stop, work out why the two versions each fail, and change the approach instead of the same lines.")
 }
 
 #[derive(Debug, Default)]
@@ -1468,6 +1541,7 @@ async fn drive_leased(
     let mut assistant = String::new();
     let mut stagnation = StagnationDetector::default();
     let mut error_streak = ErrorStreak::default();
+    let mut file_cycles = FileCycles::default();
     let isolation = network_isolation_available();
     let mut turns = 0u32;
     // What the whole workspace spent over the last day, and this session's
@@ -1828,7 +1902,7 @@ async fn drive_leased(
                     delegating,
                 },
             };
-            let mut result =
+            let (mut result, touched) =
                 run_tool_call(tools_for_call, &mut usage, id, name, arguments, prepared).await?;
             let signal = match result.blocks.first_mut() {
                 Some(ContentBlock::ToolResult { id, name, output, is_error }) => {
@@ -1858,8 +1932,31 @@ async fn drive_leased(
                 }
                 _ => ErrorSignal::Fine,
             };
+            let cycle = file_cycles.observe_all(&touched);
+            if let (Some(hit), Some(ContentBlock::ToolResult { id, name, output, .. })) =
+                (&cycle, result.blocks.first_mut())
+            {
+                let stopping = hit.signal == CycleSignal::Stop;
+                let note = (!stopping).then(|| cycle_note(&hit.path, hit.returns));
+                store.append_event(
+                    &session_id,
+                    if stopping { "stagnation" } else { "stagnation_warning" },
+                    serde_json::json!({
+                        "id": id,
+                        "tool": name,
+                        "oscillating_file": hit.path,
+                        "returns": hit.returns,
+                        "note": note,
+                    }),
+                )?;
+                if let Some(note) = &note {
+                    output.push_str(note);
+                }
+            }
             transcript.push(result);
-            if signal == ErrorSignal::Stop {
+            if signal == ErrorSignal::Stop
+                || cycle.is_some_and(|hit| hit.signal == CycleSignal::Stop)
+            {
                 status = TaskStatus::Blocked;
                 stop = true;
                 break;
@@ -1893,7 +1990,7 @@ async fn drive_leased(
                     },
                 };
                 transcript
-                    .push(run_tool_call(env, &mut usage, id, name, arguments, Some(done)).await?);
+                    .push(run_tool_call(env, &mut usage, id, name, arguments, Some(done)).await?.0);
             }
         }
         if stop {
@@ -2718,7 +2815,7 @@ async fn run_tool_call(
     name: String,
     arguments: serde_json::Value,
     prepared: Option<PreparedSpawn>,
-) -> Result<Message> {
+) -> Result<(Message, Vec<(String, String)>)> {
     let ToolCallEnv {
         store,
         config,
@@ -2950,7 +3047,7 @@ async fn run_tool_call(
         recorded["not_counted"] = serde_json::json!(true);
     }
     store.append_event(session_id, "tool_result", recorded)?;
-    Ok(Message {
+    let message = Message {
         role: Role::Tool,
         blocks: vec![ContentBlock::ToolResult {
             id,
@@ -2958,7 +3055,8 @@ async fn run_tool_call(
             output: stored,
             is_error: output.is_error,
         }],
-    })
+    };
+    Ok((message, effects.touched))
 }
 
 /// The configured model's card: the built-in list with `.beast/models.toml`
