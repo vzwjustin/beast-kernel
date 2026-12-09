@@ -654,10 +654,21 @@ fn write_replacing(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     let written = (|| -> std::io::Result<()> {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        // The old file's mode first, so the new bytes are never readable under
+        // the default mode when the old file was private.
+        file.set_permissions(fs::metadata(path)?.permissions())?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::set_permissions(&temporary, fs::metadata(path)?.permissions())?;
-        fs::rename(&temporary, path)
+        fs::rename(&temporary, path)?;
+        // Make the rename itself durable.
+        // The rename has happened by now, so a failure to sync the directory is
+        // not reported as a failed write.
+        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            if let Ok(directory) = fs::File::open(parent) {
+                let _ = directory.sync_all();
+            }
+        }
+        Ok(())
     })();
     if let Err(error) = written {
         let _ = fs::remove_file(&temporary);

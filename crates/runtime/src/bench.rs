@@ -719,7 +719,25 @@ pub async fn run_suite(
 /// paths of the self-improvement rules (`security/`, `eval/holdout`,
 /// `contracts/protected`). The path is normalised first, so `a/../security`
 /// cannot hide.
+///
+/// The check runs twice: on the name as written, and on where the path leads
+/// once every link in it is followed, so a symlink into a protected directory
+/// (`alias/report.json` with `alias -> security/`, or `link/../report.json`)
+/// is refused too. A path inside the current directory is judged by its
+/// position below it, so a checkout that itself sits under a directory called
+/// `security` is not refused for that.
 pub fn results_path_refusal(path: &Path) -> Option<&'static str> {
+    lexical_refusal(path).or_else(|| {
+        let resolved = resolve_for_write(path);
+        let below = std::env::current_dir()
+            .and_then(|cwd| cwd.canonicalize())
+            .ok()
+            .and_then(|cwd| resolved.strip_prefix(&cwd).ok().map(Path::to_path_buf));
+        lexical_refusal(below.as_deref().unwrap_or(&resolved))
+    })
+}
+
+fn lexical_refusal(path: &Path) -> Option<&'static str> {
     let mut normal: Vec<String> = Vec::new();
     for part in path.components() {
         match part {
@@ -731,6 +749,34 @@ pub fn results_path_refusal(path: &Path) -> Option<&'static str> {
         }
     }
     beast_kernel::self_improvement_block_reason(&normal.join("/"))
+}
+
+/// Where a write to `path` would land: made absolute, and walked one component
+/// at a time with every link that exists followed, so `link/..` is the parent
+/// of the link's target and not of the link. The part of the path that does not
+/// exist yet is kept as written.
+pub(crate) fn resolve_for_write(path: &Path) -> PathBuf {
+    let mut resolved = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir().and_then(|cwd| cwd.canonicalize()).unwrap_or_default()
+    };
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                resolved.push(name);
+                if let Ok(real) = resolved.canonicalize() {
+                    resolved = real;
+                }
+            }
+            other => resolved.push(other.as_os_str()),
+        }
+    }
+    resolved
 }
 
 /// Write `results` as pretty JSON, creating parent directories. A path under a
@@ -1051,6 +1097,37 @@ pub fn render_comparison(comparison: &Comparison) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_a_protected_directory_does_not_hide_it() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("security/sub")).unwrap();
+        fs::create_dir_all(root.join("eval/holdout")).unwrap();
+        fs::create_dir_all(root.join("open")).unwrap();
+        symlink(root.join("security"), root.join("alias")).unwrap();
+        symlink(root.join("security/sub"), root.join("deep")).unwrap();
+        symlink(root.join("eval/holdout"), root.join("open/h")).unwrap();
+        // The name looks harmless; where it leads is not.
+        for path in [
+            "alias/report.json",
+            "deep/../report.json",
+            "open/h/report.json",
+            "alias/new-dir/report.json",
+        ] {
+            let full = root.join(path);
+            assert!(results_path_refusal(&full).is_some(), "{path}");
+            let results = results("t", "h", Vec::new());
+            assert!(write_results(&full, &results).is_err(), "{path}");
+        }
+        assert!(!root.join("security/report.json").exists());
+        assert!(!root.join("security/sub/report.json").exists());
+        assert!(!root.join("eval/holdout/report.json").exists());
+        // An ordinary path next to them is still open.
+        assert!(results_path_refusal(&root.join("open/report.json")).is_none());
+    }
 
     #[test]
     fn ablations_accept_the_allow_list_and_refuse_everything_else() {

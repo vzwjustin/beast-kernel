@@ -550,8 +550,17 @@ fn pause(session: &mut Session) -> Outcome {
         Duration::from_secs(5),
     );
     if asked.is_ok() {
+        // One deadline for the whole wait: a program that keeps printing
+        // returns an event every few milliseconds, and a fresh timeout per event
+        // would never run out.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut exit_code = None;
-        while let Ok(event) = session.client.next_event(Duration::from_secs(5)) {
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let Ok(event) = session.client.next_event(left) else { break };
             match on_event(session, &event, &mut exit_code) {
                 Some(Outcome::Stopped { .. }) => return Outcome::TimedOut { paused: true },
                 Some(outcome) => return outcome,
@@ -913,7 +922,7 @@ fn stop(context: &ToolContext, name: &str, shared: &Shared) -> ToolOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::{debug_session_count, end_debug_sessions};
+    use super::{debug_session_count, end_debug_sessions, pause, Outcome, Session, State};
     use crate::{execute_tool, network_isolation_available, ShellLimits, ToolContext};
     use beast_kernel::{Capability, Policy};
     use serde_json::json;
@@ -932,6 +941,52 @@ int main(void) {\n\
     printf(\"answer %d\\n\", y);\n\
     return 0;\n\
 }\n";
+
+    /// A program that keeps printing must not keep `pause` waiting: the adapter
+    /// answers the pause request and then sends an output event every 50 ms and
+    /// never a stop.
+    #[cfg(unix)]
+    #[test]
+    fn pause_gives_up_at_one_deadline_while_the_program_keeps_printing() {
+        use crate::dap_client::{encode_message, DapClient};
+        use std::process::{Command, Stdio};
+        let octal =
+            |wire: Vec<u8>| -> String { wire.iter().map(|byte| format!("\\{byte:03o}")).collect() };
+        let response =
+            octal(encode_message(&json!({"type": "response", "request_seq": 1, "success": true})));
+        let event = octal(encode_message(
+            &json!({"type": "event", "event": "output", "body": {"output": "x"}}),
+        ));
+        let script =
+            format!("printf '{response}'; while true; do printf '{event}'; sleep 0.05; done");
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session {
+            client: DapClient::from_child(child).unwrap(),
+            state: State::Running,
+            thread: 1,
+            workspace: dir.path().to_path_buf(),
+            lines: std::collections::BTreeMap::new(),
+            functions: std::collections::BTreeSet::new(),
+            output: String::new(),
+            guard: crate::guard::Guard::before(&Policy::workspace_default(
+                dir.path().to_path_buf(),
+            )),
+            dirty: None,
+        };
+        let started = std::time::Instant::now();
+        let outcome = pause(&mut session);
+        assert!(matches!(outcome, Outcome::TimedOut { paused: false }), "{outcome:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(9), "{:?}", started.elapsed());
+        assert!(session.output.contains('x'), "the output was kept while waiting");
+    }
 
     fn context(root: &Path, id: &str, sandbox: bool) -> ToolContext {
         ToolContext {

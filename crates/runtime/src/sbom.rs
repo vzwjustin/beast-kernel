@@ -245,6 +245,13 @@ enum Declared<'a> {
 /// # Errors
 /// When the text is not `cargo metadata` JSON.
 pub fn add_licenses(bom: &mut Value, metadata: &str) -> Result<usize> {
+    // Indexing a value that is not an object by key panics when it is assigned
+    // to, so the shape is checked first and a bad one is an error.
+    if !bom.is_object() || !(bom["metadata"].is_null() || bom["metadata"].is_object()) {
+        return Err(BeastError::Invalid(
+            "the bill of materials is not a CycloneDX object with an object metadata".into(),
+        ));
+    }
     let metadata: Metadata = serde_json::from_str(metadata)
         .map_err(|error| BeastError::Invalid(format!("cargo metadata output: {error}")))?;
     let mut declared = std::collections::HashMap::<(&str, &str), Vec<Declared>>::new();
@@ -477,6 +484,12 @@ mod tests {
         );
         // A second call on text that is not cargo metadata fails and changes nothing.
         assert!(add_licenses(&mut bom, "not json").is_err());
+        // A value of the wrong shape is an error, not a panic.
+        for mut wrong in
+            [json!("text"), json!([1]), json!({"metadata": "x"}), json!({"metadata": [1]})]
+        {
+            assert!(add_licenses(&mut wrong, "{}").is_err(), "{wrong}");
+        }
     }
 
     /// Runs the real `cargo metadata` on a throwaway crate that names a license
