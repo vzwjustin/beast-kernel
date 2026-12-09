@@ -82,6 +82,18 @@ pub struct BeastConfig {
     /// call is refused when the sandbox cannot start.
     #[serde(default)]
     pub filesystem_sandbox: bool,
+    /// CPU seconds one process of a shell command may use. 0, the default, sets
+    /// no limit. Applied with `ulimit`; see `beast_tools::ShellLimits`.
+    #[serde(default)]
+    pub shell_cpu_seconds: u64,
+    /// Address space in MiB one process of a shell command may map. 0, the
+    /// default, sets no limit.
+    #[serde(default)]
+    pub shell_memory_mb: u64,
+    /// The largest file in MiB one process of a shell command may write. 0, the
+    /// default, sets no limit.
+    #[serde(default)]
+    pub shell_file_mb: u64,
     /// The most tokens the model may write in one reply.
     #[serde(default = "default_max_output_tokens")]
     pub max_output_tokens: u32,
@@ -205,11 +217,24 @@ impl BeastConfig {
             fail_closed: true,
             transcript_token_budget: default_transcript_budget(),
             filesystem_sandbox: false,
+            shell_cpu_seconds: 0,
+            shell_memory_mb: 0,
+            shell_file_mb: 0,
             max_output_tokens: default_max_output_tokens(),
             raw_output_bytes: default_raw_output_bytes(),
             policy: PolicyConfig::default(),
             agents: AgentsConfig::default(),
             max_escalations: 0,
+        }
+    }
+
+    /// The per-command shell limits this configuration sets.
+    #[must_use]
+    pub fn shell_limits(&self) -> beast_tools::ShellLimits {
+        beast_tools::ShellLimits {
+            cpu_seconds: self.shell_cpu_seconds,
+            memory_mb: self.shell_memory_mb,
+            file_mb: self.shell_file_mb,
         }
     }
 

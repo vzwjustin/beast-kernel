@@ -2716,6 +2716,7 @@ async fn run_tool_call(
         claims: if private { std::collections::HashMap::new() } else { store.claims()? },
         network_isolation: isolation,
         filesystem_sandbox: config.filesystem_sandbox,
+        shell_limits: config.shell_limits(),
     };
     let tool_name = name.clone();
     let tool_args = arguments.clone();

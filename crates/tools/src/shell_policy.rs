@@ -173,6 +173,7 @@ mod tests {
             claims: HashMap::new(),
             network_isolation: false,
             filesystem_sandbox: false,
+            shell_limits: crate::ShellLimits::default(),
         }
     }
 

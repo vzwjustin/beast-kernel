@@ -533,6 +533,7 @@ fn concurrent_claims_do_not_overwrite() {
         claims: std::collections::HashMap::new(),
         network_isolation: false,
         filesystem_sandbox: false,
+        shell_limits: beast_tools::ShellLimits::default(),
     };
     let first = execute_tool(
         &ctx,
@@ -1827,6 +1828,52 @@ async fn the_filesystem_sandbox_confines_shell_writes_to_the_workspace_and_enfor
     let results = events_of(&application, &report.session_id, "tool_result");
     assert_eq!(results[1]["exit_code"], 124, "{}", results[1]);
     assert_eq!(results[1]["is_error"], true);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_limits_in_the_config_stop_a_cpu_bound_command_and_a_large_write() {
+    let dir = workspace();
+    let _ = app(dir.path());
+    let path = dir.path().join(".beast/config.toml");
+    let base = fs::read_to_string(&path).unwrap();
+    // The limits are written out, all off, by default.
+    for line in ["shell_cpu_seconds = 0", "shell_memory_mb = 0", "shell_file_mb = 0"] {
+        assert!(base.contains(line), "{line} missing from\n{base}");
+    }
+    fs::write(
+        &path,
+        base.replace("shell_cpu_seconds = 0", "shell_cpu_seconds = 1")
+            .replace("shell_file_mb = 0", "shell_file_mb = 1"),
+    )
+    .unwrap();
+    let application = App::open(dir.path()).unwrap();
+    assert_eq!(
+        application.config.shell_limits(),
+        beast_tools::ShellLimits { cpu_seconds: 1, memory_mb: 0, file_mb: 1 }
+    );
+    let mut request = RunRequest::task("run into the limits");
+    request.script = Some(vec![
+        tool("shell", serde_json::json!({"command": "while :; do :; done", "timeout_secs": 30})),
+        tool("shell", serde_json::json!({"command": "head -c 2097152 /dev/zero > big.bin"})),
+        tool("shell", serde_json::json!({"command": "echo 'fine; really'"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true, "{}", results[0]);
+    assert_eq!(results[0]["exit_code"], 152, "{}", results[0]);
+    assert!(
+        results[0]["output"].as_str().unwrap().contains("shell_cpu_seconds = 1"),
+        "{}",
+        results[0]
+    );
+    assert_eq!(results[1]["is_error"], true, "{}", results[1]);
+    assert_eq!(results[1]["exit_code"], 153, "{}", results[1]);
+    assert!(results[1]["output"].as_str().unwrap().contains("shell_file_mb = 1"), "{}", results[1]);
+    assert_eq!(fs::metadata(dir.path().join("big.bin")).unwrap().len(), 1024 * 1024);
+    assert_eq!(results[2]["is_error"], false, "{}", results[2]);
+    assert!(results[2]["output"].as_str().unwrap().contains("fine; really"), "{}", results[2]);
 }
 
 #[tokio::test]
