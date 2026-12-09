@@ -25,6 +25,7 @@ fn emit(line: std::fmt::Arguments<'_>) {
     }
 }
 
+mod bisect;
 mod chat_tui;
 mod mcp_serve;
 mod mission;
@@ -419,7 +420,9 @@ enum Commands {
     /// Each diff is applied through the run's applier and policy in a detached worktree of HEAD,
     /// and the test command runs in each one, one after another. A candidate is verified when it
     /// applies, the command exits 0, and it fails no test the base passed. Verified candidates are
-    /// ranked by change size. Nothing is applied to the workspace. Exits 1 when none is verified.
+    /// ranked by change size, then by measured test duration. Nothing is applied to the workspace.
+    /// Exits 1 when none is verified. Test commands run directly on this machine, not in a
+    /// container or VM.
     Compete {
         /// Shell command run in each worktree, as `beast run --test-command` runs one.
         #[arg(long)]
@@ -428,6 +431,16 @@ enum Commands {
         /// own worktree, but the test commands share the machine (ports, databases, CPU).
         #[arg(long, default_value_t = 1)]
         jobs: usize,
+        /// When a candidate verifies, kill the test commands of candidates still running
+        /// (reported `cancelled`) and do not start the rest (reported `skipped`). The winner is
+        /// then the verified candidate that comes first in the order the diffs are given among
+        /// those that finished, which with `--jobs` can differ from the order they finished in.
+        #[arg(long)]
+        stop_at_first_verified: bool,
+        /// Run the test command this many times for each candidate that verifies. A candidate
+        /// whose runs disagree is `flaky`: it ranks below verified candidates and is not a winner.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        repeat: u32,
         /// Unified diff files, at least two. Each is named by its file stem.
         #[arg(required = true, num_args = 2..)]
         diffs: Vec<PathBuf>,
@@ -440,6 +453,33 @@ enum Commands {
         /// Unified diff files, at least two. Each is named by its file stem.
         #[arg(required = true, num_args = 2..)]
         diffs: Vec<PathBuf>,
+    },
+    /// Find the first commit in `good..bad` where a test command starts failing.
+    ///
+    /// This is bisection of git history with a command you supply; it is not checkpoint or
+    /// session time travel. It searches the first-parent commits of the range, oldest first,
+    /// in a detached scratch worktree under `.beast/worktrees/` that is removed afterwards,
+    /// so your working tree, index, HEAD and branches are not touched. The command runs
+    /// through the same guarded path as the `shell` tool (Exec check, network isolation,
+    /// configured resource limits) and is read as `git bisect run` reads it: exit 0 passes,
+    /// 125 skips a commit that cannot be tested, anything else fails. The good revision must
+    /// pass and the bad one must fail, or nothing is searched. Exits 0 when one commit is the
+    /// first bad one, 1 when it is ambiguous among skipped commits, when an endpoint is wrong,
+    /// or when the range has no commit, and 2 on a bad revision or option.
+    Bisect {
+        /// A revision where the test command passes.
+        #[arg(long)]
+        good: String,
+        /// A later revision where it fails.
+        #[arg(long)]
+        bad: String,
+        /// Shell command run with `sh -c` in a worktree of each commit.
+        #[arg(long)]
+        test_command: String,
+        /// Seconds one run of the test command may take before its process group is killed.
+        /// A run that is killed counts as a failure.
+        #[arg(long, default_value_t = 60)]
+        timeout_secs: u64,
     },
     /// Change one file in small ways and report whether a test command notices each change.
     ///
@@ -1315,10 +1355,19 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Fingerprint { spec, record, against, suggest, overwrite } => {
             fingerprint_command(&workspace, &spec, record, against, suggest, overwrite, cli.json)
         }
-        Commands::Compete { test_command, jobs, diffs } => {
-            compete_command(&workspace, &test_command, jobs, &diffs, cli.json)
+        Commands::Compete { test_command, jobs, stop_at_first_verified, repeat, diffs } => {
+            let options = beast_runtime::CompeteOptions {
+                jobs,
+                stop_at_first_verified,
+                repeat: repeat as usize,
+            };
+            compete_command(&workspace, &test_command, &options, &diffs, cli.json)
         }
         Commands::Conflicts { diffs } => conflicts_command(&workspace, &diffs, cli.json),
+        Commands::Bisect { good, bad, test_command, timeout_secs } => {
+            let args = bisect::BisectArgs { good, bad, test_command, timeout_secs, json: cli.json };
+            bisect::bisect_command(&workspace, args).await
+        }
         Commands::Mutate { file, test_command, max, timeout_secs } => {
             let args = mutate::MutateArgs { file, test_command, max, timeout_secs, json: cli.json };
             mutate::mutate_command(&workspace, args).await
@@ -1468,7 +1517,7 @@ fn conflicts_command(workspace: &Path, diffs: &[PathBuf], json: bool) -> beast_k
 fn compete_command(
     workspace: &Path,
     test_command: &str,
-    jobs: usize,
+    options: &beast_runtime::CompeteOptions,
     diffs: &[PathBuf],
     json: bool,
 ) -> beast_kernel::Result<u8> {
@@ -1482,22 +1531,43 @@ fn compete_command(
         candidates.push(beast_runtime::CompeteCandidate { name: name.to_string(), diff });
     }
     let config = beast_runtime::BeastConfig::load(workspace)?;
-    let report =
-        beast_runtime::compete_with_jobs(workspace, &config, &candidates, test_command, jobs)?;
+    let report = beast_runtime::compete_with_options(
+        workspace,
+        &config,
+        &candidates,
+        test_command,
+        options,
+    )?;
     if json {
         print_value(true, &report);
     } else {
+        use beast_runtime::CandidateStatus;
         println!("base {} (exit {:?})", report.base_revision, report.base_exit_code);
         for result in &report.ranking {
-            let state = if result.verified {
-                "verified".to_string()
-            } else if !result.applied {
-                format!("did not apply: {}", result.apply_error.as_deref().unwrap_or("?"))
-            } else {
-                format!("exit {:?}, {} new failure(s)", result.exit_code, result.new_failures.len())
+            let state = match result.status {
+                CandidateStatus::Verified => "verified".to_string(),
+                CandidateStatus::Flaky => format!(
+                    "flaky: {} run(s) did not agree (exit codes {:?}), not verified",
+                    result.runs, result.run_exit_codes
+                ),
+                CandidateStatus::NotApplied => {
+                    format!("did not apply: {}", result.apply_error.as_deref().unwrap_or("?"))
+                }
+                CandidateStatus::Cancelled => {
+                    "cancelled: another candidate verified first (not a failure)".to_string()
+                }
+                CandidateStatus::Skipped => {
+                    "skipped: another candidate verified first (not run)".to_string()
+                }
+                CandidateStatus::Failed => format!(
+                    "exit {:?}, {} new failure(s)",
+                    result.exit_code,
+                    result.new_failures.len()
+                ),
             };
+            let time = result.duration_ms.map(|ms| format!(", {ms} ms")).unwrap_or_default();
             println!(
-                "- {}: {state} (+{} -{} in {} file(s))",
+                "- {}: {state} (+{} -{} in {} file(s){time})",
                 result.name,
                 result.lines_added,
                 result.lines_removed,

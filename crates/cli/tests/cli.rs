@@ -897,6 +897,153 @@ fn tests_for_follows_import_bindings_to_the_file_a_call_reaches() {
     assert!(unrelated.iter().all(|line| !line.contains("app.test.ts")), "{unrelated:?}");
 }
 
+/// A workspace with a Python package, a TypeScript directory and a Rust crate
+/// that forward names from the files that define them, and a decoy file in
+/// each that defines the same names.
+fn write_reexport_workspace(root: &std::path::Path) {
+    let files: [(&str, &str); 17] = [
+        ("pkg/__init__.py", "from .mod import f\nfrom .mod import g as h\nfrom .more import *\n"),
+        ("pkg/mod.py", "def f():\n    return 1\n\ndef g():\n    return 2\n"),
+        ("pkg/more.py", "def m():\n    return 3\n"),
+        ("pkg/decoy.py", "def f():\n    return 4\n\ndef g():\n    return 5\n\ndef m():\n    return 6\n"),
+        (
+            "test_pkg.py",
+            "import pkg\nfrom pkg import f, h, m\n\ndef test_bare():\n    assert f() == 1\n\ndef test_alias():\n    assert h() == 2\n\ndef test_star():\n    assert m() == 3\n\ndef test_attribute():\n    assert pkg.f() == 1\n",
+        ),
+        ("web/lib/index.ts", "export { x } from \"./ymod\";\nexport * from \"./more\";\n"),
+        ("web/lib/ymod.ts", "export function x() {}\n"),
+        ("web/lib/more.ts", "export function mo() {}\n"),
+        ("web/decoy.ts", "export function x() {}\nexport function mo() {}\n"),
+        (
+            "web/app.test.ts",
+            "import { x, mo } from \"./lib\";\n\ntest(\"both\", () => {\n  x();\n  mo();\n});\n",
+        ),
+        (
+            "rs/src/lib.rs",
+            "mod math;\nmod other;\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn uses_other() {\n        assert_eq!(other::add(1, 2), 3);\n    }\n}\n",
+        ),
+        ("rs/src/math.rs", "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"),
+        ("rs/src/other.rs", "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"),
+        ("rs/Cargo.toml", "[package]\nname = \"rs\"\nversion = \"0.1.0\"\n"),
+        ("README.md", "notes\n"),
+        ("pkg/README.md", "notes\n"),
+        ("web/README.md", "notes\n"),
+    ];
+    for (path, text) in files {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+}
+
+#[test]
+fn callers_follows_reexports_to_the_defining_file_and_a_rust_module_qualifier() {
+    let dir = tempfile::tempdir().unwrap();
+    write_reexport_workspace(dir.path());
+
+    // `from pkg import f` and `pkg.f()` reach `pkg/mod.py` through
+    // `pkg/__init__.py`, not `pkg/decoy.py`.
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "f"])),
+        vec![
+            "test_pkg.py:14 f (path pkg.f, resolved to pkg/mod.py, re-exported by pkg/__init__.py)",
+            "test_pkg.py:5 f (imported from pkg/mod.py, re-exported by pkg/__init__.py)",
+        ]
+    );
+    // The call is `h()`; `pkg/mod.py` defines it as `g`.
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "g"])),
+        vec!["test_pkg.py:8 g (imported as h from pkg/mod.py)"]
+    );
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "m"])),
+        vec!["test_pkg.py:11 m (imported from pkg/more.py, re-exported by pkg/__init__.py)"]
+    );
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "x"])),
+        vec![
+            "web/app.test.ts:4 x (imported from web/lib/ymod.ts, re-exported by web/lib/index.ts)"
+        ]
+    );
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "mo"])),
+        vec![
+            "web/app.test.ts:5 mo (imported from web/lib/more.ts, re-exported by web/lib/index.ts)"
+        ]
+    );
+    // `other::add()` in the crate's test names `rs/src/other.rs`.
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "add"])),
+        vec!["rs/src/lib.rs:10 add (path other::add, resolved to rs/src/other.rs)"]
+    );
+}
+
+#[test]
+fn graph_impact_follows_reexports_to_the_importers_of_the_package_or_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    write_reexport_workspace(dir.path());
+    let impact = |file: &str| {
+        let mut files: Vec<String> =
+            json_of(&beast(dir.path(), &["graph", "--impact", file, "--json"]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_string())
+                .collect();
+        files.sort();
+        files
+    };
+    assert_eq!(impact("pkg/mod.py"), vec!["pkg/__init__.py", "test_pkg.py"]);
+    assert_eq!(impact("pkg/more.py"), vec!["pkg/__init__.py", "test_pkg.py"]);
+    assert_eq!(impact("pkg/decoy.py"), Vec::<String>::new());
+    assert_eq!(impact("web/lib/ymod.ts"), vec!["web/app.test.ts", "web/lib/index.ts"]);
+    assert_eq!(impact("web/decoy.ts"), Vec::<String>::new());
+}
+
+#[test]
+fn tests_for_selects_by_the_defining_file_through_reexports_and_a_rust_module_qualifier() {
+    let dir = tempfile::tempdir().unwrap();
+    write_reexport_workspace(dir.path());
+    let selected_tests = |file: &str| -> Vec<String> {
+        stdout_lines(&beast(dir.path(), &["tests-for", file]))
+            .into_iter()
+            .filter(|line| line.contains("[direct]"))
+            .collect()
+    };
+
+    let module = selected_tests("pkg/mod.py");
+    assert_eq!(module.len(), 3, "{module:?}");
+    assert!(
+        module.iter().any(|line| line.contains("test_attribute")
+            && line.contains(
+                "calls f (path pkg.f) defined in pkg/mod.py (re-exported by pkg/__init__.py)"
+            )),
+        "{module:?}"
+    );
+    assert!(module.iter().all(|line| !line.contains("test_star")), "{module:?}");
+    let star = selected_tests("pkg/more.py");
+    assert_eq!(star.len(), 1, "{star:?}");
+    assert!(star[0].contains("test_star"), "{star:?}");
+    // The decoy defines `f`, `g` and `m`, but no test reaches it.
+    assert!(selected_tests("pkg/decoy.py").is_empty());
+
+    let web = selected_tests("web/lib/ymod.ts");
+    assert_eq!(web.len(), 1, "{web:?}");
+    assert!(web[0].contains("calls x defined in web/lib/ymod.ts (re-exported by web/lib/index.ts)"));
+    assert!(selected_tests("web/decoy.ts").is_empty());
+
+    // `other::add()` is `rs/src/other.rs`; a change to `rs/src/math.rs`, which
+    // also defines `add`, does not select the test.
+    let other = selected_tests("rs/src/other.rs");
+    assert_eq!(other.len(), 1, "{other:?}");
+    assert!(other[0].contains("uses_other"), "{other:?}");
+    assert!(
+        other[0].contains("calls add (path other::add) defined in rs/src/other.rs"),
+        "{other:?}"
+    );
+    assert!(selected_tests("rs/src/math.rs").is_empty());
+}
+
 #[test]
 fn code_search_ranks_by_word_match_shows_score_parts_and_rejects_bad_input() {
     let dir = tempfile::tempdir().unwrap();
@@ -3106,6 +3253,174 @@ fn compete_ranks_candidate_diffs_by_a_test_command_and_applies_nothing() {
     assert!(!output.status.success());
 }
 
+/// A repository whose `answer.txt` holds `0`, and a helper that writes a
+/// candidate diff setting it to a value.
+fn compete_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join("answer.txt"), "0\n").unwrap();
+    commit_all(dir.path(), "base");
+    assert!(beast(dir.path(), &["init"]).status.success());
+    dir
+}
+
+fn write_candidate(dir: &std::path::Path, name: &str, value: &str) {
+    std::fs::write(
+        dir.join(format!("{name}.diff")),
+        format!("--- a/answer.txt\n+++ b/answer.txt\n@@ -1 +1 @@\n-0\n+{value}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn compete_stop_at_first_verified_cancels_a_running_candidate_and_skips_the_rest() {
+    let dir = compete_repo();
+    // `slow` would pass after 20 seconds; `quick` passes at once; the rest never start.
+    for (name, value) in [("slow", "slow"), ("quick", "quick"), ("later", "quick"), ("last", "x")] {
+        write_candidate(dir.path(), name, value);
+    }
+    let command =
+        "case \"$(cat answer.txt)\" in slow) sleep 20; exit 0;; quick) exit 0;; esac; exit 1";
+    let args = |json: bool| {
+        let mut args = vec!["compete", "--jobs", "2", "--stop-at-first-verified"];
+        if json {
+            args.insert(0, "--json");
+        }
+        args.extend([
+            "--test-command",
+            command,
+            "slow.diff",
+            "quick.diff",
+            "later.diff",
+            "last.diff",
+        ]);
+        args
+    };
+    let began = std::time::Instant::now();
+    let output = beast(dir.path(), &args(true));
+    assert!(began.elapsed() < std::time::Duration::from_secs(15), "slow was not cancelled");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["winner"], "quick", "{report}");
+    assert_eq!(report["stop_at_first_verified"], true);
+    assert_eq!(report["cancelled"], serde_json::json!(["slow"]), "{report}");
+    assert_eq!(report["skipped"], serde_json::json!(["later", "last"]), "{report}");
+    let status = |name: &str| {
+        let ranking = report["ranking"].as_array().unwrap();
+        ranking.iter().find(|r| r["name"] == name).unwrap()["status"].clone()
+    };
+    assert_eq!(status("quick"), "verified");
+    assert_eq!(status("slow"), "cancelled");
+    assert_eq!(status("later"), "skipped");
+    // Cancelled and skipped are reported apart from failures and rank after the verified one.
+    assert_eq!(report["ranking"][0]["name"], "quick");
+    assert!(report["ranking"][0]["duration_ms"].is_u64(), "{report}");
+    assert!(report["ranking"][1]["new_failures"].as_array().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(dir.path().join("answer.txt")).unwrap(), "0\n");
+
+    let text = beast(dir.path(), &args(false));
+    assert_eq!(text.status.code(), Some(0), "{text:?}");
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("- slow: cancelled"), "{text}");
+    assert!(text.contains("- later: skipped"), "{text}");
+    assert!(text.contains("winner: quick"), "{text}");
+}
+
+#[test]
+fn compete_without_stop_runs_every_candidate_and_shows_each_test_duration() {
+    let dir = compete_repo();
+    for (name, value) in [("slow", "slow"), ("quick", "quick")] {
+        write_candidate(dir.path(), name, value);
+    }
+    let command =
+        "case \"$(cat answer.txt)\" in slow) sleep 1; exit 0;; quick) exit 0;; esac; exit 1";
+    let output = beast(
+        dir.path(),
+        &["--json", "compete", "--test-command", command, "slow.diff", "quick.diff"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_of(&output);
+    // Equal size: the shorter test run ranks first, though it was given second.
+    assert_eq!(report["ranking"][0]["name"], "quick", "{report}");
+    assert_eq!(report["ranking"][1]["name"], "slow");
+    let quick = report["ranking"][0]["duration_ms"].as_u64().unwrap();
+    let slow = report["ranking"][1]["duration_ms"].as_u64().unwrap();
+    assert!(slow >= 900 && quick < slow, "{report}");
+    assert_eq!(report["cancelled"], serde_json::json!([]));
+    assert_eq!(report["skipped"], serde_json::json!([]));
+    let text =
+        beast(dir.path(), &["compete", "--test-command", command, "slow.diff", "quick.diff"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains(" ms)"), "{text:?}");
+}
+
+#[test]
+fn compete_repeat_marks_a_candidate_whose_runs_disagree_as_flaky() {
+    let dir = compete_repo();
+    let counters = tempfile::tempdir().unwrap();
+    let counter = counters.path().join("count");
+    write_candidate(dir.path(), "flaky", "43");
+    write_candidate(dir.path(), "steady", "42");
+    write_candidate(dir.path(), "wrong", "41");
+    // `43` passes on even calls and fails on odd ones, counted in a file outside the worktree.
+    let command = format!(
+        "a=$(cat answer.txt); C='{}'; case \"$a\" in 42) exit 0;; \
+         43) n=$(cat \"$C\" 2>/dev/null || echo 0); echo $((n+1)) > \"$C\"; \
+         [ $((n % 2)) = 0 ] && exit 0;; esac; echo 'FAILED t'; exit 1",
+        counter.display()
+    );
+    let run = |extra: &[&str], files: &[&str]| {
+        let mut args = vec!["--json", "compete", "--test-command", command.as_str()];
+        args.extend(extra);
+        args.extend(files);
+        beast(dir.path(), &args)
+    };
+
+    let output = run(&["--repeat", "3"], &["flaky.diff", "steady.diff", "wrong.diff"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["repeat"], 3);
+    assert_eq!(report["winner"], "steady", "{report}");
+    let order: Vec<&str> =
+        report["ranking"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(order, ["steady", "flaky", "wrong"], "{report}");
+    let flaky = &report["ranking"][1];
+    assert_eq!(flaky["status"], "flaky");
+    assert_eq!(flaky["flaky"], true);
+    assert_eq!(flaky["verified"], false);
+    assert_eq!(flaky["run_exit_codes"], serde_json::json!([0, 1, 0]), "{flaky}");
+    assert_eq!(report["ranking"][0]["run_exit_codes"], serde_json::json!([0, 0, 0]));
+    // A failing candidate runs once however many repeats are asked for.
+    assert_eq!(report["ranking"][2]["runs"], 1);
+    assert_eq!(std::fs::read_to_string(counter).unwrap().trim(), "3");
+
+    // With nothing else verified, a flaky candidate is not a winner: exit 1, and the text says why.
+    std::fs::write(counters.path().join("count"), "0").unwrap();
+    let output = beast(
+        dir.path(),
+        &[
+            "compete",
+            "--repeat",
+            "2",
+            "--test-command",
+            command.as_str(),
+            "flaky.diff",
+            "wrong.diff",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("- flaky: flaky:") && text.contains("not verified"), "{text}");
+    assert!(text.contains("no candidate was verified"), "{text}");
+
+    // One run cannot see the flakiness, and zero repeats is refused.
+    std::fs::write(counters.path().join("count"), "0").unwrap();
+    let report = json_of(&run(&[], &["flaky.diff", "wrong.diff"]));
+    assert_eq!(report["ranking"][0]["status"], "verified", "{report}");
+    assert_eq!(report["repeat"], 1);
+    let refused = run(&["--repeat", "0"], &["flaky.diff", "wrong.diff"]);
+    assert!(!refused.status.success());
+}
+
 #[test]
 fn conflicts_exits_zero_for_disjoint_diffs_and_names_the_collision_otherwise() {
     let dir = tempfile::tempdir().unwrap();
@@ -3151,6 +3466,223 @@ fn conflicts_exits_zero_for_disjoint_diffs_and_names_the_collision_otherwise() {
     let output = beast(bare.path(), &["conflicts", "a.diff", "b.diff"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("beast init"), "{output:?}");
+}
+
+/// Ten commits `c0` to `c9`. Each rewrites `app.txt` to `state_of(index)` and
+/// also touches `notes/<index>.md`; `c6` also changes `docs.md`. `check.sh`
+/// fails when `app.txt` says BROKEN and exits 125 when it says NOBUILD. Returns
+/// the repository and the ten commit hashes.
+fn bisect_repo(state_of: impl Fn(usize) -> &'static str) -> (tempfile::TempDir, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    // A user keeps `.beast/` out of version control.
+    std::fs::write(dir.path().join(".git/info/exclude"), ".beast/\n").unwrap();
+    std::fs::write(
+        dir.path().join("check.sh"),
+        "grep -q NOBUILD app.txt && exit 125\ngrep -q BROKEN app.txt && { echo 'FAILED app'; exit 1; }\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("docs.md"), "docs\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+    let mut hashes = Vec::new();
+    for index in 0..10 {
+        std::fs::write(dir.path().join("app.txt"), format!("{} {index}\n", state_of(index)))
+            .unwrap();
+        std::fs::write(dir.path().join(format!("notes/{index}.md")), "n\n").unwrap();
+        if index == 6 {
+            std::fs::write(dir.path().join("docs.md"), "docs for the new parser\n").unwrap();
+        }
+        commit_all(dir.path(), &format!("c{index}"));
+        hashes.push(git_stdout(dir.path(), &["rev-parse", "HEAD"]));
+    }
+    (dir, hashes)
+}
+
+/// What a bisection must leave exactly as it was.
+fn checkout_state(repo: &std::path::Path) -> Vec<String> {
+    vec![
+        git_stdout(repo, &["rev-parse", "HEAD"]),
+        git_stdout(repo, &["symbolic-ref", "-q", "HEAD"]),
+        git_stdout(repo, &["branch", "-a", "-v"]),
+        git_stdout(repo, &["status", "--porcelain", "--untracked-files=all"]),
+        git_stdout(repo, &["worktree", "list", "--porcelain"]),
+        git_stdout(repo, &["diff", "HEAD"]),
+        git_stdout(repo, &["ls-files", "-s"]),
+        std::fs::read_to_string(repo.join("app.txt")).unwrap(),
+    ]
+}
+
+#[test]
+fn bisect_names_the_first_bad_commit_and_leaves_the_checkout_alone() {
+    let (dir, hashes) = bisect_repo(|index| if index >= 6 { "BROKEN" } else { "fine" });
+    assert!(beast(dir.path(), &["init"]).status.success());
+    // The user is part way through an edit: a dirty tracked file and a new file.
+    // The bisection reads commits, so neither can change what it finds.
+    std::fs::write(dir.path().join("app.txt"), "BROKEN local edit\n").unwrap();
+    std::fs::write(dir.path().join("scratch.txt"), "mine\n").unwrap();
+    let before = checkout_state(dir.path());
+
+    let output = beast(
+        dir.path(),
+        &[
+            "--json",
+            "bisect",
+            "--good",
+            &hashes[0],
+            "--bad",
+            "HEAD",
+            "--test-command",
+            "sh check.sh",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["outcome"], "culprit", "{report}");
+    assert_eq!(report["culprit"]["commit"], hashes[6].as_str());
+    assert_eq!(report["culprit"]["subject"], "c6");
+    assert_eq!(report["culprit"]["files"], serde_json::json!(["app.txt", "docs.md", "notes/6.md"]));
+    assert!(report["culprit"]["author_date"].as_str().unwrap().contains('T'), "{report}");
+    assert_eq!(report["range_commits"], 9);
+    let tested = report["tested"].as_array().unwrap();
+    assert_eq!(report["commits_tested"], tested.len());
+    assert_eq!(tested[0]["role"], "good");
+    assert_eq!(tested[0]["verdict"], "pass");
+    assert_eq!(tested[1]["role"], "bad");
+    assert_eq!(tested[1]["verdict"], "fail");
+    assert_eq!(tested[1]["exit_code"], 1);
+    // A binary search of nine commits needs at most four runs besides the endpoints.
+    assert!((3..=6).contains(&tested.len()), "{report}");
+    let ran = |commit: &str| tested.iter().find(|run| run["commit"] == commit);
+    assert_eq!(ran(&hashes[5]).map(|run| run["verdict"].clone()), Some("pass".into()), "{report}");
+    assert_eq!(ran(&hashes[6]).map(|run| run["verdict"].clone()), Some("fail".into()), "{report}");
+
+    // The text form says the same in words.
+    let text = beast(
+        dir.path(),
+        &["bisect", "--good", &hashes[0], "--bad", &hashes[9], "--test-command", "sh check.sh"],
+    );
+    assert_eq!(text.status.code(), Some(0), "{text:?}");
+    let body = String::from_utf8_lossy(&text.stdout);
+    for expected in [hashes[6].as_str(), "subject: c6", "date:", "docs.md", "notes/6.md", "tested "]
+    {
+        assert!(body.contains(expected), "{expected}: {body}");
+    }
+    assert!(body.contains("not checkpoint or session time travel"), "{body}");
+
+    // Nothing of the user's moved: HEAD, branch, status, index, edits, worktrees.
+    assert_eq!(checkout_state(dir.path()), before);
+    assert_eq!(std::fs::read_to_string(dir.path().join("scratch.txt")).unwrap(), "mine\n");
+    let left = std::fs::read_dir(dir.path().join(".beast/worktrees"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn bisect_reports_wrong_endpoints_without_searching_and_refuses_bad_input() {
+    let (dir, hashes) = bisect_repo(|index| if index >= 6 { "BROKEN" } else { "fine" });
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let before = checkout_state(dir.path());
+    let run = |good: &str, bad: &str, command: &str, extra: &[&str]| {
+        let mut args =
+            vec!["--json", "bisect", "--good", good, "--bad", bad, "--test-command", command];
+        args.extend_from_slice(extra);
+        beast(dir.path(), &args)
+    };
+
+    // The good revision fails: exit 1, one run, and the message says why.
+    let output = run(&hashes[7], "HEAD", "sh check.sh", &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["outcome"], "good_fails");
+    assert_eq!(report["commits_tested"], 1);
+    assert!(report["message"].as_str().unwrap().contains("good revision"), "{report}");
+    // The bad revision passes: there is no transition to find.
+    let output = run(&hashes[0], &hashes[5], "sh check.sh", &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(json_of(&output)["outcome"], "bad_passes");
+    // The same revision on both ends holds no commit.
+    let output = run(&hashes[3], &hashes[3], "sh check.sh", &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(json_of(&output)["outcome"], "empty_range");
+    // A command that outlives the limit fails at the good revision and says so.
+    let output = run(&hashes[0], "HEAD", "sleep 10", &["--timeout-secs", "1"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["outcome"], "good_fails");
+    assert_eq!(report["tested"][0]["timed_out"], true, "{report}");
+
+    // Usage errors exit 2 and name the problem.
+    let usage = |output: std::process::Output, expected: &str| {
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    };
+    usage(run("no-such-revision", "HEAD", "true", &[]), "no-such-revision");
+    usage(run(&hashes[0], "no-such-revision", "true", &[]), "no-such-revision");
+    usage(run(&hashes[0], "HEAD", "  ", &[]), "test command");
+    usage(run(&hashes[0], "HEAD", "true", &["--timeout-secs", "0"]), "timeout");
+    // Good and bad the wrong way round.
+    usage(run(&hashes[9], &hashes[0], "true", &[]), "ancestor");
+    // A revision that is an option for git is refused, not passed to it.
+    usage(
+        beast(dir.path(), &["bisect", "--good=--all", "--bad", "HEAD", "--test-command", "true"]),
+        "not a revision",
+    );
+
+    // None of that moved the checkout or left a worktree.
+    assert_eq!(checkout_state(dir.path()), before);
+    let left = std::fs::read_dir(dir.path().join(".beast/worktrees"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0);
+    // A workspace that was never initialized says what to run.
+    let bare = tempfile::tempdir().unwrap();
+    git_ok(bare.path(), &["init", "-q"]);
+    let output =
+        beast(bare.path(), &["bisect", "--good", "a", "--bad", "b", "--test-command", "true"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("beast init"), "{output:?}");
+}
+
+#[test]
+fn bisect_says_when_skipped_commits_leave_the_culprit_ambiguous() {
+    // c5 does not build (the command exits 125) and c6 onward fail the test, so
+    // the first bad commit is c5 or c6 and no run can tell which.
+    let (dir, hashes) = bisect_repo(|index| match index {
+        5 => "NOBUILD",
+        6.. => "BROKEN",
+        _ => "fine",
+    });
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let before = checkout_state(dir.path());
+    let args = ["bisect", "--good", &hashes[0], "--bad", "HEAD", "--test-command", "sh check.sh"];
+    let output = beast(dir.path(), &[&["--json"][..], &args].concat());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["outcome"], "ambiguous", "{report}");
+    assert!(report["culprit"].is_null());
+    let candidates: Vec<&str> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| candidate["commit"].as_str().unwrap())
+        .collect();
+    assert_eq!(candidates, [hashes[5].as_str(), hashes[6].as_str()], "{report}");
+    let skipped = report["tested"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["commit"] == hashes[5].as_str())
+        .unwrap();
+    assert_eq!(skipped["verdict"], "skip");
+    assert_eq!(skipped["exit_code"], 125);
+    let text = beast(dir.path(), &args);
+    assert_eq!(text.status.code(), Some(1), "{text:?}");
+    let body = String::from_utf8_lossy(&text.stdout);
+    assert!(body.contains("one of these 2 commits"), "{body}");
+    assert!(body.contains("skip"), "{body}");
+    assert_eq!(checkout_state(dir.path()), before);
 }
 
 const MUTATE_SOURCE: &str =

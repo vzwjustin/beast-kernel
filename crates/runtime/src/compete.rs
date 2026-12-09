@@ -7,22 +7,50 @@
 //! `beast compete`, as `beast run --test-command` is.
 //!
 //! A candidate is *verified* when its diff applied, the test command exited 0,
-//! and it failed no test that the unpatched base passed. Verified candidates
-//! are ranked by the size of the change, smaller first; ties keep the order
-//! they were given. That is the whole of the ranking: maintainability,
-//! performance, and security are not scored, and "smaller" is a preference, not
-//! a measure of quality. The candidates run one after another, not in parallel.
+//! and it failed no test that the unpatched base passed. The ranking, best
+//! first:
+//!
+//! 1. verified candidates, by change size (smaller first), then by measured
+//!    test duration (shorter first), then the order given;
+//! 2. flaky candidates (verified on the first run but not on every one of
+//!    `repeat` runs), ordered the same way, and never reported as verified;
+//! 3. candidates that applied but failed, by how few new failures they added,
+//!    then change size, then duration; candidates that did not apply last
+//!    among these;
+//! 4. candidates cancelled by `stop_at_first_verified`, in the order given;
+//! 5. candidates skipped by it, in the order given.
+//!
+//! That is the whole of the ranking: maintainability, performance, and
+//! security are not scored, and "smaller" and "faster" are preferences, not
+//! measures of quality. Test commands run directly on this machine, in git
+//! worktrees: there is no container or VM, so a test command can reach
+//! anything the user can. The candidates run one after another unless more
+//! than one job is asked for.
+//!
+//! With `stop_at_first_verified`, the first candidate to finish verified (and,
+//! with `repeat`, not flaky) stops the run: candidates still running have the
+//! process group of their test command killed and are reported `cancelled`,
+//! and candidates not yet started are reported `skipped`. Neither is a failure.
+//! The winner is then the verified candidate that is first in the order the
+//! candidates were given among those that finished, not the one that finished
+//! first and not the smallest: with several jobs the wall-clock order can
+//! differ from the input order, and which candidates finish before the
+//! cancellation reaches them depends on timing.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use beast_kernel::{BeastError, Result};
 use beast_tools::{
     apply_unified_diff, create_experiment_worktree, patch_target_paths, remove_experiment_worktree,
+    run_shell_cancellable,
 };
 use serde::Serialize;
 
-use crate::engine::run_test_command;
+use crate::engine::TestRun;
 use crate::BeastConfig;
 
 /// One patch to try.
@@ -30,6 +58,24 @@ use crate::BeastConfig;
 pub struct Candidate {
     pub name: String,
     pub diff: String,
+}
+
+/// How one candidate ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateStatus {
+    /// Applied, exit 0, no new failure, and the same on every repeat.
+    Verified,
+    /// Verified on the first run, but the repeats did not all agree.
+    Flaky,
+    /// Applied and the test command failed or added a failure.
+    Failed,
+    /// The diff did not apply to the base.
+    NotApplied,
+    /// Its test command was killed because another candidate verified first.
+    Cancelled,
+    /// Never started because another candidate verified first.
+    Skipped,
 }
 
 /// What happened to one candidate.
@@ -48,11 +94,23 @@ pub struct CandidateResult {
     /// recorded end, so for it the nearest one above the line is used, which is
     /// wrong for a change after its end.
     pub touches: Vec<String>,
+    /// The exit code of the first run of the test command.
     pub exit_code: Option<i32>,
-    /// Tests that failed here and passed on the base.
+    /// Tests that failed here and passed on the base (first run).
     pub new_failures: Vec<String>,
-    /// Applied, exit 0, and no new failure.
+    /// Applied, exit 0, no new failure, and not flaky.
     pub verified: bool,
+    pub status: CandidateStatus,
+    /// Verified on the first run but not on every one of `repeat` runs.
+    pub flaky: bool,
+    /// Wall time of the test command in milliseconds, the mean of the runs
+    /// that completed. `None` when none completed.
+    pub duration_ms: Option<u64>,
+    /// How many times the test command ran to completion. A candidate that
+    /// did not verify the first time is not repeated.
+    pub runs: usize,
+    /// The exit code of each completed run, in order.
+    pub run_exit_codes: Vec<Option<i32>>,
 }
 
 /// The base measured without any patch, and every candidate against it.
@@ -61,16 +119,39 @@ pub struct CompeteReport {
     pub base_revision: String,
     pub base_exit_code: Option<i32>,
     pub base_failures: Vec<String>,
-    /// Best first: verified candidates by change size, then the rest by how
-    /// few new failures they added, then by change size.
+    /// Best first; see the module documentation for the order.
     pub ranking: Vec<CandidateResult>,
     /// Pairs of candidates that touch the same symbol or file. Two verified
     /// candidates that overlap are alternatives; two that do not may be able
     /// to be combined, which this does not try.
     pub overlaps: Vec<Overlap>,
-    /// The first verified candidate, if there is one.
+    /// The first verified candidate in the ranking, if there is one.
     pub winner: Option<String>,
+    pub stop_at_first_verified: bool,
+    /// How many times each verified candidate's test command was run.
+    pub repeat: usize,
+    /// Candidates whose test command was killed by `stop_at_first_verified`.
+    pub cancelled: Vec<String>,
+    /// Candidates never started because of `stop_at_first_verified`.
+    pub skipped: Vec<String>,
     pub note: &'static str,
+}
+
+/// How [`compete_with_options`] runs the candidates.
+#[derive(Clone, Copy, Debug)]
+pub struct CompeteOptions {
+    /// Candidates tested at once; zero is read as one.
+    pub jobs: usize,
+    /// Cancel running candidates and skip unstarted ones once one verifies.
+    pub stop_at_first_verified: bool,
+    /// Runs of the test command for each candidate that verifies; at least 1.
+    pub repeat: usize,
+}
+
+impl Default for CompeteOptions {
+    fn default() -> Self {
+        Self { jobs: 1, stop_at_first_verified: false, repeat: 1 }
+    }
 }
 
 /// Two candidates that touch the same place.
@@ -81,9 +162,11 @@ pub struct Overlap {
     pub shared: Vec<String>,
 }
 
-const NOTE: &str = "ranked by test result and then change size only; maintainability, \
-                    performance and security were not scored, and nothing was applied. Touched \
-                    symbols are the nearest definition above each changed line, an approximation";
+const NOTE: &str = "ranked by test result, then change size, then measured test duration only; \
+                    maintainability, performance and security were not scored, and nothing was \
+                    applied. Test commands ran directly on this machine in git worktrees, not in a \
+                    container or VM. Touched symbols are the nearest definition above each \
+                    changed line, an approximation";
 
 /// One meaningful line of a unified diff.
 enum Row {
@@ -260,18 +343,24 @@ fn overlap_pairs(items: &[(&str, &[String])]) -> Vec<Overlap> {
 }
 
 /// A worktree that is removed when it goes out of scope, however the run ends.
-struct Scratch<'a> {
+pub(crate) struct Scratch<'a> {
     repo: &'a Path,
-    path: std::path::PathBuf,
+    pub(crate) path: std::path::PathBuf,
 }
 
 impl Drop for Scratch<'_> {
     fn drop(&mut self) {
+        let _git = WORKTREE_GIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = remove_experiment_worktree(self.repo, &self.path);
     }
 }
 
-fn scratch<'a>(repo: &'a Path, name: &str) -> Result<(Scratch<'a>, String)> {
+/// Held while git adds or removes a worktree. Git does not reliably take two of
+/// these on one repository at once, and two runs in one process share one.
+static WORKTREE_GIT: Mutex<()> = Mutex::new(());
+
+pub(crate) fn scratch<'a>(repo: &'a Path, name: &str) -> Result<(Scratch<'a>, String)> {
+    let _git = WORKTREE_GIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let tree = create_experiment_worktree(repo, name).map_err(BeastError::Other)?;
     Ok((Scratch { repo, path: tree.path }, tree.revision))
 }
@@ -299,6 +388,63 @@ pub fn compete_with_jobs(
     test_command: &str,
     jobs: usize,
 ) -> Result<CompeteReport> {
+    let options = CompeteOptions { jobs, ..CompeteOptions::default() };
+    compete_with_options(workspace, config, candidates, test_command, &options)
+}
+
+/// One run of a test command as measured: its result, its wall time, and
+/// whether it was killed by a cancel instead of finishing.
+pub(crate) struct Measured {
+    pub run: TestRun,
+    pub elapsed: Duration,
+    pub cancelled: bool,
+}
+
+/// Runs a test command in a directory until it ends or the flag is set.
+type Runner<'a> = &'a (dyn Fn(&Path, &str, &AtomicBool) -> Result<Measured> + Sync);
+
+/// The runner `beast compete` uses: `sh -c` in its own process group, killed as
+/// a group when the flag is set.
+fn shell_runner(dir: &Path, command: &str, cancel: &AtomicBool) -> Result<Measured> {
+    let run = run_shell_cancellable(command, dir, cancel).map_err(BeastError::Other)?;
+    Ok(Measured {
+        elapsed: run.elapsed,
+        cancelled: run.cancelled,
+        run: TestRun {
+            exit_code: run.exit_code,
+            passed: run.exit_code == Some(0),
+            failures: beast_verify::failing_tests(&run.output),
+            output: run.output,
+        },
+    })
+}
+
+/// [`compete_with_jobs`] with every option; see [`CompeteOptions`].
+pub fn compete_with_options(
+    workspace: &Path,
+    config: &BeastConfig,
+    candidates: &[Candidate],
+    test_command: &str,
+    options: &CompeteOptions,
+) -> Result<CompeteReport> {
+    compete_core(workspace, config, candidates, test_command, options, &shell_runner)
+}
+
+/// The mean of `durations` in whole milliseconds, `None` when there are none.
+fn mean_millis(durations: &[Duration]) -> Option<u64> {
+    let count = u64::try_from(durations.len()).ok().filter(|count| *count > 0)?;
+    let total: u128 = durations.iter().map(Duration::as_millis).sum();
+    u64::try_from(total / u128::from(count)).ok()
+}
+
+fn compete_core(
+    workspace: &Path,
+    config: &BeastConfig,
+    candidates: &[Candidate],
+    test_command: &str,
+    options: &CompeteOptions,
+    runner: Runner,
+) -> Result<CompeteReport> {
     if candidates.len() < 2 {
         return Err(BeastError::Invalid("compete needs at least two candidate diffs".into()));
     }
@@ -320,13 +466,18 @@ pub fn compete_with_jobs(
     if test_command.trim().is_empty() {
         return Err(BeastError::Invalid("compete needs a test command".into()));
     }
+    if options.repeat == 0 {
+        return Err(BeastError::Invalid("compete --repeat must be at least 1".into()));
+    }
+    let repeat = options.repeat;
 
     // Every run names its worktrees apart, so two runs at once do not share or
     // remove each other's. A run that is killed leaves its worktrees behind.
     let run = uuid::Uuid::new_v4().simple().to_string();
     let run = &run[..8];
     let (base_tree, revision) = scratch(workspace, &format!("compete-{run}-base"))?;
-    let base = run_test_command(&base_tree.path, test_command)?;
+    let never = AtomicBool::new(false);
+    let base = runner(&base_tree.path, test_command, &never)?.run;
     let base_failures: BTreeSet<String> = base.failure_set().into_iter().collect();
 
     let base_index = beast_index::index_path(&base_tree.path).map_err(BeastError::Other)?;
@@ -336,9 +487,10 @@ pub fn compete_with_jobs(
     for index in 0..candidates.len() {
         trees.push(scratch(workspace, &format!("compete-{run}-{index}"))?.0);
     }
-    let evaluate = |candidate: &Candidate, tree: &Scratch| -> Result<CandidateResult> {
+    // A candidate before anything has been done to it.
+    let blank = |candidate: &Candidate| -> CandidateResult {
         let (lines_added, lines_removed) = changed_lines(&candidate.diff);
-        let mut result = CandidateResult {
+        CandidateResult {
             name: candidate.name.clone(),
             applied: false,
             apply_error: None,
@@ -349,61 +501,90 @@ pub fn compete_with_jobs(
             exit_code: None,
             new_failures: Vec::new(),
             verified: false,
-        };
+            status: CandidateStatus::Skipped,
+            flaky: false,
+            duration_ms: None,
+            runs: 0,
+            run_exit_codes: Vec::new(),
+        }
+    };
+    let evaluate = |index: usize, cancel: &AtomicBool| -> Result<CandidateResult> {
+        let (candidate, tree) = (&candidates[index], &trees[index]);
+        let mut result = blank(candidate);
         let policy = config.policy_for(&tree.path);
         match apply_unified_diff(&policy, "compete", &HashMap::new(), &candidate.diff) {
             Ok(_) => result.applied = true,
-            Err(error) => result.apply_error = Some(error),
+            Err(error) => {
+                result.apply_error = Some(error);
+                result.status = CandidateStatus::NotApplied;
+                return Ok(result);
+            }
         }
-        if result.applied {
-            let run = run_test_command(&tree.path, test_command)?;
-            result.exit_code = run.exit_code;
-            result.new_failures = run
+        // Each run is judged on its own against the base's failures.
+        let mut durations = Vec::new();
+        let mut verdicts = Vec::new();
+        for attempt in 0..repeat {
+            let measured = runner(&tree.path, test_command, cancel)?;
+            if measured.cancelled {
+                result.status = CandidateStatus::Cancelled;
+                result.duration_ms = mean_millis(&durations);
+                return Ok(result);
+            }
+            let new_failures: Vec<String> = measured
+                .run
                 .failure_set()
                 .into_iter()
                 .filter(|failure| !base_failures.contains(failure))
                 .collect();
-            result.verified = run.passed && result.new_failures.is_empty();
+            let verdict = measured.run.passed && new_failures.is_empty();
+            if attempt == 0 {
+                result.exit_code = measured.run.exit_code;
+                result.new_failures = new_failures;
+            }
+            durations.push(measured.elapsed);
+            verdicts.push(verdict);
+            result.runs = durations.len();
+            result.run_exit_codes.push(measured.run.exit_code);
+            result.duration_ms = mean_millis(&durations);
+            // Only a candidate that verified the first time is run again.
+            if attempt == 0 && !verdict {
+                break;
+            }
         }
+        result.flaky = verdicts.first() == Some(&true) && verdicts.iter().any(|v| !v);
+        result.verified = verdicts.first() == Some(&true) && !result.flaky;
+        result.status = if result.verified {
+            CandidateStatus::Verified
+        } else if result.flaky {
+            CandidateStatus::Flaky
+        } else {
+            CandidateStatus::Failed
+        };
         Ok(result)
     };
+
+    let outcomes =
+        schedule(candidates.len(), options.jobs, options.stop_at_first_verified, evaluate);
     let mut results = Vec::new();
-    let order: Vec<usize> = (0..candidates.len()).collect();
-    for batch in order.chunks(jobs.max(1)) {
-        let outcomes: Vec<Result<CandidateResult>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = batch
-                .iter()
-                .map(|&index| {
-                    let (evaluate, candidate, tree) =
-                        (&evaluate, &candidates[index], &trees[index]);
-                    scope.spawn(move || evaluate(candidate, tree))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle.join().unwrap_or_else(|_| {
-                        Err(BeastError::Other("a candidate's thread panicked".into()))
-                    })
-                })
-                .collect()
+    for (index, outcome) in outcomes.into_iter().enumerate() {
+        results.push(match outcome? {
+            Some(result) => result,
+            None => blank(&candidates[index]),
         });
-        for outcome in outcomes {
-            results.push(outcome?);
-        }
     }
 
-    let mut ranking = results;
-    // A stable sort keeps the given order among equals.
-    ranking.sort_by_key(|result| {
-        (
-            !result.verified,
-            if result.applied { result.new_failures.len() } else { usize::MAX },
-            result.lines_added + result.lines_removed,
-        )
-    });
-    let overlaps = overlaps(&ranking);
-    let winner = ranking.first().filter(|result| result.verified).map(|result| result.name.clone());
+    // Overlaps are listed in the order the candidates were given, so they do not
+    // change with the measured durations that reorder the ranking.
+    let overlaps = overlaps(&results);
+    let ranking = rank(results, options.stop_at_first_verified);
+    let named = |status: CandidateStatus| -> Vec<String> {
+        ranking.iter().filter(|r| r.status == status).map(|r| r.name.clone()).collect()
+    };
+    let (cancelled, skipped) = (named(CandidateStatus::Cancelled), named(CandidateStatus::Skipped));
+    let winner = ranking
+        .first()
+        .filter(|result| result.status == CandidateStatus::Verified)
+        .map(|result| result.name.clone());
     Ok(CompeteReport {
         base_revision: revision,
         base_exit_code: base.exit_code,
@@ -411,8 +592,107 @@ pub fn compete_with_jobs(
         ranking,
         overlaps,
         winner,
+        stop_at_first_verified: options.stop_at_first_verified,
+        repeat,
+        cancelled,
+        skipped,
         note: NOTE,
     })
+}
+
+/// Evaluate candidates `0..count` on up to `jobs` threads, each worker taking
+/// the next index not yet taken. `evaluate` gets the index and a flag that
+/// becomes true when the run is stopped; a runner is expected to end its
+/// command when it sees it.
+///
+/// With `stop_at_first_verified`, a result with status `Verified` sets the flag
+/// and every index not yet taken is left unevaluated (`None`). A failed
+/// evaluation also stops the rest, whatever the option. The outcome of each
+/// index is returned in input order, so what the caller does with them does
+/// not depend on the order they finished in.
+fn schedule<F>(
+    count: usize,
+    jobs: usize,
+    stop_at_first_verified: bool,
+    evaluate: F,
+) -> Vec<Result<Option<CandidateResult>>>
+where
+    F: Fn(usize, &AtomicBool) -> Result<CandidateResult> + Sync,
+{
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let slots: Mutex<Vec<Option<Result<Option<CandidateResult>>>>> =
+        Mutex::new((0..count).map(|_| None).collect());
+    let worker = || loop {
+        let index = next.fetch_add(1, Ordering::SeqCst);
+        if index >= count {
+            break;
+        }
+        let outcome = if stop.load(Ordering::SeqCst) {
+            Ok(None)
+        } else {
+            let outcome = evaluate(index, &stop);
+            match &outcome {
+                Ok(result)
+                    if stop_at_first_verified && result.status == CandidateStatus::Verified =>
+                {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                Err(_) => stop.store(true, Ordering::SeqCst),
+                Ok(_) => {}
+            }
+            outcome.map(Some)
+        };
+        if let Ok(mut slots) = slots.lock() {
+            slots[index] = Some(outcome);
+        }
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> =
+            (0..jobs.clamp(1, count.max(1))).map(|_| scope.spawn(worker)).collect();
+        for handle in handles {
+            if handle.join().is_err() {
+                stop.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    let slots = slots.into_inner().unwrap_or_default();
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.unwrap_or_else(|| Err(BeastError::Other("a candidate's thread panicked".into())))
+        })
+        .collect()
+}
+
+/// Order candidates, best first, as the module documentation describes. `results`
+/// is in the order the candidates were given; ties keep it. With
+/// `by_input_order` the verified candidates are not ordered by size or time:
+/// a run that stopped early did not compare them all, so the first verified in
+/// the order given is the pick.
+fn rank(mut results: Vec<CandidateResult>, by_input_order: bool) -> Vec<CandidateResult> {
+    let group = |result: &CandidateResult| match result.status {
+        CandidateStatus::Verified => 0u8,
+        CandidateStatus::Flaky => 1,
+        CandidateStatus::Failed | CandidateStatus::NotApplied => 2,
+        CandidateStatus::Cancelled => 3,
+        CandidateStatus::Skipped => 4,
+    };
+    // A stable sort keeps the given order among equals.
+    results.sort_by_key(|result| {
+        let size = result.lines_added + result.lines_removed;
+        let time = result.duration_ms.unwrap_or(u64::MAX);
+        match result.status {
+            CandidateStatus::Verified if by_input_order => (0u8, 0, 0, 0),
+            CandidateStatus::Verified | CandidateStatus::Flaky => (group(result), 0, size, time),
+            CandidateStatus::Failed | CandidateStatus::NotApplied => {
+                let failures = if result.applied { result.new_failures.len() } else { usize::MAX };
+                (group(result), failures, size, time)
+            }
+            CandidateStatus::Cancelled | CandidateStatus::Skipped => (group(result), 0, 0, 0),
+        }
+    });
+    results
 }
 
 /// One diff of a batch, applied after the ones before it.
@@ -848,6 +1128,387 @@ mod tests {
         ];
         assert!(compete(dir.path(), &config, &empty, "true").is_err());
         assert!(compete(dir.path(), &config, &twice[..1], " ").is_err());
+        assert!(!dir.path().join(".beast/worktrees").exists());
+    }
+
+    // ---- ranking, cancellation bookkeeping, and repeats, with a fake runner ----
+
+    fn fake_result(
+        name: &str,
+        status: CandidateStatus,
+        size: usize,
+        ms: Option<u64>,
+    ) -> CandidateResult {
+        CandidateResult {
+            name: name.into(),
+            applied: status != CandidateStatus::NotApplied && status != CandidateStatus::Skipped,
+            apply_error: None,
+            files: Vec::new(),
+            lines_added: size,
+            lines_removed: 0,
+            touches: Vec::new(),
+            exit_code: None,
+            new_failures: Vec::new(),
+            verified: status == CandidateStatus::Verified,
+            status,
+            flaky: status == CandidateStatus::Flaky,
+            duration_ms: ms,
+            runs: usize::from(ms.is_some()),
+            run_exit_codes: Vec::new(),
+        }
+    }
+
+    fn names(results: &[CandidateResult]) -> Vec<&str> {
+        results.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    #[test]
+    fn ranking_is_status_then_size_then_duration_then_input_order() {
+        use CandidateStatus::*;
+        let given = vec![
+            fake_result("skipped", Skipped, 1, None),
+            fake_result("cancelled", Cancelled, 1, None),
+            fake_result("failed-big", Failed, 9, Some(1)),
+            fake_result("flaky-tiny", Flaky, 1, Some(1)),
+            fake_result("verified-big-fast", Verified, 5, Some(1)),
+            fake_result("verified-small-slow", Verified, 2, Some(900)),
+            fake_result("verified-small-fast", Verified, 2, Some(10)),
+            fake_result("verified-small-fast-too", Verified, 2, Some(10)),
+            fake_result("failed-small", Failed, 3, Some(1)),
+            fake_result("not-applied", NotApplied, 1, None),
+            fake_result("flaky-big", Flaky, 8, Some(1)),
+        ];
+        let ranked = rank(given.clone(), false);
+        assert_eq!(
+            names(&ranked),
+            [
+                // Size first, then duration, then the order given.
+                "verified-small-fast",
+                "verified-small-fast-too",
+                "verified-small-slow",
+                "verified-big-fast",
+                // A flaky candidate is below every verified one, however small.
+                "flaky-tiny",
+                "flaky-big",
+                "failed-small",
+                "failed-big",
+                "not-applied",
+                "cancelled",
+                "skipped",
+            ]
+        );
+        // After stopping early the verified candidates were not all compared:
+        // the order given decides, not size or time.
+        let early = rank(given, true);
+        assert_eq!(
+            names(&early)[..4],
+            [
+                "verified-big-fast",
+                "verified-small-slow",
+                "verified-small-fast",
+                "verified-small-fast-too"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_duration_ranks_after_a_measured_one() {
+        use CandidateStatus::*;
+        let ranked = rank(
+            vec![
+                fake_result("none", Verified, 1, None),
+                fake_result("some", Verified, 1, Some(5000)),
+            ],
+            false,
+        );
+        assert_eq!(names(&ranked), ["some", "none"]);
+    }
+
+    #[test]
+    fn schedule_one_job_stops_after_the_first_verified_and_skips_the_rest() {
+        use CandidateStatus::*;
+        let started = Mutex::new(Vec::new());
+        let outcomes = schedule(4, 1, true, |index, _stop| {
+            started.lock().unwrap().push(index);
+            let status = if index == 1 { Verified } else { Failed };
+            Ok(fake_result(&index.to_string(), status, 1, Some(1)))
+        });
+        assert_eq!(*started.lock().unwrap(), [0, 1], "2 and 3 must never start");
+        let shape: Vec<Option<CandidateStatus>> =
+            outcomes.into_iter().map(|o| o.unwrap().map(|r| r.status)).collect();
+        assert_eq!(shape, [Some(Failed), Some(Verified), None, None]);
+    }
+
+    #[test]
+    fn schedule_without_the_option_runs_everything_even_after_a_verified_one() {
+        let outcomes = schedule(3, 2, false, |index, stop| {
+            assert!(!stop.load(Ordering::SeqCst), "nothing sets the flag without the option");
+            Ok(fake_result(&index.to_string(), CandidateStatus::Verified, 1, Some(1)))
+        });
+        assert!(outcomes.iter().all(|o| matches!(o, Ok(Some(_)))));
+    }
+
+    #[test]
+    fn schedule_with_jobs_hands_a_running_candidate_the_stop_flag_and_skips_unstarted_ones() {
+        use CandidateStatus::*;
+        let outcomes = schedule(4, 2, true, |index, stop| {
+            if index == 0 {
+                // Index 0 runs until the flag is set, as a runner does until it kills its command.
+                let begun = std::time::Instant::now();
+                while !stop.load(Ordering::SeqCst) && begun.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let status = if stop.load(Ordering::SeqCst) { Cancelled } else { Failed };
+                return Ok(fake_result("0", status, 1, None));
+            }
+            Ok(fake_result(
+                &index.to_string(),
+                if index == 1 { Verified } else { Failed },
+                1,
+                Some(1),
+            ))
+        });
+        let shape: Vec<Option<CandidateStatus>> =
+            outcomes.into_iter().map(|o| o.unwrap().map(|r| r.status)).collect();
+        // The worker that verified index 1 set the flag before it took another index.
+        assert_eq!(shape, [Some(Cancelled), Some(Verified), None, None]);
+    }
+
+    #[test]
+    fn schedule_stops_after_an_error_and_returns_it_in_place() {
+        let outcomes = schedule(3, 1, false, |index, _| {
+            if index == 1 {
+                return Err(BeastError::Other("boom".into()));
+            }
+            Ok(fake_result(&index.to_string(), CandidateStatus::Failed, 1, Some(1)))
+        });
+        assert!(matches!(outcomes[0], Ok(Some(_))));
+        assert!(outcomes[1].is_err());
+        assert!(matches!(outcomes[2], Ok(None)));
+    }
+
+    /// What a fake test command does, read from the candidate's `answer.txt`.
+    /// `pass:N` exits 0 after N ms and ignores a cancel; `cancellable:N` is the
+    /// same but is killed by one; `wait` runs until cancelled; `flaky` alternates
+    /// pass and fail on a counter; anything else fails.
+    fn fake_runner(
+        counter: &AtomicUsize,
+    ) -> impl Fn(&Path, &str, &AtomicBool) -> Result<Measured> + Sync + '_ {
+        move |dir, _command, cancel| {
+            let answer = fs::read_to_string(dir.join("answer.txt")).unwrap();
+            let answer = answer.trim();
+            let begun = std::time::Instant::now();
+            let finish = |exit: i32, cancelled: bool| {
+                Ok(Measured {
+                    run: TestRun {
+                        exit_code: (!cancelled).then_some(exit),
+                        passed: exit == 0 && !cancelled,
+                        failures: Vec::new(),
+                        output: String::new(),
+                    },
+                    elapsed: begun.elapsed(),
+                    cancelled,
+                })
+            };
+            let nap = |ms: u64, interruptible: bool| {
+                let end = begun + Duration::from_millis(ms);
+                while std::time::Instant::now() < end {
+                    if interruptible && cancel.load(Ordering::SeqCst) {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                false
+            };
+            if let Some(ms) = answer.strip_prefix("pass:") {
+                nap(ms.parse().unwrap(), false);
+                finish(0, false)
+            } else if let Some(ms) = answer.strip_prefix("cancellable:") {
+                let cancelled = nap(ms.parse().unwrap(), true);
+                finish(0, cancelled)
+            } else if answer == "wait" {
+                let cancelled = nap(10_000, true);
+                finish(1, cancelled)
+            } else if answer == "flaky" {
+                let call = counter.fetch_add(1, Ordering::SeqCst);
+                finish(i32::from(call % 2 == 1), false)
+            } else {
+                finish(1, false)
+            }
+        }
+    }
+
+    fn candidate(name: &str, answer: &str) -> Candidate {
+        Candidate { name: name.into(), diff: diff("answer.txt", "0", answer) }
+    }
+
+    fn run_fake(
+        candidates: &[Candidate],
+        options: CompeteOptions,
+    ) -> (CompeteReport, tempfile::TempDir) {
+        let dir = repo();
+        let counter = AtomicUsize::new(0);
+        let runner = fake_runner(&counter);
+        let report =
+            compete_core(dir.path(), &config(dir.path()), candidates, "fake", &options, &runner)
+                .unwrap();
+        (report, dir)
+    }
+
+    fn status_of(report: &CompeteReport, name: &str) -> CandidateStatus {
+        report.ranking.iter().find(|r| r.name == name).unwrap().status
+    }
+
+    #[test]
+    fn stop_at_first_verified_cancels_the_running_candidate_and_skips_the_unstarted_ones() {
+        let candidates = [
+            candidate("slow", "wait"),
+            candidate("quick", "pass:20"),
+            candidate("later", "pass:1"),
+            candidate("last", "pass:1"),
+        ];
+        let options = CompeteOptions { jobs: 2, stop_at_first_verified: true, repeat: 1 };
+        let began = std::time::Instant::now();
+        let (report, dir) = run_fake(&candidates, options);
+        assert!(
+            began.elapsed() < Duration::from_secs(8),
+            "the waiting candidate was not cancelled"
+        );
+        assert_eq!(report.winner.as_deref(), Some("quick"), "{report:?}");
+        assert_eq!(status_of(&report, "slow"), CandidateStatus::Cancelled);
+        assert_eq!(status_of(&report, "later"), CandidateStatus::Skipped);
+        assert_eq!(status_of(&report, "last"), CandidateStatus::Skipped);
+        assert_eq!(report.cancelled, ["slow"]);
+        assert_eq!(report.skipped, ["later", "last"]);
+        // Neither is a failure: no verdict, no exit code, no new failure.
+        for name in ["slow", "later"] {
+            let result = report.ranking.iter().find(|r| r.name == name).unwrap();
+            assert!(
+                !result.verified && result.exit_code.is_none() && result.new_failures.is_empty()
+            );
+        }
+        assert!(report.ranking[0].verified);
+        // Cancelled and skipped candidates come last, and the workspace is untouched.
+        let order: Vec<&str> = names(&report.ranking);
+        assert_eq!(order, ["quick", "slow", "later", "last"]);
+        assert_eq!(fs::read_to_string(dir.path().join("answer.txt")).unwrap(), "0\n");
+        assert_eq!(fs::read_dir(dir.path().join(".beast/worktrees")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn with_stop_the_winner_is_first_in_input_order_among_those_that_finished() {
+        // `early` is given first but takes longer and does not notice the cancel;
+        // `quick` verifies first by the clock. Both finished verified, and the
+        // earlier one in the input order wins even though `quick` was first.
+        let candidates = [candidate("early", "pass:400"), candidate("quick", "pass:10")];
+        let options = CompeteOptions { jobs: 2, stop_at_first_verified: true, repeat: 1 };
+        let (report, _dir) = run_fake(&candidates, options);
+        assert_eq!(report.winner.as_deref(), Some("early"), "{report:?}");
+        assert_eq!(status_of(&report, "quick"), CandidateStatus::Verified);
+        assert!(report.cancelled.is_empty() && report.skipped.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn one_job_with_stop_skips_everything_after_the_first_verified_candidate() {
+        let candidates =
+            [candidate("bad", "x"), candidate("good", "pass:1"), candidate("never", "pass:1")];
+        let options = CompeteOptions { jobs: 1, stop_at_first_verified: true, repeat: 1 };
+        let (report, _dir) = run_fake(&candidates, options);
+        assert_eq!(report.winner.as_deref(), Some("good"));
+        assert_eq!(status_of(&report, "bad"), CandidateStatus::Failed);
+        assert_eq!(status_of(&report, "never"), CandidateStatus::Skipped);
+        assert!(report.cancelled.is_empty());
+        assert_eq!(report.skipped, ["never"]);
+    }
+
+    #[test]
+    fn without_stop_every_candidate_runs_and_the_smaller_verified_one_wins() {
+        let candidates = [
+            Candidate {
+                name: "big".into(),
+                diff: format!(
+                    "{}{}",
+                    diff("answer.txt", "0", "pass:1"),
+                    diff("note.txt", "a", "b")
+                ),
+            },
+            candidate("small", "pass:1"),
+        ];
+        let (report, _dir) = run_fake(&candidates, CompeteOptions::default());
+        assert_eq!(report.winner.as_deref(), Some("small"));
+        assert!(report.cancelled.is_empty() && report.skipped.is_empty());
+        assert!(!report.stop_at_first_verified && report.repeat == 1);
+    }
+
+    #[test]
+    fn duration_breaks_a_tie_in_size_but_never_outranks_size_or_status() {
+        let candidates = [
+            candidate("slow", "pass:200"),
+            candidate("fast", "pass:5"),
+            // Fastest of all but a larger change.
+            Candidate {
+                name: "big-fast".into(),
+                diff: format!(
+                    "{}{}",
+                    diff("answer.txt", "0", "pass:1"),
+                    diff("note.txt", "a", "b")
+                ),
+            },
+            // Fastest and smallest, but it fails.
+            candidate("failing", "x"),
+        ];
+        let (report, _dir) = run_fake(&candidates, CompeteOptions::default());
+        assert_eq!(names(&report.ranking), ["fast", "slow", "big-fast", "failing"], "{report:?}");
+        let fast = &report.ranking[0];
+        let slow = &report.ranking[1];
+        assert!(fast.duration_ms.unwrap() < slow.duration_ms.unwrap(), "{fast:?} {slow:?}");
+        assert!(slow.duration_ms.unwrap() >= 190, "{slow:?}");
+        assert_eq!((fast.runs, slow.runs), (1, 1));
+    }
+
+    #[test]
+    fn a_candidate_whose_repeats_disagree_is_flaky_ranks_below_verified_and_never_wins() {
+        // The counter alternates pass and fail, so the first run verifies and the second does not.
+        let candidates = [candidate("flaky", "flaky"), candidate("steady", "pass:1")];
+        let options = CompeteOptions { jobs: 1, stop_at_first_verified: false, repeat: 3 };
+        let (report, _dir) = run_fake(&candidates, options);
+        let flaky = report.ranking.iter().find(|r| r.name == "flaky").unwrap();
+        assert_eq!(flaky.status, CandidateStatus::Flaky, "{flaky:?}");
+        assert!(flaky.flaky && !flaky.verified, "{flaky:?}");
+        assert_eq!(flaky.run_exit_codes, [Some(0), Some(1), Some(0)]);
+        assert_eq!(report.winner.as_deref(), Some("steady"));
+        assert_eq!(names(&report.ranking), ["steady", "flaky"]);
+        let steady = &report.ranking[0];
+        assert_eq!((steady.runs, steady.run_exit_codes.len()), (3, 3), "{steady:?}");
+        assert!(steady.verified && !steady.flaky);
+        assert_eq!(report.repeat, 3);
+
+        // Only a flaky candidate verified: there is no winner.
+        let only = [candidate("flaky", "flaky"), candidate("bad", "x")];
+        let (report, _dir) = run_fake(&only, options);
+        assert!(report.winner.is_none(), "{report:?}");
+        assert_eq!(status_of(&report, "flaky"), CandidateStatus::Flaky);
+        // A single run cannot see the flakiness: that is why `repeat` exists.
+        let (report, _dir) = run_fake(&only, CompeteOptions::default());
+        assert_eq!(report.winner.as_deref(), Some("flaky"));
+    }
+
+    #[test]
+    fn a_failing_candidate_is_not_repeated_and_a_zero_repeat_is_refused() {
+        let candidates = [candidate("bad", "x"), candidate("good", "pass:1")];
+        let options = CompeteOptions { jobs: 1, stop_at_first_verified: false, repeat: 4 };
+        let (report, _dir) = run_fake(&candidates, options);
+        let bad = report.ranking.iter().find(|r| r.name == "bad").unwrap();
+        assert_eq!((bad.runs, bad.status), (1, CandidateStatus::Failed), "{bad:?}");
+        let dir = repo();
+        let counter = AtomicUsize::new(0);
+        let runner = fake_runner(&counter);
+        let zero = CompeteOptions { repeat: 0, ..CompeteOptions::default() };
+        let error =
+            compete_core(dir.path(), &config(dir.path()), &candidates, "fake", &zero, &runner)
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("repeat"), "{error}");
         assert!(!dir.path().join(".beast/worktrees").exists());
     }
 }

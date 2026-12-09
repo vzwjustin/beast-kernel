@@ -33,8 +33,9 @@ pub(crate) const DESCRIPTION: &str =
      with backoff\", and returns the definitions whose name, path, or comment share its words, best \
      first (limit, default 10, at most 50). Each line gives the score and its parts: name, path, \
      doc, callers (call sites with the same name), and dirty (the file has uncommitted changes). \
-     It is lexical word matching, not semantic search: a definition that does not use the words \
-     is not found.";
+     A definition in test code (a #[cfg(test)] module, a #[test] function, a tests directory) \
+     ranks lower unless the task mentions tests; its line says so. It is lexical word \
+     matching, not semantic search: a definition that does not use the words is not found.";
 
 /// The most lines one answer returns.
 const ANSWER_LINES: usize = 200;
@@ -73,7 +74,7 @@ fn search_lines(
     }
     let mut lines = vec![format!(
         "lexical word match over symbol names, paths, and comments (not semantic search){}; \
-         each line shows its score parts",
+         test code ranks lower unless the task mentions tests; each line shows its score parts",
         if dirty.is_none() { "; git status unavailable, so no dirty bonus" } else { "" }
     )];
     lines.extend(ranked.iter().map(beast_index::RankedSymbol::explain));
@@ -233,6 +234,39 @@ mod tests {
         assert!(lines[1].contains("(1 call site(s) by name)"), "{}", out.content);
         // The sources are untracked, so git lists them as changed.
         assert!(lines[1].contains("dirty 0.50"), "{}", out.content);
+    }
+
+    #[test]
+    fn search_ranks_production_code_above_the_test_named_after_it_unless_asked_for_tests() {
+        let dir = workspace_with_sources();
+        std::fs::write(
+            dir.path().join("src/queue.rs"),
+            "pub fn drain_queue() {}\n\n\
+             #[cfg(test)]\n\
+             mod tests {\n\
+             \x20   #[test]\n\
+             \x20   fn drain_queue_removes_every_queued_job_and_reports_the_count() {}\n\
+             }\n",
+        )
+        .unwrap();
+        let task = "drain the queue and remove every queued job";
+        let out = ask(dir.path(), "search", task, None);
+        assert!(!out.is_error, "{}", out.content);
+        let lines: Vec<&str> = out.content.lines().collect();
+        assert!(lines[0].contains("test code ranks lower"), "{}", out.content);
+        assert!(lines[1].starts_with("src/queue.rs:1 drain_queue (fn)"), "{}", out.content);
+        let test_line = lines
+            .iter()
+            .find(|line| line.contains("drain_queue_removes_every_queued_job"))
+            .unwrap_or_else(|| panic!("{}", out.content));
+        assert!(test_line.contains("; test code, word-match parts x0.30;"), "{test_line}");
+
+        // A task that is about tests is not demoted.
+        let out =
+            ask(dir.path(), "search", "test that drains the queue and removes every job", None);
+        let lines: Vec<&str> = out.content.lines().collect();
+        assert!(lines[1].contains("drain_queue_removes_every_queued_job"), "{}", out.content);
+        assert!(!out.content.contains("test code, word-match"), "{}", out.content);
     }
 
     #[test]

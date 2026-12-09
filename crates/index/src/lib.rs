@@ -20,9 +20,19 @@
 //! through a name that a Python `import` or `from pkg import mod`, or a
 //! TypeScript or JavaScript default import, `import * as`, or `require`, binds
 //! to an indexed file (an [`ImportBinding`]) is followed to that file by
-//! [`callers_of`], [`impact`] and [`tests_affected`]. Shadowing of the bound
-//! name, a re-export chain (`__init__.py` or `index.ts` that forwards a name),
-//! `module.exports =` and path aliases are not followed.
+//! [`callers_of`], [`impact`] and [`tests_affected`]. So is a bare call of a
+//! name that a Python `from pkg import f` or a TypeScript or JavaScript
+//! `import { f } from "./dir"` takes from an indexed module (a [`NamedImport`]),
+//! and, in Rust, a call `module::f()` whose qualifier names one indexed module
+//! file or inline `mod` that defines `f`. A name that module forwards is
+//! followed to the file that defines it, through at most four re-exports:
+//! `from .mod import f [as g]` and `from .mod import *` in Python,
+//! `export { f [as g] } from "./mod"` and `export * from "./mod"` in TypeScript
+//! or JavaScript. A re-export chain that loops, is longer, or reaches a name two
+//! star re-exports both define stays unresolved, and so does a name the file
+//! only forwards some other way (an assignment, `import { f } ... export { f }`,
+//! `__all__`, `module.exports =`, a Rust `pub use`). Shadowing of the bound name
+//! and path aliases are not followed.
 //!
 //! [`search_content`] is a separate literal line scan of the same source files.
 //! A comment or a string can match there without becoming a symbol.
@@ -38,6 +48,7 @@ use walkdir::WalkDir;
 
 mod mutation;
 mod npm_graph;
+mod rust_path;
 mod workspace_glob;
 
 pub use mutation::{mutation_sites, sample_sites, MutationSite};
@@ -211,6 +222,64 @@ pub struct DefaultExport {
     pub name: Option<String>,
 }
 
+/// How a [`NamedImport`] names something in another module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamedKind {
+    /// Python `from mod import a [as b]`, or TypeScript or JavaScript
+    /// `import { a [as b] } from "./mod"`: binds `b` (or `a`) in the file. In a
+    /// Python file it is also an export of that name, which is how
+    /// `from .mod import f` in `__init__.py` forwards `f`.
+    Import,
+    /// TypeScript or JavaScript `export { a [as b] } from "./mod"`: exports
+    /// `b` (or `a`) from the file without binding it.
+    ReExport,
+    /// Python `from mod import *`, or TypeScript or JavaScript
+    /// `export * from "./mod"`: every name `mod` exports is exported here.
+    Star,
+}
+
+impl NamedKind {
+    /// Whether a statement of this kind in `file` makes the name visible to
+    /// files that import `file`.
+    fn exports(self, file: &str) -> bool {
+        match self {
+            Self::ReExport | Self::Star => true,
+            Self::Import => file.ends_with(".py"),
+        }
+    }
+}
+
+/// A name taken from another module by a `from ... import` (Python), an
+/// `import { ... } from` or an `export ... from` (TypeScript or JavaScript)
+/// statement, and the indexed file that module is.
+///
+/// `local` is the name the statement binds or exports ([`None`] for a star).
+/// `name` is the name looked up in the module (`f` for `from .mod import f as
+/// g`, and `default` for `export { default as g } from`). `spec` is the module
+/// as written (`.mod`, or the specifier string). `resolved` is the indexed file
+/// the module is, set when the index is built: [`None`] when it is not indexed,
+/// not relative (TypeScript), or matches more than one file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedImport {
+    pub file: String,
+    pub local: Option<String>,
+    pub name: String,
+    pub spec: String,
+    pub kind: NamedKind,
+    pub resolved: Option<String>,
+}
+
+/// A Rust `mod name { ... }` with a body, so the module is the file it is
+/// written in. A `mod name;` declaration is not recorded: its module is the
+/// file `name.rs` or `name/mod.rs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RustModule {
+    pub file: String,
+    pub name: String,
+    pub line: u32,
+    pub end_line: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CodeIndex {
     pub symbols: Vec<Symbol>,
@@ -220,6 +289,12 @@ pub struct CodeIndex {
     /// the indexed file each resolves to. See [`ImportBinding`].
     pub bindings: Vec<ImportBinding>,
     pub default_exports: Vec<DefaultExport>,
+    /// Names taken from a module by name, and re-exports. See [`NamedImport`].
+    pub named_imports: Vec<NamedImport>,
+    /// Rust modules written inline in a file. See [`RustModule`].
+    pub rust_modules: Vec<RustModule>,
+    /// Every source file the index read, as the symbols store its path.
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -262,6 +337,8 @@ struct CachedFile {
     tests: Vec<TestSite>,
     bindings: Vec<ImportBinding>,
     default_exports: Vec<DefaultExport>,
+    named_imports: Vec<NamedImport>,
+    rust_modules: Vec<RustModule>,
 }
 
 /// Parsed files kept between calls of [`index_path_cached`], so a file whose
@@ -327,6 +404,8 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
                     tests: fresh.tests,
                     bindings: fresh.bindings,
                     default_exports: fresh.default_exports,
+                    named_imports: fresh.named_imports,
+                    rust_modules: fresh.rust_modules,
                 },
             );
             parsed += 1;
@@ -339,6 +418,8 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
             index.tests.extend(file.tests.iter().cloned());
             index.bindings.extend(file.bindings.iter().cloned());
             index.default_exports.extend(file.default_exports.iter().cloned());
+            index.named_imports.extend(file.named_imports.iter().cloned());
+            index.rust_modules.extend(file.rust_modules.iter().cloned());
         }
         files.push(relative.clone());
         seen.insert(relative);
@@ -465,6 +546,7 @@ fn parse_python(path: &str, text: &str, index: &mut CodeIndex) {
         let bindings = python_bindings(path, tree.root_node(), source);
         let modules = binding_roots(&bindings);
         index.bindings.extend(bindings);
+        index.named_imports.extend(python_named_imports(path, tree.root_node(), source));
         collect_definitions_and_calls(
             path,
             source,
@@ -504,6 +586,7 @@ fn parse_typescript_with(
         let namespaces = binding_roots(&scan.bindings);
         index.bindings.extend(scan.bindings);
         index.default_exports.extend(scan.default_export);
+        index.named_imports.extend(scan.named);
         for specifier in scan.requires {
             push_import(index, path, &format!("require({specifier:?})"));
         }
@@ -569,6 +652,16 @@ fn syntax_tree(text: &str, language: tree_sitter::Language) -> Option<tree_sitte
 /// Calls in the arguments of a standard macro are added by
 /// [`collect_rust_macro_calls`].
 fn collect_rust_symbols(path: &str, source: &[u8], node: Node<'_>, index: &mut CodeIndex) {
+    if node.kind() == "mod_item" && node.child_by_field_name("body").is_some() {
+        if let Some(name) = field_text(node, source, "name") {
+            index.rust_modules.push(RustModule {
+                file: path.to_string(),
+                name,
+                line: node_line(node),
+                end_line: node_end_line(node),
+            });
+        }
+    }
     if let Some((name, kind)) = rust_symbol(node, source) {
         if node.kind() == "function_item" && rust_test_attribute(node, source) {
             push_test(index, path, &name, node);
@@ -852,10 +945,62 @@ fn python_bindings(path: &str, root: Node<'_>, source: &[u8]) -> Vec<ImportBindi
     bindings
 }
 
+/// Every name a Python `from module import ...` statement takes, in source
+/// order: `from .mod import f as g` is a [`NamedImport`] with local `g`, name
+/// `f` and spec `.mod`, and `from .mod import *` is a [`NamedKind::Star`] of
+/// the spec `.mod`. A statement anywhere in the file counts, including inside a
+/// function or a `try` block, because the scan does not track scopes.
+fn python_named_imports(path: &str, root: Node<'_>, source: &[u8]) -> Vec<NamedImport> {
+    let mut found = Vec::new();
+    visit_nodes(root, &mut |node| {
+        if node.kind() != "import_from_statement" {
+            return;
+        }
+        let Some(spec) = field_text(node, source, "module_name") else {
+            return;
+        };
+        let mut push = |local: Option<String>, name: String, kind: NamedKind| {
+            found.push(NamedImport {
+                file: path.to_string(),
+                local,
+                name,
+                spec: spec.clone(),
+                kind,
+                resolved: None,
+            });
+        };
+        let mut cursor = node.walk();
+        if node.children(&mut cursor).any(|child| child.kind() == "wildcard_import") {
+            push(None, "*".to_string(), NamedKind::Star);
+            return;
+        }
+        let mut cursor = node.walk();
+        for imported in node.children_by_field_name("name", &mut cursor) {
+            let (member, local) = match imported.kind() {
+                "dotted_name" => {
+                    let text = node_text(imported, source);
+                    (text.clone(), text)
+                }
+                "aliased_import" => {
+                    (field_text(imported, source, "name"), field_text(imported, source, "alias"))
+                }
+                _ => continue,
+            };
+            if let (Some(member), Some(local)) = (member, local) {
+                push(Some(local), member, NamedKind::Import);
+            }
+        }
+    });
+    found
+}
+
 /// What the import statements, `require` calls and default export of one
 /// TypeScript or JavaScript file say.
 struct TypescriptScan {
     bindings: Vec<ImportBinding>,
+    /// `import { a as b } from "./x"`, `export { a as b } from "./x"` and
+    /// `export * from "./x"`.
+    named: Vec<NamedImport>,
     default_export: Option<DefaultExport>,
     /// The string of every `require("...")` call, bound to a name or not.
     requires: Vec<String>,
@@ -905,18 +1050,66 @@ fn default_export_name(statement: Node<'_>, source: &[u8]) -> Option<String> {
     }
 }
 
+/// `(name, local)` for each `import_specifier` or `export_specifier` under
+/// `clause`: `a as b` is `("a", "b")` and `a` is `("a", "a")`. A specifier whose
+/// name is a string literal is skipped.
+fn specifier_names(clause: Node<'_>, source: &[u8]) -> Vec<(String, String)> {
+    let mut cursor = clause.walk();
+    clause
+        .named_children(&mut cursor)
+        .filter(|child| matches!(child.kind(), "import_specifier" | "export_specifier"))
+        .filter_map(|specifier| {
+            let name = specifier
+                .child_by_field_name("name")
+                .filter(|name| name.kind() != "string")
+                .and_then(|name| node_text(name, source))?;
+            let local = specifier
+                .child_by_field_name("alias")
+                .filter(|alias| alias.kind() != "string")
+                .and_then(|alias| node_text(alias, source))
+                .unwrap_or_else(|| name.clone());
+            Some((name, local))
+        })
+        .collect()
+}
+
+/// Record a [`NamedImport`] of `scan` when the statement has a string module.
+fn scan_named(
+    scan: &mut TypescriptScan,
+    path: &str,
+    (local, name): (Option<String>, String),
+    spec: Option<String>,
+    kind: NamedKind,
+) {
+    if let Some(spec) = spec {
+        scan.named.push(NamedImport {
+            file: path.to_string(),
+            local,
+            name,
+            spec,
+            kind,
+            resolved: None,
+        });
+    }
+}
+
 /// Bindings, `require` calls and the default export of a TypeScript, TSX or
 /// JavaScript file.
 ///
 /// `import foo from "./foo"` binds `foo` ([`BindingKind::TsDefault`]),
 /// `import * as ns from "./x"` binds `ns` ([`BindingKind::TsNamespace`]), and
 /// `const x = require("./x")` or `import x = require("./x")` binds `x`
-/// ([`BindingKind::TsRequire`]). A named import binds nothing, and neither
+/// ([`BindingKind::TsRequire`]). A named import binds no module (it is a
+/// [`NamedImport`], as are `export { a } from` and `export * from`), and neither
 /// does a destructuring `require`. The default export is recorded for the
 /// `export default` statement at any depth; a file with two keeps the first.
 fn typescript_import_scan(path: &str, root: Node<'_>, source: &[u8]) -> TypescriptScan {
-    let mut scan =
-        TypescriptScan { bindings: Vec::new(), default_export: None, requires: Vec::new() };
+    let mut scan = TypescriptScan {
+        bindings: Vec::new(),
+        named: Vec::new(),
+        default_export: None,
+        requires: Vec::new(),
+    };
     let bind = |scan: &mut TypescriptScan, local: Option<String>, spec: Option<String>, kind| {
         if let (Some(local), Some(spec)) = (local, spec) {
             scan.bindings.push(ImportBinding {
@@ -954,6 +1147,17 @@ fn typescript_import_scan(path: &str, root: Node<'_>, source: &[u8]) -> Typescri
                                         spec.clone(),
                                         BindingKind::TsNamespace,
                                     );
+                                }
+                                "named_imports" => {
+                                    for (name, local) in specifier_names(part, source) {
+                                        scan_named(
+                                            &mut scan,
+                                            path,
+                                            (Some(local), name),
+                                            spec.clone(),
+                                            NamedKind::Import,
+                                        );
+                                    }
                                 }
                                 _ => {}
                             }
@@ -997,6 +1201,27 @@ fn typescript_import_scan(path: &str, root: Node<'_>, source: &[u8]) -> Typescri
                     file: path.to_string(),
                     name: default_export_name(node, source),
                 });
+            }
+            let spec = node.child_by_field_name("source").and_then(|s| string_value(s, source));
+            if spec.is_some() {
+                let mut cursor = node.walk();
+                let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
+                if let Some(clause) = children.iter().find(|child| child.kind() == "export_clause")
+                {
+                    for (name, local) in specifier_names(*clause, source) {
+                        scan_named(
+                            &mut scan,
+                            path,
+                            (Some(local), name),
+                            spec.clone(),
+                            NamedKind::ReExport,
+                        );
+                    }
+                } else if children.iter().any(|child| child.kind() == "*")
+                    && !children.iter().any(|child| child.kind() == "namespace_export")
+                {
+                    scan_named(&mut scan, path, (None, "*".to_string()), spec, NamedKind::Star);
+                }
             }
         }
         _ => {}
@@ -1613,7 +1838,20 @@ fn resolve_python(
     let module = segments.join("/");
     let (module_file, package_file) = (format!("{module}.py"), format!("{module}/__init__.py"));
     if segments.is_empty() {
-        return None;
+        // `from . import f` names the importer's own package.
+        if dots == 0 || from_import {
+            return None;
+        }
+        let mut base = directory_of(importer);
+        for _ in 1..dots {
+            if base.is_empty() {
+                return None;
+            }
+            base = directory_of(base);
+        }
+        return files
+            .get(in_directory(base, "__init__.py").as_str())
+            .map(|file| (*file).to_string());
     }
     let mut found: Vec<&str> = Vec::new();
     if dots == 0 {
@@ -1670,10 +1908,11 @@ fn resolve_python(
 /// through a name that is also bound by a Python `import` or a TypeScript
 /// `import * as` stays a path call, as it always did.
 fn link_bindings(index: &mut CodeIndex, files: &[String]) {
-    if index.bindings.is_empty() {
+    index.files = files.to_vec();
+    if index.bindings.is_empty() && index.named_imports.is_empty() {
         return;
     }
-    let (resolved, demoted) = {
+    let (resolved, demoted, named) = {
         let file_set: HashSet<&str> = files.iter().map(String::as_str).collect();
         let defs: HashSet<(&str, &str)> = index
             .symbols
@@ -1731,33 +1970,87 @@ fn link_bindings(index: &mut CodeIndex, files: &[String]) {
             })
             .map(|(position, _)| position)
             .collect();
-        (resolved, demoted)
+        let named: Vec<Option<String>> = index
+            .named_imports
+            .iter()
+            .map(|import| {
+                if import.file.ends_with(".py") {
+                    resolve_python(&file_set, &defs, &import.file, &import.spec, false)
+                } else {
+                    resolve_typescript(&file_set, &import.file, &import.spec)
+                }
+            })
+            .collect();
+        (resolved, demoted, named)
     };
     for (binding, resolved) in index.bindings.iter_mut().zip(resolved) {
         binding.resolved = resolved;
+    }
+    for (import, resolved) in index.named_imports.iter_mut().zip(named) {
+        import.resolved = resolved;
     }
     for position in demoted {
         index.symbols[position].call_form = Some(CallForm::Method);
     }
 }
 
+/// How a call reaches the file a [`Link`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkKind {
+    /// `mod.f()` or `ns.f()` through a module binding, or `module::f()` in Rust.
+    Path,
+    /// A bare call of a TypeScript or JavaScript default import's local name.
+    Default,
+    /// A bare call of a name a Python `from mod import f` or a TypeScript
+    /// `import { f } from "./mod"` took from a module.
+    Named,
+}
+
 /// Where a call resolves to through an import binding.
 struct Link<'a> {
-    /// The indexed file the call reaches.
+    /// The indexed file the call reaches: the file that defines the name, after
+    /// following re-exports.
     file: &'a str,
     /// The name the call has in that file. [`None`] for a default import whose
     /// export is anonymous.
     name: Option<&'a str>,
-    /// The call is a bare call of a default import's local name.
-    default_import: bool,
+    kind: LinkKind,
+    /// The file the import named, when the definition is in another file that
+    /// it re-exports (an `__init__.py` or an `index.ts`).
+    via: Option<&'a str>,
 }
+
+impl Link<'_> {
+    /// `, re-exported by pkg/__init__.py` when the definition is in a file the
+    /// import reached through another one, else nothing.
+    fn through(&self) -> String {
+        self.via.map_or_else(String::new, |via| format!(", re-exported by {via}"))
+    }
+}
+
+/// A definition found by following re-exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Origin<'a> {
+    file: &'a str,
+    name: Option<&'a str>,
+}
+
+/// How many re-exports are followed from the file an import names to the file
+/// that defines the name. A longer chain is not resolved.
+const MAX_REEXPORT_HOPS: usize = 4;
 
 /// Import bindings, default exports and definitions of an index, looked up by
 /// file, for the queries that follow a call to the file that defines it.
 struct Linker<'a> {
     bindings: HashMap<&'a str, Vec<&'a ImportBinding>>,
+    /// The names each file takes from a module by name (kind
+    /// [`NamedKind::Import`]).
+    named: HashMap<&'a str, Vec<&'a NamedImport>>,
+    /// The names each file forwards: what [`NamedKind::exports`] allows.
+    exports: HashMap<&'a str, Vec<&'a NamedImport>>,
     defaults: HashMap<&'a str, Option<&'a str>>,
     defs: HashSet<(&'a str, &'a str)>,
+    rust: rust_path::RustPaths<'a>,
 }
 
 impl<'a> Linker<'a> {
@@ -1766,8 +2059,20 @@ impl<'a> Linker<'a> {
         for binding in index.bindings.iter().filter(|binding| binding.resolved.is_some()) {
             bindings.entry(binding.file.as_str()).or_default().push(binding);
         }
+        let mut named: HashMap<&str, Vec<&NamedImport>> = HashMap::new();
+        let mut exports: HashMap<&str, Vec<&NamedImport>> = HashMap::new();
+        for import in &index.named_imports {
+            if import.kind == NamedKind::Import {
+                named.entry(import.file.as_str()).or_default().push(import);
+            }
+            if import.kind.exports(&import.file) {
+                exports.entry(import.file.as_str()).or_default().push(import);
+            }
+        }
         Self {
             bindings,
+            named,
+            exports,
             defaults: index
                 .default_exports
                 .iter()
@@ -1779,34 +2084,179 @@ impl<'a> Linker<'a> {
                 .filter(|symbol| symbol.kind != "call")
                 .map(|symbol| (symbol.path.as_str(), symbol.name.as_str()))
                 .collect(),
+            rust: rust_path::RustPaths::new(index),
         }
     }
 
     /// The file a call reaches through a resolved binding: `mod.f()` or
-    /// `ns.f()` where `mod` or `ns` is bound to an indexed file, or `foo()`
-    /// where `foo` is a default import. [`None`] for every other call.
+    /// `ns.f()` where `mod` or `ns` is bound to an indexed file, `foo()` where
+    /// `foo` is a default import, `f()` where `f` is taken from an indexed
+    /// module by name, or `module::f()` in Rust where `module` names one indexed
+    /// file that defines `f`. A name the module forwards from another file
+    /// (see [`Self::origin`]) reaches the file that defines it. [`None`] for
+    /// every other call.
     fn link(&self, call: &'a Symbol) -> Option<Link<'a>> {
-        let bindings = self.bindings.get(call.path.as_str())?;
+        let name = call.name.as_str();
         match call.call_form.as_ref()? {
+            CallForm::Path { qualifier: Some(qualifier) } if call.path.ends_with(".rs") => {
+                let file = self.rust.module_file(call, qualifier)?;
+                self.defines(file, name).then_some(Link {
+                    file,
+                    name: Some(name),
+                    kind: LinkKind::Path,
+                    via: None,
+                })
+            }
             CallForm::Path { qualifier: Some(qualifier) } => {
+                let bindings = self.bindings.get(call.path.as_str())?;
                 let binding = bindings.iter().find(|binding| binding.local == *qualifier)?;
-                Some(Link {
-                    file: binding.resolved.as_deref()?,
-                    name: Some(call.name.as_str()),
-                    default_import: false,
+                let module = binding.resolved.as_deref()?;
+                Some(match self.origin(module, name) {
+                    Some(origin) if origin.file != module => Link {
+                        file: origin.file,
+                        name: origin.name,
+                        kind: LinkKind::Path,
+                        via: Some(module),
+                    },
+                    _ => Link { file: module, name: Some(name), kind: LinkKind::Path, via: None },
                 })
             }
             CallForm::Bare => {
-                let binding = bindings.iter().find(|binding| {
-                    binding.kind == BindingKind::TsDefault && binding.local == call.name
-                })?;
-                let file = binding.resolved.as_deref()?;
-                Some(Link {
-                    file,
-                    name: self.defaults.get(file).copied().flatten(),
-                    default_import: true,
-                })
+                let default = self.bindings.get(call.path.as_str()).and_then(|bindings| {
+                    bindings.iter().find(|binding| {
+                        binding.kind == BindingKind::TsDefault && binding.local == call.name
+                    })
+                });
+                if let Some(binding) = default {
+                    let module = binding.resolved.as_deref()?;
+                    return Some(match self.origin(module, "default") {
+                        Some(origin) => Link {
+                            file: origin.file,
+                            name: origin.name,
+                            kind: LinkKind::Default,
+                            via: (origin.file != module).then_some(module),
+                        },
+                        None => Link {
+                            file: module,
+                            name: self.defaults.get(module).copied().flatten(),
+                            kind: LinkKind::Default,
+                            via: None,
+                        },
+                    });
+                }
+                self.named_link(call)
             }
+            _ => None,
+        }
+    }
+
+    /// A bare call of a name the file takes from a module by name. A name the
+    /// file defines itself is not followed, and neither is one that two imports
+    /// of the file take from different places.
+    fn named_link(&self, call: &'a Symbol) -> Option<Link<'a>> {
+        if self.defines(&call.path, &call.name) {
+            return None;
+        }
+        let mut found: Option<(&'a str, Origin<'a>)> = None;
+        for import in self.named.get(call.path.as_str())? {
+            if import.local.as_deref() != Some(call.name.as_str()) {
+                continue;
+            }
+            let module = import.resolved.as_deref()?;
+            let origin = self.origin(module, import.name.as_str())?;
+            match found {
+                Some((_, previous)) if previous != origin => return None,
+                _ => found = Some((module, origin)),
+            }
+        }
+        let (module, origin) = found?;
+        Some(Link {
+            file: origin.file,
+            name: origin.name,
+            kind: LinkKind::Named,
+            via: (origin.file != module).then_some(module),
+        })
+    }
+
+    /// The file that defines `name` as `file` exports it, following at most
+    /// [`MAX_REEXPORT_HOPS`] re-exports.
+    ///
+    /// A definition in `file` itself wins. Otherwise a named re-export of
+    /// `name` in `file` is followed (`from .mod import f [as g]` in a Python
+    /// file; `export { f [as g] } from "./mod"` in TypeScript or JavaScript),
+    /// and when there is none, each star re-export (`from .mod import *`;
+    /// `export * from "./mod"`) is tried. The answer is [`None`] when nothing
+    /// defines the name, when two star re-exports define it in different
+    /// places, when the chain loops, or when it is longer than the limit.
+    /// `default` asks for the default export of a TypeScript or JavaScript
+    /// file, which a star does not forward.
+    fn origin(&self, file: &'a str, name: &'a str) -> Option<Origin<'a>> {
+        self.origin_at(file, name, &mut Vec::new())
+    }
+
+    fn origin_at(
+        &self,
+        file: &'a str,
+        name: &'a str,
+        trail: &mut Vec<(&'a str, &'a str)>,
+    ) -> Option<Origin<'a>> {
+        if trail.len() > MAX_REEXPORT_HOPS || trail.contains(&(file, name)) {
+            return None;
+        }
+        if name == "default" {
+            if let Some(default) = self.defaults.get(file) {
+                return Some(Origin { file, name: *default });
+            }
+        } else if self.defs.contains(&(file, name)) {
+            return Some(Origin { file, name: Some(name) });
+        }
+        trail.push((file, name));
+        let found = self.forwarded(file, name, trail);
+        trail.pop();
+        found
+    }
+
+    /// [`Self::origin`] through the re-exports of `file`.
+    fn forwarded(
+        &self,
+        file: &'a str,
+        name: &'a str,
+        trail: &mut Vec<(&'a str, &'a str)>,
+    ) -> Option<Origin<'a>> {
+        let exports = self.exports.get(file)?;
+        let named: Vec<&'a NamedImport> = exports
+            .iter()
+            .copied()
+            .filter(|export| {
+                export.kind != NamedKind::Star && export.local.as_deref() == Some(name)
+            })
+            .collect();
+        let starred = named.is_empty()
+            && name != "default"
+            && !(file.ends_with(".py") && name.starts_with('_'));
+        let mut found: Vec<Origin<'a>> = Vec::new();
+        if starred {
+            for export in exports.iter().filter(|export| export.kind == NamedKind::Star) {
+                if let Some(target) = export.resolved.as_deref() {
+                    found.extend(self.origin_at(target, name, trail));
+                }
+            }
+        } else {
+            for export in named {
+                // A name the file takes from a module that is not indexed is
+                // defined somewhere unknown: stop rather than guess.
+                let target = export.resolved.as_deref()?;
+                found.push(self.origin_at(target, export.name.as_str(), trail)?);
+            }
+        }
+        let mut distinct: Vec<Origin<'a>> = Vec::new();
+        for origin in found {
+            if !distinct.contains(&origin) {
+                distinct.push(origin);
+            }
+        }
+        match distinct.as_slice() {
+            [only] => Some(*only),
             _ => None,
         }
     }
@@ -1817,16 +2267,26 @@ impl<'a> Linker<'a> {
 }
 
 /// Files that import `file`: the files whose import statement text names its
-/// stem or path, then the files with an import binding that resolves to it.
+/// stem or path, then the files with an import binding that resolves to it,
+/// then the files that import a file that re-exports it.
 ///
 /// The first rule is textual and inferred. A target that merely contains the
 /// stem matches, so a stem such as `lib` or `util` over-selects, and a file
-/// whose stem is `__init__` or `index` is found only by the second rule. The
+/// whose stem is `__init__` or `index` is found only by the later rules. The
 /// second rule reads the resolved bindings: Python `from pkg import mod`,
 /// `import pkg.mod` and `import pkg.mod as m`, TypeScript and JavaScript
-/// default, namespace and `require` bindings of a relative path. `require`
-/// calls are also import edges, so a file that requires a module is found by
-/// the first rule too.
+/// default, namespace and `require` bindings of a relative path, and the module
+/// a Python `from pkg import f` or a TypeScript `import { f } from "./dir"`
+/// names. `require` calls are also import edges, so a file that requires a
+/// module is found by the first rule too.
+///
+/// The third rule follows re-exports up to [`MAX_REEXPORT_HOPS`] files: when
+/// `pkg/__init__.py` has `from .mod import f` or `from .mod import *`, or an
+/// `index.ts` has `export { f } from "./mod"` or `export * from "./mod"`, a
+/// file that imports the package or the directory is an importer of `mod` too.
+/// It is file level: it does not check that the importer uses a name `mod`
+/// defines. A Python file other than `__init__.py` is not treated as a
+/// re-exporter.
 #[must_use]
 pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
     let stem = Path::new(file).file_stem().and_then(|stem| stem.to_str()).unwrap_or(file);
@@ -1841,13 +2301,36 @@ pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
         }
     }
     let wanted = file.trim_start_matches("./");
-    for binding in &index.bindings {
-        if binding.file != file
-            && binding.resolved.as_deref() == Some(wanted)
-            && !hits.contains(&binding.file)
-        {
-            hits.push(binding.file.clone());
+    let mut reached: Vec<&str> = vec![wanted];
+    let mut frontier: Vec<&str> = vec![wanted];
+    for _ in 0..=MAX_REEXPORT_HOPS {
+        let mut next: Vec<&str> = Vec::new();
+        for target in &frontier {
+            for binding in &index.bindings {
+                if binding.file != wanted
+                    && binding.resolved.as_deref() == Some(*target)
+                    && !hits.contains(&binding.file)
+                {
+                    hits.push(binding.file.clone());
+                }
+            }
+            for import in &index.named_imports {
+                if import.resolved.as_deref() != Some(*target) || import.file == wanted {
+                    continue;
+                }
+                if !hits.contains(&import.file) {
+                    hits.push(import.file.clone());
+                }
+                let forwards = import.kind != NamedKind::Import
+                    || import.file.rsplit('/').next() == Some("__init__.py");
+                let facade = import.kind.exports(&import.file) && forwards;
+                if facade && !reached.contains(&import.file.as_str()) {
+                    reached.push(import.file.as_str());
+                    next.push(import.file.as_str());
+                }
+            }
         }
+        frontier = next;
     }
     hits
 }
@@ -1911,8 +2394,16 @@ pub struct AffectedTest {
 /// `import * as ns`, a default import, or `require`, of a relative path): then
 /// `mod.add()` matches a change to the file `mod` is, and only that one. A
 /// default import called bare, `foo()`, matches a change to the file when it
-/// has a default export. Any other qualifier is not checked, so `other::add()`
-/// matches an `add` defined in `math.rs`. A call in a macro other than the standard
+/// has a default export. A bare call of a name taken from an indexed module by
+/// `from mod import f` or `import { f } from "./mod"` matches a change to the
+/// file that defines `f`, following the module's re-exports (see
+/// [`Linker::origin`]; the reason then ends `(re-exported by pkg/__init__.py)`).
+/// A Rust path call `other::add()` is checked the same way when its qualifier
+/// names exactly one indexed module file (`other.rs`, `other/mod.rs`) or inline
+/// `mod other` that defines `add`, so it does not match an `add` in `math.rs`.
+/// Any other qualifier is not checked, so `other::add()`, with `other` a type, a
+/// crate or a module the index cannot place, matches an `add` defined in
+/// `math.rs`. A call in a macro other than the standard
 /// ones [`collect_rust_macro_calls`] reads, or only through a helper, is
 /// missed. A common name defined in a changed file can select tests that call
 /// another function of that name. It reads no coverage data and runs nothing.
@@ -1937,7 +2428,7 @@ pub fn tests_affected(index: &CodeIndex, changed: &[String]) -> Vec<AffectedTest
     for test in &index.tests {
         let selected = if changed.contains(test.path.as_str()) {
             Some((AffectedRule::InChangedFile, format!("in changed file {}", test.path)))
-        } else if let Some((call, file, default_import)) = index
+        } else if let Some((call, file, default_import, via)) = index
             .symbols
             .iter()
             .filter(|symbol| {
@@ -1949,7 +2440,7 @@ pub fn tests_affected(index: &CodeIndex, changed: &[String]) -> Vec<AffectedTest
                 // A call through a resolved import binding reaches one file, and
                 // matches only a change to that file. Any other call matches the
                 // first changed file that defines its name.
-                let (file, default_import) = match linker.link(call) {
+                let (file, default_import, via) = match linker.link(call) {
                     Some(link) => {
                         let reached = match link.name {
                             Some(name) => defined
@@ -1957,16 +2448,16 @@ pub fn tests_affected(index: &CodeIndex, changed: &[String]) -> Vec<AffectedTest
                                 .any(|(known, file)| *known == name && *file == link.file),
                             None => changed.contains(link.file),
                         };
-                        (reached.then_some(link.file)?, link.default_import)
+                        (reached.then_some(link.file)?, link.kind == LinkKind::Default, link.via)
                     }
                     None => {
                         let (_, file) = defined.iter().find(|(name, _)| *name == call.name)?;
-                        (*file, false)
+                        (*file, false, None)
                     }
                 };
-                Some((call, file, default_import))
+                Some((call, file, default_import, via))
             })
-            .min_by_key(|(call, _, _)| call.call_form.as_ref().map_or(0, CallForm::rank))
+            .min_by_key(|(call, _, _, _)| call.call_form.as_ref().map_or(0, CallForm::rank))
         {
             let name = &call.name;
             let form = call.call_form.clone().unwrap_or(CallForm::Bare);
@@ -1975,13 +2466,17 @@ pub fn tests_affected(index: &CodeIndex, changed: &[String]) -> Vec<AffectedTest
             } else {
                 form.describe(name, &call.path)
             };
+            let through = via.map_or_else(String::new, |via| format!(" (re-exported by {via})"));
             if form == CallForm::Method {
                 Some((
                     AffectedRule::CallsChangedNameAsMethod,
                     format!("calls .{shown} matching {name} defined in {file} (inferred)"),
                 ))
             } else {
-                Some((AffectedRule::CallsChangedSymbol, format!("calls {shown} defined in {file}")))
+                Some((
+                    AffectedRule::CallsChangedSymbol,
+                    format!("calls {shown} defined in {file}{through}"),
+                ))
             }
         } else {
             importers.iter().find(|(from, _)| *from == test.path).map(|(_, file)| {
@@ -2040,8 +2535,14 @@ pub fn importers_of(index: &CodeIndex, target_file: &str) -> Vec<String> {
 /// A path call through an import binding that resolves to an indexed file
 /// (see [`ImportBinding`]) names that file: `file:line add (path m.add,
 /// resolved to pkg/mod.py)`, with `, which defines no add` when that file has
-/// no definition of the name (it may re-export it, which is not followed). A
-/// bare call of a TypeScript or JavaScript default import is listed under its
+/// no definition of the name (it forwards it in a way that is not followed). A
+/// name the module re-exports is shown at the file that defines it, with
+/// `, re-exported by pkg/__init__.py` added. A bare call of a name taken from a
+/// module by name is listed as `file:line add (imported from pkg/mod.py)`, and
+/// under the name it has in that file when it is renamed: `file:line add
+/// (imported as plus from pkg/mod.py)`. A Rust call `module::add()` whose
+/// qualifier names one indexed file that defines `add` is listed as `(path
+/// module::add, resolved to src/module.rs)`. A bare call of a TypeScript or JavaScript default import is listed under its
 /// local name with `(default import from file)`, and also under the name of the
 /// default export when the file declares one: `file:line add (default import
 /// foo from lib/add.ts)`.
@@ -2051,19 +2552,29 @@ pub fn callers_of(index: &CodeIndex, name: &str) -> Vec<String> {
     let mut found: Vec<(u8, String)> = Vec::new();
     for symbol in index.symbols.iter().filter(|symbol| symbol.kind == "call") {
         let rank = symbol.call_form.as_ref().map_or(0, CallForm::rank);
-        let link = linker.link(symbol);
-        let shown = if symbol.name == name {
+        let matches = symbol.name == name;
+        // A call under another name matters only as a bare call of an import
+        // that is called `name` where it is defined.
+        let link = if matches || symbol.call_form == Some(CallForm::Bare) {
+            linker.link(symbol)
+        } else {
+            None
+        };
+        let shown = if matches {
             let mut shown = symbol.call_form.as_ref().map_or_else(
                 || symbol.name.clone(),
                 |form| form.describe(&symbol.name, &symbol.path),
             );
             match &link {
-                Some(link) if link.default_import => {
+                Some(link) if link.kind == LinkKind::Default => {
                     shown = format!("{shown} (default import from {})", link.file);
+                }
+                Some(link) if link.kind == LinkKind::Named => {
+                    shown = format!("{shown} (imported from {}{})", link.file, link.through());
                 }
                 Some(link) => {
                     shown.pop();
-                    shown.push_str(&format!(", resolved to {}", link.file));
+                    shown.push_str(&format!(", resolved to {}{}", link.file, link.through()));
                     if !linker.defines(link.file, name) {
                         shown.push_str(&format!(", which defines no {name}"));
                     }
@@ -2074,8 +2585,11 @@ pub fn callers_of(index: &CodeIndex, name: &str) -> Vec<String> {
             shown
         } else {
             match link {
-                Some(link) if link.default_import && link.name == Some(name) => {
+                Some(link) if link.kind == LinkKind::Default && link.name == Some(name) => {
                     format!("{name} (default import {} from {})", symbol.name, link.file)
+                }
+                Some(link) if link.kind == LinkKind::Named && link.name == Some(name) => {
+                    format!("{name} (imported as {} from {})", symbol.name, link.file)
                 }
                 _ => continue,
             }
@@ -5269,5 +5783,436 @@ fn checks(f: &mut String, value: Option<i32>) {
         assert_eq!(resolved_binding(&cached.index, "app.py", "mod"), Some("pkg/mod.py".into()));
         assert_eq!(cached.index.bindings, fresh.bindings);
         assert_eq!(cached.index.default_exports, fresh.default_exports);
+    }
+
+    #[test]
+    fn python_from_import_follows_an_init_reexport_to_the_defining_file() {
+        let dir = workspace(&[
+            ("pkg/__init__.py", "from .mod import f\nfrom .mod import g as h\n"),
+            ("pkg/mod.py", "def f():\n    return 1\n\ndef g():\n    return 2\n"),
+            ("pkg/other.py", "def f():\n    return 3\n\ndef g():\n    return 4\n"),
+            (
+                "test_app.py",
+                "import pkg\nfrom pkg import f, h\n\ndef test_bare():\n    assert f() == 1\n\ndef test_alias():\n    assert h() == 2\n\ndef test_attribute():\n    assert pkg.f() == 1\n",
+            ),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(
+            callers_of(&index, "f"),
+            vec![
+                "test_app.py:5 f (imported from pkg/mod.py, re-exported by pkg/__init__.py)"
+                    .to_string(),
+                "test_app.py:11 f (path pkg.f, resolved to pkg/mod.py, re-exported by pkg/__init__.py)"
+                    .to_string(),
+            ]
+        );
+        // The call is `h()`; the name in the defining file is `g`.
+        assert_eq!(
+            callers_of(&index, "g"),
+            vec!["test_app.py:8 g (imported as h from pkg/mod.py)".to_string()]
+        );
+        // A change to the defining file selects all three tests, and the call
+        // rule names it. A change to a file with the same names selects none.
+        let hits = selected_by_call(&dir, &["pkg/mod.py"]);
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        assert!(hits.iter().all(|(_, rule, _)| *rule == AffectedRule::CallsChangedSymbol));
+        assert!(hits[0].2.ends_with("defined in pkg/mod.py (re-exported by pkg/__init__.py)"));
+        assert!(selected_by_call(&dir, &["pkg/other.py"]).is_empty());
+        // A change to the package file itself still reaches the importers.
+        let by_package = selected(&dir, &["pkg/__init__.py"]);
+        assert_eq!(by_package.len(), 3, "{by_package:?}");
+        assert!(by_package.iter().all(|(_, rule, _)| *rule == AffectedRule::ImportsChangedFile));
+    }
+
+    #[test]
+    fn python_star_reexport_forwards_public_names_and_a_relative_dot_import_resolves() {
+        let dir = workspace(&[
+            ("pkg/__init__.py", "from .mod import *\n"),
+            ("pkg/mod.py", "def f():\n    return 1\n\ndef _hidden():\n    return 2\n"),
+            ("pkg/decoy.py", "def f():\n    return 3\n\ndef _hidden():\n    return 4\n"),
+            (
+                "pkg/use.py",
+                "from . import f\nfrom . import _hidden\n\ndef run():\n    f()\n    _hidden()\n",
+            ),
+            ("app.py", "from pkg import f\n\nf()\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        // Files are listed in directory order, so the hits are sorted.
+        let mut forwarded = callers_of(&index, "f");
+        forwarded.sort();
+        assert_eq!(
+            forwarded,
+            vec![
+                "app.py:3 f (imported from pkg/mod.py, re-exported by pkg/__init__.py)".to_string(),
+                "pkg/use.py:5 f (imported from pkg/mod.py, re-exported by pkg/__init__.py)"
+                    .to_string(),
+            ]
+        );
+        // A star import does not forward a name with a leading underscore.
+        assert_eq!(callers_of(&index, "_hidden"), vec!["pkg/use.py:6 _hidden".to_string()]);
+    }
+
+    #[test]
+    fn python_star_reexports_that_both_define_a_name_leave_it_unresolved() {
+        let dir = workspace(&[
+            ("pkg/__init__.py", "from .a import *\nfrom .b import *\n"),
+            ("pkg/a.py", "def f():\n    return 1\n"),
+            ("pkg/b.py", "def f():\n    return 2\n"),
+            ("test_app.py", "from pkg import f\n\ndef test_it():\n    assert f()\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        // Ambiguous: stays a plain name-based call, with no file named.
+        assert_eq!(callers_of(&index, "f"), vec!["test_app.py:4 f".to_string()]);
+        // So both defining files still select the test, as before re-exports.
+        assert_eq!(selected_by_call(&dir, &["pkg/a.py"]).len(), 1);
+        assert_eq!(selected_by_call(&dir, &["pkg/b.py"]).len(), 1);
+    }
+
+    #[test]
+    fn python_reexport_chains_stop_at_four_hops_and_at_a_cycle() {
+        let mut files: Vec<(String, String)> = Vec::new();
+        for (number, target) in (1..6).zip(2..7) {
+            files.push((format!("pkg/a{number}.py"), format!("from .a{target} import f\n")));
+        }
+        files.push(("pkg/a6.py".into(), "def f():\n    pass\n".into()));
+        files.push(("pkg/a5d.py".into(), "def f():\n    pass\n".into()));
+        files.push(("pkg/c1.py".into(), "from .c2 import f\n".into()));
+        files.push(("pkg/c2.py".into(), "from .c1 import f\n".into()));
+        files.push((
+            "test_chain.py".into(),
+            "from pkg.a1 import f\nfrom pkg.a2 import f as g\nfrom pkg.c1 import f as loop\n\nf()\ng()\nloop()\n"
+                .into(),
+        ));
+        let refs: Vec<(&str, &str)> =
+            files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+        let dir = workspace(&refs);
+        let index = index_path(dir.path()).unwrap();
+        // `a1 -> a2 -> a3 -> a4 -> a5 -> a6` is five re-exports: too long. The
+        // call stays a plain name, which matches any file that defines `f`.
+        // (The second line is `g()`, which is `f` as `a2` exports it.)
+        assert_eq!(
+            callers_of(&index, "f"),
+            vec![
+                "test_chain.py:5 f".to_string(),
+                "test_chain.py:6 f (imported as g from pkg/a6.py)".to_string()
+            ]
+        );
+        // `a2 -> a3 -> a4 -> a5 -> a6` is four: resolved.
+        assert_eq!(
+            callers_of(&index, "g"),
+            vec![
+                "test_chain.py:6 g (imported from pkg/a6.py, re-exported by pkg/a2.py)".to_string()
+            ]
+        );
+        // `c1` and `c2` re-export each other and nothing defines `f`: the loop
+        // ends, and the call stays a plain name.
+        assert_eq!(callers_of(&index, "loop"), vec!["test_chain.py:7 loop".to_string()]);
+    }
+
+    #[test]
+    fn python_names_that_do_not_resolve_stay_plain_or_method_calls() {
+        let dir = workspace(&[
+            ("pkg/__init__.py", "from .mod import f\nfrom external import e\nfrom .missing import m\n"),
+            ("pkg/mod.py", "def f():\n    pass\n"),
+            (
+                "app.py",
+                "from pkg import f, e, m, absent\nfrom elsewhere import f as outside\n\nf()\ne()\nm()\nabsent()\noutside()\nobj.f()\n\ndef local():\n    pass\n",
+            ),
+            ("shadow.py", "from pkg import f\n\ndef f():\n    pass\n\nf()\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        // Files are listed in directory order, so the two bare calls are sorted.
+        // `shadow.py` defines `f` itself: its call is not followed.
+        let mut bare = callers_of(&index, "f");
+        let method = bare.pop();
+        bare.sort();
+        assert_eq!(
+            bare,
+            vec![
+                "app.py:4 f (imported from pkg/mod.py, re-exported by pkg/__init__.py)".to_string(),
+                "shadow.py:6 f".to_string(),
+            ]
+        );
+        assert_eq!(method, Some("app.py:9 f (method, receiver type unknown)".to_string()));
+        // A name taken from a package that is not indexed, or that the package
+        // file does not define or forward, is not resolved.
+        assert_eq!(callers_of(&index, "e"), vec!["app.py:5 e".to_string()]);
+        assert_eq!(callers_of(&index, "m"), vec!["app.py:6 m".to_string()]);
+        assert_eq!(callers_of(&index, "absent"), vec!["app.py:7 absent".to_string()]);
+        assert_eq!(callers_of(&index, "outside"), vec!["app.py:8 outside".to_string()]);
+    }
+
+    #[test]
+    fn impact_follows_python_reexports_to_the_importers_of_the_package() {
+        let dir = workspace(&[
+            ("pkg/__init__.py", "from .mod import f\n"),
+            ("pkg/mod.py", "def f():\n    pass\n"),
+            ("pkg/unrelated.py", "def z():\n    pass\n"),
+            ("app.py", "from pkg import f\n\nf()\n"),
+            ("plain.py", "import pkg\n"),
+            ("test_pkg.py", "import pkg\n\ndef test_nothing():\n    assert True\n"),
+            ("lone.py", "def alone():\n    pass\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        let mut importers = impact(&index, "pkg/mod.py");
+        importers.sort();
+        assert_eq!(
+            importers,
+            vec![
+                "app.py".to_string(),
+                "pkg/__init__.py".to_string(),
+                "plain.py".to_string(),
+                "test_pkg.py".to_string()
+            ]
+        );
+        // A module nothing forwards has only its direct importers.
+        assert!(impact(&index, "pkg/unrelated.py").is_empty());
+        // A test that imports the package without calling the changed function
+        // is selected by the weaker import rule.
+        let hits = selected(&dir, &["pkg/mod.py"]);
+        assert_eq!(
+            hits,
+            vec![(
+                "test_pkg.py::test_nothing".to_string(),
+                AffectedRule::ImportsChangedFile,
+                "file imports changed file pkg/mod.py (inferred)".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn typescript_reexports_resolve_named_imports_to_the_defining_file() {
+        let dir = workspace(&[
+            (
+                "src/lib/index.ts",
+                "export { x } from \"./y\";\nexport { z as w } from \"./z\";\nexport * from \"./star\";\nexport { default as Widget } from \"./widget\";\nexport * as ns from \"./ns\";\n",
+            ),
+            ("src/lib/y.ts", "export function x() {}\n"),
+            ("src/lib/z.ts", "export function z() {}\n"),
+            ("src/lib/star.ts", "export function s() {}\n"),
+            ("src/lib/widget.ts", "export default function widget() {}\n"),
+            ("src/lib/ns.ts", "export function n() {}\n"),
+            ("src/decoy.ts", "export function x() {}\nexport function s() {}\nexport function z() {}\nexport function widget() {}\nexport function n() {}\n"),
+            (
+                "src/app.test.ts",
+                "import { x, w as renamed, s, Widget, n } from \"./lib\";\nimport lib from \"./lib\";\n\ntest(\"all\", () => {\n  x();\n  renamed();\n  s();\n  Widget();\n  n();\n  lib.x();\n});\n",
+            ),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(
+            callers_of(&index, "x"),
+            vec![
+                "src/app.test.ts:5 x (imported from src/lib/y.ts, re-exported by src/lib/index.ts)"
+                    .to_string(),
+                "src/app.test.ts:10 x (path lib.x, resolved to src/lib/y.ts, re-exported by src/lib/index.ts)"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(
+            callers_of(&index, "z"),
+            vec!["src/app.test.ts:6 z (imported as renamed from src/lib/z.ts)".to_string()]
+        );
+        assert_eq!(
+            callers_of(&index, "s"),
+            vec!["src/app.test.ts:7 s (imported from src/lib/star.ts, re-exported by src/lib/index.ts)".to_string()]
+        );
+        // `export * as ns` binds a namespace; it is not followed, so `n` stays plain.
+        assert_eq!(callers_of(&index, "n"), vec!["src/app.test.ts:9 n".to_string()]);
+        // The default export of `widget.ts` is called `widget` there.
+        assert_eq!(
+            callers_of(&index, "widget"),
+            vec!["src/app.test.ts:8 widget (imported as Widget from src/lib/widget.ts)".to_string()]
+        );
+        // Only the file that defines the name is changed: the test reaches it,
+        // and the decoy that defines the same names does not.
+        for changed in ["src/lib/y.ts", "src/lib/z.ts", "src/lib/star.ts", "src/lib/widget.ts"] {
+            let hits = selected_by_call(&dir, &[changed]);
+            assert_eq!(hits.len(), 1, "{changed}: {hits:?}");
+            assert!(hits[0].2.contains(changed), "{changed}: {hits:?}");
+        }
+        let decoy = selected_by_call(&dir, &["src/decoy.ts"]);
+        // `n()` is unresolved, so it matches the decoy by name: nothing else does.
+        assert_eq!(decoy.len(), 1, "{decoy:?}");
+        assert_eq!(decoy[0].2, "calls n defined in src/decoy.ts");
+        // A change to the index file reaches the importer by the import rule.
+        let by_index = selected(&dir, &["src/lib/index.ts"]);
+        assert_eq!(by_index.len(), 1);
+        assert_eq!(by_index[0].1, AffectedRule::ImportsChangedFile);
+    }
+
+    #[test]
+    fn typescript_reexport_cycles_ambiguous_stars_and_unresolved_names_stay_plain() {
+        let dir = workspace(&[
+            ("lib/a.ts", "export * from \"./b\";\n"),
+            ("lib/b.ts", "export * from \"./a\";\nexport { gone } from \"./a\";\n"),
+            ("lib/one.ts", "export function dup() {}\n"),
+            ("lib/two.ts", "export function dup() {}\n"),
+            ("lib/both.ts", "export * from \"./one\";\nexport * from \"./two\";\n"),
+            ("lib/pkg.ts", "export { ext } from \"external-package\";\n"),
+            (
+                "main.test.ts",
+                "import { gone } from \"./lib/a\";\nimport { dup } from \"./lib/both\";\nimport { ext } from \"./lib/pkg\";\nimport { other } from \"external\";\n\ntest(\"plain\", () => {\n  gone();\n  dup();\n  ext();\n  other();\n});\n",
+            ),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        for name in ["gone", "dup", "ext", "other"] {
+            let hits = callers_of(&index, name);
+            assert_eq!(hits.len(), 1, "{name}: {hits:?}");
+            assert!(!hits[0].contains("imported"), "{name}: {hits:?}");
+        }
+        // Both stars define `dup`: either file still selects the test by name.
+        assert_eq!(selected_by_call(&dir, &["lib/one.ts"]).len(), 1);
+        assert_eq!(selected_by_call(&dir, &["lib/two.ts"]).len(), 1);
+    }
+
+    #[test]
+    fn impact_follows_typescript_reexports_to_the_importers_of_the_directory() {
+        let dir = workspace(&[
+            ("src/lib/index.ts", "export { x } from \"./y\";\n"),
+            ("src/lib/y.ts", "export function x() {}\n"),
+            ("src/lib/extra.ts", "export function extra() {}\n"),
+            ("src/app.ts", "import { x } from \"./lib\";\n\nx();\n"),
+            ("src/viaindex.ts", "import * as lib from \"./lib/index\";\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        let mut importers = impact(&index, "src/lib/y.ts");
+        importers.sort();
+        assert_eq!(
+            importers,
+            vec![
+                "src/app.ts".to_string(),
+                "src/lib/index.ts".to_string(),
+                "src/viaindex.ts".to_string()
+            ]
+        );
+        assert!(impact(&index, "src/lib/extra.ts").is_empty());
+    }
+
+    #[test]
+    fn cached_index_keeps_named_imports_and_modules_like_a_fresh_one() {
+        let dir = workspace(&[
+            ("pkg/__init__.py", "from .mod import f\n"),
+            ("pkg/mod.py", "def f():\n    pass\n"),
+            ("app.py", "from pkg import f\n\nf()\n"),
+            ("src/lib.rs", "mod inner {\n    pub fn add() {}\n}\n"),
+        ]);
+        let mut cache = IndexCache::default();
+        let first = index_path_cached(dir.path(), &mut cache).unwrap();
+        let second = index_path_cached(dir.path(), &mut cache).unwrap();
+        assert_eq!((second.parsed, second.reused), (0, 4));
+        let fresh = index_path(dir.path()).unwrap();
+        assert_eq!(second.index.named_imports, fresh.named_imports);
+        assert_eq!(second.index.rust_modules, fresh.rust_modules);
+        assert_eq!(first.index.named_imports, fresh.named_imports);
+        assert_eq!(fresh.rust_modules.len(), 1);
+        assert_eq!(callers_of(&second.index, "f"), callers_of(&fresh, "f"));
+        assert!(callers_of(&fresh, "f")[0].contains("imported from pkg/mod.py"));
+    }
+
+    const RUST_PATHS_LIB: &str = "mod math;\nmod other;\nmod net;\n\nmod inner {\n    pub fn add(a: i32, b: i32) -> i32 {\n        a + b\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn uses_math() {\n        assert_eq!(math::add(1, 2), 3);\n    }\n\n    #[test]\n    fn uses_other() {\n        assert_eq!(other::add(1, 2), 3);\n    }\n\n    #[test]\n    fn uses_net() {\n        assert_eq!(net::add(1, 2), 3);\n    }\n\n    #[test]\n    fn uses_inner() {\n        assert_eq!(inner::add(1, 2), 3);\n    }\n\n    #[test]\n    fn uses_crate_path() {\n        assert_eq!(crate::other::add(1, 2), 3);\n    }\n}\n";
+
+    fn rust_paths_workspace() -> tempfile::TempDir {
+        workspace(&[
+            ("src/lib.rs", RUST_PATHS_LIB),
+            ("src/math.rs", "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"),
+            ("src/other.rs", "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"),
+            ("src/net/mod.rs", "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"),
+        ])
+    }
+
+    fn rust_names(hits: &[(String, AffectedRule, String)]) -> Vec<&str> {
+        hits.iter().filter_map(|(name, _, _)| name.rsplit("::").next()).collect()
+    }
+
+    #[test]
+    fn rust_path_qualifier_naming_a_module_file_selects_only_a_change_to_that_file() {
+        let dir = rust_paths_workspace();
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(index.rust_modules.len(), 2);
+        let math = selected_by_call(&dir, &["src/math.rs"]);
+        assert_eq!(rust_names(&math), vec!["uses_math"], "{math:?}");
+        assert_eq!(math[0].2, "calls add (path math::add) defined in src/math.rs");
+        let other = selected_by_call(&dir, &["src/other.rs"]);
+        assert_eq!(rust_names(&other), vec!["uses_other", "uses_crate_path"], "{other:?}");
+        let net = selected_by_call(&dir, &["src/net/mod.rs"]);
+        assert_eq!(rust_names(&net), vec!["uses_net"], "{net:?}");
+        // An inline `mod inner { ... }` is the file it is written in: its call is
+        // resolved to `src/lib.rs`, so no change above selects `uses_inner`.
+        assert_eq!(
+            callers_of(&index, "add"),
+            vec![
+                "src/lib.rs:17 add (path math::add, resolved to src/math.rs)".to_string(),
+                "src/lib.rs:22 add (path other::add, resolved to src/other.rs)".to_string(),
+                "src/lib.rs:27 add (path net::add, resolved to src/net/mod.rs)".to_string(),
+                "src/lib.rs:32 add (path inner::add, resolved to src/lib.rs)".to_string(),
+                "src/lib.rs:37 add (path crate::other::add, resolved to src/other.rs)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn rust_path_qualifier_that_does_not_name_exactly_one_defining_file_is_unchanged() {
+        let dir = workspace(&[
+            (
+                "src/lib.rs",
+                "mod both;\nmod forwarded;\nmod util;\n\npub struct Counter;\n\nimpl Counter {\n    pub fn add(&self) {}\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn ambiguous_module() {\n        both::add();\n    }\n\n    #[test]\n    fn forwarded_name() {\n        forwarded::add();\n    }\n\n    #[test]\n    fn a_type_qualifier() {\n        Counter::add(&Counter);\n    }\n\n    #[test]\n    fn super_in_an_inline_module() {\n        super::util::add();\n    }\n\n    #[test]\n    fn unknown_crate() {\n        elsewhere::add();\n    }\n}\n",
+            ),
+            // Both `both.rs` and `both/mod.rs` exist: not exactly one file.
+            ("src/both.rs", "pub fn add() {}\n"),
+            ("src/both/mod.rs", "pub fn add() {}\n"),
+            // `forwarded` defines no `add`: it re-exports one.
+            ("src/forwarded.rs", "pub use crate::util::add;\n"),
+            ("src/util.rs", "pub fn add() {}\n"),
+            ("src/elsewhere_file.rs", "pub fn add() {}\n"),
+        ]);
+        // Each qualifier is left to the name-based rule, which matches a change
+        // to any file that defines `add`.
+        let util = selected_by_call(&dir, &["src/util.rs"]);
+        assert_eq!(
+            rust_names(&util),
+            vec![
+                "ambiguous_module",
+                "forwarded_name",
+                "a_type_qualifier",
+                "super_in_an_inline_module",
+                "unknown_crate"
+            ],
+            "{util:?}"
+        );
+        let both = selected_by_call(&dir, &["src/both.rs"]);
+        assert_eq!(both.len(), 5, "{both:?}");
+        let index = index_path(dir.path()).unwrap();
+        assert!(callers_of(&index, "add").iter().all(|line| !line.contains("resolved to")));
+    }
+
+    #[test]
+    fn rust_path_qualifier_follows_a_use_of_a_crate_path_and_super_and_self() {
+        let dir = workspace(&[
+            ("src/lib.rs", "mod a;\nmod other;\nmod checks;\n"),
+            ("src/other.rs", "pub fn add() {}\n"),
+            ("src/decoy.rs", "pub fn add() {}\n"),
+            (
+                "src/checks.rs",
+                "use crate::other;\n\n#[test]\nfn through_use() {\n    other::add();\n}\n",
+            ),
+            ("src/a/mod.rs", "mod inner;\nmod sibling;\n"),
+            ("src/a/sibling.rs", "pub fn add() {}\n"),
+            (
+                "src/a/inner.rs",
+                "#[test]\nfn through_super() {\n    super::sibling::add();\n}\n\n#[test]\nfn through_self() {\n    self::deeper::add();\n}\n",
+            ),
+            ("src/a/inner/deeper.rs", "pub fn add() {}\n"),
+            // Integration tests are their own crate: `crate::` is not `src/lib.rs`.
+            ("tests/own.rs", "#[test]\nfn own() {\n    crate::other::add();\n}\n"),
+        ]);
+        let other = selected_by_call(&dir, &["src/other.rs"]);
+        // `tests/own.rs` is not resolved, so the name-based rule matches it.
+        assert_eq!(rust_names(&other), vec!["through_use", "own"], "{other:?}");
+        let decoy = selected_by_call(&dir, &["src/decoy.rs"]);
+        assert_eq!(rust_names(&decoy), vec!["own"], "{decoy:?}");
+        let sibling = selected_by_call(&dir, &["src/a/sibling.rs"]);
+        assert_eq!(rust_names(&sibling), vec!["through_super", "own"], "{sibling:?}");
+        let deeper = selected_by_call(&dir, &["src/a/inner/deeper.rs"]);
+        assert_eq!(rust_names(&deeper), vec!["through_self", "own"], "{deeper:?}");
     }
 }
