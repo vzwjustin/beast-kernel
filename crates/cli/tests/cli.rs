@@ -42,6 +42,34 @@ fn doctor_reports_unavailable_capabilities_and_a_scripted_run_stays_single_agent
 }
 
 #[test]
+fn debug_names_the_stop_of_a_stalled_session_and_fails_on_an_unknown_one() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let script = dir.path().join("script.json");
+    let call = r#"{"type":"tool","name":"read_file","arguments":{"path":"missing.txt"}}"#;
+    std::fs::write(&script, format!("[{call},{call},{call},{call}]")).unwrap();
+    let run = beast(
+        dir.path(),
+        &["run", "--task", "read it", "--script", script.to_str().unwrap(), "--json"],
+    );
+    let session = json_of(&run)["session_id"].as_str().unwrap().to_string();
+    // A run that did not succeed points at `debug` on stderr and keeps stdout as JSON.
+    let hint = String::from_utf8_lossy(&run.stderr).to_string();
+    assert!(hint.contains(&format!("beast debug {session}")), "{hint}");
+
+    let debug = beast(dir.path(), &["debug", &session, "--json"]);
+    assert!(debug.status.success(), "{}", String::from_utf8_lossy(&debug.stderr));
+    let report = json_of(&debug);
+    assert_eq!(report["status"], "blocked");
+    assert!(report["notable_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["kind"] == "stagnation"));
+    assert!(!beast(dir.path(), &["debug", "no-such-session"]).status.success());
+}
+
+#[test]
 fn subscriptions_probe_official_clis_and_connect_does_not_spawn_an_empty_login() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");
@@ -1711,6 +1739,77 @@ fn contracts_names_a_rule_that_matches_no_crate() {
     assert!(matched.stderr.is_empty(), "{}", String::from_utf8_lossy(&matched.stderr));
 }
 
+fn write_crate(root: &std::path::Path, name: &str, extra: &str) {
+    let dir = root.join("crates").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\n{extra}"))
+        .unwrap();
+}
+
+#[test]
+fn genome_snapshot_then_drift_reports_a_new_dependency_and_exits_nonzero() {
+    let dir = tempfile::tempdir().unwrap();
+    write_crate(dir.path(), "lib", "");
+    write_crate(dir.path(), "app", "");
+
+    // No baseline yet: a clear failure, not a pass.
+    let missing = beast(dir.path(), &["genome", "drift"]);
+    assert_eq!(missing.status.code(), Some(2));
+    let message = String::from_utf8_lossy(&missing.stderr);
+    assert!(message.contains("beast genome snapshot"), "{message}");
+
+    let snapshot = beast(dir.path(), &["genome", "snapshot", "--json"]);
+    assert!(snapshot.status.success(), "{}", String::from_utf8_lossy(&snapshot.stderr));
+    let info = json_of(&snapshot);
+    assert_eq!(info["path"], ".beast/genome.json");
+    assert_eq!((info["crates"].as_u64(), info["edges"].as_u64()), (Some(2), Some(0)));
+    let file = dir.path().join(".beast/genome.json");
+    let baseline = std::fs::read(&file).unwrap();
+
+    let clean = beast(dir.path(), &["genome", "drift"]);
+    assert!(clean.status.success());
+    assert!(String::from_utf8_lossy(&clean.stdout).contains("no drift"));
+
+    // The baseline is a person's approval: a second snapshot is refused and changes nothing.
+    write_crate(dir.path(), "app", "\n[dependencies]\nlib = { path = \"../lib\" }\n");
+    let refused = beast(dir.path(), &["genome", "snapshot"]);
+    assert_eq!(refused.status.code(), Some(8));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--overwrite"));
+    assert_eq!(std::fs::read(&file).unwrap(), baseline);
+
+    let drifted = beast(dir.path(), &["genome", "drift", "--json"]);
+    assert_eq!(drifted.status.code(), Some(1));
+    let drift = json_of(&drifted);
+    assert_eq!(drift["edges_added"].as_array().unwrap().len(), 1);
+    assert_eq!(drift["edges_added"][0]["from"], "app");
+    assert_eq!(drift["edges_added"][0]["to"], "lib");
+    assert_eq!(drift["edges_added"][0]["kind"], "normal");
+    assert_eq!(drift["edges_added"][0]["forbidden"], false);
+    assert!(drift["edges_removed"].as_array().unwrap().is_empty());
+
+    // A declared boundary that forbids the new edge is named in the report.
+    std::fs::create_dir_all(dir.path().join(".beast")).unwrap();
+    std::fs::write(
+        dir.path().join(".beast/architecture.toml"),
+        "[[boundary]]\ncrate_name = \"app\"\nforbidden_dependencies = [\"lib\"]\n",
+    )
+    .unwrap();
+    let text = beast(dir.path(), &["genome", "drift"]);
+    assert_eq!(text.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("edge added: app -> lib (normal) FORBIDDEN"), "{text}");
+
+    // Approving the new graph with --overwrite makes the drift go away.
+    assert!(beast(dir.path(), &["genome", "snapshot", "--overwrite"]).status.success());
+    assert!(beast(dir.path(), &["genome", "drift"]).status.success());
+
+    // Removing a dependency is drift too, and a dev edge is not a normal edge.
+    write_crate(dir.path(), "app", "\n[dev-dependencies]\nlib = { path = \"../lib\" }\n");
+    let moved = json_of(&beast(dir.path(), &["genome", "drift", "--json"]));
+    assert_eq!(moved["edges_added"][0]["kind"], "dev");
+    assert_eq!(moved["edges_removed"][0]["kind"], "normal");
+}
+
 #[test]
 fn two_beast_processes_writing_one_file_the_second_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -2157,6 +2256,38 @@ fn sbom_prints_a_bill_of_materials_from_the_lockfile_and_fails_without_one() {
 }
 
 #[test]
+fn sbom_licenses_come_from_cargo_metadata_and_cargo_does_not_touch_the_lockfile() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"licdemo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         license = \"MIT/Apache-2.0\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+    // Without a lockfile the flag fails the way the plain command does.
+    assert!(!beast(dir.path(), &["sbom", "--licenses"]).status.success());
+    let generated = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(dir.path())
+        .output()
+        .expect("cargo");
+    assert!(generated.status.success(), "{}", String::from_utf8_lossy(&generated.stderr));
+    let lock = std::fs::read(dir.path().join("Cargo.lock")).unwrap();
+
+    let plain = json_of(&beast(dir.path(), &["sbom"]));
+    assert!(plain["components"][0].get("licenses").is_none());
+    let printed = beast(dir.path(), &["sbom", "--licenses"]);
+    assert!(printed.status.success(), "{}", String::from_utf8_lossy(&printed.stderr));
+    let bom = json_of(&printed);
+    assert_eq!(bom["components"][0]["name"], "licdemo");
+    assert_eq!(bom["components"][0]["licenses"][0]["expression"], "MIT OR Apache-2.0");
+    assert_eq!(bom["metadata"]["properties"][0]["value"], "1 of 1 components");
+    assert_eq!(std::fs::read(dir.path().join("Cargo.lock")).unwrap(), lock);
+}
+
+#[test]
 fn a_lesson_without_an_invariant_is_promoted_by_a_person_and_nothing_else_changes() {
     let dir = tempfile::tempdir().unwrap();
     assert!(beast(dir.path(), &["init"]).status.success());
@@ -2177,6 +2308,10 @@ fn a_lesson_without_an_invariant_is_promoted_by_a_person_and_nothing_else_change
     assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
     let id = json_of(&added)["id"].as_str().unwrap().to_string();
 
+    // `--candidates` lists only the lessons that still wait for an invariant.
+    let waiting = json_of(&beast(dir.path(), &["lessons", "list", "--candidates", "--json"]));
+    assert_eq!(waiting.as_array().unwrap().len(), 1, "{waiting}");
+    assert_eq!(waiting[0]["id"], id.as_str());
     let empty = beast(dir.path(), &["lessons", "promote", &id, "--invariant", " "]);
     assert!(!empty.status.success());
     let unknown = beast(dir.path(), &["lessons", "promote", "no-such", "--invariant", "x"]);
@@ -2191,4 +2326,6 @@ fn a_lesson_without_an_invariant_is_promoted_by_a_person_and_nothing_else_change
     assert_eq!(lesson["root_cause"], "seen");
     let listed = json_of(&beast(dir.path(), &["lessons", "list", "--json"]));
     assert_eq!(listed.as_array().unwrap().len(), 1);
+    let waiting = json_of(&beast(dir.path(), &["lessons", "list", "--candidates", "--json"]));
+    assert!(waiting.as_array().unwrap().is_empty(), "{waiting}");
 }

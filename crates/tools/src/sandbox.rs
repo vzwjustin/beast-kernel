@@ -463,7 +463,7 @@ fn combine_output(output: Output) -> (i32, String) {
         }
         combined.push_str(&stderr);
     }
-    (output.status.code().unwrap_or(1), combined)
+    (crate::shell_limits::exit_code(output.status), combined)
 }
 
 #[cfg(test)]

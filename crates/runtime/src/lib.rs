@@ -15,6 +15,7 @@ mod code_index;
 mod engine;
 mod experiment;
 mod extensions;
+mod genome;
 mod hypotheses;
 mod mcp;
 mod mcp_server;
@@ -23,8 +24,9 @@ mod report;
 mod sbom;
 pub use agents::reap_crashed_agents;
 pub use experiment::{commit_experiment_result, run_checked_experiment};
+pub use genome::{genome_drift, genome_snapshot, AddedEdge, GenomeDrift, GenomeSnapshotInfo};
 pub use report::agents_report;
-pub use sbom::{sbom, sbom_from_lock};
+pub use sbom::{add_licenses, sbom, sbom_from_lock, sbom_with_licenses};
 mod lsp;
 pub use lsp::handle_lsp_request;
 
@@ -80,6 +82,18 @@ pub struct BeastConfig {
     /// call is refused when the sandbox cannot start.
     #[serde(default)]
     pub filesystem_sandbox: bool,
+    /// CPU seconds one process of a shell command may use. 0, the default, sets
+    /// no limit. Applied with `ulimit`; see `beast_tools::ShellLimits`.
+    #[serde(default)]
+    pub shell_cpu_seconds: u64,
+    /// Address space in MiB one process of a shell command may map. 0, the
+    /// default, sets no limit.
+    #[serde(default)]
+    pub shell_memory_mb: u64,
+    /// The largest file in MiB one process of a shell command may write. 0, the
+    /// default, sets no limit.
+    #[serde(default)]
+    pub shell_file_mb: u64,
     /// The most tokens the model may write in one reply.
     #[serde(default = "default_max_output_tokens")]
     pub max_output_tokens: u32,
@@ -203,11 +217,24 @@ impl BeastConfig {
             fail_closed: true,
             transcript_token_budget: default_transcript_budget(),
             filesystem_sandbox: false,
+            shell_cpu_seconds: 0,
+            shell_memory_mb: 0,
+            shell_file_mb: 0,
             max_output_tokens: default_max_output_tokens(),
             raw_output_bytes: default_raw_output_bytes(),
             policy: PolicyConfig::default(),
             agents: AgentsConfig::default(),
             max_escalations: 0,
+        }
+    }
+
+    /// The per-command shell limits this configuration sets.
+    #[must_use]
+    pub fn shell_limits(&self) -> beast_tools::ShellLimits {
+        beast_tools::ShellLimits {
+            cpu_seconds: self.shell_cpu_seconds,
+            memory_mb: self.shell_memory_mb,
+            file_mb: self.shell_file_mb,
         }
     }
 
@@ -579,9 +606,24 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "off unless filesystem_sandbox = true in .beast/config.toml. When on, a shell call is refused if bwrap cannot start",
     ));
     reports.push(report(
+        "architecture_genome",
+        true,
+        "beast genome snapshot records a deterministic baseline of the Cargo workspace's crate-to-crate dependency graph in .beast/genome.json, and beast genome drift reports crates and edges added or removed since, flagging added edges a declared boundary forbids. Manifests only: no features, versions, or symbol-level graph; crates one level under crates/; a manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
+    ));
+    reports.push(report(
+        "shell_resource_limits",
+        BeastConfig::load(workspace).is_ok_and(|config| config.shell_limits().any()),
+        "off unless shell_cpu_seconds, shell_memory_mb or shell_file_mb is above 0 in .beast/config.toml. Per process, not per process tree. Memory is address space (ulimit -v), not resident memory. Exit 152 (CPU) or 153 (file size) gets a note saying the limit most likely caused it, because a command can exit with those numbers itself; a memory-limit failure gets none. Tested on Linux with dash, with and without bwrap; not on macOS",
+    ));
+    reports.push(report(
+        "contract_budget",
+        true,
+        "a contract may carry a [budget] table (max_input_tokens, max_output_tokens, max_requests, max_cost_micros, max_tool_calls, max_wall_ms, max_loop_turns, each at least 1). It can only tighten the run's budget: the effective value is the smaller of the two, standing contracts under contracts/protected count too, and the change is recorded as budget_tightened on contract_bound and session_resumed. A misspelled field is refused; a misspelled table name is still ignored",
+    ));
+    reports.push(report(
         "sbom",
         true,
-        "beast sbom prints a CycloneDX 1.5 bill of materials from Cargo.lock: components, SHA-256 checksums the lockfile holds, package URLs, dependency edges. No licenses, suppliers, vulnerability data, or signature, because the lockfile has none. Cargo workspaces only",
+        "beast sbom prints a CycloneDX 1.5 bill of materials from Cargo.lock: components, SHA-256 checksums the lockfile holds, package URLs, dependency edges. Licenses only with --licenses, which asks cargo metadata --locked --offline (every package must be in Cargo's cache, so run cargo fetch --locked first; a package with only a license-file gets none). No suppliers, vulnerability data, or signature. Cargo workspaces only",
     ));
     reports.push(report(
         "workspace_hooks",
@@ -631,7 +673,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "lessons_on_failures",
         true,
-        "when a tool result is an error and contains a stored lesson's whole signature, ignoring case, the lesson's invariant is added to that result, once per lesson per session, and a lesson_matched event is written. A signature under five characters never matches. Matching is substring only, a lesson is not checked for being right, and a lesson with an empty invariant attaches nothing. A run records a candidate (empty invariant) when the contract rejected it and a stronger model then fixed it; a person promotes it with beast lessons promote",
+        "when a tool result is an error and contains a stored lesson's whole signature, ignoring case, the lesson's invariant is added to that result, once per lesson per session, and a lesson_matched event is written. A signature under five characters never matches. Matching is substring only, a lesson is not checked for being right, and a lesson with an empty invariant attaches nothing. A run records a candidate (empty invariant) when the contract rejected it and a stronger model then fixed it; a person finds it with beast lessons list --candidates and promotes it with beast lessons promote",
     ));
     reports.push(report(
         "daily_cost_limit",

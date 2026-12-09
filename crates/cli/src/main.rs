@@ -165,6 +165,8 @@ enum Commands {
     Tokens { session: String },
     /// Show a session's certificate and re-check the event chain and the certificate hash.
     Inspect { session: String },
+    /// Explain how a session ended: the events that stopped or redirected it, the unmet checks, the last tool errors.
+    Debug { session: String },
     /// Show two sessions side by side and name the fields that differ.
     Compare { left: String, right: String },
     /// List skills in .beast/skills and the capabilities the policy grants each one.
@@ -317,7 +319,11 @@ enum Commands {
         definitions: Option<String>,
     },
     /// Print a CycloneDX bill of materials for the workspace's Cargo.lock.
-    Sbom,
+    Sbom {
+        /// Add each package's declared license, read with `cargo metadata --locked --offline`.
+        #[arg(long)]
+        licenses: bool,
+    },
     /// Print source lines that contain a literal query.
     Search {
         /// Literal text to find. An empty string is rejected.
@@ -341,6 +347,11 @@ enum Commands {
     },
     /// Check declared crate boundaries.
     Contracts,
+    /// Record the crate dependency graph as a baseline, or report drift from it. Cargo workspaces only.
+    Genome {
+        #[command(subcommand)]
+        action: GenomeAction,
+    },
     /// Write a file at once, unless it is under a protected path.
     ///
     /// There is no evaluation gate and no review: the only check is that the path is not
@@ -419,6 +430,18 @@ enum SessionAction {
 }
 
 #[derive(Subcommand)]
+enum GenomeAction {
+    /// Write `.beast/genome.json`, the dependency graph between the workspace's crates.
+    Snapshot {
+        /// Replace an existing baseline. Without it an existing baseline is kept and the command fails.
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Print edges and crates added or removed since the baseline, and which added edges a declared boundary forbids. Exits 1 on any drift.
+    Drift,
+}
+
+#[derive(Subcommand)]
 enum LessonAction {
     /// Record a lesson.
     Add {
@@ -433,7 +456,11 @@ enum LessonAction {
         test: Option<String>,
     },
     /// Print every lesson stored in this workspace.
-    List,
+    List {
+        /// Only lessons with no invariant yet, such as the candidates a run recorded.
+        #[arg(long)]
+        candidates: bool,
+    },
     /// Print lessons relevant to a text.
     Find { text: String },
     /// Copy lessons from another workspace's `.beast/beast.db`.
@@ -587,6 +614,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 application.run(request).await?
             };
             print_report(cli.json, &report);
+            debug_hint(&report);
             Ok(exit_for_verdict(&report.verdict))
         }
         Commands::Resume { session, script, contract, provider, model, base_url, message } => {
@@ -597,6 +625,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             request.follow_up = message;
             let report = application.resume(&session, request).await?;
             print_report(cli.json, &report);
+            debug_hint(&report);
             Ok(exit_for_verdict(&report.verdict))
         }
         Commands::Chat { session, contract } => {
@@ -646,6 +675,11 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Tokens { session } => {
             let application = App::open(&workspace)?;
             print_value(cli.json, &application.token_report(&session)?);
+            Ok(0)
+        }
+        Commands::Debug { session } => {
+            let application = App::open(&workspace)?;
+            print_value(cli.json, &application.debug_report(&session)?);
             Ok(0)
         }
         Commands::Inspect { session } => {
@@ -721,8 +755,12 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                         application.add_lesson(&signature, &invariant, &root_cause, test)?;
                     print_value(cli.json, &lesson);
                 }
-                LessonAction::List => {
-                    print_value(cli.json, &application.store.lessons()?);
+                LessonAction::List { candidates } => {
+                    let mut lessons = application.store.lessons()?;
+                    if candidates {
+                        lessons.retain(|lesson| lesson.invariant_text.trim().is_empty());
+                    }
+                    print_value(cli.json, &lessons);
                 }
                 LessonAction::Find { text } => {
                     print_value(cli.json, &application.relevant_lessons(&text)?);
@@ -1021,8 +1059,12 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             }
             Ok(0)
         }
-        Commands::Sbom => {
-            let bom = beast_runtime::sbom(&workspace)?;
+        Commands::Sbom { licenses } => {
+            let bom = if licenses {
+                beast_runtime::sbom_with_licenses(&workspace)?
+            } else {
+                beast_runtime::sbom(&workspace)?
+            };
             println!("{}", serde_json::to_string_pretty(&bom).unwrap_or_default());
             Ok(0)
         }
@@ -1037,6 +1079,20 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             }
             print_value(cli.json, &violations);
             Ok(u8::from(!violations.is_empty()))
+        }
+        Commands::Genome { action: GenomeAction::Snapshot { overwrite } } => {
+            let info = beast_runtime::genome_snapshot(&workspace, overwrite)?;
+            print_value(cli.json, &info);
+            Ok(0)
+        }
+        Commands::Genome { action: GenomeAction::Drift } => {
+            let drift = beast_runtime::genome_drift(&workspace)?;
+            if cli.json {
+                print_value(true, &drift);
+            } else {
+                println!("{}", drift.render());
+            }
+            Ok(u8::from(!drift.is_clean()))
         }
         Commands::Evolve { path, content } => {
             beast_runtime::apply_improvement(&workspace, &path, content.as_bytes())?;
@@ -1444,6 +1500,14 @@ fn parse_profile(value: &str) -> beast_kernel::Result<ExecutionProfile> {
         "deep" => Ok(ExecutionProfile::Deep),
         "critical" => Ok(ExecutionProfile::Critical),
         other => Err(beast_kernel::BeastError::Invalid(format!("unknown profile {other}"))),
+    }
+}
+
+/// On stderr, so stdout stays what a script reads: a run that did not succeed
+/// points at the command that explains it.
+fn debug_hint(report: &beast_runtime::RunReport) {
+    if !beast_runtime::verdict_is_success(&report.verdict) {
+        eprintln!("`beast debug {}` explains how this session ended", report.session_id);
     }
 }
 

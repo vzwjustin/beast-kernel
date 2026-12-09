@@ -324,6 +324,61 @@ async fn budget_stops_a_runaway_tool_loop() {
 }
 
 #[tokio::test]
+async fn debug_explains_a_stalled_run_from_its_record_and_changes_nothing() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("investigate the same file");
+    let read = ScriptStep::Tool {
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path": "missing.txt"}),
+    };
+    request.script = Some(vec![read.clone(), read.clone(), read.clone(), read]);
+    let stalled = application.run(request).await.unwrap();
+    let before = application.store.events(&stalled.session_id).unwrap().len();
+
+    let report = application.debug_report(&stalled.session_id).unwrap();
+    assert_eq!(report["status"], "blocked");
+    let kinds: Vec<&str> = report["notable_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"stagnation"), "{kinds:?}");
+    let stop = report["notable_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "stagnation")
+        .unwrap();
+    assert!(stop["meaning"].as_str().unwrap().contains("stopped the run"));
+    // The failed reads are listed by tool, with the output the tool gave.
+    assert!(report["tool_errors_by_tool"]["read_file"].as_u64().unwrap() >= 1, "{report}");
+    let last = report["last_tool_errors"].as_array().unwrap();
+    assert!(!last.is_empty() && last.len() <= 5, "{report}");
+    assert_eq!(last[0]["tool"], "read_file");
+    // No contract ran, so there is no certificate to read checks from.
+    assert!(report["unmet_checks"].as_array().unwrap().is_empty());
+    // Reading the record writes nothing to it, and an unknown id fails.
+    assert_eq!(application.store.events(&stalled.session_id).unwrap().len(), before);
+    assert!(application.debug_report("no-such-session").is_err());
+}
+
+#[tokio::test]
+async fn debug_lists_the_checks_a_rejected_run_missed_and_the_escalation() {
+    let dir = workspace();
+    let application = escalating_app(dir.path(), 0);
+    let report = application.run(demo_request("return a * b", &["return a + b"])).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Rejected, "{report:?}");
+    let debug = application.debug_report(&report.session_id).unwrap();
+    assert_eq!(debug["verdict"], "rejected");
+    let unmet = debug["unmet_checks"].as_array().unwrap();
+    assert_eq!(unmet.len(), 1, "{debug}");
+    assert_eq!(unmet[0]["id"], "body");
+    assert_eq!(unmet[0]["status"], "Unmet");
+}
+
+#[tokio::test]
 async fn repeated_calls_stall_but_stress_commands_get_more_room() {
     let dir = workspace();
     let application = app(dir.path());
@@ -478,6 +533,7 @@ fn concurrent_claims_do_not_overwrite() {
         claims: std::collections::HashMap::new(),
         network_isolation: false,
         filesystem_sandbox: false,
+        shell_limits: beast_tools::ShellLimits::default(),
     };
     let first = execute_tool(
         &ctx,
@@ -1772,6 +1828,52 @@ async fn the_filesystem_sandbox_confines_shell_writes_to_the_workspace_and_enfor
     let results = events_of(&application, &report.session_id, "tool_result");
     assert_eq!(results[1]["exit_code"], 124, "{}", results[1]);
     assert_eq!(results[1]["is_error"], true);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_limits_in_the_config_stop_a_cpu_bound_command_and_a_large_write() {
+    let dir = workspace();
+    let _ = app(dir.path());
+    let path = dir.path().join(".beast/config.toml");
+    let base = fs::read_to_string(&path).unwrap();
+    // The limits are written out, all off, by default.
+    for line in ["shell_cpu_seconds = 0", "shell_memory_mb = 0", "shell_file_mb = 0"] {
+        assert!(base.contains(line), "{line} missing from\n{base}");
+    }
+    fs::write(
+        &path,
+        base.replace("shell_cpu_seconds = 0", "shell_cpu_seconds = 1")
+            .replace("shell_file_mb = 0", "shell_file_mb = 1"),
+    )
+    .unwrap();
+    let application = App::open(dir.path()).unwrap();
+    assert_eq!(
+        application.config.shell_limits(),
+        beast_tools::ShellLimits { cpu_seconds: 1, memory_mb: 0, file_mb: 1 }
+    );
+    let mut request = RunRequest::task("run into the limits");
+    request.script = Some(vec![
+        tool("shell", serde_json::json!({"command": "while :; do :; done", "timeout_secs": 30})),
+        tool("shell", serde_json::json!({"command": "head -c 2097152 /dev/zero > big.bin"})),
+        tool("shell", serde_json::json!({"command": "echo 'fine; really'"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true, "{}", results[0]);
+    assert_eq!(results[0]["exit_code"], 152, "{}", results[0]);
+    assert!(
+        results[0]["output"].as_str().unwrap().contains("shell_cpu_seconds = 1"),
+        "{}",
+        results[0]
+    );
+    assert_eq!(results[1]["is_error"], true, "{}", results[1]);
+    assert_eq!(results[1]["exit_code"], 153, "{}", results[1]);
+    assert!(results[1]["output"].as_str().unwrap().contains("shell_file_mb = 1"), "{}", results[1]);
+    assert_eq!(fs::metadata(dir.path().join("big.bin")).unwrap().len(), 1024 * 1024);
+    assert_eq!(results[2]["is_error"], false, "{}", results[2]);
+    assert!(results[2]["output"].as_str().unwrap().contains("fine; really"), "{}", results[2]);
 }
 
 #[tokio::test]
@@ -3099,6 +3201,269 @@ async fn a_standing_contract_binds_a_run_that_was_given_none_and_the_model_canno
     let error = application.run(broken).await.unwrap_err().to_string();
     assert!(error.contains("contracts/protected/gate.toml"), "{error}");
     assert_eq!(application.store.list_sessions().unwrap().len(), before);
+}
+
+// ---- a contract's [budget] table ----
+
+/// A workspace with `a.txt`, `b.txt`, and `c.txt`, each holding its own name.
+fn three_files() -> tempfile::TempDir {
+    let dir = workspace();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(dir.path().join(name), name).unwrap();
+    }
+    dir
+}
+
+/// Three different reads, then the reply. The contract is met by the files.
+fn three_reads() -> Vec<ScriptStep> {
+    let read = |path: &str| tool("read_file", serde_json::json!({"path": path}));
+    vec![read("a.txt"), read("b.txt"), read("c.txt"), done()]
+}
+
+fn limited_contract(budget: &str) -> beast_verify::Contract {
+    load_contract(&format!(
+        "id = \"limited\"\n{budget}\n[[requirements]]\ntype = \"file_contains\"\nid = \"a\"\npath = \"a.txt\"\ntext = \"a.txt\"\n"
+    ))
+    .unwrap()
+}
+
+fn limited_request(budget: &str) -> RunRequest {
+    let mut request = RunRequest::task("read the three files");
+    request.script = Some(three_reads());
+    request.contract = Some(limited_contract(budget));
+    request
+}
+
+#[tokio::test]
+async fn a_contract_budget_ends_a_run_the_same_run_without_it_completes() {
+    let dir = three_files();
+    let application = app(dir.path());
+    let run_limit = application.config.budget.max_tool_calls;
+
+    let plain = application.run(limited_request("")).await.unwrap();
+    assert_eq!(plain.verdict, Verdict::Verified, "{plain:?}");
+    assert_eq!(events_of(&application, &plain.session_id, "tool_result").len(), 3);
+    let bound = events_of(&application, &plain.session_id, "contract_bound");
+    assert_eq!(bound[0]["budget_tightened"], serde_json::json!([]));
+
+    let limited = application.run(limited_request("[budget]\nmax_tool_calls = 1\n")).await.unwrap();
+    assert_eq!(limited.status, TaskStatus::BudgetExhausted, "{limited:?}");
+    assert_ne!(limited.verdict, Verdict::Verified);
+    assert_eq!(events_of(&application, &limited.session_id, "tool_result").len(), 1);
+    let reason = events_of(&application, &limited.session_id, "budget_exhausted");
+    assert!(reason[0]["reason"].as_str().unwrap().contains('1'), "{reason:?}");
+    // The run's own budget was not the one that stopped it.
+    assert!(run_limit > 1);
+}
+
+#[tokio::test]
+async fn a_contract_budget_above_the_runs_limit_changes_nothing_and_never_raises_one() {
+    let dir = three_files();
+    let application = app(dir.path());
+
+    // Far above the configured budget: the run keeps its own limits.
+    let high = "[budget]\nmax_tool_calls = 100000\nmax_requests = 100000\nmax_wall_ms = 100000000\nmax_loop_turns = 100000\nmax_cost_micros = 100000000000\n";
+    let report = application.run(limited_request(high)).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Verified, "{report:?}");
+    let bound = events_of(&application, &report.session_id, "contract_bound");
+    assert_eq!(bound[0]["budget_tightened"], serde_json::json!([]));
+    // The table is still part of the bound contract.
+    assert_eq!(bound[0]["contract"]["budget"]["max_tool_calls"], 100_000);
+
+    // The run asks for one tool call and the contract allows five: one it is.
+    let mut tight = limited_request("[budget]\nmax_tool_calls = 5\n");
+    tight.budget = Some(Budget { max_tool_calls: 1, ..Budget::default() });
+    let stopped = application.run(tight).await.unwrap();
+    assert_eq!(stopped.status, TaskStatus::BudgetExhausted, "{stopped:?}");
+    assert_eq!(events_of(&application, &stopped.session_id, "tool_result").len(), 1);
+    let bound = events_of(&application, &stopped.session_id, "contract_bound");
+    assert_eq!(bound[0]["budget_tightened"], serde_json::json!([]));
+
+    // The contract has no word for delegations, so it cannot grant them.
+    let error = load_contract("id = \"x\"\n[budget]\nmax_delegations = 3\n").unwrap_err();
+    assert!(error.contains("max_delegations"), "{error}");
+}
+
+#[tokio::test]
+async fn a_contract_with_a_misspelled_or_zero_budget_field_is_refused() {
+    let typo = load_contract("id = \"x\"\n[budget]\nmax_tool_call = 1\n").unwrap_err();
+    assert!(typo.contains("unknown field") && typo.contains("max_tool_call"), "{typo}");
+    for field in [
+        "max_input_tokens",
+        "max_output_tokens",
+        "max_requests",
+        "max_cost_micros",
+        "max_tool_calls",
+        "max_wall_ms",
+        "max_loop_turns",
+    ] {
+        let error = load_contract(&format!("id = \"x\"\n[budget]\n{field} = 0\n")).unwrap_err();
+        assert!(error.contains(&format!("{field} is 0")), "{error}");
+        assert!(load_contract(&format!("id = \"x\"\n[budget]\n{field} = 1\n")).is_ok());
+    }
+    let negative = load_contract("id = \"x\"\n[budget]\nmax_tool_calls = -1\n");
+    assert!(negative.is_err());
+
+    // A standing contract with a bad table stops a new run before a session exists.
+    let dir = three_files();
+    fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
+    fs::write(
+        dir.path().join("contracts/protected/limit.toml"),
+        "id = \"limit\"\n[budget]\nmax_tool_calls = 0\n",
+    )
+    .unwrap();
+    let application = app(dir.path());
+    let error = application.run(limited_request("")).await.unwrap_err().to_string();
+    assert!(
+        error.contains("contracts/protected/limit.toml") && error.contains("max_tool_calls is 0"),
+        "{error}"
+    );
+    assert!(application.store.list_sessions().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn contract_bound_names_the_limits_the_contract_lowered() {
+    let dir = three_files();
+    let application = app(dir.path());
+    let run = application.config.budget.clone();
+    // Two limits are lower than the run's, one is higher, one is equal.
+    let table = format!(
+        "[budget]\nmax_tool_calls = 2\nmax_loop_turns = 3\nmax_wall_ms = {}\nmax_requests = {}\n",
+        run.max_wall_ms + 1,
+        run.max_requests
+    );
+    let report = application.run(limited_request(&table)).await.unwrap();
+    let bound = events_of(&application, &report.session_id, "contract_bound");
+    assert_eq!(bound.len(), 1);
+    assert_eq!(
+        bound[0]["budget_tightened"],
+        serde_json::json!([
+            {"field": "max_tool_calls", "from": run.max_tool_calls, "to": 2},
+            {"field": "max_loop_turns", "from": run.max_loop_turns, "to": 3},
+        ]),
+        "{}",
+        bound[0]
+    );
+    application.store.verify_chain(&report.session_id).unwrap();
+}
+
+#[tokio::test]
+async fn resume_keeps_the_contracts_tightening_and_refuses_a_looser_table() {
+    let dir = three_files();
+    let application = app(dir.path());
+    let table = "[budget]\nmax_tool_calls = 1\n";
+    let stopped = application.run(limited_request(table)).await.unwrap();
+    assert_eq!(stopped.status, TaskStatus::BudgetExhausted);
+    let session = stopped.session_id.clone();
+
+    // A looser table is a different contract, and the resume is refused.
+    let mut looser = RunRequest::task("");
+    looser.script = Some(three_reads());
+    looser.contract = Some(limited_contract("[budget]\nmax_tool_calls = 30\n"));
+    let error = application.resume(&session, looser).await.unwrap_err();
+    assert!(error.to_string().contains("differs from the contract"), "{error}");
+    let mut removed = RunRequest::task("");
+    removed.contract = Some(limited_contract(""));
+    let error = application.resume(&session, removed).await.unwrap_err();
+    assert!(error.to_string().contains("differs from the contract"), "{error}");
+    assert!(events_of(&application, &session, "session_resumed").is_empty());
+
+    // A bare resume is still bound by the stored table, though the run's own
+    // budget allows forty calls and the first call spent the contract's one.
+    let mut bare = RunRequest::task("");
+    bare.script = Some(vec![tool("read_file", serde_json::json!({"path": "b.txt"})), done()]);
+    let again = application.resume(&session, bare).await.unwrap();
+    assert_eq!(again.status, TaskStatus::BudgetExhausted, "{again:?}");
+    assert_eq!(events_of(&application, &session, "tool_result").len(), 1);
+    let resumes = events_of(&application, &session, "session_resumed");
+    assert_eq!(
+        resumes[0]["budget_tightened"],
+        serde_json::json!([{
+            "field": "max_tool_calls",
+            "from": application.config.budget.max_tool_calls,
+            "to": 1
+        }])
+    );
+
+    // A follow-up message grants a fresh allowance. The contract's limit
+    // applies to it as it did to the first: one call is allowed, not two.
+    let mut follow = RunRequest::task("");
+    follow.follow_up = Some("go on".into());
+    follow.script = Some(vec![
+        tool("read_file", serde_json::json!({"path": "b.txt"})),
+        tool("read_file", serde_json::json!({"path": "c.txt"})),
+        done(),
+    ]);
+    let after = application.resume(&session, follow).await.unwrap();
+    assert_eq!(after.status, TaskStatus::BudgetExhausted, "{after:?}");
+    assert_eq!(events_of(&application, &session, "tool_result").len(), 2);
+    assert_eq!(events_of(&application, &session, "contract_bound").len(), 1);
+    application.store.verify_chain(&session).unwrap();
+}
+
+#[tokio::test]
+async fn a_contract_given_on_resume_binds_its_budget_and_a_standing_one_binds_every_run() {
+    // A session started without a contract is bound to the one given on resume.
+    let dir = three_files();
+    let application = app(dir.path());
+    let mut first = RunRequest::task("read the files");
+    first.script = Some(vec![done()]);
+    let session = application.run(first).await.unwrap().session_id;
+    let mut second = RunRequest::task("");
+    second.script = Some(three_reads());
+    second.contract = Some(limited_contract("[budget]\nmax_tool_calls = 1\n"));
+    let report = application.resume(&session, second).await.unwrap();
+    assert_eq!(report.status, TaskStatus::BudgetExhausted, "{report:?}");
+    let bound = events_of(&application, &session, "contract_bound");
+    assert_eq!(bound[0]["budget_tightened"][0]["field"], "max_tool_calls");
+
+    // A standing contract's table binds a run that was given no contract,
+    // and a bare resume keeps it.
+    let dir = three_files();
+    fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
+    fs::write(
+        dir.path().join("contracts/protected/limit.toml"),
+        "id = \"limit\"\n[budget]\nmax_tool_calls = 1\nmax_loop_turns = 6\n",
+    )
+    .unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("read the files");
+    request.script = Some(three_reads());
+    let stopped = application.run(request).await.unwrap();
+    assert_eq!(stopped.status, TaskStatus::BudgetExhausted, "{stopped:?}");
+    let bound = events_of(&application, &stopped.session_id, "contract_bound");
+    assert_eq!(bound[0]["id"], "standing");
+    let fields: Vec<&str> = bound[0]["budget_tightened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["field"].as_str().unwrap())
+        .collect();
+    assert_eq!(fields, ["max_tool_calls", "max_loop_turns"]);
+    // The file is changed on disk. The session keeps the table it was bound to.
+    fs::write(
+        dir.path().join("contracts/protected/limit.toml"),
+        "id = \"limit\"\n[budget]\nmax_tool_calls = 30\n",
+    )
+    .unwrap();
+    let mut bare = RunRequest::task("");
+    bare.script = Some(vec![tool("read_file", serde_json::json!({"path": "b.txt"})), done()]);
+    let again = application.resume(&stopped.session_id, bare).await.unwrap();
+    assert_eq!(again.status, TaskStatus::BudgetExhausted, "{again:?}");
+    assert_eq!(events_of(&application, &stopped.session_id, "tool_result").len(), 1);
+}
+
+#[test]
+fn a_plan_shows_the_budget_a_contract_would_leave_the_run() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let contract = limited_contract("[budget]\nmax_requests = 2\n");
+    let plan = application.plan("read", None, Some(&contract)).unwrap();
+    assert_eq!(plan["budget"]["max_requests"], 2);
+    assert_eq!(plan["contract_budget_tightened"][0]["field"], "max_requests");
+    let none = application.plan("read", None, None).unwrap();
+    assert_eq!(none["budget"]["max_requests"], application.config.budget.max_requests);
+    assert_eq!(none["contract_budget_tightened"], serde_json::json!([]));
 }
 
 // ---- spawn_agent: sub-agents in worktrees ----

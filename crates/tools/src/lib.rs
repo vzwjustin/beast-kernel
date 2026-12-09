@@ -26,6 +26,9 @@ pub use guard::Guard;
 mod secret_paths;
 use secret_paths::secret_path;
 
+mod shell_limits;
+pub use shell_limits::ShellLimits;
+
 mod shell_policy;
 
 use std::collections::HashMap;
@@ -49,6 +52,9 @@ pub struct ToolContext {
     /// Run shell commands inside the bubblewrap filesystem sandbox. The call
     /// is refused when the sandbox cannot start.
     pub filesystem_sandbox: bool,
+    /// Per-command CPU, memory, and file-size limits for `shell`. The default
+    /// sets none.
+    pub shell_limits: ShellLimits,
 }
 
 /// True for a workspace-relative path under `.beast/`.
@@ -447,10 +453,13 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
     // changed them. The sandbox mounts `.beast/` read-only as well, and does
     // not cover acceptance criteria, so the copy is taken in both modes.
     let guard = guard::Guard::before(&context.policy);
+    // With no limit set this is `command` itself. Otherwise the limits are
+    // set first and `command` is quoted inside the wrapper.
+    let limited = context.shell_limits.wrap(command);
     let ran = if context.filesystem_sandbox {
         // `timeout` runs inside the sandbox, so the limit holds without a
         // host-side supervisor. The sandbox always unshares the network.
-        let quoted = command.replace('\'', "'\\''");
+        let quoted = limited.replace('\'', "'\\''");
         // `timeout 0` means no limit to GNU timeout, so the least is one second.
         let wrapped = format!("timeout -k 2 {} sh -c '{quoted}'", timeout.as_secs().max(1));
         // Files another session holds are mounted read-only, so the command
@@ -463,7 +472,12 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
             .collect();
         run_sandboxed("bwrap", &context.policy.workspace, &held, &wrapped)
     } else {
-        run_shell(command, &context.policy.workspace, timeout, isolate && context.network_isolation)
+        run_shell(
+            &limited,
+            &context.policy.workspace,
+            timeout,
+            isolate && context.network_isolation,
+        )
     };
     let undone = guard.after();
     let refused = if undone.is_empty() {
@@ -476,7 +490,15 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
     };
     match ran {
         Ok((exit, output)) => ToolOutput {
-            content: format!("{}{refused}", redact(&output)),
+            content: format!(
+                "{}{}{refused}",
+                redact(&output),
+                context
+                    .shell_limits
+                    .explain(exit)
+                    .map(|note| format!("\n[harness] {note}"))
+                    .unwrap_or_default()
+            ),
             is_error: exit != 0 || !undone.is_empty(),
             exit_code: Some(if exit == 0 && !undone.is_empty() { 1 } else { exit }),
             files_touched: changed_files(before, dirty_files(&context.policy.workspace)),
@@ -619,7 +641,7 @@ fn run_command(mut cmd: Command, cwd: &Path, timeout: Duration) -> Result<(i32, 
         }
         combined.push_str(&stderr);
     }
-    Ok((status.code().unwrap_or(1), combined))
+    Ok((shell_limits::exit_code(status), combined))
 }
 
 fn read_limited(stream: Option<impl Read>, max: usize) -> String {
@@ -835,6 +857,7 @@ fn apply_diff_files(
                 claims: claims.clone(),
                 network_isolation: false,
                 filesystem_sandbox: false,
+                shell_limits: ShellLimits::default(),
             },
             Capability::WriteFile,
             Path::new(&relative),
@@ -1337,6 +1360,36 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_command_cannot_rewrite_or_plant_the_architecture_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".beast")).unwrap();
+        fs::write(root.join(".beast/genome.json"), "{\"version\":1}\n").unwrap();
+        let ctx = context(root, false);
+        let rewrite = "echo '{\"version\":1,\"edges\":[]}' > .beast/genome.json";
+        let output = execute_tool(&ctx, "shell", &serde_json::json!({ "command": rewrite }));
+        assert!(output.is_error, "{}", output.content);
+        assert!(output.content.contains(".beast/genome.json"), "{}", output.content);
+        assert_eq!(
+            fs::read_to_string(root.join(".beast/genome.json")).unwrap(),
+            "{\"version\":1}\n"
+        );
+        let delete =
+            execute_tool(&ctx, "shell", &serde_json::json!({ "command": "rm .beast/genome.json" }));
+        assert!(delete.is_error, "{}", delete.content);
+        assert!(root.join(".beast/genome.json").exists());
+        // A baseline that does not exist cannot be planted either.
+        fs::remove_file(root.join(".beast/genome.json")).unwrap();
+        let plant = execute_tool(
+            &ctx,
+            "shell",
+            &serde_json::json!({ "command": "echo x > .beast/genome.json" }),
+        );
+        assert!(plant.is_error, "{}", plant.content);
+        assert!(!root.join(".beast/genome.json").exists());
+    }
+
+    #[test]
     fn a_guarded_file_past_the_watch_limit_is_not_removed_as_new() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1365,6 +1418,7 @@ mod tests {
             claims: HashMap::new(),
             network_isolation: network_isolation_available(),
             filesystem_sandbox: false,
+            shell_limits: crate::ShellLimits::default(),
         }
     }
 
@@ -1997,6 +2051,165 @@ diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-two\n+TWO\n"
              mkdir -p .beast && echo s > .beast/state",
         );
         assert_eq!(touched, ["dirty.txt", "edited.txt", "gone.txt", "new.txt"]);
+    }
+
+    fn limited_context(
+        root: &std::path::Path,
+        cpu_seconds: u64,
+        memory_mb: u64,
+        file_mb: u64,
+    ) -> ToolContext {
+        let mut context = context(root, false);
+        context.policy.require_os_network_isolation = false;
+        context.shell_limits = crate::ShellLimits { cpu_seconds, memory_mb, file_mb };
+        context
+    }
+
+    fn run(context: &ToolContext, command: &str) -> crate::ToolOutput {
+        execute_tool(context, "shell", &serde_json::json!({ "command": command }))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cpu_bound_command_is_stopped_by_the_cpu_limit_and_the_limit_is_named() {
+        let root = tempfile::tempdir().unwrap();
+        let context = limited_context(root.path(), 1, 0, 0);
+        for command in [
+            // The shell itself spins.
+            "while :; do :; done",
+            // A child spins, and the shell reports how it ended.
+            "yes > /dev/null",
+            // The command tries to lift the limit first. It cannot: `ulimit`
+            // also set the hard limit.
+            "ulimit -S -t unlimited; ulimit -H -t unlimited; while :; do :; done",
+        ] {
+            let started = std::time::Instant::now();
+            let output = run(&context, command);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "{command}: not stopped"
+            );
+            assert!(output.is_error, "{command}: {}", output.content);
+            assert_eq!(output.exit_code, Some(152), "{command}: {}", output.content);
+            assert!(output.content.contains("shell_cpu_seconds = 1"), "{}", output.content);
+            assert!(output.content.contains("SIGXCPU"), "{}", output.content);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_limits_also_hold_inside_the_filesystem_sandbox() {
+        if !crate::sandbox::probe_filesystem_sandbox("bwrap").available {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut context = limited_context(root.path(), 1, 0, 1);
+        context.filesystem_sandbox = true;
+        let cpu = run(&context, "while :; do :; done");
+        assert!(cpu.is_error, "{}", cpu.content);
+        assert_eq!(cpu.exit_code, Some(152), "{}", cpu.content);
+        assert!(cpu.content.contains("shell_cpu_seconds = 1"), "{}", cpu.content);
+        let file = run(&context, "head -c 1572864 /dev/zero > big.bin");
+        assert_eq!(file.exit_code, Some(153), "{}", file.content);
+        assert!(file.content.contains("shell_file_mb = 1"), "{}", file.content);
+        // A command with quotes and `;` still runs through the two layers of quoting.
+        let quoted = run(&context, "echo 'a;b'; echo \"it's\"");
+        assert_eq!(quoted.content.trim(), "a;b\nit's", "{}", quoted.content);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_writes_past_the_file_limit_fails_and_the_limit_is_named() {
+        let root = tempfile::tempdir().unwrap();
+        let context = limited_context(root.path(), 0, 0, 1);
+        let big = run(&context, "head -c 1572864 /dev/zero > big.bin");
+        assert!(big.is_error, "{}", big.content);
+        assert_eq!(big.exit_code, Some(153), "{}", big.content);
+        assert!(big.content.contains("shell_file_mb = 1"), "{}", big.content);
+        // The file was cut at the limit, 1 MiB, not at the 1.5 MiB asked for.
+        assert_eq!(fs::metadata(root.path().join("big.bin")).unwrap().len(), 1024 * 1024);
+        // Under the limit is untouched by it. 900 KiB is below 1 MiB.
+        let small = run(&context, "head -c 921600 /dev/zero > small.bin");
+        assert!(!small.is_error, "{}", small.content);
+        assert_eq!(fs::metadata(root.path().join("small.bin")).unwrap().len(), 900 * 1024);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_allocates_past_the_memory_limit_fails() {
+        // `tail -c` keeps the last 200 MB of the pipe in memory. The same
+        // command with no limit succeeds, so the failure is the limit.
+        let command = "head -c 300000000 /dev/zero | tail -c 200000000 > /dev/null";
+        let root = tempfile::tempdir().unwrap();
+        let free = run(&limited_context(root.path(), 0, 0, 0), command);
+        assert!(!free.is_error, "{}", free.content);
+        let limited = run(&limited_context(root.path(), 0, 100, 0), command);
+        assert!(limited.is_error, "{}", limited.content);
+        // Nothing is claimed about why: a failed allocation is an ordinary error.
+        assert!(!limited.content.contains("[harness]"), "{}", limited.content);
+        // The 100 MB limit leaves an ordinary command alone.
+        let small = run(&limited_context(root.path(), 0, 100, 0), "echo fine");
+        assert_eq!(small.content.trim(), "fine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_limits_are_visible_as_hard_limits_to_the_command() {
+        let root = tempfile::tempdir().unwrap();
+        let context = limited_context(root.path(), 5, 512, 3);
+        let output = run(&context, "ulimit -t; ulimit -H -t; ulimit -v; ulimit -H -v; ulimit -f");
+        // CPU: soft 5, hard 6. Memory: 512 MiB in KiB. File: 3 MiB in 512-byte blocks.
+        assert_eq!(
+            output.content.split_whitespace().collect::<Vec<_>>(),
+            ["5", "6", "524288", "524288", "6144"],
+            "{}",
+            output.content
+        );
+        assert!(!output.is_error);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quotes_and_semicolons_in_the_command_cannot_break_or_skip_the_limit_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let free = limited_context(root.path(), 0, 0, 0);
+        let limited = limited_context(root.path(), 30, 2048, 100);
+        for command in [
+            r#"echo "it's"; echo 'a;b' ; echo done"#,
+            "echo ok'; touch pwned; echo '",
+            "echo 'unterminated; touch pwned2",
+            "echo a\\'b; echo $0",
+            "echo \"x\"'y'\\'z'; exit 7",
+            "'; touch pwned3 #",
+            "echo \u{e9}\n echo second line",
+        ] {
+            let expected = run(&free, command);
+            let got = run(&limited, command);
+            assert_eq!(got.content, expected.content, "{command}");
+            assert_eq!(got.exit_code, expected.exit_code, "{command}");
+        }
+        for stray in ["pwned", "pwned2", "pwned3"] {
+            assert!(!root.path().join(stray).exists(), "{stray} was created");
+        }
+        // The limits really applied to a command that quotes: it is not
+        // running outside the wrapper.
+        let shown = run(&limited, "echo 'a;b'; ulimit -t");
+        assert_eq!(shown.content.trim(), "a;b\n30");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_no_limit_set_a_command_runs_as_it_always_did() {
+        let root = tempfile::tempdir().unwrap();
+        let context = limited_context(root.path(), 0, 0, 0);
+        assert_eq!(context.shell_limits, crate::ShellLimits::default());
+        // 1.5 MiB written, and a nonzero exit is still reported as before.
+        let big = run(&context, "head -c 1572864 /dev/zero > big.bin");
+        assert!(!big.is_error, "{}", big.content);
+        assert_eq!(fs::metadata(root.path().join("big.bin")).unwrap().len(), 1536 * 1024);
+        let failed = run(&context, "exit 152");
+        assert!(failed.is_error && !failed.content.contains("[harness]"), "{}", failed.content);
+        assert_eq!(failed.exit_code, Some(152));
     }
 
     #[test]

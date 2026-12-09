@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use beast_kernel::{CheckResult, CheckStatus, Verdict};
+use beast_kernel::{CheckResult, CheckStatus, ContractBudget, Verdict};
 use serde::{Deserialize, Serialize};
 
 mod evalset;
@@ -51,6 +51,11 @@ pub struct Contract {
     /// applies when the change touches one of them. Empty means every change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
+    /// Limits this contract puts on the run it binds, from its `[budget]`
+    /// table. They can only lower the run's budget, never raise it; see
+    /// [`ContractBudget`]. A table that sets nothing is not written back.
+    #[serde(default, skip_serializing_if = "ContractBudget::is_empty")]
+    pub budget: ContractBudget,
     /// The workspace's standing contracts, checked with this one. Filled by
     /// the harness from `contracts/protected/`, never read from a contract
     /// file.
@@ -103,6 +108,7 @@ pub fn with_standing(contract: Option<Contract>, standing: Vec<Contract>) -> Opt
         protect_tests: false,
         requirements: Vec::new(),
         paths: Vec::new(),
+        budget: ContractBudget::default(),
         standing: Vec::new(),
     });
     contract.standing = standing;
@@ -253,7 +259,27 @@ pub struct VerifyOutcome {
 }
 
 pub fn load_contract(text: &str) -> Result<Contract, String> {
-    toml::from_str(text).map_err(|error| error.to_string())
+    let contract: Contract = toml::from_str(text).map_err(|error| error.to_string())?;
+    contract.validate_budget()?;
+    Ok(contract)
+}
+
+impl Contract {
+    /// The budget limits this contract and its standing contracts set: the
+    /// smaller value of each field.
+    #[must_use]
+    pub fn budget_limits(&self) -> ContractBudget {
+        self.standing
+            .iter()
+            .fold(self.budget.clone(), |limits, standing| limits.min(&standing.budget_limits()))
+    }
+
+    /// Refuse a zero limit in this contract's `[budget]` table or in a
+    /// standing contract's.
+    fn validate_budget(&self) -> Result<(), String> {
+        self.budget.validate()?;
+        self.standing.iter().try_for_each(Contract::validate_budget)
+    }
 }
 
 /// Contract [`load_contract`] accepts, with tests protected and one command.
@@ -1077,6 +1103,42 @@ expect_exit = 0
         )
         .unwrap();
         std::fs::write(dir.join("contracts/protected/notes.md"), "not a contract").unwrap();
+    }
+
+    #[test]
+    fn a_budget_table_loads_is_checked_and_combines_with_the_standing_ones() {
+        let task =
+            super::load_contract("id = \"t\"\n[budget]\nmax_tool_calls = 5\nmax_requests = 9\n")
+                .unwrap();
+        assert_eq!((task.budget.max_tool_calls, task.budget.max_requests), (Some(5), Some(9)));
+        // A contract with no table, or an empty one, serializes as it always did.
+        let plain = super::load_contract("id = \"p\"\n[budget]\n").unwrap();
+        assert!(plain.budget.is_empty());
+        assert!(!toml::to_string(&plain).unwrap().contains("budget"));
+        assert!(toml::to_string(&task).unwrap().contains("max_tool_calls = 5"));
+
+        // The smaller value of each field wins across the task's and standing ones.
+        let mut with_standing = task.clone();
+        with_standing.standing = vec![super::load_contract(
+            "id = \"s\"\n[budget]\nmax_tool_calls = 2\nmax_wall_ms = 7\n",
+        )
+        .unwrap()];
+        let limits = with_standing.budget_limits();
+        assert_eq!(
+            (limits.max_tool_calls, limits.max_requests, limits.max_wall_ms),
+            (Some(2), Some(9), Some(7))
+        );
+
+        // A zero or unknown field is an error, in a standing contract too.
+        let zero = super::load_contract("id = \"z\"\n[budget]\nmax_loop_turns = 0\n").unwrap_err();
+        assert!(zero.contains("max_loop_turns is 0"), "{zero}");
+        let unknown = super::load_contract("id = \"u\"\n[budget]\nmax_tool = 1\n").unwrap_err();
+        assert!(unknown.contains("unknown field `max_tool`"), "{unknown}");
+        let nested = super::load_contract(
+            "id = \"n\"\n[[standing]]\nid = \"s\"\n[standing.budget]\nmax_requests = 0\n",
+        )
+        .unwrap_err();
+        assert!(nested.contains("max_requests is 0"), "{nested}");
     }
 
     #[test]

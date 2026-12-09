@@ -57,7 +57,11 @@ impl Guard {
                 }
             }
             // A configuration file that does not exist yet must not appear.
-            for name in ["config.toml", "hooks.toml", "models.toml", "architecture.toml"] {
+            // `genome.json` is the architecture baseline a person approved; a
+            // command that rewrites it could hide drift.
+            for name in
+                ["config.toml", "hooks.toml", "models.toml", "architecture.toml", "genome.json"]
+            {
                 let path = state.join(name);
                 if !roots.contains(&path) {
                     roots.push(path);

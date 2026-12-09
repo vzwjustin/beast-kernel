@@ -16,7 +16,7 @@ mod redact;
 mod task;
 
 pub use agent::{AgentRole, AgentState};
-pub use budget::{now_ms, Budget, Usage};
+pub use budget::{now_ms, Budget, ContractBudget, Tightened, Usage};
 pub use error::{BeastError, Result};
 pub use event::{chain_hash, now_rfc3339, rfc3339_hours_ago, sha256_hex, Event};
 pub use evidence::{CheckResult, CheckStatus, EvidenceCertificate, ToolEvidence, Verdict};
