@@ -243,7 +243,8 @@ pub fn contract_commands(contract: &Contract) -> Vec<String> {
         .iter()
         .filter_map(|requirement| match requirement {
             Requirement::Command { command, .. } => Some(command.clone()),
-            Requirement::FileContains { .. } => None,
+            // These run no command, so a worker has nothing to allow for them.
+            Requirement::FileContains { .. } | Requirement::Intent { .. } => None,
         })
         .collect();
     for standing in &contract.standing {
