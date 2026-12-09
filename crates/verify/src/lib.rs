@@ -11,6 +11,10 @@ use std::time::Duration;
 use beast_kernel::{CheckResult, CheckStatus, ContractBudget, Verdict};
 use serde::{Deserialize, Serialize};
 
+mod intent;
+pub use intent::{
+    assess_scope, mentioned_paths, path_covers, IntentRecord, IntentVersion, ScopeAssessment,
+};
 mod evalset;
 pub use evalset::{eval_gate, EvalPlan};
 mod service_contract;
@@ -226,6 +230,10 @@ fn standing_applies(contract: &Contract, changed: Option<&[String]>) -> bool {
         })
 }
 
+fn follow_ups_widen_by_default() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Requirement {
@@ -243,9 +251,21 @@ pub enum Requirement {
         path: String,
         text: String,
     },
+    /// The run's changed files stay within what the task names (and what a
+    /// recorded follow-up adds). `scope` names more paths for a task that
+    /// names none. See the `intent` module for what it can and cannot see.
+    Intent {
+        id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scope: Vec<String>,
+        #[serde(default = "follow_ups_widen_by_default")]
+        follow_ups_widen: bool,
+    },
 }
 
 pub struct VerifyRequest<'a> {
+    /// What the run recorded about its intent, for an `intent` requirement.
+    pub intent: Option<&'a IntentRecord>,
     pub contract: &'a Contract,
     pub workspace: &'a Path,
     pub baseline_failures: &'a [String],
@@ -472,12 +492,18 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
     }
 
     for requirement in &request.contract.requirements {
-        checks.push(run_requirement(request.workspace, requirement));
+        checks.push(run_requirement(
+            request.workspace,
+            requirement,
+            request.intent,
+            changed.as_deref(),
+        ));
     }
     let mut requirements_run = request.contract.requirements.len();
     for contract in &applied {
         for requirement in &contract.requirements {
-            let mut check = run_requirement(request.workspace, requirement);
+            let mut check =
+                run_requirement(request.workspace, requirement, request.intent, changed.as_deref());
             check.id = format!("{}/{}", contract.id, check.id);
             checks.push(check);
             requirements_run += 1;
@@ -506,8 +532,28 @@ pub fn verify(request: VerifyRequest<'_>) -> VerifyOutcome {
     VerifyOutcome { checks, new_failures, preexisting_failures: preexisting, cheating, verdict }
 }
 
-fn run_requirement(workspace: &Path, requirement: &Requirement) -> CheckResult {
+fn run_requirement(
+    workspace: &Path,
+    requirement: &Requirement,
+    intent: Option<&IntentRecord>,
+    changed: Option<&[String]>,
+) -> CheckResult {
     match requirement {
+        Requirement::Intent { id, scope, follow_ups_widen } => {
+            let Some(record) = intent else {
+                return CheckResult {
+                    id: id.clone(),
+                    status: CheckStatus::Blocked,
+                    detail: "no intent record came with this verification, so the scope cannot be judged".into(),
+                };
+            };
+            match intent::judge(record, scope, *follow_ups_widen, changed.unwrap_or_default()) {
+                Ok(detail) => {
+                    CheckResult { id: id.clone(), status: CheckStatus::Satisfied, detail }
+                }
+                Err(detail) => CheckResult { id: id.clone(), status: CheckStatus::Unmet, detail },
+            }
+        }
         Requirement::FileContains { id, path, text } => {
             // Every string contains the empty one, so empty text proves nothing.
             if text.is_empty() {
@@ -895,6 +941,7 @@ mod tests {
             "--- a/src/latest.rs\n+++ b/src/latest.rs\n@@ -1 +0,0 @@\n-    debug_assert!(x);\n";
         assert!(scan_test_diff(latest).is_empty());
         let verified = verify(VerifyRequest {
+intent: None,
             workspace: std::path::Path::new("."),
             contract: &protected("[[requirements]]\ntype = \"command\"\nid = \"c\"\ncommand = \"exit 0\"\nexpect_exit = 0\n"),
             baseline_failures: &[],
@@ -926,6 +973,7 @@ mod tests {
             ))
             .unwrap();
             let outcome = verify(VerifyRequest {
+                intent: None,
                 workspace: dir.path(),
                 contract: &contract,
                 baseline_failures: &[],
@@ -995,6 +1043,7 @@ expect_exit = 0
         )
         .unwrap();
         let outcome = verify(VerifyRequest {
+            intent: None,
             contract: &contract,
             workspace: dir.path(),
             baseline_failures: &[],
@@ -1027,6 +1076,7 @@ expect_exit = 0
         )
         .unwrap();
         let outcome = verify(VerifyRequest {
+            intent: None,
             contract: &contract,
             workspace: dir.path(),
             baseline_failures: &[],
@@ -1047,6 +1097,7 @@ expect_exit = 0
         let dir = tempfile::tempdir().unwrap();
         let contract = load_contract("id = \"t\"\n").unwrap();
         let outcome = verify(VerifyRequest {
+            intent: None,
             contract: &contract,
             workspace: dir.path(),
             baseline_failures: &["old::kept".into()],
@@ -1067,6 +1118,7 @@ expect_exit = 0
         let contract = load_contract(text).unwrap();
         let started = std::time::Instant::now();
         let outcome = verify(VerifyRequest {
+            intent: None,
             contract: &contract,
             workspace: dir.path(),
             baseline_failures: &[],
@@ -1091,6 +1143,7 @@ expect_exit = 0
         let empty = load_contract("id = \"t\"\n").unwrap();
         let known = ["old::kept".to_string()];
         let outcome = verify(VerifyRequest {
+            intent: None,
             contract: &empty,
             workspace: dir.path(),
             baseline_failures: &known,
@@ -1181,6 +1234,7 @@ expect_exit = 0
         let contract = super::with_standing(Some(task), standing.clone()).unwrap();
         let run = |contract: &super::Contract, diff: Option<&str>| {
             verify(VerifyRequest {
+                intent: None,
                 contract,
                 workspace: dir.path(),
                 baseline_failures: &[],
@@ -1253,6 +1307,7 @@ expect_exit = 0
         )
         .unwrap();
         let outcome = verify(VerifyRequest {
+            intent: None,
             contract: &contract,
             workspace: dir.path(),
             baseline_failures: &[],
@@ -1277,6 +1332,7 @@ expect_exit = 0
                 load_contract(&format!("id = \"t\"\nprotect_tests = {protect}\n{requirement}"))
                     .unwrap();
             verify(VerifyRequest {
+                intent: None,
                 contract: &contract,
                 workspace: dir.path(),
                 baseline_failures: &[],
@@ -1327,6 +1383,7 @@ expect_exit = 0
         let dir = tempfile::tempdir().unwrap();
         let contract = load_contract("id = \"t\"\nprotect_tests = true\n").unwrap();
         let outcome = verify(VerifyRequest {
+            intent: None,
             contract: &contract,
             workspace: dir.path(),
             baseline_failures: &[],
@@ -1351,6 +1408,7 @@ expect_exit = 0
         )
         .unwrap();
         let outcome = verify(VerifyRequest {
+            intent: None,
             contract: &contract,
             workspace: dir.path(),
             baseline_failures: &[],
@@ -1528,6 +1586,7 @@ diff --git a/eval/holdout/secret.rs b/eval/holdout/secret.rs
         let contract = load_contract("id = \"t\"\n").unwrap();
         assert!(!contract.protect_tests);
         let outcome = verify(VerifyRequest {
+            intent: None,
             contract: &contract,
             workspace: dir.path(),
             baseline_failures: &[],
@@ -1554,6 +1613,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         let dir = tempfile::tempdir().unwrap();
         let contract = load_contract("id = \"t\"\nprotect_tests = true\n").unwrap();
         let outcome = verify(VerifyRequest {
+            intent: None,
             contract: &contract,
             workspace: dir.path(),
             baseline_failures: &[],
@@ -1582,6 +1642,7 @@ diff --git a/security/auth_test.rs b/security/auth_test.rs
         let dir = tempfile::tempdir().unwrap();
         let contract = load_contract("id = \"t\"\nprotect_tests = true\n").unwrap();
         let outcome = verify(VerifyRequest {
+            intent: None,
             contract: &contract,
             workspace: dir.path(),
             baseline_failures: &[],

@@ -1,13 +1,25 @@
 //! Provider engine.
 //!
-//! Models are interchangeable. OpenAI-compatible and Anthropic Messages are
-//! implemented against their public HTTP protocols. Other vendors are presets
-//! on those protocols, or explicitly unavailable.
+//! Models are interchangeable. OpenAI-compatible, Anthropic Messages and
+//! Gemini `generateContent` are implemented against their public HTTP
+//! protocols. Other vendors are presets on those protocols, or explicitly
+//! unavailable.
+//!
+//! A [`ModelCard`] declares what a model can do. Every request is checked
+//! against it before it is sent (see [`negotiate`]): a capability the card does
+//! not declare is a fallback that is reported, or an error, never a silent drop.
 
+#[cfg(test)]
+mod adapter_tests;
+mod capability;
 mod fixtures;
+mod gemini;
+mod image;
 mod native;
 mod parse;
 mod route;
+mod schema;
+mod structured;
 mod subscription;
 
 use std::collections::VecDeque;
@@ -20,7 +32,12 @@ use beast_kernel::{BeastError, ContentBlock, Message, Role};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
+pub use capability::{
+    estimate_request_tokens, negotiate, AdapterKind, Capabilities, Negotiated, StructuredMode,
+    IMAGE_TOKEN_ESTIMATE,
+};
 pub use fixtures::{ANTHROPIC_MESSAGES_TEXT_DELTA, OPENAI_CHAT_COMPLETION_CHUNK};
+pub use image::{ImagePart, MAX_IMAGE_BYTES};
 pub use native::{
     fetch_native_text, parse_bedrock_converse, parse_gemini_generate_content,
     parse_huggingface_token, BEDROCK_CONVERSE, GEMINI_GENERATE_CONTENT,
@@ -30,8 +47,13 @@ pub use parse::{parse_anthropic_sse, parse_openai_sse};
 pub use route::{
     builtin_registry, card_ignoring_unverified_snapshot, estimate_cost_micros, load_registry,
     next_stronger, provider_presets, require_provider, require_window, route, route_named,
-    route_nonzero_window, route_under_ceiling, ModelCard, ModelStat, ProviderPreset, RouteDecision,
-    RouteRequest,
+    route_nonzero_window, route_under_ceiling, Exclusion, ModelCard, ModelStat, ProviderPreset,
+    RequiredCapabilities, RouteDecision, RouteRequest,
+};
+pub use schema::{check_schema, validate as validate_json, SUPPORTED as SUPPORTED_SCHEMA_KEYWORDS};
+pub use structured::{
+    generate_structured, ResponseSchema, StructuredReply, NEGOTIATION_EVENT_PREFIX,
+    STRUCTURED_EVENT_PREFIX, STRUCTURED_TOOL,
 };
 pub use subscription::{
     parse_subscription_output, probe_subscriptions, subscription_spec, SubscriptionProvider,
@@ -118,6 +140,53 @@ pub struct GenerateRequest {
     /// The most tokens the model may write in one reply. Sent as `max_tokens`
     /// on the Messages API. The OpenAI-compatible request does not carry it.
     pub max_output_tokens: u32,
+    /// What the model card declares. The adapter checks the request against it
+    /// before sending. `None` means no card is known for the model: tools and
+    /// streaming are then not checked, and a feature that is new (images,
+    /// native structured output) is not assumed.
+    pub capabilities: Option<Capabilities>,
+    /// A JSON Schema the reply must match. An adapter applies it; a caller that
+    /// needs the reply checked and repaired uses [`generate_structured`].
+    pub response_schema: Option<ResponseSchema>,
+    /// Images that go with the request's user message (see `image_message`).
+    /// They are not part of the transcript and are never recorded in it.
+    pub images: Vec<ImagePart>,
+    /// The index in `messages` of the user message the images go with. `None`
+    /// means the last user message.
+    pub image_message: Option<usize>,
+}
+
+impl GenerateRequest {
+    /// The index of the user message the images are attached to.
+    #[must_use]
+    pub fn image_target(&self) -> Option<usize> {
+        self.image_message
+            .filter(|index| self.messages.get(*index).is_some_and(|m| m.role == Role::User))
+            .or_else(|| self.messages.iter().rposition(|message| message.role == Role::User))
+    }
+}
+
+impl Default for GenerateRequest {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            api_key: String::new(),
+            timeout: Duration::from_secs(30),
+            on_delta: None,
+            on_activity: None,
+            cancel: None,
+            session_id: None,
+            continues: false,
+            permission_mode: None,
+            max_output_tokens: 8_192,
+            capabilities: None,
+            response_schema: None,
+            images: Vec::new(),
+            image_message: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for GenerateRequest {
@@ -127,6 +196,7 @@ impl std::fmt::Debug for GenerateRequest {
             .field("model", &self.model)
             .field("messages", &self.messages.len())
             .field("tools", &self.tools.len())
+            .field("images", &self.images.len())
             .field("api_key", &"<redacted>")
             .field("timeout", &self.timeout)
             .finish()
@@ -300,6 +370,27 @@ impl ModelProvider for ScriptedProvider {
 pub enum Protocol {
     OpenAiChat,
     AnthropicMessages,
+    GeminiGenerateContent,
+}
+
+impl Protocol {
+    /// The adapter kind that names this protocol on a model card.
+    #[must_use]
+    pub fn adapter(self) -> AdapterKind {
+        match self {
+            Self::OpenAiChat => AdapterKind::OpenAiChat,
+            Self::AnthropicMessages => AdapterKind::AnthropicMessages,
+            Self::GeminiGenerateContent => AdapterKind::GeminiGenerateContent,
+        }
+    }
+
+    fn default_base_url(self) -> &'static str {
+        match self {
+            Self::OpenAiChat => "https://api.openai.com/v1",
+            Self::AnthropicMessages => "https://api.anthropic.com",
+            Self::GeminiGenerateContent => "https://generativelanguage.googleapis.com",
+        }
+    }
 }
 
 pub struct HttpProvider {
@@ -326,6 +417,43 @@ impl HttpProvider {
             base_url: base_url.into().trim_end_matches('/').to_string(),
         }
     }
+
+    #[must_use]
+    pub fn gemini(base_url: impl Into<String>) -> Self {
+        Self {
+            name: "gemini".into(),
+            protocol: Protocol::GeminiGenerateContent,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+        }
+    }
+
+    /// The provider that speaks `adapter`, named `name`. An empty `base_url`
+    /// means the protocol's public endpoint.
+    #[must_use]
+    pub fn for_adapter(adapter: AdapterKind, name: &str, base_url: Option<&str>) -> Self {
+        let protocol = match adapter {
+            AdapterKind::OpenAiChat => Protocol::OpenAiChat,
+            AdapterKind::AnthropicMessages => Protocol::AnthropicMessages,
+            AdapterKind::GeminiGenerateContent => Protocol::GeminiGenerateContent,
+        };
+        let base = base_url.filter(|url| !url.is_empty()).unwrap_or(protocol.default_base_url());
+        Self { name: name.into(), protocol, base_url: base.trim_end_matches('/').to_string() }
+    }
+}
+
+/// The request with the structured-output instruction added to its system
+/// text when the plan asks for the text fallback.
+fn with_plan(mut request: GenerateRequest, plan: &Negotiated) -> GenerateRequest {
+    if plan.structured != Some(StructuredMode::TextInstruction) {
+        return request;
+    }
+    let Some(schema) = request.response_schema.as_ref() else { return request };
+    let instruction = Message::text(Role::System, schema.instruction());
+    let target = request.image_target();
+    let at = request.messages.iter().take_while(|message| message.role == Role::System).count();
+    request.messages.insert(at, instruction);
+    request.image_message = target.map(|index| if at <= index { index + 1 } else { index });
+    request
 }
 
 #[async_trait]
@@ -335,16 +463,28 @@ impl ModelProvider for HttpProvider {
     }
 
     async fn generate(&self, request: GenerateRequest) -> Result<GenerateResponse, BeastError> {
+        // The request is checked against the card before anything is built or
+        // any socket is opened.
+        let plan = negotiate(&request, self.protocol.adapter())?;
+        let request = with_plan(request, &plan);
         let client = reqwest::Client::builder()
             .timeout(request.timeout)
             .build()
             .map_err(|error| BeastError::Provider(scrub(&error.to_string(), &request.api_key)))?;
-        let (url, body, anthropic) = match self.protocol {
+        let mut notes = plan.notes.clone();
+        let (url, body) = match self.protocol {
             Protocol::OpenAiChat => {
-                (format!("{}/chat/completions", self.base_url), openai_body(&request), false)
+                (format!("{}/chat/completions", self.base_url), openai_body(&request, &plan))
             }
             Protocol::AnthropicMessages => {
-                (format!("{}/v1/messages", self.base_url), anthropic_body(&request), true)
+                (format!("{}/v1/messages", self.base_url), anthropic_body(&request, &plan))
+            }
+            Protocol::GeminiGenerateContent => {
+                let url = gemini::endpoint(&self.base_url, &request.model, plan.stream)
+                    .map_err(BeastError::Provider)?;
+                let (body, adapted) = gemini::body(&request, &plan);
+                notes.extend(adapted);
+                (url, body)
             }
         };
         let mut attempt = 0;
@@ -352,12 +492,14 @@ impl ModelProvider for HttpProvider {
             attempt += 1;
             let mut builder =
                 client.post(&url).header("content-type", "application/json").json(&body);
-            builder = if anthropic {
-                builder
+            builder = match self.protocol {
+                Protocol::AnthropicMessages => builder
                     .header("x-api-key", &request.api_key)
-                    .header("anthropic-version", "2023-06-01")
-            } else {
-                builder.bearer_auth(&request.api_key)
+                    .header("anthropic-version", "2023-06-01"),
+                Protocol::GeminiGenerateContent => {
+                    builder.header("x-goog-api-key", &request.api_key)
+                }
+                Protocol::OpenAiChat => builder.bearer_auth(&request.api_key),
             };
             let response =
                 unless_cancelled(request.cancel.as_ref(), builder.send()).await?.map_err(
@@ -399,11 +541,18 @@ impl ModelProvider for HttpProvider {
                 }
             }
             let collected = String::from_utf8_lossy(&bytes);
-            let parsed = match self.protocol {
+            let mut parsed = match self.protocol {
                 Protocol::OpenAiChat => parse_openai_sse(&collected),
                 Protocol::AnthropicMessages => parse_anthropic_sse(&collected),
+                Protocol::GeminiGenerateContent => gemini::parse_response(&collected),
             }
-            .map_err(BeastError::Provider)?;
+            .map_err(|error| BeastError::Provider(scrub(&error, &request.api_key)))?;
+            if let Some(mode) = plan.structured {
+                parsed.events.push(format!("{STRUCTURED_EVENT_PREFIX}{}", mode.label()));
+            }
+            parsed
+                .events
+                .extend(notes.iter().map(|note| format!("{NEGOTIATION_EVENT_PREFIX}{note}")));
             // A server that ignored `stream: true`, or a last line with no
             // newline, streamed nothing: the watcher gets the reply at once.
             if let Some(callback) = request.on_delta.as_ref().filter(|_| !streamed) {
@@ -417,9 +566,12 @@ impl ModelProvider for HttpProvider {
     }
 }
 
-/// The reply text one SSE `data:` line adds: an Anthropic `text_delta` or an
-/// OpenAI chat `delta.content`.
+/// The reply text one SSE `data:` line adds: an Anthropic `text_delta`, an
+/// OpenAI chat `delta.content`, or the text parts of a Gemini chunk.
 fn sse_text_delta(line: &str) -> Option<String> {
+    if let Some(text) = gemini::sse_text_delta(line) {
+        return Some(text);
+    }
     let data = line.trim().strip_prefix("data:")?.trim();
     let value: serde_json::Value = serde_json::from_str(data).ok()?;
     let anthropic = value.pointer("/delta/text").filter(|_| {
@@ -437,21 +589,66 @@ fn scrub(text: &str, secret: &str) -> String {
     }
 }
 
-fn openai_body(request: &GenerateRequest) -> serde_json::Value {
-    serde_json::json!({
-        "model": request.model,
-        "stream": true,
-        "stream_options": {"include_usage": true},
-        "messages": request.messages.iter().map(openai_message).collect::<Vec<_>>(),
-        "tools": request.tools.iter().map(|tool| serde_json::json!({
-            "type": "function",
-            "function": {
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.parameters,
+/// Chat completions request body. `response_format` carries the schema when
+/// the plan says native; images become `image_url` content parts holding a
+/// base64 data URL, in the user message they go with.
+fn openai_body(request: &GenerateRequest, plan: &Negotiated) -> serde_json::Value {
+    let target = request.image_target().filter(|_| !request.images.is_empty());
+    let messages: Vec<serde_json::Value> = request
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            let mut value = openai_message(message);
+            if target == Some(index) {
+                let mut parts = Vec::new();
+                if let Some(text) = value["content"].as_str().filter(|text| !text.is_empty()) {
+                    parts.push(serde_json::json!({"type": "text", "text": text}));
+                }
+                for image in &request.images {
+                    parts.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": {"url": image.data_url()},
+                    }));
+                }
+                value["content"] = serde_json::Value::Array(parts);
             }
-        })).collect::<Vec<_>>(),
-    })
+            value
+        })
+        .collect();
+    let mut body = serde_json::json!({
+        "model": request.model,
+        "stream": plan.stream,
+        "messages": messages,
+    });
+    if plan.stream {
+        body["stream_options"] = serde_json::json!({"include_usage": true});
+    }
+    if !request.tools.is_empty() {
+        body["tools"] = request
+            .tools
+            .iter()
+            .map(|tool| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }
+                })
+            })
+            .collect();
+    }
+    if let (Some(StructuredMode::Native), Some(schema)) =
+        (plan.structured, &request.response_schema)
+    {
+        body["response_format"] = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {"name": schema.name, "strict": schema.strict, "schema": schema.schema},
+        });
+    }
+    body
 }
 
 fn openai_message(message: &Message) -> serde_json::Value {
@@ -494,11 +691,30 @@ fn openai_message(message: &Message) -> serde_json::Value {
 /// result of one assistant turn lands in the single user turn that follows it.
 /// Empty text is left out, because the API rejects an empty text block.
 /// Thinking blocks go back unchanged and in their recorded order.
+#[cfg(test)]
 fn anthropic_messages(messages: &[Message]) -> Vec<serde_json::Value> {
+    anthropic_messages_with(messages, &[], None)
+}
+
+/// As [`anthropic_messages`], with `images` as `image` blocks in front of the
+/// content of the message at index `target`.
+fn anthropic_messages_with(
+    messages: &[Message],
+    images: &[ImagePart],
+    target: Option<usize>,
+) -> Vec<serde_json::Value> {
     let mut turns: Vec<(&'static str, Vec<serde_json::Value>)> = Vec::new();
-    for message in messages.iter().filter(|message| message.role != Role::System) {
+    for (index, message) in
+        messages.iter().enumerate().filter(|(_, message)| message.role != Role::System)
+    {
         let role = if message.role == Role::Assistant { "assistant" } else { "user" };
-        let blocks = message.blocks.iter().filter_map(|block| match block {
+        let attached = images.iter().filter(|_| target == Some(index)).map(|image| {
+            serde_json::json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": image.media_type(), "data": image.base64()},
+            })
+        });
+        let blocks = attached.chain(message.blocks.iter().filter_map(|block| match block {
             ContentBlock::Text { text } if text.is_empty() => None,
             ContentBlock::Text { text } => Some(serde_json::json!({"type": "text", "text": text})),
             // The API rejects an input that is not an object. Arguments that
@@ -520,7 +736,7 @@ fn anthropic_messages(messages: &[Message]) -> Vec<serde_json::Value> {
             ContentBlock::RedactedThinking { data } => {
                 Some(serde_json::json!({"type": "redacted_thinking", "data": data}))
             }
-        });
+        }));
         match turns.last_mut() {
             Some((last, content)) if *last == role => content.extend(blocks),
             _ => turns.push((role, blocks.collect())),
@@ -533,7 +749,10 @@ fn anthropic_messages(messages: &[Message]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn anthropic_body(request: &GenerateRequest) -> serde_json::Value {
+/// Messages API request body. When the plan says tool call, the request's
+/// schema becomes the input schema of one tool, `structured_output`, and
+/// `tool_choice` forces the model to call it.
+fn anthropic_body(request: &GenerateRequest, plan: &Negotiated) -> serde_json::Value {
     let system = request
         .messages
         .iter()
@@ -541,19 +760,40 @@ fn anthropic_body(request: &GenerateRequest) -> serde_json::Value {
         .map(Message::plain_text)
         .collect::<Vec<_>>()
         .join("\n\n");
-    let messages = anthropic_messages(&request.messages);
-    serde_json::json!({
+    let target = request.image_target().filter(|_| !request.images.is_empty());
+    let messages = anthropic_messages_with(&request.messages, &request.images, target);
+    let mut tools: Vec<serde_json::Value> = request
+        .tools
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.parameters,
+            })
+        })
+        .collect();
+    let mut body = serde_json::json!({
         "model": request.model,
         "max_tokens": request.max_output_tokens,
-        "stream": true,
+        "stream": plan.stream,
         "system": system,
         "messages": messages,
-        "tools": request.tools.iter().map(|tool| serde_json::json!({
-            "name": tool.name,
-            "description": tool.description,
-            "input_schema": tool.parameters,
-        })).collect::<Vec<_>>(),
-    })
+    });
+    if let (Some(StructuredMode::ToolCall), Some(schema)) =
+        (plan.structured, &request.response_schema)
+    {
+        tools = vec![serde_json::json!({
+            "name": STRUCTURED_TOOL,
+            "description": format!("Return the final answer as this input. Schema name: {}", schema.name),
+            "input_schema": schema.schema,
+        })];
+        body["tool_choice"] = serde_json::json!({"type": "tool", "name": STRUCTURED_TOOL});
+    }
+    if !tools.is_empty() {
+        body["tools"] = serde_json::Value::Array(tools);
+    }
+    body
 }
 
 #[cfg(test)]
@@ -679,6 +919,7 @@ mod tests {
             continues: false,
             permission_mode: None,
             max_output_tokens: 4096,
+            ..GenerateRequest::default()
         }
     }
 
@@ -853,7 +1094,7 @@ mod tests {
                 arguments: serde_json::json!("{\"path\": \"a.txt\", \"cont"),
             }],
         });
-        let body = super::anthropic_body(&req);
+        let body = super::anthropic_body(&req, &super::Negotiated::default());
         assert_eq!(body["max_tokens"], 6000);
         assert_eq!(body["messages"][1]["content"][0]["input"], serde_json::json!({}));
     }

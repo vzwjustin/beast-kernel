@@ -30,6 +30,20 @@ pub struct Worktree {
 /// The name must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$` and must not contain
 /// `..`, a slash, or be empty. `repo` must already be a git checkout.
 pub fn create_experiment_worktree(repo: &Path, name: &str) -> Result<Worktree, String> {
+    create_experiment_worktree_at(repo, name, "HEAD")
+}
+
+/// [`create_experiment_worktree`] detached at `rev` instead of `HEAD`. `rev` is
+/// passed to git as a revision, so a value that starts with `-` is refused. The
+/// worktree's `revision` is the full commit `rev` names.
+pub fn create_experiment_worktree_at(
+    repo: &Path,
+    name: &str,
+    rev: &str,
+) -> Result<Worktree, String> {
+    if rev.is_empty() || rev.starts_with('-') || rev.chars().any(char::is_whitespace) {
+        return Err(format!("{rev:?} is not a revision"));
+    }
     validate_name(name)?;
     let repo = repo.canonicalize().map_err(|error| format!("repository path: {error}"))?;
     if !repo.join(".git").exists() {
@@ -50,7 +64,7 @@ pub fn create_experiment_worktree(repo: &Path, name: &str) -> Result<Worktree, S
         .arg("add")
         .arg("--detach")
         .arg(&dest)
-        .arg("HEAD")
+        .arg(rev)
         .output()
         .map_err(|error| format!("git failed to start: {error}"))?;
     if !output.status.success() {
@@ -340,6 +354,28 @@ mod tests {
         assert!(worktree.path.ends_with(PathBuf::from(".beast/worktrees/exp").as_path()));
         assert!(base_still_matches(&worktree, &repo_head));
         assert!(!base_still_matches(&worktree, "not-the-revision"));
+    }
+
+    #[test]
+    fn a_worktree_can_be_made_at_an_older_revision_and_an_option_is_not_a_revision() {
+        if skip_without_git() {
+            return;
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        init_repo(&repo);
+        let first = worktree_base(&repo).unwrap();
+        fs::write(repo.join("README"), "two\n").unwrap();
+        commit_all(&repo, "second");
+
+        let old = super::create_experiment_worktree_at(&repo, "old", &first).unwrap();
+        assert_eq!(old.revision, first);
+        assert_eq!(fs::read_to_string(old.path.join("README")).unwrap(), "one\n");
+        // The primary checkout is where it was.
+        assert_eq!(fs::read_to_string(repo.join("README")).unwrap(), "two\n");
+        assert!(super::create_experiment_worktree_at(&repo, "opt", "--orphan").is_err());
+        assert!(super::create_experiment_worktree_at(&repo, "none", "no-such-rev").is_err());
+        assert!(!repo.join(".beast/worktrees/opt").exists());
     }
 
     #[test]

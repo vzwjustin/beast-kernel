@@ -31,31 +31,13 @@ pub const HUGGINGFACE_TOKEN: &str = "data: {\"token\":{\"text\":\"Hello\"}}\n";
 ///
 /// Text is concatenated from `candidates[].content.parts[].text`.
 pub fn parse_gemini_generate_content(body: &str) -> Result<GenerateResponse, String> {
-    let values =
-        if body.trim().starts_with('{') { vec![json_object(body)?] } else { sse_values(body)? };
-    let mut text = String::new();
-    let mut found = false;
-    for value in &values {
-        let Some(candidates) = value.get("candidates").and_then(|item| item.as_array()) else {
-            continue;
-        };
-        for candidate in candidates {
-            let Some(parts) = candidate.pointer("/content/parts").and_then(|item| item.as_array())
-            else {
-                continue;
-            };
-            for part in parts {
-                if let Some(chunk) = part.get("text").and_then(|item| item.as_str()) {
-                    text.push_str(chunk);
-                    found = true;
-                }
-            }
-        }
-    }
-    if !found {
+    // The adapter's own parser reads the body; this entry point keeps the older
+    // contract that a reply with no text is an error.
+    let response = crate::gemini::parse_response(body)?;
+    if response.message.plain_text().is_empty() {
         return Err("gemini generateContent body has no candidates[].content.parts[].text".into());
     }
-    Ok(text_response(text))
+    Ok(response)
 }
 
 /// Reads a Bedrock Converse JSON object.
@@ -262,10 +244,14 @@ mod tests {
     #[test]
     fn native_presets_stay_unimplemented_and_seed_cards_stay_unverified() {
         let presets = provider_presets();
-        for name in ["gemini", "bedrock", "huggingface"] {
+        for name in ["bedrock", "huggingface"] {
             let preset = presets.iter().find(|item| item.name == name).unwrap();
             assert!(!preset.implemented, "{name}");
         }
+        // Gemini has an adapter now (tested against a local mock server only).
+        let gemini = presets.iter().find(|item| item.name == "gemini").unwrap();
+        assert!(gemini.implemented);
+        assert_eq!(gemini.protocol, "gemini-generate-content");
         let cards = builtin_registry();
         for id in ["openai-small", "anthropic-messages"] {
             let card = cards.iter().find(|item| item.id == id).unwrap();

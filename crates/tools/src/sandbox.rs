@@ -97,6 +97,30 @@ pub fn spawn_sandboxed(
     read_only: &[String],
     command: &str,
 ) -> Result<std::process::Child, String> {
+    let (located, args) = sandbox_invocation(program, cwd, read_only, command)?;
+    let mut spawn = Command::new(&located);
+    spawn.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        spawn.process_group(0);
+    }
+    spawn.spawn().map_err(|error| {
+        phrase(format!("filesystem sandbox unavailable: failed to start {}: {error}", program))
+    })
+}
+
+/// The executable and argument list that run `command` inside `program` with
+/// `cwd` as the only writable bind, for a caller that starts the process
+/// itself (the `pty` tool puts it on a pseudo-terminal). The checks and the
+/// refusals are those of [`run_sandboxed`]: nothing is returned when the
+/// sandbox is unavailable or a safe invocation cannot be built.
+pub(crate) fn sandbox_invocation(
+    program: &str,
+    cwd: &Path,
+    read_only: &[String],
+    command: &str,
+) -> Result<(PathBuf, Vec<String>), String> {
     let probe = probe_filesystem_sandbox(program);
     if !probe.available {
         return Err(phrase(probe.detail));
@@ -111,16 +135,7 @@ pub fn spawn_sandboxed(
         )));
     }
     let args = bwrap_arguments(cwd, read_only, command)?;
-    let mut spawn = Command::new(&located);
-    spawn.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        spawn.process_group(0);
-    }
-    spawn.spawn().map_err(|error| {
-        phrase(format!("filesystem sandbox unavailable: failed to start {program}: {error}"))
-    })
+    Ok((located, args))
 }
 
 /// `read_only` names files relative to `cwd` that the command may read and

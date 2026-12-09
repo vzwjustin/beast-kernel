@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use beast_kernel::ExecutionProfile;
 use serde::{Deserialize, Serialize};
 
+use crate::AdapterKind;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ModelCard {
     pub id: String,
@@ -22,6 +24,22 @@ pub struct ModelCard {
     /// sets one.
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
+    /// The wire protocol this model is spoken to in: `openai_chat`,
+    /// `anthropic_messages` or `gemini_generate_content`. Unset, the provider
+    /// name decides (`anthropic`, `gemini`, anything else is OpenAI chat).
+    #[serde(default)]
+    pub adapter: Option<AdapterKind>,
+    /// Whether the model takes image input. Unset states nothing, and a request
+    /// with an image is refused: an undeclared capability is not assumed. The
+    /// built-in cards declare none.
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
+    /// Whether the provider's own structured-output mechanism works on this
+    /// model (OpenAI `response_format`, Anthropic a forced tool, Gemini
+    /// `responseJsonSchema`). Unset states nothing: the schema is then asked
+    /// for in the system text. The built-in cards declare none.
+    #[serde(default)]
+    pub supports_structured_output: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -31,6 +49,19 @@ pub struct ModelStat {
     pub avg_latency_ms: u64,
 }
 
+/// Capabilities a request needs beyond tools. A card that does not declare one
+/// is excluded, with the reason: an undeclared capability is not assumed.
+#[derive(Clone, Debug, Default)]
+pub struct RequiredCapabilities {
+    /// The request carries an image.
+    pub vision: bool,
+    /// The request needs the provider's native structured output, not the
+    /// system-text fallback.
+    pub native_structured_output: bool,
+    /// The reply must be streamed.
+    pub streaming: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct RouteRequest {
     pub profile: ExecutionProfile,
@@ -38,6 +69,14 @@ pub struct RouteRequest {
     pub estimated_tokens: u32,
     pub stats: HashMap<String, ModelStat>,
     pub allow_parallel_premium: bool,
+    pub required: RequiredCapabilities,
+}
+
+/// A card the router did not consider, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Exclusion {
+    pub model_id: String,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -47,6 +86,40 @@ pub struct RouteDecision {
     pub fallbacks: Vec<String>,
     pub parallel_premium: bool,
     pub reasons: Vec<String>,
+    /// Cards left out because they do not meet the request's requirements.
+    pub excluded: Vec<Exclusion>,
+}
+
+/// Why `card` cannot take `request`, or `None` when it can.
+fn exclusion_reason(card: &ModelCard, request: &RouteRequest) -> Option<String> {
+    if card.context_window < request.estimated_tokens {
+        return Some(format!(
+            "context window {} is below the estimated {} tokens",
+            card.context_window, request.estimated_tokens
+        ));
+    }
+    if request.needs_tools && !card.supports_tools {
+        return Some("the card says the model cannot call tools".into());
+    }
+    if request.required.streaming && !card.supports_streaming {
+        return Some("the card says the model cannot stream".into());
+    }
+    if request.required.vision && card.supports_vision != Some(true) {
+        return Some(match card.supports_vision {
+            Some(false) => "the card says the model takes no image input".into(),
+            _ => "the card does not declare vision input (undeclared is not assumed)".into(),
+        });
+    }
+    if request.required.native_structured_output && card.supports_structured_output != Some(true) {
+        return Some(match card.supports_structured_output {
+            Some(false) => {
+                "the card says native structured output does not work on this model".into()
+            }
+            _ => "the card does not declare native structured output (undeclared is not assumed)"
+                .into(),
+        });
+    }
+    None
 }
 
 #[derive(Clone, Debug)]
@@ -74,7 +147,12 @@ pub fn provider_presets() -> Vec<ProviderPreset> {
         preset("custom", "openai-chat", "", true),
         preset("anthropic", "anthropic-messages", "https://api.anthropic.com", true),
         preset("azure", "openai-chat", "", true),
-        preset("gemini", "unavailable", "https://generativelanguage.googleapis.com", false),
+        preset(
+            "gemini",
+            "gemini-generate-content",
+            "https://generativelanguage.googleapis.com",
+            true,
+        ),
         preset("bedrock", "unavailable", "", false),
         preset("huggingface", "unavailable", "https://api-inference.huggingface.co", false),
     ]
@@ -189,6 +267,10 @@ fn card(seed: CardSeed<'_>) -> ModelCard {
         tier: seed.tier.into(),
         verified_limits: seed.verified,
         max_output_tokens: None,
+        // No source states these for the placeholder cards, so none is declared.
+        adapter: None,
+        supports_vision: None,
+        supports_structured_output: None,
     }
 }
 
@@ -300,13 +382,25 @@ pub fn require_window(card: &ModelCard) -> Result<ModelCard, String> {
 }
 
 pub fn route(registry: &[ModelCard], request: &RouteRequest) -> Result<RouteDecision, String> {
-    let mut eligible: Vec<&ModelCard> = registry
-        .iter()
-        .filter(|card| card.context_window >= request.estimated_tokens)
-        .filter(|card| !request.needs_tools || card.supports_tools)
-        .collect();
+    let mut eligible: Vec<&ModelCard> = Vec::new();
+    let mut excluded: Vec<Exclusion> = Vec::new();
+    for card in registry {
+        match exclusion_reason(card, request) {
+            Some(reason) => excluded.push(Exclusion { model_id: card.id.clone(), reason }),
+            None => eligible.push(card),
+        }
+    }
     if eligible.is_empty() {
-        return Err("no model satisfies the context and tool requirements".into());
+        let why: Vec<String> =
+            excluded.iter().map(|item| format!("{}: {}", item.model_id, item.reason)).collect();
+        return Err(if why.is_empty() {
+            "no model satisfies the context and tool requirements: the registry is empty".into()
+        } else {
+            format!(
+                "no model satisfies the context, tool and capability requirements ({})",
+                why.join("; ")
+            )
+        });
     }
     eligible.sort_by_key(|card| card.input_cost_per_mtok_micros);
     let chosen = match request.profile {
@@ -330,6 +424,7 @@ pub fn route(registry: &[ModelCard], request: &RouteRequest) -> Result<RouteDeci
             chosen.verified_limits,
             request.allow_parallel_premium
         )],
+        excluded,
     })
 }
 
@@ -418,7 +513,7 @@ mod tests {
     use super::{
         builtin_registry, card_ignoring_unverified_snapshot, estimate_cost_micros, load_registry,
         next_stronger, require_provider, require_window, route, route_named, route_nonzero_window,
-        route_under_ceiling, ModelCard, ModelStat, RouteRequest,
+        route_under_ceiling, ModelCard, ModelStat, RequiredCapabilities, RouteRequest,
     };
     use beast_kernel::ExecutionProfile;
     use std::collections::HashMap;
@@ -430,6 +525,7 @@ mod tests {
             estimated_tokens: 100,
             stats,
             allow_parallel_premium: true,
+            required: RequiredCapabilities::default(),
         }
     }
 
@@ -607,6 +703,9 @@ verified_limits = true
             tier: "standard".into(),
             verified_limits: false,
             max_output_tokens: None,
+            adapter: None,
+            supports_vision: None,
+            supports_structured_output: None,
         };
         for live in [false, true] {
             let next = card_ignoring_unverified_snapshot(&card, 999_999, live);
@@ -659,6 +758,9 @@ verified_limits = true
             tier: "standard".into(),
             verified_limits: false,
             max_output_tokens: None,
+            adapter: None,
+            supports_vision: None,
+            supports_structured_output: None,
         }
     }
 
@@ -861,6 +963,9 @@ verified_limits = true
             tier: "premium".into(),
             verified_limits: false,
             max_output_tokens: None,
+            adapter: None,
+            supports_vision: None,
+            supports_structured_output: None,
         };
         let cards = vec![card("paid-reliable", 2_000_000), card("free-flaky", 0)];
         let mut stats = HashMap::new();
@@ -874,6 +979,53 @@ verified_limits = true
         );
         let decision = route(&cards, &request(ExecutionProfile::Critical, stats)).unwrap();
         assert_eq!(decision.model_id, "paid-reliable");
+    }
+
+    #[test]
+    fn a_missing_required_capability_excludes_a_card_with_a_reason_and_an_empty_field_errors() {
+        let mut registry: Vec<ModelCard> =
+            builtin_registry().into_iter().filter(|card| card.provider == "mock").collect();
+        let mut asked = request(ExecutionProfile::Standard, HashMap::new());
+        asked.required.vision = true;
+        // No built-in card declares vision, so none is eligible, and the error says why for each.
+        let error = route(&registry, &asked).unwrap_err();
+        assert!(error.contains("mock-fast: the card does not declare vision input"), "{error}");
+        assert!(error.contains("mock-premium"), "{error}");
+
+        // Declaring it on one card makes that card the only choice, and the others are listed out.
+        for card in &mut registry {
+            if card.id == "mock-premium" {
+                card.supports_vision = Some(true);
+            }
+            if card.id == "mock-fast" {
+                card.supports_vision = Some(false);
+            }
+        }
+        let decision = route(&registry, &asked).unwrap();
+        assert_eq!(decision.model_id, "mock-premium");
+        assert!(decision.fallbacks.is_empty());
+        let reasons: HashMap<&str, &str> = decision
+            .excluded
+            .iter()
+            .map(|item| (item.model_id.as_str(), item.reason.as_str()))
+            .collect();
+        assert!(reasons["mock-fast"].contains("takes no image input"));
+        assert!(reasons["mock-standard"].contains("undeclared is not assumed"));
+
+        // Native structured output and streaming are exclusions in the same way.
+        let mut structured = request(ExecutionProfile::Standard, HashMap::new());
+        structured.required.native_structured_output = true;
+        assert!(route(&registry, &structured).is_err());
+        registry[1].supports_structured_output = Some(true);
+        assert_eq!(route(&registry, &structured).unwrap().model_id, "mock-standard");
+        registry[1].supports_streaming = false;
+        structured.required.streaming = true;
+        let error = route(&registry, &structured).unwrap_err();
+        assert!(error.contains("cannot stream"), "{error}");
+
+        // With nothing required, nothing is excluded for capability.
+        let plain = route(&registry, &request(ExecutionProfile::Standard, HashMap::new())).unwrap();
+        assert!(plain.excluded.is_empty());
     }
 
     #[test]

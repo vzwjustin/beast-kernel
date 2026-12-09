@@ -14,8 +14,8 @@ use beast_kernel::{
 };
 use beast_provider::{
     builtin_registry, estimate_cost_micros, subscription_spec, ActivityHandler, DeltaHandler,
-    GenerateRequest, GenerateResponse, HttpProvider, ModelCard, ModelProvider, Protocol,
-    ScriptStep, ScriptedProvider, SubscriptionProvider, ToolSpec,
+    GenerateRequest, GenerateResponse, HttpProvider, ModelCard, ModelProvider, ScriptStep,
+    ScriptedProvider, SubscriptionProvider, ToolSpec,
 };
 use beast_store::Store;
 use beast_tools::{execute_tool, network_isolation_available, tool_specs, ToolContext};
@@ -457,6 +457,7 @@ pub fn visible_tool_names(profile: &ExecutionProfile) -> Vec<&'static str> {
             "http_request",
             "compose",
             "debug",
+            "pty",
             // `spawn_agent` is not offered: no scheduler can launch a child,
             // so the tool could only fail and end the run as blocked.
             crate::code_index::CODE_INDEX,
@@ -471,6 +472,9 @@ pub async fn execute(
     config: &BeastConfig,
     mut request: RunRequest,
 ) -> Result<RunReport> {
+    if let Some(reason) = config.mock_refusal(request.script.is_some()) {
+        return Err(BeastError::PermissionDenied(reason));
+    }
     let renamed = subscription_config(config, &request);
     let config = renamed.as_ref().unwrap_or(config);
     let workspace =
@@ -900,6 +904,7 @@ fn route_model(
         estimated_tokens: beast_kernel::estimate_tokens(task).saturating_add(2_000),
         stats,
         allow_parallel_premium: false,
+        required: beast_provider::RequiredCapabilities::default(),
     };
     let decision = beast_provider::route_nonzero_window(&candidates, &asked)
         .map_err(|error| BeastError::Invalid(format!("model = \"auto\": {error}")))?;
@@ -1622,12 +1627,13 @@ pub(crate) async fn keep_lease<T>(
     }
 }
 
-/// Ends the `debug` tool's sessions of one run when dropped.
-struct DebugSessions(String);
+/// Ends the `debug` and `pty` tools' sessions of one run when dropped.
+struct ToolSessions(String);
 
-impl Drop for DebugSessions {
+impl Drop for ToolSessions {
     fn drop(&mut self) {
         beast_tools::end_debug_sessions(&self.0);
+        beast_tools::end_pty_sessions(&self.0);
     }
 }
 
@@ -1640,9 +1646,9 @@ async fn drive(
 ) -> Result<RunReport> {
     let session_id = prepared.session_id.clone();
     let owner = prepared.lease_owner.clone();
-    // Debugger sessions the model started end with the run, however it ends,
-    // including when this future is dropped.
-    let _debuggers = DebugSessions(session_id.clone());
+    // Debugger and terminal sessions the model started end with the run,
+    // however it ends, including when this future is dropped.
+    let _sessions = ToolSessions(session_id.clone());
     let result = drive_leased(store, config, request, prepared).await;
     // Claims guard files against a second run in the same workspace while
     // this one is live. They end with the run, like the lease, unless another
@@ -1677,7 +1683,6 @@ async fn drive_leased(
     let mut switched: Option<BeastConfig> = None;
     let granted_before = policy.allow.clone();
     let api_key = read_api_key(config);
-    let provider = build_provider(config, &workspace, request.script.clone());
     let mut failover_pending = request.failover_script.clone();
     let mut status = TaskStatus::Running;
     let mut provider_error = None;
@@ -1707,6 +1712,7 @@ async fn drive_leased(
     let tools = tool_definitions(&names);
     let extensions = std::sync::Arc::new(load_extensions(
         request.extensions_root.as_deref().unwrap_or(&workspace),
+        config.extensions.require_signature,
     ));
     if !extensions.is_empty() {
         store.append_event(
@@ -1735,6 +1741,8 @@ async fn drive_leased(
     let mut transcript_budget =
         self::transcript_budget(config.transcript_token_budget, card.as_ref());
     let mut output_cap = output_limit(config.max_output_tokens, card.as_ref());
+    // The adapter is the card's, when the card names one.
+    let provider = build_provider(config, &workspace, request.script.clone(), card.as_ref());
     let compiled = compile_context(store, &session_id, &request.task, &request.contract)?;
     let report = redact(&beast_context::budget_report(&compiled, 8_000));
     store.append_event(
@@ -1835,6 +1843,7 @@ async fn drive_leased(
             api_key: &api_key,
             request,
             max_output_tokens: output_cap,
+            capabilities: card.as_ref().map(ModelCard::capabilities),
         };
         let generated = match ask_model(asking, provider.as_ref(), &mut failover_pending).await? {
             Ok(response) => response,
@@ -2242,6 +2251,7 @@ async fn drive_leased(
             let contract = contract.clone();
             let dir = workspace.clone();
             let baseline = request.baseline_failures.clone();
+            let intent = crate::intent::intent_record(&store.events(&session_id)?);
             let (current, diff) = match &measured {
                 Some((failures, diff)) => (failures.clone(), diff.clone().or(request.diff.clone())),
                 None => (request.current_failures.clone(), request.diff.clone()),
@@ -2253,6 +2263,7 @@ async fn drive_leased(
                     baseline_failures: &baseline,
                     current_failures: &current,
                     diff: diff.as_deref(),
+                    intent: Some(&intent),
                 };
                 // With a diff, a baseline failure that disappears through a
                 // test-only change is rejected as not a fix.
@@ -2304,6 +2315,9 @@ struct ModelAsk<'a> {
     request: &'a RunRequest,
     /// The reply cap for this model: the configured one, lowered to the card's.
     max_output_tokens: u32,
+    /// What the model's card declares, so the request is checked against it
+    /// before it is sent. `None` when no card has the configured id.
+    capabilities: Option<beast_provider::Capabilities>,
 }
 
 /// Send one request, keeping the lease alive while it is out, and record the
@@ -2325,6 +2339,7 @@ async fn ask_model(
         api_key,
         request,
         max_output_tokens,
+        capabilities,
     } = ask;
     let failure = |error: &dyn std::fmt::Display| {
         store.append_event(
@@ -2346,6 +2361,7 @@ async fn ask_model(
         api_key,
         Some((request, session_id)),
         max_output_tokens,
+        capabilities,
     );
     let answer = keep_lease(store, session_id, lease_owner, provider.generate(generate)).await?;
     // The user stopped the run: that says nothing about the model, so it is
@@ -2593,10 +2609,13 @@ fn subscription_config(config: &BeastConfig, request: &RunRequest) -> Option<Bea
     Some(BeastConfig { model: format!("{}-cli", spec.id), ..config.clone() })
 }
 
-fn build_provider(
+/// The provider a run or an `ask` talks to. A card that names an adapter
+/// chooses the wire protocol; without one the provider name decides, as before.
+pub(crate) fn build_provider(
     config: &BeastConfig,
     workspace: &std::path::Path,
     script: Option<Vec<ScriptStep>>,
+    card: Option<&ModelCard>,
 ) -> Box<dyn ModelProvider> {
     if script.is_some() || config.provider == "mock" {
         return Box::new(ScriptedProvider::new(script.unwrap_or_default()));
@@ -2604,22 +2623,10 @@ fn build_provider(
     if subscription_spec(&config.provider).is_some() {
         return Box::new(SubscriptionProvider::new(config.provider.clone(), workspace));
     }
-    let base =
-        config.base_url.clone().filter(|url| !url.is_empty()).unwrap_or_else(|| {
-            match config.provider.as_str() {
-                "anthropic" => "https://api.anthropic.com".into(),
-                _ => "https://api.openai.com/v1".into(),
-            }
-        });
-    if config.provider == "anthropic" {
-        Box::new(HttpProvider::anthropic(base))
-    } else {
-        Box::new(HttpProvider {
-            name: config.provider.clone(),
-            protocol: Protocol::OpenAiChat,
-            base_url: base,
-        })
-    }
+    let adapter = card
+        .and_then(|card| card.adapter)
+        .unwrap_or_else(|| beast_provider::AdapterKind::for_provider(&config.provider));
+    Box::new(HttpProvider::for_adapter(adapter, &config.provider, config.base_url.as_deref()))
 }
 
 fn generate_request(
@@ -2629,6 +2636,7 @@ fn generate_request(
     api_key: &str,
     run: Option<(&RunRequest, &str)>,
     max_output_tokens: u32,
+    capabilities: Option<beast_provider::Capabilities>,
 ) -> GenerateRequest {
     let request = run.map(|(request, _)| request);
     let watch = request.and_then(|request| request.watch.as_ref());
@@ -2648,6 +2656,8 @@ fn generate_request(
         continues: transcript.iter().any(|message| message.role == Role::Assistant),
         permission_mode: request.and_then(|request| request.permission_mode.clone()),
         max_output_tokens,
+        capabilities,
+        ..GenerateRequest::default()
     }
 }
 
@@ -2663,7 +2673,15 @@ async fn take_failover(
     let provider = ScriptedProvider::new(script);
     Some(
         provider
-            .generate(generate_request(config, transcript, tools, api_key, None, max_output_tokens))
+            .generate(generate_request(
+                config,
+                transcript,
+                tools,
+                api_key,
+                None,
+                max_output_tokens,
+                None,
+            ))
             .await,
     )
 }
@@ -3015,6 +3033,8 @@ async fn run_tool_call(
         network_isolation: isolation,
         filesystem_sandbox: config.filesystem_sandbox,
         shell_limits: config.shell_limits(),
+        // A stop during a `pty` read ends the read and the program.
+        stop: spawn.request.cancel.clone(),
     };
     let tool_name = name.clone();
     let tool_args = arguments.clone();
@@ -3387,9 +3407,10 @@ fn memory(
     }
 }
 
-fn read_api_key(config: &BeastConfig) -> String {
+pub(crate) fn read_api_key(config: &BeastConfig) -> String {
     let name = config.api_key_env.as_deref().unwrap_or(match config.provider.as_str() {
         "anthropic" => "ANTHROPIC_API_KEY",
+        "gemini" | "google" => "GEMINI_API_KEY",
         _ => "OPENAI_API_KEY",
     });
     std::env::var(name).unwrap_or_default()

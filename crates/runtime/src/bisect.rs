@@ -183,7 +183,7 @@ pub struct BisectOptions<'a> {
     pub timeout: Duration,
 }
 
-fn git_text(repo: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git_text(repo: &Path, args: &[&str]) -> Result<String> {
     let output = git_in(repo)
         .args(args)
         .output()
@@ -196,7 +196,7 @@ fn git_text(repo: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// The full hash of the commit `rev` names.
-fn resolve(repo: &Path, rev: &str) -> Result<String> {
+pub(crate) fn resolve(repo: &Path, rev: &str) -> Result<String> {
     if rev.trim().is_empty() || rev.starts_with('-') || rev.chars().any(char::is_whitespace) {
         return Err(BeastError::Invalid(format!("{rev:?} is not a revision")));
     }
@@ -352,6 +352,7 @@ pub fn bisect(
             network_isolation: network_isolation_available(),
             filesystem_sandbox: config.filesystem_sandbox,
             shell_limits: config.shell_limits(),
+            stop: None,
         },
         command: options.test_command,
         timeout: options.timeout,

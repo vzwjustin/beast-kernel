@@ -28,11 +28,14 @@
 //! followed to the file that defines it, through at most four re-exports:
 //! `from .mod import f [as g]` and `from .mod import *` in Python,
 //! `export { f [as g] } from "./mod"` and `export * from "./mod"` in TypeScript
-//! or JavaScript. A re-export chain that loops, is longer, or reaches a name two
+//! or JavaScript, and `pub use path::Item [as Alias];` and `pub use path::*;` in
+//! Rust (a plain `use` rename and a `mod x;` with `#[path]` are read too). A
+//! Python `from m import *` forwards the names in the target's `__all__` when it
+//! has one. A re-export chain that loops, is longer, or reaches a name two
 //! star re-exports both define stays unresolved, and so does a name the file
 //! only forwards some other way (an assignment, `import { f } ... export { f }`,
-//! `__all__`, `module.exports =`, a Rust `pub use`). Shadowing of the bound name
-//! and path aliases are not followed.
+//! `module.exports =`, a macro). Shadowing of the bound name and path aliases
+//! are not followed.
 //!
 //! [`search_content`] is a separate literal line scan of the same source files.
 //! A comment or a string can match there without becoming a symbol.
@@ -49,9 +52,11 @@ use walkdir::WalkDir;
 mod mutation;
 mod npm_graph;
 mod rust_path;
+mod rust_use;
 mod workspace_glob;
 
 pub use mutation::{mutation_sites, sample_sites, MutationSite};
+pub use rust_use::{RustModDecl, RustUse};
 mod rank;
 pub use npm_graph::{npm_workspace_graph, NpmDependencyKind, NpmEdge, NpmGraph};
 pub use rank::{query_terms, rank_symbols, RankOptions, RankedSymbol};
@@ -230,6 +235,10 @@ pub enum NamedKind {
     /// Python file it is also an export of that name, which is how
     /// `from .mod import f` in `__init__.py` forwards `f`.
     Import,
+    /// Rust `pub use path::Item [as Alias];`: binds the name in the file and
+    /// exports it. A Rust `use` that is not `pub` is [`NamedKind::Import`], and a
+    /// glob `use path::*;` is [`NamedKind::Import`] with name `*` and no local.
+    ImportExport,
     /// TypeScript or JavaScript `export { a [as b] } from "./mod"`: exports
     /// `b` (or `a`) from the file without binding it.
     ReExport,
@@ -243,7 +252,7 @@ impl NamedKind {
     /// files that import `file`.
     fn exports(self, file: &str) -> bool {
         match self {
-            Self::ReExport | Self::Star => true,
+            Self::ReExport | Self::Star | Self::ImportExport => true,
             Self::Import => file.ends_with(".py"),
         }
     }
@@ -267,6 +276,17 @@ pub struct NamedImport {
     pub spec: String,
     pub kind: NamedKind,
     pub resolved: Option<String>,
+}
+
+/// The string names a Python module lists in `__all__`: list or tuple literals
+/// assigned or added with `+=`, in any statement of the file. `complete` is
+/// false when something else is added (a non-literal element, `__all__.extend`,
+/// a call or another expression), so the list is only a lower bound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PythonAll {
+    pub file: String,
+    pub names: Vec<String>,
+    pub complete: bool,
 }
 
 /// A Rust `mod name { ... }` with a body, so the module is the file it is
@@ -293,6 +313,11 @@ pub struct CodeIndex {
     pub named_imports: Vec<NamedImport>,
     /// Rust modules written inline in a file. See [`RustModule`].
     pub rust_modules: Vec<RustModule>,
+    /// Every Rust `use` leaf and `mod name;` declaration. See [`RustUse`].
+    pub rust_uses: Vec<RustUse>,
+    pub rust_mod_decls: Vec<RustModDecl>,
+    /// Python `__all__` lists. See [`PythonAll`].
+    pub python_all: Vec<PythonAll>,
     /// Every source file the index read, as the symbols store its path.
     pub files: Vec<String>,
 }
@@ -327,6 +352,23 @@ pub fn index_path(root: &Path) -> Result<CodeIndex, String> {
     Ok(index)
 }
 
+/// The symbols and imports of one file's text, as [`index_path`] would record
+/// them for a file at `path` (a path relative to the root, which only its
+/// extension decides the language by). An unknown extension gives an empty
+/// index. Imports are not resolved to other files, since no other file is read.
+///
+/// Used to read definition extents (`line..=end_line`) out of text that is not on
+/// disk, such as a file at a git revision.
+#[must_use]
+pub fn index_text(path: &str, text: &str) -> CodeIndex {
+    let mut index = CodeIndex::default();
+    if let Some(kind) = language(Path::new(path)) {
+        parse_file(path, kind, text, &mut index);
+        index.files.push(path.to_string());
+    }
+    index
+}
+
 /// What one file contributed to an index, kept with a hash of the text it was
 /// parsed from.
 #[derive(Debug)]
@@ -339,6 +381,9 @@ struct CachedFile {
     default_exports: Vec<DefaultExport>,
     named_imports: Vec<NamedImport>,
     rust_modules: Vec<RustModule>,
+    rust_uses: Vec<RustUse>,
+    rust_mod_decls: Vec<RustModDecl>,
+    python_all: Vec<PythonAll>,
 }
 
 /// Parsed files kept between calls of [`index_path_cached`], so a file whose
@@ -406,6 +451,9 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
                     default_exports: fresh.default_exports,
                     named_imports: fresh.named_imports,
                     rust_modules: fresh.rust_modules,
+                    rust_uses: fresh.rust_uses,
+                    rust_mod_decls: fresh.rust_mod_decls,
+                    python_all: fresh.python_all,
                 },
             );
             parsed += 1;
@@ -420,6 +468,9 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
             index.default_exports.extend(file.default_exports.iter().cloned());
             index.named_imports.extend(file.named_imports.iter().cloned());
             index.rust_modules.extend(file.rust_modules.iter().cloned());
+            index.rust_uses.extend(file.rust_uses.iter().cloned());
+            index.rust_mod_decls.extend(file.rust_mod_decls.iter().cloned());
+            index.python_all.extend(file.python_all.iter().cloned());
         }
         files.push(relative.clone());
         seen.insert(relative);
@@ -547,6 +598,7 @@ fn parse_python(path: &str, text: &str, index: &mut CodeIndex) {
         let modules = binding_roots(&bindings);
         index.bindings.extend(bindings);
         index.named_imports.extend(python_named_imports(path, tree.root_node(), source));
+        index.python_all.extend(python_all(path, tree.root_node(), source));
         collect_definitions_and_calls(
             path,
             source,
@@ -652,6 +704,7 @@ fn syntax_tree(text: &str, language: tree_sitter::Language) -> Option<tree_sitte
 /// Calls in the arguments of a standard macro are added by
 /// [`collect_rust_macro_calls`].
 fn collect_rust_symbols(path: &str, source: &[u8], node: Node<'_>, index: &mut CodeIndex) {
+    rust_use::collect(path, source, node, index);
     if node.kind() == "mod_item" && node.child_by_field_name("body").is_some() {
         if let Some(name) = field_text(node, source, "name") {
             index.rust_modules.push(RustModule {
@@ -992,6 +1045,89 @@ fn python_named_imports(path: &str, root: Node<'_>, source: &[u8]) -> Vec<NamedI
         }
     });
     found
+}
+
+/// The text of a plain Python string literal (no `f` or `b` prefix, no
+/// interpolation), else [`None`].
+fn python_string(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if node.kind() != "string" {
+        return None;
+    }
+    let text = node_text(node, source)?;
+    let body = text.trim_start_matches(['r', 'R', 'u', 'U']);
+    let quote = body.chars().next().filter(|ch| matches!(ch, '"' | '\''))?;
+    let triple = quote.to_string().repeat(3);
+    if body.len() >= 6 && body.starts_with(&triple) && body.ends_with(&triple) {
+        return Some(body[3..body.len() - 3].to_string());
+    }
+    Some(body.strip_prefix(quote)?.strip_suffix(quote)?.to_string())
+}
+
+/// Collects the strings of a list or tuple literal, `a + b` of two, or a
+/// parenthesized one. False when anything else appears.
+fn python_all_literals(node: Node<'_>, source: &[u8], names: &mut Vec<String>) -> bool {
+    match node.kind() {
+        "list" | "tuple" => {
+            let mut cursor = node.walk();
+            let mut complete = true;
+            for child in node.named_children(&mut cursor).filter(|c| c.kind() != "comment") {
+                match python_string(child, source) {
+                    Some(name) => names.push(name),
+                    None => complete = false,
+                }
+            }
+            complete
+        }
+        "binary_operator" => {
+            let left = node
+                .child_by_field_name("left")
+                .is_some_and(|child| python_all_literals(child, source, names));
+            let right = node
+                .child_by_field_name("right")
+                .is_some_and(|child| python_all_literals(child, source, names));
+            left && right
+        }
+        "parenthesized_expression" => {
+            node.named_child(0).is_some_and(|child| python_all_literals(child, source, names))
+        }
+        _ => false,
+    }
+}
+
+/// The module's `__all__`: every `__all__ = [...]`, `__all__ = (...)` and
+/// `__all__ += [...]` in the file, merged. [`None`] when the file never names
+/// `__all__`.
+fn python_all(path: &str, root: Node<'_>, source: &[u8]) -> Option<PythonAll> {
+    let (mut names, mut complete, mut seen) = (Vec::new(), true, false);
+    visit_nodes(root, &mut |node| {
+        let is_all = |target: Option<Node<'_>>| {
+            target.is_some_and(|target| {
+                target.kind() == "identifier"
+                    && node_text(target, source).as_deref() == Some("__all__")
+            })
+        };
+        match node.kind() {
+            "assignment" | "augmented_assignment" if is_all(node.child_by_field_name("left")) => {
+                seen = true;
+                complete &= node
+                    .child_by_field_name("right")
+                    .is_some_and(|right| python_all_literals(right, source, &mut names));
+            }
+            "call" => {
+                let function = node.child_by_field_name("function");
+                if function.is_some_and(|function| {
+                    function.kind() == "attribute" && is_all(function.child_by_field_name("object"))
+                }) {
+                    seen = true;
+                    complete = false;
+                }
+            }
+            _ => {}
+        }
+    });
+    names.sort();
+    names.dedup();
+    seen.then(|| PythonAll { file: path.to_string(), names, complete })
 }
 
 /// What the import statements, `require` calls and default export of one
@@ -1909,7 +2045,7 @@ fn resolve_python(
 /// `import * as` stays a path call, as it always did.
 fn link_bindings(index: &mut CodeIndex, files: &[String]) {
     index.files = files.to_vec();
-    if index.bindings.is_empty() && index.named_imports.is_empty() {
+    if index.bindings.is_empty() && index.named_imports.is_empty() && index.rust_uses.is_empty() {
         return;
     }
     let (resolved, demoted, named) = {
@@ -1992,6 +2128,48 @@ fn link_bindings(index: &mut CodeIndex, files: &[String]) {
     for position in demoted {
         index.symbols[position].call_form = Some(CallForm::Method);
     }
+    let rust_imports = rust_named_imports(index);
+    index.named_imports.extend(rust_imports);
+}
+
+/// Each Rust `use` leaf as a [`NamedImport`] whose `resolved` is the file of
+/// the module its path names, so the re-export follower reads Rust like the
+/// other languages. A `pub use` (any `pub` form, outside an inline module) is
+/// [`NamedKind::ImportExport`] or, for a glob, [`NamedKind::Star`]; the rest are
+/// [`NamedKind::Import`], and a private glob has name `*` and no local.
+fn rust_named_imports(index: &CodeIndex) -> Vec<NamedImport> {
+    let paths = rust_path::RustPaths::new(index);
+    index
+        .rust_uses
+        .iter()
+        .map(|item| {
+            let segments: Vec<&str> = item.path.iter().map(String::as_str).collect();
+            let (module, name) = if item.glob {
+                (segments.as_slice(), "*")
+            } else {
+                match segments.split_last() {
+                    Some((last, parents)) => (parents, *last),
+                    None => (&segments[..], ""),
+                }
+            };
+            let exported = item.public && !item.nested;
+            let kind = match (item.glob, exported) {
+                (true, true) => NamedKind::Star,
+                (false, true) => NamedKind::ImportExport,
+                _ => NamedKind::Import,
+            };
+            NamedImport {
+                file: item.file.clone(),
+                local: item.local.clone(),
+                name: name.to_string(),
+                spec: module.join("::"),
+                kind,
+                resolved: paths
+                    .path_file(item.file.as_str(), item.nested, module)
+                    .map(str::to_string),
+            }
+        })
+        .collect()
 }
 
 /// How a call reaches the file a [`Link`] names.
@@ -2048,6 +2226,11 @@ struct Linker<'a> {
     named: HashMap<&'a str, Vec<&'a NamedImport>>,
     /// The names each file forwards: what [`NamedKind::exports`] allows.
     exports: HashMap<&'a str, Vec<&'a NamedImport>>,
+    /// The glob imports of each file (name `*`, no local): Python
+    /// `from m import *` and Rust `use m::*;`, `pub` or not.
+    globs: HashMap<&'a str, Vec<&'a NamedImport>>,
+    /// Python `__all__` lists by file.
+    all: HashMap<&'a str, &'a PythonAll>,
     defaults: HashMap<&'a str, Option<&'a str>>,
     defs: HashSet<(&'a str, &'a str)>,
     rust: rust_path::RustPaths<'a>,
@@ -2061,9 +2244,15 @@ impl<'a> Linker<'a> {
         }
         let mut named: HashMap<&str, Vec<&NamedImport>> = HashMap::new();
         let mut exports: HashMap<&str, Vec<&NamedImport>> = HashMap::new();
+        let mut globs: HashMap<&str, Vec<&NamedImport>> = HashMap::new();
         for import in &index.named_imports {
-            if import.kind == NamedKind::Import {
+            if matches!(import.kind, NamedKind::Import | NamedKind::ImportExport)
+                && import.local.is_some()
+            {
                 named.entry(import.file.as_str()).or_default().push(import);
+            }
+            if import.local.is_none() && import.name == "*" {
+                globs.entry(import.file.as_str()).or_default().push(import);
             }
             if import.kind.exports(&import.file) {
                 exports.entry(import.file.as_str()).or_default().push(import);
@@ -2073,6 +2262,8 @@ impl<'a> Linker<'a> {
             bindings,
             named,
             exports,
+            globs,
+            all: index.python_all.iter().map(|all| (all.file.as_str(), all)).collect(),
             defaults: index
                 .default_exports
                 .iter()
@@ -2099,12 +2290,14 @@ impl<'a> Linker<'a> {
         let name = call.name.as_str();
         match call.call_form.as_ref()? {
             CallForm::Path { qualifier: Some(qualifier) } if call.path.ends_with(".rs") => {
-                let file = self.rust.module_file(call, qualifier)?;
-                self.defines(file, name).then_some(Link {
-                    file,
-                    name: Some(name),
+                let module = self.rust.module_file(call, qualifier)?;
+                // The module may define the name or forward it with `pub use`.
+                let origin = self.origin(module, name)?;
+                Some(Link {
+                    file: origin.file,
+                    name: origin.name,
                     kind: LinkKind::Path,
-                    via: None,
+                    via: (origin.file != module).then_some(module),
                 })
             }
             CallForm::Path { qualifier: Some(qualifier) } => {
@@ -2158,7 +2351,7 @@ impl<'a> Linker<'a> {
             return None;
         }
         let mut found: Option<(&'a str, Origin<'a>)> = None;
-        for import in self.named.get(call.path.as_str())? {
+        for import in self.named.get(call.path.as_str()).into_iter().flatten() {
             if import.local.as_deref() != Some(call.name.as_str()) {
                 continue;
             }
@@ -2167,6 +2360,25 @@ impl<'a> Linker<'a> {
             match found {
                 Some((_, previous)) if previous != origin => return None,
                 _ => found = Some((module, origin)),
+            }
+        }
+        if found.is_none() {
+            // Only a name no named import takes can come from a glob; two
+            // globs that reach different definitions leave it unresolved.
+            for glob in self.globs.get(call.path.as_str()).into_iter().flatten() {
+                let Some(module) = glob.resolved.as_deref() else {
+                    continue;
+                };
+                if self.star_exports(module, call.name.as_str()) != Some(true) {
+                    continue;
+                }
+                let Some(origin) = self.origin(module, call.name.as_str()) else {
+                    continue;
+                };
+                match found {
+                    Some((_, previous)) if previous != origin => return None,
+                    _ => found = Some((module, origin)),
+                }
             }
         }
         let (module, origin) = found?;
@@ -2231,14 +2443,14 @@ impl<'a> Linker<'a> {
                 export.kind != NamedKind::Star && export.local.as_deref() == Some(name)
             })
             .collect();
-        let starred = named.is_empty()
-            && name != "default"
-            && !(file.ends_with(".py") && name.starts_with('_'));
+        let starred = named.is_empty() && name != "default";
         let mut found: Vec<Origin<'a>> = Vec::new();
         if starred {
             for export in exports.iter().filter(|export| export.kind == NamedKind::Star) {
                 if let Some(target) = export.resolved.as_deref() {
-                    found.extend(self.origin_at(target, name, trail));
+                    if self.star_exports(target, name) == Some(true) {
+                        found.extend(self.origin_at(target, name, trail));
+                    }
                 }
             }
         } else {
@@ -2264,73 +2476,194 @@ impl<'a> Linker<'a> {
     fn defines(&self, file: &str, name: &str) -> bool {
         self.defs.contains(&(file, name))
     }
+
+    /// Whether `from target import *` (Python) or `pub use target::*` gives
+    /// `name`: `Some(false)` when it does not, [`None`] when it cannot be told.
+    /// A Python module with an `__all__` exports exactly the names listed, and
+    /// is [`None`] for a name it does not list when the list is not complete;
+    /// without `__all__` every name that does not start with an underscore is
+    /// exported. Other languages forward every name.
+    fn star_exports(&self, target: &str, name: &str) -> Option<bool> {
+        if !target.ends_with(".py") {
+            return Some(true);
+        }
+        match self.all.get(target) {
+            Some(all) if all.names.iter().any(|listed| listed == name) => Some(true),
+            Some(all) => all.complete.then_some(false),
+            None => Some(!name.starts_with('_')),
+        }
+    }
+
+    /// Every file `name` can come from when imported from `file`, `file`
+    /// included: the explicit re-exports of that name, and the globs that
+    /// define or forward it. When no file defines it (a constant, a type alias
+    /// or a macro is not recorded as a definition) every glob target is kept,
+    /// because the name could be in any of them. Returns whether a definition
+    /// was found.
+    fn trace(
+        &self,
+        file: &'a str,
+        name: &'a str,
+        trail: &mut Vec<(&'a str, &'a str)>,
+        out: &mut BTreeSet<&'a str>,
+    ) -> bool {
+        out.insert(file);
+        let defined = if name == "default" {
+            self.defaults.contains_key(file)
+        } else {
+            self.defs.contains(&(file, name))
+        };
+        if defined {
+            return true;
+        }
+        if trail.len() > MAX_REEXPORT_HOPS || trail.contains(&(file, name)) {
+            return false;
+        }
+        let Some(exports) = self.exports.get(file) else {
+            return false;
+        };
+        trail.push((file, name));
+        let named: Vec<&'a NamedImport> = exports
+            .iter()
+            .copied()
+            .filter(|export| {
+                export.kind != NamedKind::Star && export.local.as_deref() == Some(name)
+            })
+            .collect();
+        let mut found = false;
+        if !named.is_empty() {
+            for export in named {
+                if let Some(target) = export.resolved.as_deref() {
+                    found |= self.trace(target, export.name.as_str(), trail, out);
+                }
+            }
+        } else if name != "default" {
+            let mut unplaced = BTreeSet::new();
+            for export in exports.iter().filter(|export| export.kind == NamedKind::Star) {
+                let Some(target) = export.resolved.as_deref() else {
+                    continue;
+                };
+                if self.star_exports(target, name) == Some(false) {
+                    continue;
+                }
+                let mut reached = BTreeSet::new();
+                if self.trace(target, name, trail, &mut reached) {
+                    out.extend(reached);
+                    found = true;
+                } else {
+                    unplaced.extend(reached);
+                }
+            }
+            if !found {
+                out.extend(unplaced);
+            }
+        }
+        trail.pop();
+        found
+    }
+
+    /// Every file `file` forwards names from, through at most
+    /// [`MAX_REEXPORT_HOPS`] re-exports: what an import of the whole module
+    /// (a binding, or a glob) may depend on. A Python `from .m import f` forwards
+    /// only in `__init__.py`.
+    fn closure(&self, file: &'a str) -> BTreeSet<&'a str> {
+        let mut reached = BTreeSet::from([file]);
+        let mut frontier = vec![file];
+        for _ in 0..=MAX_REEXPORT_HOPS {
+            let mut next = Vec::new();
+            for current in frontier {
+                for export in self.exports.get(current).into_iter().flatten() {
+                    let forwards = export.kind != NamedKind::Import
+                        || current.rsplit('/').next() == Some("__init__.py");
+                    if let Some(target) = export.resolved.as_deref().filter(|_| forwards) {
+                        if reached.insert(target) {
+                            next.push(target);
+                        }
+                    }
+                }
+            }
+            frontier = next;
+        }
+        reached
+    }
 }
 
-/// Files that import `file`: the files whose import statement text names its
-/// stem or path, then the files with an import binding that resolves to it,
-/// then the files that import a file that re-exports it.
+/// Files that import `file`.
 ///
-/// The first rule is textual and inferred. A target that merely contains the
-/// stem matches, so a stem such as `lib` or `util` over-selects, and a file
-/// whose stem is `__init__` or `index` is found only by the later rules. The
-/// second rule reads the resolved bindings: Python `from pkg import mod`,
-/// `import pkg.mod` and `import pkg.mod as m`, TypeScript and JavaScript
-/// default, namespace and `require` bindings of a relative path, and the module
-/// a Python `from pkg import f` or a TypeScript `import { f } from "./dir"`
-/// names. `require` calls are also import edges, so a file that requires a
-/// module is found by the first rule too.
+/// The first rule is textual and inferred: an import line whose text names the
+/// file's stem or path. A target that merely contains the stem matches, so a
+/// stem such as `lib` or `util` over-selects. It is applied to every import
+/// line except those of a Rust file whose `use` declarations were read from the
+/// syntax tree; for those, a `use` whose module path resolves to an indexed
+/// file is judged by that file (and the files that supply the imported name
+/// through `pub use`), and only a `use` that resolves to no indexed file keeps
+/// the text match, on the path as written.
 ///
-/// The third rule follows re-exports up to [`MAX_REEXPORT_HOPS`] files: when
-/// `pkg/__init__.py` has `from .mod import f` or `from .mod import *`, or an
-/// `index.ts` has `export { f } from "./mod"` or `export * from "./mod"`, a
-/// file that imports the package or the directory is an importer of `mod` too.
-/// It is file level: it does not check that the importer uses a name `mod`
-/// defines. A Python file other than `__init__.py` is not treated as a
-/// re-exporter.
+/// The second rule reads the resolved imports. A module import (Python
+/// `import pkg.mod`, a TypeScript or JavaScript default, namespace or `require`
+/// binding, a glob) reaches the module and every file it forwards names from,
+/// through at most [`MAX_REEXPORT_HOPS`] re-exports: when `pkg/__init__.py` has
+/// `from .mod import f`, or an `index.ts` has `export * from "./mod"`, a file
+/// that imports the package or directory is an importer of `mod`. A named import
+/// (`from pkg import f`, `import { f } from "./dir"`, `use crate::m::f;`)
+/// reaches the module and only the files that supply that name. A Python
+/// `from .m import f` forwards only in `__init__.py` for the whole-module case.
 #[must_use]
 pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
     let stem = Path::new(file).file_stem().and_then(|stem| stem.to_str()).unwrap_or(file);
+    let wanted = file.trim_start_matches("./");
+    let linker = Linker::new(index);
     let mut hits = Vec::new();
-    for edge in &index.imports {
-        if edge.from == file {
-            continue;
+    // A Rust file whose `use` declarations were read from the syntax tree is
+    // judged by their resolved leaves below, not by the text of its import
+    // lines.
+    let read_rust: HashSet<&str> = index.rust_uses.iter().map(|item| item.file.as_str()).collect();
+    let mut add = |from: &str| {
+        if from != file && from != wanted && !hits.iter().any(|hit| hit == from) {
+            hits.push(from.to_string());
         }
-        if (edge.target.contains(stem) || edge.target.contains(file)) && !hits.contains(&edge.from)
-        {
-            hits.push(edge.from.clone());
+    };
+    for edge in index.imports.iter().filter(|edge| !read_rust.contains(edge.from.as_str())) {
+        if edge.target.contains(stem) || edge.target.contains(file) {
+            add(edge.from.as_str());
         }
     }
-    let wanted = file.trim_start_matches("./");
-    let mut reached: Vec<&str> = vec![wanted];
-    let mut frontier: Vec<&str> = vec![wanted];
-    for _ in 0..=MAX_REEXPORT_HOPS {
-        let mut next: Vec<&str> = Vec::new();
-        for target in &frontier {
-            for binding in &index.bindings {
-                if binding.file != wanted
-                    && binding.resolved.as_deref() == Some(*target)
-                    && !hits.contains(&binding.file)
-                {
-                    hits.push(binding.file.clone());
-                }
-            }
-            for import in &index.named_imports {
-                if import.resolved.as_deref() != Some(*target) || import.file == wanted {
-                    continue;
-                }
-                if !hits.contains(&import.file) {
-                    hits.push(import.file.clone());
-                }
-                let forwards = import.kind != NamedKind::Import
-                    || import.file.rsplit('/').next() == Some("__init__.py");
-                let facade = import.kind.exports(&import.file) && forwards;
-                if facade && !reached.contains(&import.file.as_str()) {
-                    reached.push(import.file.as_str());
-                    next.push(import.file.as_str());
-                }
+    // A Rust `use` whose module path names no indexed file keeps the text
+    // match, on the path as written: an external crate, a type-level path or a
+    // name the index cannot place may still name this file by its stem.
+    for import in
+        index.named_imports.iter().filter(|import| read_rust.contains(import.file.as_str()))
+    {
+        if import.resolved.is_none() {
+            let written = format!("{}::{}", import.spec, import.name);
+            if written.contains(stem) || written.contains(file) {
+                add(import.file.as_str());
             }
         }
-        frontier = next;
+    }
+    // A module import depends on everything the module forwards. A named
+    // import depends on the module and on the chain that supplies that name.
+    for binding in &index.bindings {
+        if let Some(module) = binding.resolved.as_deref() {
+            if linker.closure(module).contains(wanted) {
+                add(binding.file.as_str());
+            }
+        }
+    }
+    for import in &index.named_imports {
+        let Some(module) = import.resolved.as_deref() else {
+            continue;
+        };
+        let reached = if import.name == "*" || import.kind == NamedKind::Star {
+            linker.closure(module)
+        } else {
+            let mut reached = BTreeSet::new();
+            linker.trace(module, import.name.as_str(), &mut Vec::new(), &mut reached);
+            reached
+        };
+        if reached.contains(wanted) {
+            add(import.file.as_str());
+        }
     }
     hits
 }
@@ -3253,6 +3586,20 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::path::{Component, Path};
+
+    #[test]
+    fn index_text_gives_the_extent_of_each_definition_without_a_file_on_disk() {
+        let text = "pub fn one() -> i32 {\n    1\n}\n\nstruct Point {\n    x: i32,\n}\n";
+        let index = super::index_text("src/lib.rs", text);
+        let extent = |name: &str| {
+            let symbol = index.symbols.iter().find(|s| s.name == name && s.kind != "call").unwrap();
+            (symbol.path.as_str(), symbol.line, symbol.end_line)
+        };
+        assert_eq!(extent("one"), ("src/lib.rs", 1, 3));
+        assert_eq!(extent("Point"), ("src/lib.rs", 5, 7));
+        // An extension the index does not read has no symbols.
+        assert!(super::index_text("notes.txt", text).symbols.is_empty());
+    }
 
     #[test]
     fn indexes_symbols_and_inferred_impact() {
@@ -6160,13 +6507,14 @@ fn checks(f: &mut String, value: Option<i32>) {
             // Both `both.rs` and `both/mod.rs` exist: not exactly one file.
             ("src/both.rs", "pub fn add() {}\n"),
             ("src/both/mod.rs", "pub fn add() {}\n"),
-            // `forwarded` defines no `add`: it re-exports one.
+            // `forwarded` defines no `add`: it re-exports one, so that call is
+            // followed to `util.rs` and is no longer a name-based match.
             ("src/forwarded.rs", "pub use crate::util::add;\n"),
             ("src/util.rs", "pub fn add() {}\n"),
             ("src/elsewhere_file.rs", "pub fn add() {}\n"),
         ]);
-        // Each qualifier is left to the name-based rule, which matches a change
-        // to any file that defines `add`.
+        // Each qualifier but `forwarded` is left to the name-based rule, which
+        // matches a change to any file that defines `add`.
         let util = selected_by_call(&dir, &["src/util.rs"]);
         assert_eq!(
             rust_names(&util),
@@ -6180,9 +6528,18 @@ fn checks(f: &mut String, value: Option<i32>) {
             "{util:?}"
         );
         let both = selected_by_call(&dir, &["src/both.rs"]);
-        assert_eq!(both.len(), 5, "{both:?}");
+        assert_eq!(both.len(), 4, "{both:?}");
+        assert!(!rust_names(&both).contains(&"forwarded_name"));
         let index = index_path(dir.path()).unwrap();
-        assert!(callers_of(&index, "add").iter().all(|line| !line.contains("resolved to")));
+        let resolved: Vec<String> = callers_of(&index, "add")
+            .into_iter()
+            .filter(|line| line.contains("resolved to"))
+            .collect();
+        assert_eq!(
+            resolved,
+            vec!["src/lib.rs:22 add (path forwarded::add, resolved to src/util.rs, re-exported by src/forwarded.rs)"
+                .to_string()]
+        );
     }
 
     #[test]
@@ -6214,5 +6571,170 @@ fn checks(f: &mut String, value: Option<i32>) {
         assert_eq!(rust_names(&sibling), vec!["through_super", "own"], "{sibling:?}");
         let deeper = selected_by_call(&dir, &["src/a/inner/deeper.rs"]);
         assert_eq!(rust_names(&deeper), vec!["through_self", "own"], "{deeper:?}");
+    }
+
+    fn sorted_names(hits: &[(String, AffectedRule, String)]) -> Vec<String> {
+        let mut names: Vec<String> = hits
+            .iter()
+            .map(|(name, _, _)| name.rsplit("::").next().unwrap_or_default().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn rust_pub_use_renames_globs_aliases_and_path_attributes_resolve_to_the_defining_file() {
+        let dir = workspace(&[
+            ("src/lib.rs", "mod a;\nmod b;\nmod c;\n#[path = \"extra/odd.rs\"]\nmod odd;\nmod facade;\nmod app;\n"),
+            ("src/a.rs", "pub fn alpha() {}\n"),
+            ("src/b.rs", "pub fn beta() {}\n"),
+            ("src/c.rs", "pub fn delta() {}\n"),
+            ("src/extra/odd.rs", "pub fn odd_one() {}\n"),
+            (
+                "src/facade.rs",
+                "pub use crate::a::alpha;\npub use crate::b::beta as bee;\npub use crate::c::*;\npub use crate::odd::odd_one;\n",
+            ),
+            // Same names, never reached by a `use` below.
+            (
+                "src/decoy.rs",
+                "pub fn alpha() {}\npub fn beta() {}\npub fn delta() {}\npub fn odd_one() {}\n",
+            ),
+            (
+                "src/app.rs",
+                "use crate::facade::alpha;\nuse crate::facade::bee as renamed;\nuse crate::facade::*;\nuse crate::a as aa;\nuse crate::facade;\n\n#[test]\nfn t_named() {\n    alpha();\n}\n#[test]\nfn t_rename() {\n    renamed();\n}\n#[test]\nfn t_glob() {\n    delta();\n}\n#[test]\nfn t_path_attr() {\n    odd_one();\n}\n#[test]\nfn t_module_alias() {\n    aa::alpha();\n}\n#[test]\nfn t_module_path() {\n    facade::alpha();\n}\n",
+            ),
+        ]);
+        let by_call = |file: &str| sorted_names(&selected_by_call(&dir, &[file]));
+        assert_eq!(by_call("src/a.rs"), ["t_module_alias", "t_module_path", "t_named"]);
+        assert_eq!(by_call("src/b.rs"), ["t_rename"]);
+        assert_eq!(by_call("src/c.rs"), ["t_glob"]);
+        assert_eq!(by_call("src/extra/odd.rs"), ["t_path_attr"]);
+        assert!(by_call("src/decoy.rs").is_empty());
+        let index = index_path(dir.path()).unwrap();
+        let mut alpha = callers_of(&index, "alpha");
+        alpha.sort();
+        assert_eq!(
+            alpha,
+            [
+                "src/app.rs:25 alpha (path aa::alpha, resolved to src/a.rs)",
+                "src/app.rs:29 alpha (path facade::alpha, resolved to src/a.rs, re-exported by src/facade.rs)",
+                "src/app.rs:9 alpha (imported from src/a.rs, re-exported by src/facade.rs)",
+            ]
+        );
+        // The call is `renamed()`; `src/b.rs` defines it as `beta`.
+        assert_eq!(
+            callers_of(&index, "beta"),
+            ["src/app.rs:13 beta (imported as renamed from src/b.rs)"]
+        );
+    }
+
+    #[test]
+    fn rust_use_loops_and_ambiguous_globs_stay_name_based() {
+        let dir = workspace(&[
+            ("src/lib.rs", "mod x;\nmod y;\nmod p;\nmod q;\nmod glob;\nmod app;\nmod real;\n"),
+            ("src/x.rs", "pub use crate::y::f;\n"),
+            ("src/y.rs", "pub use crate::x::f;\n"),
+            ("src/real.rs", "pub fn f() {}\n"),
+            ("src/p.rs", "pub fn g() {}\n"),
+            ("src/q.rs", "pub fn g() {}\n"),
+            ("src/glob.rs", "pub use crate::p::*;\npub use crate::q::*;\n"),
+            ("src/app.rs", "use crate::x::f;\nuse crate::glob::g;\n\n#[test]\nfn run() {\n    f();\n    g();\n}\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        // The two re-exports only forward each other: nothing defines `f` there.
+        assert_eq!(callers_of(&index, "f"), ["src/app.rs:6 f"]);
+        // Both globs define `g`: ambiguous, so no file is named.
+        assert_eq!(callers_of(&index, "g"), ["src/app.rs:7 g"]);
+        assert_eq!(sorted_names(&selected_by_call(&dir, &["src/p.rs"])), ["run"]);
+        assert_eq!(sorted_names(&selected_by_call(&dir, &["src/q.rs"])), ["run"]);
+    }
+
+    #[test]
+    fn python_all_decides_what_a_star_import_forwards() {
+        let dir = workspace(&[
+            ("pkg/__init__.py", "from .a import *\nfrom .b import *\n"),
+            (
+                "pkg/a.py",
+                "__all__ = [\"fa\", \"_hid\"]\n__all__ += [\"nothing\"]\n\ndef fa():\n    pass\n\ndef fa2():\n    pass\n\ndef _hid():\n    pass\n",
+            ),
+            ("pkg/b.py", "__all__ = (\"fb\",)\n\ndef fb():\n    pass\n\ndef fa():\n    pass\n"),
+            ("app.py", "from pkg import fa, fb, _hid, fa2\n\nfa()\nfb()\n_hid()\nfa2()\n"),
+            ("app2.py", "from pkg import *\n\nfb()\n"),
+            ("pkg2/__init__.py", "from .a2 import *\n"),
+            (
+                "pkg2/a2.py",
+                "__all__ = base.__all__ + [\"fz\"]\n\ndef fz():\n    pass\n\ndef other():\n    pass\n",
+            ),
+            ("app3.py", "from pkg2 import fz, other\n\nfz()\nother()\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        let all = |file: &str| index.python_all.iter().find(|all| all.file == file).unwrap();
+        assert_eq!(all("pkg/a.py").names, ["_hid", "fa", "nothing"]);
+        assert!(all("pkg/a.py").complete);
+        assert!(!all("pkg2/a2.py").complete);
+        // `pkg/b.py` also defines `fa`, but does not list it.
+        assert_eq!(
+            callers_of(&index, "fa"),
+            ["app.py:3 fa (imported from pkg/a.py, re-exported by pkg/__init__.py)"]
+        );
+        assert_eq!(
+            callers_of(&index, "_hid"),
+            ["app.py:5 _hid (imported from pkg/a.py, re-exported by pkg/__init__.py)"]
+        );
+        // Defined in `pkg/a.py` but not listed in its `__all__`.
+        assert_eq!(callers_of(&index, "fa2"), ["app.py:6 fa2"]);
+        let mut fb = callers_of(&index, "fb");
+        fb.sort();
+        assert_eq!(
+            fb,
+            [
+                "app.py:4 fb (imported from pkg/b.py, re-exported by pkg/__init__.py)",
+                "app2.py:3 fb (imported from pkg/b.py, re-exported by pkg/__init__.py)",
+            ]
+        );
+        // An `__all__` that is not all literals proves what it lists and
+        // nothing else.
+        assert_eq!(
+            callers_of(&index, "fz"),
+            ["app3.py:3 fz (imported from pkg2/a2.py, re-exported by pkg2/__init__.py)"]
+        );
+        assert_eq!(callers_of(&index, "other"), ["app3.py:4 other"]);
+    }
+
+    #[test]
+    fn impact_follows_only_the_name_an_import_takes_and_keeps_the_text_match_for_unresolved_uses() {
+        let dir = workspace(&[
+            ("pkg/__init__.py", "from .mod import f\nfrom .other import g\n"),
+            ("pkg/mod.py", "def f():\n    pass\n"),
+            ("pkg/other.py", "def g():\n    pass\n"),
+            ("app_f.py", "from pkg import f\n"),
+            ("app_g.py", "from pkg import g\n"),
+            ("plain.py", "import pkg\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        let mut importers = impact(&index, "pkg/mod.py");
+        importers.sort();
+        // `app_g.py` takes only `g`, which `pkg/other.py` defines; `plain.py`
+        // imports the whole package, so no name narrows it.
+        assert_eq!(importers, ["app_f.py", "pkg/__init__.py", "plain.py"]);
+
+        let dir = workspace(&[
+            ("src/lib.rs", "mod util;\nmod facade;\nmod other;\nmod app;\nmod near;\nmod ext;\n"),
+            ("src/util.rs", "pub fn helper() {}\n"),
+            ("src/facade.rs", "pub use crate::util::helper;\n"),
+            ("src/other.rs", "pub fn util_helper() {}\n"),
+            ("src/app.rs", "use crate::facade::helper;\n"),
+            ("src/near.rs", "use crate::other::util_helper;\n"),
+            ("src/ext.rs", "use external::util::Thing;\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        let mut importers = impact(&index, "src/util.rs");
+        importers.sort();
+        // `near.rs` names `util` in its text but resolves to `other.rs`, so the
+        // stem match no longer selects it. `ext.rs` names no indexed file, so
+        // the text match still does.
+        assert_eq!(importers, ["src/app.rs", "src/ext.rs", "src/facade.rs"]);
+        assert_eq!(impact(&index, "src/facade.rs"), ["src/app.rs"]);
+        assert_eq!(impact(&index, "src/other.rs"), ["src/near.rs"]);
     }
 }

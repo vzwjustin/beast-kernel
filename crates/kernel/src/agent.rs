@@ -219,6 +219,7 @@ mod tests {
             deny: vec![],
             require_os_network_isolation: true,
             fail_closed: true,
+            network_hosts: vec![],
         }
     }
 

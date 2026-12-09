@@ -410,6 +410,54 @@ async fn intent_lists_requirement_versions_and_files_no_instruction_points_at() 
     assert!(application.intent_report("no-such-session").is_err());
 }
 
+fn intent_contract() -> beast_verify::Contract {
+    load_contract("id = \"scope\"\n[[requirements]]\ntype = \"intent\"\nid = \"stays-in-scope\"\n")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_intent_requirement_rejects_an_out_of_scope_edit_and_verifies_an_in_scope_one() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let write = |path: &str| ScriptStep::Tool {
+        name: "write_file".into(),
+        arguments: serde_json::json!({"path": path, "content": "x\n"}),
+    };
+    let mut stray = RunRequest::task("create notes/a.txt with one line");
+    stray.script = Some(vec![write("notes/a.txt"), write("stray.txt"), done()]);
+    stray.contract = Some(intent_contract());
+    let stray = application.run(stray).await.unwrap();
+    assert_eq!(stray.verdict, Verdict::Rejected, "{stray:?}");
+    let checks = &stray.certificate.as_ref().unwrap().verification;
+    let check = checks.iter().find(|check| check.id == "stays-in-scope").unwrap();
+    assert!(
+        check.detail.contains("stray.txt") && !check.detail.contains("notes/a.txt ("),
+        "{check:?}"
+    );
+
+    let mut tidy = RunRequest::task("create notes/a.txt with one line");
+    tidy.script = Some(vec![write("notes/a.txt"), done()]);
+    tidy.contract = Some(intent_contract());
+    let tidy = application.run(tidy).await.unwrap();
+    assert_eq!(tidy.verdict, Verdict::Verified, "{tidy:?}");
+
+    // A recorded follow-up that names the extra file widens the scope.
+    let mut follow = RunRequest::task("");
+    follow.follow_up = Some("also create extra/b.txt".into());
+    follow.script = Some(vec![write("extra/b.txt"), done()]);
+    let resumed = application.resume(&tidy.session_id, follow).await.unwrap();
+    assert_eq!(resumed.verdict, Verdict::Verified, "{resumed:?}");
+    let diff = application.intent_diff(&tidy.session_id, None, None).unwrap();
+    assert_eq!(diff["from"], 1);
+    assert_eq!(diff["to"], 2);
+    assert_eq!(diff["scope"]["added"], serde_json::json!(["extra/b.txt"]));
+    assert_eq!(diff["instructions_between"][0]["version"], 2);
+    assert_eq!(diff["acceptance_criteria"]["added"], serde_json::json!([]));
+    let back = application.intent_diff(&tidy.session_id, Some(2), Some(1)).unwrap();
+    assert_eq!(back["scope"]["removed"], serde_json::json!(["extra/b.txt"]));
+    assert!(application.intent_diff(&tidy.session_id, Some(1), Some(3)).is_err());
+}
+
 #[tokio::test]
 async fn tokens_reports_that_a_new_file_observation_changes_the_system_message() {
     let dir = workspace();
@@ -620,6 +668,7 @@ fn concurrent_claims_do_not_overwrite() {
         network_isolation: false,
         filesystem_sandbox: false,
         shell_limits: beast_tools::ShellLimits::default(),
+        stop: None,
     };
     let first = execute_tool(
         &ctx,
@@ -784,15 +833,12 @@ fn benchmark_and_doctor_report_measured_and_unavailable_capabilities() {
             .unwrap_or_else(|| panic!("missing {name}"));
         assert_eq!(item.available, beast_tools::optional_tool_available(name), "{name}");
     }
-    for name in [
-        "ebpf",
-        "postgresql",
-        "wasmtime",
-        "formal_verification",
-        "gemini",
-        "bedrock",
-        "debug_adapter",
-    ] {
+    // `gemini` is not listed: its preset is implemented now (a generateContent
+    // adapter selected by a model card), so the doctor no longer reports it as
+    // an unavailable preset. Its limits are stated in the provider entry.
+    for name in
+        ["ebpf", "postgresql", "wasmtime", "formal_verification", "bedrock", "debug_adapter"]
+    {
         let item = reports
             .iter()
             .find(|item| item.name == name)
@@ -1971,6 +2017,229 @@ async fn debug_start_is_refused_when_the_run_may_not_exec() {
 fn the_debug_tool_is_offered_except_to_a_lightweight_task() {
     assert!(visible_tool_names(&ExecutionProfile::Standard).contains(&"debug"));
     assert!(!visible_tool_names(&ExecutionProfile::Lightweight).contains(&"debug"));
+}
+
+fn process_alive(pid: &str) -> bool {
+    std::process::Command::new("sh")
+        .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// A pty program that prints its pid and waits, as one tool result's second line.
+fn pid_of(result: &serde_json::Value) -> String {
+    result["output"].as_str().unwrap().lines().nth(1).unwrap().trim().to_string()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_model_can_drive_a_program_on_a_terminal_and_it_dies_with_the_run() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("talk to a prompt");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        tool(
+            "pty",
+            serde_json::json!({
+                "action": "start",
+                "command": "echo $$; printf 'name? '; read n; echo \"hello $n\"; sleep 60",
+                "until": "name? ",
+                "timeout_secs": 5,
+            }),
+        ),
+        tool(
+            "pty",
+            serde_json::json!({"action": "send", "input": "world\n", "until": "hello world"}),
+        ),
+        tool("pty", serde_json::json!({"action": "list"})),
+        // The model walks away with the program still running.
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results.len(), 3, "{results:?}");
+    for result in &results {
+        assert_eq!(result["is_error"], false, "{result}");
+    }
+    assert!(results[1]["output"].as_str().unwrap().contains("hello world"), "{}", results[1]);
+    assert!(results[2]["output"].as_str().unwrap().starts_with("main: running"), "{}", results[2]);
+    // The program is gone, and so is the session, though nothing stopped it.
+    assert_eq!(beast_tools::pty_session_count(&report.session_id), 0);
+    let pid = pid_of(&results[0]);
+    assert!(!process_alive(&pid), "pid {pid} outlived the run");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_request_ends_a_waiting_pty_read_and_kills_the_program() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut request = RunRequest::task("wait on a terminal");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.cancel = Some(std::sync::Arc::clone(&cancel));
+    request.script = Some(vec![
+        tool(
+            "pty",
+            serde_json::json!({"action": "start", "command": "echo $$; sleep 60", "until": "\n", "timeout_secs": 5}),
+        ),
+        tool(
+            "pty",
+            serde_json::json!({"action": "read", "timeout_secs": 60, "until": "never appears"}),
+        ),
+        done(),
+    ]);
+    let setter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let began = std::time::Instant::now();
+    let report = application.run(request).await.unwrap();
+    setter.join().unwrap();
+    assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[1]["is_error"], true, "{}", results[1]);
+    assert!(results[1]["output"].as_str().unwrap().contains("stop request"), "{}", results[1]);
+    assert_eq!(beast_tools::pty_session_count(&report.session_id), 0);
+    let pid = pid_of(&results[0]);
+    assert!(!process_alive(&pid), "pid {pid} outlived the stop request");
+}
+
+#[tokio::test]
+async fn pty_start_is_refused_when_the_run_may_not_exec_and_the_default_still_allows_it() {
+    let dir = workspace();
+    let _ = app(dir.path());
+    let path = dir.path().join(".beast/config.toml");
+    let base = fs::read_to_string(&path).unwrap();
+    fs::write(&path, base.replace("deny = []", "deny = [\"exec\"]")).unwrap();
+    let application = App::open(dir.path()).unwrap();
+    assert!(!application.config.policy_for(dir.path()).allows(&Capability::Exec));
+    let mut request = RunRequest::task("open a terminal");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        tool("pty", serde_json::json!({"action": "start", "command": "echo ran > ran.txt"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true, "{}", results[0]);
+    assert!(results[0]["output"].as_str().unwrap().contains("denied"), "{}", results[0]);
+    assert!(!dir.path().join("ran.txt").exists());
+    assert_eq!(beast_tools::pty_session_count(&report.session_id), 0);
+    // The refusal is recorded as a capability denial.
+    let denials = events_of(&application, &report.session_id, "capability_denied");
+    assert_eq!(denials.len(), 1, "{denials:?}");
+    assert_eq!(denials[0]["tool"], "pty");
+}
+
+/// A server on 127.0.0.1 that answers every request with `body` and counts them.
+fn local_http_server(body: &'static str) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = std::sync::Arc::clone(&count);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = [0u8; 1024];
+            let _ = stream.read(&mut head);
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    (port, count)
+}
+
+#[tokio::test]
+async fn http_request_is_denied_by_default_and_by_a_grant_without_a_listed_host() {
+    let dir = workspace();
+    let (port, requests) = local_http_server("page body");
+    let url = format!("http://127.0.0.1:{port}/");
+    let application = app(dir.path());
+    assert!(!application.config.policy_for(dir.path()).allows(&Capability::Network));
+    let mut request = RunRequest::task("fetch a page");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![tool("http_request", serde_json::json!({"url": url})), done()]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true, "{}", results[0]);
+    assert!(results[0]["output"].as_str().unwrap().contains("denied"), "{}", results[0]);
+    let denials = events_of(&application, &report.session_id, "capability_denied");
+    assert_eq!(denials[0]["tool"], "http_request", "{denials:?}");
+
+    // The capability alone is not enough: no host is listed.
+    let path = dir.path().join(".beast/config.toml");
+    let base = fs::read_to_string(&path).unwrap();
+    fs::write(&path, base.replace("allow = []", "allow = [\"network\"]")).unwrap();
+    let granted = App::open(dir.path()).unwrap();
+    assert!(granted.config.policy_for(dir.path()).allows(&Capability::Network));
+    let mut request = RunRequest::task("fetch a page");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![tool("http_request", serde_json::json!({"url": url})), done()]);
+    let report = granted.run(request).await.unwrap();
+    let results = events_of(&granted, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true, "{}", results[0]);
+    assert!(results[0]["output"].as_str().unwrap().contains("network_hosts"), "{}", results[0]);
+    assert_eq!(
+        requests.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a refused call reached the server"
+    );
+}
+
+#[tokio::test]
+async fn http_request_reads_a_listed_host_in_a_run_and_scrubs_a_secret_from_the_record() {
+    let dir = workspace();
+    let (port, requests) = local_http_server("config\napi_key=supersecretvalue123\nready\n");
+    let _ = app(dir.path());
+    let path = dir.path().join(".beast/config.toml");
+    let base = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        base.replace(
+            "[policy]\nallow = []",
+            "[policy]\nallow = [\"network\"]\nnetwork_hosts = [\"127.0.0.1\"]",
+        ),
+    )
+    .unwrap();
+    let application = App::open(dir.path()).unwrap();
+    let policy = application.config.policy_for(dir.path());
+    assert!(policy.allows_host("127.0.0.1") && !policy.allows_host("example.com"));
+    let mut request = RunRequest::task("fetch a page");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        tool("http_request", serde_json::json!({"url": format!("http://127.0.0.1:{port}/page")})),
+        tool("http_request", serde_json::json!({"url": "http://example.com/"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], false, "{}", results[0]);
+    let body = results[0]["output"].as_str().unwrap();
+    assert!(body.contains("status: 200 OK") && body.contains("ready"), "{body}");
+    assert!(!body.contains("supersecretvalue123") && body.contains("[REDACTED]"), "{body}");
+    // A host that is not listed is refused, and only the listed one was contacted.
+    assert_eq!(results[1]["is_error"], true, "{}", results[1]);
+    assert!(results[1]["output"].as_str().unwrap().contains("example.com"), "{}", results[1]);
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let exported = application.export_session(&report.session_id).unwrap().to_string();
+    assert!(!exported.contains("supersecretvalue123"));
+}
+
+#[test]
+fn the_pty_and_fetch_tools_are_offered_except_to_a_lightweight_task() {
+    for name in ["pty", "http_request"] {
+        assert!(visible_tool_names(&ExecutionProfile::Standard).contains(&name), "{name}");
+        assert!(!visible_tool_names(&ExecutionProfile::Lightweight).contains(&name), "{name}");
+    }
+    let specs = beast_tools::tool_specs(true);
+    let names: Vec<&str> = specs.iter().filter_map(|spec| spec["name"].as_str()).collect();
+    assert!(names.contains(&"pty") && names.contains(&"http_request"), "{names:?}");
 }
 
 #[tokio::test]
@@ -4880,6 +5149,78 @@ async fn two_children_that_change_different_lines_of_one_file_both_apply() {
         fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "ONE\n2\n3\n4\n5\n6\n7\n8\nNINE\n"
     );
+}
+
+/// `lib.rs` with `one` (lines 1-13) and `two` (lines 15-17), far enough apart
+/// that two diffs to different lines both apply.
+fn lib_source(a: &str, z: &str, c: &str) -> String {
+    let filler: String = (1..=9).map(|n| format!("    // filler {n}\n")).collect();
+    format!(
+        "pub fn one() -> i32 {{\n    let a = {a};\n{filler}    let z = {z};\n    a + z\n}}\n\n\
+         pub fn two() -> i32 {{\n    let c = {c};\n    c\n}}\n"
+    )
+}
+
+#[tokio::test]
+async fn two_children_that_edit_one_function_are_flagged_and_two_that_edit_different_ones_are_not()
+{
+    let base = lib_source("1", "26", "3");
+    let batch = |first: String, second: String| {
+        parent_request(
+            vec![spawns(&[("implementer", "first"), ("implementer", "second")]), done()],
+            vec![
+                vec![write_step("lib.rs", &first), done()],
+                vec![write_step("lib.rs", &second), done()],
+            ],
+        )
+    };
+
+    // Different lines of `one`: git alone merges them, and both apply, but the
+    // parent is told they edit the same definition without running anything by hand.
+    let dir = git_workspace();
+    fs::write(dir.path().join("lib.rs"), &base).unwrap();
+    git_in(dir.path(), &["add", "lib.rs"]);
+    git_in(dir.path(), &["commit", "-qm", "lib"]);
+    let application = parallel_app(dir.path(), 2, 2);
+    let report = application
+        .run(batch(lib_source("10", "26", "3"), lib_source("1", "260", "3")))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
+        lib_source("10", "260", "3"),
+        "both changes were applied"
+    );
+    let agents = application.store.agents_of(&report.session_id).unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    let (first, second) =
+        (results[0]["output"].as_str().unwrap(), results[1]["output"].as_str().unwrap());
+    assert!(first.contains("APPLIED") && !first.contains("Merge check"), "{first}");
+    assert!(second.contains("APPLIED") && second.contains("Merge check:"), "{second}");
+    assert!(second.contains("`one` in lib.rs") && second.contains(&agents[0].id), "{second}");
+    let finished = events_of(&application, &report.session_id, "agent_finished");
+    assert!(finished[0]["merge_check"].is_null(), "{finished:?}");
+    assert!(finished[1]["merge_check"].as_str().unwrap().contains("same_definition"));
+    assert_eq!(worktrees_listed(dir.path()), 1, "the check left no worktree behind");
+
+    // `one` and `two`: nothing to say.
+    let dir = git_workspace();
+    fs::write(dir.path().join("lib.rs"), &base).unwrap();
+    git_in(dir.path(), &["add", "lib.rs"]);
+    git_in(dir.path(), &["commit", "-qm", "lib"]);
+    let application = parallel_app(dir.path(), 2, 2);
+    let report = application
+        .run(batch(lib_source("10", "26", "3"), lib_source("1", "26", "30")))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
+        lib_source("10", "26", "30")
+    );
+    for result in events_of(&application, &report.session_id, "tool_result") {
+        let text = result["output"].as_str().unwrap();
+        assert!(text.contains("APPLIED") && !text.contains("Merge check"), "{text}");
+    }
 }
 
 #[tokio::test]

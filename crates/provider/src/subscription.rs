@@ -170,6 +170,28 @@ impl ModelProvider for SubscriptionProvider {
         let id = self.id.clone();
         let path_env = self.path_env.clone();
         let workspace = self.workspace.clone();
+        // A CLI is driven through a text prompt. What it cannot carry is refused,
+        // not dropped.
+        if !request.images.is_empty() {
+            return Err(BeastError::Provider(format!(
+                "the {id} subscription CLI is driven through text only and cannot take the request's {} image(s)",
+                request.images.len()
+            )));
+        }
+        let request = if request.response_schema.is_none() {
+            request
+        } else if id == "claude" {
+            // Claude's call protocol carries the system text, so the schema is asked for there.
+            let plan = crate::Negotiated {
+                structured: Some(crate::StructuredMode::TextInstruction),
+                ..crate::Negotiated::default()
+            };
+            crate::with_plan(request, &plan)
+        } else {
+            return Err(BeastError::Provider(format!(
+                "the {id} subscription CLI is given the last user prompt only, so it cannot carry a response schema"
+            )));
+        };
         // The API key is not moved into the child. Subscription CLIs use their own login.
         let GenerateRequest {
             messages,
@@ -1411,7 +1433,22 @@ mod tests {
             continues: false,
             permission_mode: None,
             max_output_tokens: 4096,
+            ..GenerateRequest::default()
         }
+    }
+
+    #[tokio::test]
+    async fn a_subscription_cli_refuses_what_it_cannot_carry_instead_of_dropping_it() {
+        let provider = SubscriptionProvider::new("codex", std::path::Path::new("."));
+        let mut asked = request("");
+        asked.images = vec![crate::ImagePart::from_base64("image/png", "iVBORw0KGgo=").unwrap()];
+        let error = provider.generate(asked).await.unwrap_err().to_string();
+        assert!(error.contains("text only") && error.contains("1 image"), "{error}");
+        let mut asked = request("");
+        asked.response_schema =
+            Some(crate::ResponseSchema::new("a", serde_json::json!({"type": "object"})));
+        let error = provider.generate(asked).await.unwrap_err().to_string();
+        assert!(error.contains("cannot carry a response schema"), "{error}");
     }
 
     #[test]

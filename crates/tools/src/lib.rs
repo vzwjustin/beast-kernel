@@ -5,8 +5,8 @@
 
 mod worktree;
 pub use worktree::{
-    accept_experiment, base_still_matches, create_experiment_worktree, remove_experiment_worktree,
-    worktree_base, Worktree,
+    accept_experiment, base_still_matches, create_experiment_worktree,
+    create_experiment_worktree_at, remove_experiment_worktree, worktree_base, Worktree,
 };
 
 mod sandbox;
@@ -18,6 +18,12 @@ pub use debug::{debug_session_count, end_debug_sessions};
 
 mod hooks;
 pub use hooks::{load_hooks, run_hook, Hook};
+pub use shell_policy::shell_refused;
+
+mod http_request;
+
+mod pty;
+pub use pty::{end_pty_sessions, pty_session_count};
 
 mod landlock;
 pub use landlock::{landlock_probe, optional_tool_available, LandlockProbe, LANDLOCK_MARKER_NAME};
@@ -28,7 +34,7 @@ pub use git_status::{git_in, git_mutation_refused, git_status};
 pub use guard::Guard;
 
 mod secret_paths;
-use secret_paths::secret_path;
+pub use secret_paths::secret_path;
 
 mod cancellable;
 pub use cancellable::{run_shell_cancellable, CancellableRun};
@@ -62,6 +68,9 @@ pub struct ToolContext {
     /// Per-command CPU, memory, and file-size limits for `shell`. The default
     /// sets none.
     pub shell_limits: ShellLimits,
+    /// The run's stop request. A `pty` read that is waiting returns when it is
+    /// set, and the program is killed. `None` when nothing can stop the call.
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// True for a workspace-relative path under `.beast/`.
@@ -226,7 +235,8 @@ fn execute_inner(
         "debug" => debug::debug(context, arguments),
         "apply_patch" => apply_patch(context, arguments),
         "git" => git(context, arguments),
-        "http_request" => http_request(context, arguments),
+        "pty" => pty::pty(context, arguments),
+        "http_request" => http_request::http_request(context, arguments),
         "compose" => compose(context, arguments, depth, gate),
         other => ToolOutput::error(format!("unknown tool {other}")),
     }
@@ -915,6 +925,7 @@ fn apply_diff_files(
                 network_isolation: false,
                 filesystem_sandbox: false,
                 shell_limits: ShellLimits::default(),
+                stop: None,
             },
             Capability::WriteFile,
             Path::new(&relative),
@@ -1074,60 +1085,6 @@ fn git(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
         }
         Err(error) => ToolOutput::error(format!("git failed to start: {error}")),
     }
-}
-
-fn http_request(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
-    if authorize(
-        &context.policy,
-        &AuthRequest { capability: Capability::Network, path: None, detail: "http_request".into() },
-    ) != Decision::Allow
-    {
-        return ToolOutput::error("network access is denied");
-    }
-    let Some(url) = arguments.get("url").and_then(|value| value.as_str()) else {
-        return ToolOutput::error("http_request requires url");
-    };
-    if url.starts_with("https://") {
-        return ToolOutput::error(
-            "HTTPS is unavailable in the std tool client; the capability check already passed",
-        );
-    }
-    match http_get(url) {
-        Ok((status, body)) => ToolOutput {
-            content: redact(&format!("status: {status}\n{body}")),
-            is_error: !(200..300).contains(&status),
-            exit_code: Some(i32::from(status)),
-            files_touched: vec![],
-        },
-        Err(error) => ToolOutput::error(error),
-    }
-}
-
-fn http_get(url: &str) -> Result<(u16, String), String> {
-    let rest = url.strip_prefix("http://").ok_or_else(|| format!("unsupported url {url}"))?;
-    let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (host, port) = match host_port.split_once(':') {
-        Some((host, port)) => {
-            (host, port.parse::<u16>().map_err(|_| format!("bad port in {url}"))?)
-        }
-        None => (host_port, 80),
-    };
-    let mut stream = std::net::TcpStream::connect_timeout(
-        &format!("{host}:{port}")
-            .parse()
-            .map_err(|error| format!("resolve {host}:{port}: {error}"))?,
-        Duration::from_secs(3),
-    )
-    .map_err(|error| format!("connect failed: {error}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(3))).map_err(|error| error.to_string())?;
-    let request = format!("GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
-    std::io::Write::write_all(&mut stream, request.as_bytes())
-        .map_err(|error| error.to_string())?;
-    let mut buffer = Vec::new();
-    stream.take(64_000).read_to_end(&mut buffer).map_err(|error| error.to_string())?;
-    let text = String::from_utf8_lossy(&buffer);
-    let status = text.split_whitespace().nth(1).and_then(|code| code.parse().ok()).unwrap_or(0);
-    Ok((status, text.to_string()))
 }
 
 fn compose(
@@ -1324,8 +1281,79 @@ pub fn tool_specs(include_extended: bool) -> Vec<serde_json::Value> {
         ));
         specs.push(spec(
             "http_request",
-            "HTTP request when network is granted",
-            object_schema(json!({"url": {"type": "string"}}), &["url"]),
+            "Fetch one URL with GET or HEAD (http or https) and read the start of the response. \
+             Needs the network capability, which the default policy denies, and the host must be \
+             listed in [policy] network_hosts: any other host is refused, and so is a redirect to \
+             one. No credential, header, cookie, or environment variable is sent. The body is cut \
+             at max_bytes and a secret in it is redacted.",
+            object_schema(
+                json!({
+                    "url": {"type": "string", "description": "http or https URL, without a user name or password"},
+                    "method": {"type": "string", "enum": ["GET", "HEAD"], "description": "Default GET"},
+                    "timeout_secs": {
+                        "type": "integer",
+                        "description": "Whole call, redirects included. Default 10, at most 30",
+                    },
+                    "max_bytes": {
+                        "type": "integer",
+                        "description": "Body bytes to read. Default 65536, at most 1048576",
+                    },
+                    "max_redirects": {
+                        "type": "integer",
+                        "description": "Redirects to follow. Default 3, at most 5",
+                    },
+                }),
+                &["url"],
+            ),
+        ));
+        specs.push(spec(
+            "pty",
+            "Run a program on a pseudo-terminal across calls: start it, send input, read output, \
+             list and stop sessions. Needs the exec capability and runs under the same limits as \
+             shell: the workspace as working directory, no network, the shell_cpu_seconds, \
+             shell_memory_mb and shell_file_mb limits, protected files put back. The program gets \
+             only PATH, HOME, TERM and LANG from the environment. Terminal escape sequences are \
+             removed from output. Sessions end with the run. For Ctrl-C send the character \
+             U+0003.",
+            object_schema(
+                json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "send", "read", "list", "stop"],
+                        "description": "start needs command; send needs input; read waits for \
+                                        output; list shows this run's sessions; stop kills one",
+                    },
+                    "session": {
+                        "type": "string",
+                        "description": "Name of the session, default main; at most 3 per run",
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "start: shell command to run on the terminal",
+                    },
+                    "input": {
+                        "type": "string",
+                        "description": "send: text to type, at most 4096 bytes; include \n to press enter",
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "description": "start, send, read: longest wait for output. Default 1 \
+                                        for start, 2 for send, 5 for read; at most 60",
+                    },
+                    "max_bytes": {
+                        "type": "integer",
+                        "description": "start, send, read: output bytes returned. Default 8192, \
+                                        at most 65536; the rest stays buffered",
+                    },
+                    "until": {
+                        "type": "string",
+                        "description": "start, send, read: return as soon as this text appears \
+                                        (up to 200 bytes); without it the call returns when output \
+                                        goes quiet",
+                    },
+                }),
+                &["action"],
+            ),
         ));
         specs.push(spec(
             "compose",
@@ -1559,6 +1587,7 @@ mod tests {
             network_isolation: network_isolation_available(),
             filesystem_sandbox: false,
             shell_limits: crate::ShellLimits::default(),
+            stop: None,
         }
     }
 

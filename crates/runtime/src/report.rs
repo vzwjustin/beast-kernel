@@ -315,6 +315,23 @@ impl App {
             return Ok(json!([]));
         }
         let policy = self.config.policy_for(workspace);
+        // shortcut: one unsigned skill refuses the whole listing, because
+        // `load_skills` reads the directory as one unit; split it per file
+        // when skills are loaded into runs.
+        if self.config.extensions.require_signature {
+            for entry in std::fs::read_dir(&dir)?.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|extension| extension == "toml") {
+                    crate::ext::enforce_signature(
+                        workspace,
+                        &path,
+                        crate::ext::ManifestKind::Skills,
+                        true,
+                    )
+                    .map_err(BeastError::PermissionDenied)?;
+                }
+            }
+        }
         let skills = beast_context::load_skills(&dir).map_err(BeastError::Invalid)?;
         Ok(skills
             .iter()
@@ -434,13 +451,34 @@ impl App {
         estimated_tokens: u32,
         max_input_micros_per_mtok: Option<u64>,
     ) -> Result<beast_provider::RouteDecision> {
-        let registry = self.registry()?;
+        self.route_decision_requiring(
+            profile,
+            estimated_tokens,
+            max_input_micros_per_mtok,
+            beast_provider::RequiredCapabilities::default(),
+        )
+    }
+
+    /// Like `route_decision`, for a request that also needs `required`: a card
+    /// that does not declare one of them is excluded, and the decision says why.
+    pub fn route_decision_requiring(
+        &self,
+        profile: ExecutionProfile,
+        estimated_tokens: u32,
+        max_input_micros_per_mtok: Option<u64>,
+        required: beast_provider::RequiredCapabilities,
+    ) -> Result<beast_provider::RouteDecision> {
+        let mut registry = self.registry()?;
+        if !self.config.allow_mock {
+            registry.retain(|card| card.provider != "mock");
+        }
         let request = RouteRequest {
             profile,
             needs_tools: true,
             estimated_tokens,
             stats: self.route_stats()?,
             allow_parallel_premium: false,
+            required,
         };
         match max_input_micros_per_mtok {
             Some(ceiling) => route_under_ceiling(&registry, &request, ceiling),
@@ -465,6 +503,16 @@ impl App {
         let mut listed = Vec::new();
         for path in files {
             let file = path.file_name().map(|name| name.to_string_lossy().to_string());
+            let signed = crate::ext::enforce_signature(
+                workspace,
+                &path,
+                crate::ext::ManifestKind::Plugins,
+                self.config.extensions.require_signature,
+            );
+            if let Err(reason) = signed {
+                listed.push(json!({"file": file, "refused": reason, "runs": false}));
+                continue;
+            }
             let manifest: crate::PluginManifest = toml::from_str(&std::fs::read_to_string(&path)?)
                 .map_err(|error| BeastError::Invalid(format!("{}: {error}", path.display())))?;
             listed.push(match self.load_plugin(&manifest) {

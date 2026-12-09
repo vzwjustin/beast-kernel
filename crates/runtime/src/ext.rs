@@ -1,0 +1,908 @@
+//! Signed extension manifests, the trust list, MCP server entries, and the
+//! importer for `.mcp.json` files.
+//!
+//! A manifest is a TOML file the harness loads: `.beast/hooks.toml`,
+//! `.beast/mcp.toml`, `.beast/filters/*.toml`, `.beast/plugins/*.toml`, or
+//! `.beast/skills/*.toml`. It may carry a detached Ed25519 signature in a file
+//! next to it (`hooks.toml.sig`). The signed bytes are a fixed prefix, the
+//! manifest kind, and the manifest with CRLF line ends turned into LF, so a
+//! signature for one kind of manifest does not verify as another.
+//!
+//! A signature proves which key vouched for the bytes. It does not prove the
+//! manifest is safe, and it widens nothing: the loaded manifest is still held
+//! to the workspace policy, and a signed plugin that requests `write_policy`
+//! is still refused. The trust list is `.beast/trust/*.json`, one public key
+//! each; the shell guard puts back any change a command makes there.
+//!
+//! Not covered: revocation lists, key rotation, timestamps (a signature has no
+//! expiry), and a WASM runtime.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use beast_kernel::{redact, sha256_hex, BeastError, Capability, Policy, Result};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+
+/// The trust list, relative to the workspace.
+pub const TRUST_DIR: &str = ".beast/trust";
+/// MCP server entries, relative to the workspace.
+pub const MCP_CONFIG: &str = ".beast/mcp.toml";
+
+const DOMAIN: &[u8] = b"beast-ext-v1\0";
+
+/// What a manifest is. It is part of the signed bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ManifestKind {
+    Hooks,
+    Mcp,
+    Filters,
+    Plugins,
+    Skills,
+}
+
+impl ManifestKind {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hooks => "hooks",
+            Self::Mcp => "mcp",
+            Self::Filters => "filters",
+            Self::Plugins => "plugins",
+            Self::Skills => "skills",
+        }
+    }
+
+    pub fn parse(name: &str) -> Result<Self> {
+        [Self::Hooks, Self::Mcp, Self::Filters, Self::Plugins, Self::Skills]
+            .into_iter()
+            .find(|kind| kind.name() == name)
+            .ok_or_else(|| {
+                BeastError::Invalid(format!(
+                    "unknown manifest kind {name}; use hooks, mcp, filters, plugins, or skills"
+                ))
+            })
+    }
+
+    /// The kind a path implies: `hooks.toml`, `mcp.toml`, or a file inside a
+    /// directory named `filters`, `plugins`, or `skills`.
+    #[must_use]
+    pub fn infer(path: &Path) -> Option<Self> {
+        match path.file_name()?.to_str()? {
+            "hooks.toml" => return Some(Self::Hooks),
+            "mcp.toml" => return Some(Self::Mcp),
+            _ => {}
+        }
+        match path.parent()?.file_name()?.to_str()? {
+            "filters" => Some(Self::Filters),
+            "plugins" => Some(Self::Plugins),
+            "skills" => Some(Self::Skills),
+            _ => None,
+        }
+    }
+}
+
+fn kind_for(path: &Path, kind: Option<ManifestKind>) -> Result<ManifestKind> {
+    kind.or_else(|| ManifestKind::infer(path)).ok_or_else(|| {
+        BeastError::Invalid(format!(
+            "cannot tell what kind of manifest {} is; pass --kind (hooks, mcp, filters, plugins, or skills)",
+            path.display()
+        ))
+    })
+}
+
+/// The bytes that are signed.
+fn canonical_bytes(kind: ManifestKind, manifest: &[u8]) -> Vec<u8> {
+    let mut bytes = DOMAIN.to_vec();
+    bytes.extend_from_slice(kind.name().as_bytes());
+    bytes.push(0);
+    let mut previous_cr = false;
+    for &byte in manifest {
+        if previous_cr && byte != b'\n' {
+            bytes.push(b'\r');
+        }
+        previous_cr = byte == b'\r';
+        if !previous_cr {
+            bytes.push(byte);
+        }
+    }
+    if previous_cr {
+        bytes.push(b'\r');
+    }
+    bytes
+}
+
+/// The file that holds the detached signature of `manifest`.
+#[must_use]
+pub fn signature_path(manifest: &Path) -> PathBuf {
+    let mut name = manifest.as_os_str().to_os_string();
+    name.push(".sig");
+    PathBuf::from(name)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignatureFile {
+    version: u32,
+    algorithm: String,
+    public_key: String,
+    signature: String,
+}
+
+/// A short stable name for a public key: the first 16 hex digits of its SHA-256.
+#[must_use]
+pub fn key_id(public_key: &[u8; 32]) -> String {
+    sha256_hex(public_key)[..16].to_string()
+}
+
+fn decode32(text: &str, what: &str) -> Result<[u8; 32]> {
+    hex::decode(text.trim())
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .ok_or_else(|| BeastError::Invalid(format!("{what} must be 64 hex digits")))
+}
+
+// ---- keys ------------------------------------------------------------------
+
+/// Write a new private key (a 32-byte seed as hex) to `out` with mode 600 and
+/// return its public key as hex. An existing file is never overwritten.
+pub fn generate_key(out: &Path) -> Result<String> {
+    let mut seed = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut seed))
+        .map_err(|error| {
+            BeastError::Unavailable(format!("cannot read random bytes from /dev/urandom: {error}"))
+        })?;
+    write_private_file(out, &format!("{}\n", hex::encode(seed)))?;
+    Ok(hex::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes()))
+}
+
+#[cfg(unix)]
+fn write_private_file(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file =
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(
+            |error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    BeastError::Conflict(format!(
+                        "{} already exists; it was not overwritten",
+                        path.display()
+                    ))
+                } else {
+                    BeastError::from(error)
+                }
+            },
+        )?;
+    file.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_private_file(_path: &Path, _text: &str) -> Result<()> {
+    Err(BeastError::Unavailable("key files need Unix permissions (mode 600)".into()))
+}
+
+fn signing_key_from_text(text: &str) -> Result<SigningKey> {
+    // The text is never echoed: it may be a key.
+    let seed = decode32(text, "a private key")?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+/// Read a private key from a file whose mode lets no one but its owner at it.
+#[cfg(unix)]
+pub fn load_signing_key_file(path: &Path) -> Result<SigningKey> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(BeastError::Invalid(format!("{} is not a regular file", path.display())));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(BeastError::PermissionDenied(format!(
+            "key file {} has mode {mode:o}; it must be readable by its owner only (chmod 600)",
+            path.display()
+        )));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    signing_key_from_text(&text)
+        .map_err(|_| BeastError::Invalid(format!("{} does not hold a private key", path.display())))
+}
+
+#[cfg(not(unix))]
+pub fn load_signing_key_file(_path: &Path) -> Result<SigningKey> {
+    Err(BeastError::Unavailable("key files need Unix permissions (mode 600)".into()))
+}
+
+/// Read a private key from the environment variable called `name`.
+pub fn load_signing_key_env(name: &str) -> Result<SigningKey> {
+    let valid = !name.is_empty()
+        && !name.starts_with(|ch: char| ch.is_ascii_digit())
+        && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+    if !valid || hex::decode(name).is_ok_and(|bytes| bytes.len() == 32) {
+        return Err(BeastError::Invalid(
+            "--key-env takes the NAME of an environment variable, not a key".into(),
+        ));
+    }
+    let value = std::env::var(name)
+        .map_err(|_| BeastError::NotFound(format!("environment variable {name} is not set")))?;
+    signing_key_from_text(&value).map_err(|_| {
+        BeastError::Invalid(format!("environment variable {name} does not hold a private key"))
+    })
+}
+
+/// Sign `manifest` and write the signature next to it. Returns the signature path.
+pub fn sign_manifest(
+    manifest: &Path,
+    kind: Option<ManifestKind>,
+    key: &SigningKey,
+) -> Result<PathBuf> {
+    let kind = kind_for(manifest, kind)?;
+    let bytes = std::fs::read(manifest)?;
+    let signature = key.sign(&canonical_bytes(kind, &bytes));
+    let file = SignatureFile {
+        version: 1,
+        algorithm: "ed25519".into(),
+        public_key: hex::encode(key.verifying_key().to_bytes()),
+        signature: hex::encode(signature.to_bytes()),
+    };
+    let path = signature_path(manifest);
+    let text = serde_json::to_string_pretty(&file)
+        .map_err(|error| BeastError::Other(error.to_string()))?;
+    std::fs::write(&path, format!("{text}\n"))?;
+    Ok(path)
+}
+
+// ---- trust list --------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedKey {
+    pub public_key: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl TrustedKey {
+    #[must_use]
+    pub fn id(&self) -> String {
+        decode32(&self.public_key, "key").map(|key| key_id(&key)).unwrap_or_default()
+    }
+}
+
+/// The keys in `.beast/trust/`. A file that is not a key is left out.
+#[must_use]
+pub fn trusted_keys(workspace: &Path) -> Vec<TrustedKey> {
+    let mut files: Vec<_> = std::fs::read_dir(workspace.join(TRUST_DIR))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .filter_map(|path| {
+            serde_json::from_str::<TrustedKey>(&std::fs::read_to_string(path).ok()?).ok()
+        })
+        .filter(|key| {
+            VerifyingKey::from_bytes(&decode32(&key.public_key, "key").unwrap_or([0; 32])).is_ok()
+                && !key.id().is_empty()
+        })
+        .collect()
+}
+
+/// Add a public key (hex) to the trust list. Returns its id.
+pub fn trust_key(workspace: &Path, public_key: &str, label: &str) -> Result<String> {
+    let bytes = decode32(public_key, "a public key")?;
+    VerifyingKey::from_bytes(&bytes)
+        .map_err(|_| BeastError::Invalid("not a valid Ed25519 public key".into()))?;
+    let id = key_id(&bytes);
+    let dir = workspace.join(TRUST_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let entry = TrustedKey { public_key: hex::encode(bytes), label: label.to_string() };
+    let text = serde_json::to_string_pretty(&entry)
+        .map_err(|error| BeastError::Other(error.to_string()))?;
+    std::fs::write(dir.join(format!("{id}.json")), format!("{text}\n"))?;
+    Ok(id)
+}
+
+/// Remove a key by id or by its public key in hex. False when it was not trusted.
+pub fn untrust_key(workspace: &Path, id_or_key: &str) -> Result<bool> {
+    let id = match decode32(id_or_key, "key") {
+        Ok(bytes) => key_id(&bytes),
+        Err(_) => id_or_key.trim().to_string(),
+    };
+    if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err(BeastError::Invalid("untrust takes a key id or a public key in hex".into()));
+    }
+    let path = workspace.join(TRUST_DIR).join(format!("{id}.json"));
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+// ---- verification -------------------------------------------------------------
+
+/// What a manifest's signature says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SignatureState {
+    Unsigned,
+    /// The signature file is damaged or does not match the manifest.
+    Invalid {
+        reason: String,
+    },
+    /// The signature is good, but its key is not in the trust list.
+    Untrusted {
+        key_id: String,
+    },
+    Trusted {
+        key_id: String,
+        label: String,
+    },
+}
+
+impl SignatureState {
+    #[must_use]
+    pub fn is_trusted(&self) -> bool {
+        matches!(self, Self::Trusted { .. })
+    }
+}
+
+/// Check the signature of `manifest` against its bytes. `Ok(key)` is the
+/// public key (hex) of a good signature.
+fn inspect(manifest: &Path, kind: ManifestKind) -> std::result::Result<Option<String>, String> {
+    let Ok(text) = std::fs::read_to_string(signature_path(manifest)) else {
+        return Ok(None);
+    };
+    let file: SignatureFile =
+        serde_json::from_str(&text).map_err(|error| format!("signature file: {error}"))?;
+    if file.version != 1 || file.algorithm != "ed25519" {
+        return Err("signature file: unsupported version or algorithm".into());
+    }
+    let key = decode32(&file.public_key, "public key").map_err(|error| error.to_string())?;
+    let key = VerifyingKey::from_bytes(&key).map_err(|_| "not a valid public key".to_string())?;
+    let signature = hex::decode(&file.signature)
+        .ok()
+        .and_then(|bytes| <[u8; 64]>::try_from(bytes).ok())
+        .map(|bytes| Signature::from_bytes(&bytes))
+        .ok_or_else(|| "signature must be 128 hex digits".to_string())?;
+    let bytes = std::fs::read(manifest).map_err(|error| error.to_string())?;
+    key.verify(&canonical_bytes(kind, &bytes), &signature)
+        .map_err(|_| "the signature does not match the manifest (it changed after signing, or another key signed it)".to_string())?;
+    Ok(Some(file.public_key))
+}
+
+/// The signature state of `manifest` against the workspace trust list, or
+/// against `only_key` (hex) when one is given.
+pub fn signature_state(
+    workspace: &Path,
+    manifest: &Path,
+    kind: Option<ManifestKind>,
+    only_key: Option<&str>,
+) -> Result<SignatureState> {
+    let kind = kind_for(manifest, kind)?;
+    let signed_by = match inspect(manifest, kind) {
+        Ok(None) => return Ok(SignatureState::Unsigned),
+        Ok(Some(key)) => key,
+        Err(reason) => return Ok(SignatureState::Invalid { reason }),
+    };
+    let id = key_id(&decode32(&signed_by, "public key")?);
+    if let Some(only) = only_key {
+        let only = decode32(only, "--public-key")?;
+        return Ok(if key_id(&only) == id {
+            SignatureState::Trusted { key_id: id, label: "given on the command line".into() }
+        } else {
+            SignatureState::Untrusted { key_id: id }
+        });
+    }
+    Ok(trusted_keys(workspace).into_iter().find(|key| key.public_key == signed_by).map_or(
+        SignatureState::Untrusted { key_id: id.clone() },
+        |key| SignatureState::Trusted { key_id: id, label: key.label },
+    ))
+}
+
+/// Refuse `manifest` when `require` is set and it is not signed by a trusted
+/// key. With `require` unset this always allows it. The error text says what
+/// to do.
+pub fn enforce_signature(
+    workspace: &Path,
+    manifest: &Path,
+    kind: ManifestKind,
+    require: bool,
+) -> std::result::Result<(), String> {
+    if !require {
+        return Ok(());
+    }
+    let file =
+        manifest.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+    match signature_state(workspace, manifest, Some(kind), None).map_err(|error| error.to_string())? {
+        SignatureState::Trusted { .. } => Ok(()),
+        SignatureState::Unsigned => Err(format!(
+            "{file}: refused: unsigned, and [extensions] require_signature is true. Sign it with `beast ext sign` and trust the key with `beast ext trust`"
+        )),
+        SignatureState::Invalid { reason } => Err(format!("{file}: refused: {reason}")),
+        SignatureState::Untrusted { key_id } => Err(format!(
+            "{file}: refused: signed by key {key_id}, which is not in {TRUST_DIR}. Add it with `beast ext trust` if you trust it"
+        )),
+    }
+}
+
+/// Every manifest in the workspace with its signature state, for `ext list`.
+#[must_use]
+pub fn list_manifests(workspace: &Path) -> Vec<serde_json::Value> {
+    let state = workspace.join(".beast");
+    let mut found = vec![
+        (ManifestKind::Hooks, state.join("hooks.toml")),
+        (ManifestKind::Mcp, state.join("mcp.toml")),
+    ];
+    for kind in [ManifestKind::Filters, ManifestKind::Plugins, ManifestKind::Skills] {
+        let mut files: Vec<_> = std::fs::read_dir(state.join(kind.name()))
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|extension| extension == "toml"))
+            .collect();
+        files.sort();
+        found.extend(files.into_iter().map(|path| (kind, path)));
+    }
+    found
+        .into_iter()
+        .filter(|(_, path)| path.is_file())
+        .map(|(kind, path)| {
+            let state = signature_state(workspace, &path, Some(kind), None)
+                .unwrap_or(SignatureState::Invalid { reason: "unreadable".into() });
+            serde_json::json!({
+                "file": path.strip_prefix(workspace).unwrap_or(&path).display().to_string(),
+                "kind": kind.name(),
+                "signature": state,
+            })
+        })
+        .collect()
+}
+
+// ---- MCP server entries --------------------------------------------------------
+
+/// One MCP server in `.beast/mcp.toml`:
+///
+/// ```toml
+/// [[server]]
+/// name = "files"
+/// program = "mcp-files"
+/// args = ["--root", "."]
+/// [server.env]
+/// LOG_LEVEL = "info"
+/// ```
+///
+/// The server is a child process on stdio. An entry grants nothing: each call
+/// still goes through `authorize_mcp_tool`, and `beast mcp-call --server`
+/// needs the `exec` capability to start it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerEntry {
+    pub name: String,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpFile {
+    #[serde(default)]
+    server: Vec<McpServerEntry>,
+}
+
+/// Whether an environment variable looks like it holds a secret: its name says
+/// so, its value matches a known token shape, or it is a long opaque string.
+#[must_use]
+pub fn looks_secret(name: &str, value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let upper = name.to_ascii_uppercase();
+    let named =
+        ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "PRIVATE", "COOKIE"]
+            .iter()
+            .any(|word| upper.contains(word));
+    let opaque = value.len() >= 32
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+' | '/' | '='));
+    named
+        || opaque
+        || redact(value) != value
+        || redact(&format!("{name}={value}")) != format!("{name}={value}")
+}
+
+fn valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|ch: char| ch.is_ascii_digit())
+        && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// The checks every entry passes, hand-written or imported.
+pub fn validate_mcp_entry(entry: &McpServerEntry) -> std::result::Result<(), String> {
+    let name = &entry.name;
+    if name.is_empty()
+        || name.len() > 64
+        || !name.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+    {
+        return Err(format!("server name {name:?} must be 1-64 letters, digits, '_', '-' or '.'"));
+    }
+    let program = &entry.program;
+    if program.is_empty() || program.contains('\0') || program.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "server '{name}': program must be one file name or path without whitespace"
+        ));
+    }
+    let base = program.rsplit('/').next().unwrap_or(program);
+    if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "bwrap") {
+        return Err(format!(
+            "server '{name}': program '{base}' is refused; an MCP server is not a shell escape"
+        ));
+    }
+    if entry.args.iter().any(|arg| arg.contains('\0')) {
+        return Err(format!("server '{name}': an argument contains a NUL byte"));
+    }
+    let line = format!("{program} {}", entry.args.join(" "));
+    if let Some(reason) = beast_tools::shell_refused(&line) {
+        return Err(format!("server '{name}': {reason}"));
+    }
+    for (key, value) in &entry.env {
+        if !valid_env_name(key) || value.contains('\0') {
+            return Err(format!("server '{name}': environment name {key:?} is not valid"));
+        }
+        if looks_secret(key, value) {
+            return Err(format!(
+                "server '{name}': environment value {key} looks like a secret; do not keep secrets in {MCP_CONFIG}, set it in the environment that starts beast"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_mcp(text: &str) -> Result<Vec<McpServerEntry>> {
+    let file: McpFile = toml::from_str(text)
+        .map_err(|error| BeastError::Invalid(format!("{MCP_CONFIG}: {error}")))?;
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &file.server {
+        validate_mcp_entry(entry)
+            .map_err(|error| BeastError::Invalid(format!("{MCP_CONFIG}: {error}")))?;
+        if !seen.insert(entry.name.clone()) {
+            return Err(BeastError::Invalid(format!(
+                "{MCP_CONFIG}: server '{}' is listed twice",
+                entry.name
+            )));
+        }
+    }
+    Ok(file.server)
+}
+
+/// Load `.beast/mcp.toml`. No file is an empty list. With `require_signature`
+/// an unsigned or untrusted file is refused.
+pub fn load_mcp_servers(workspace: &Path, require_signature: bool) -> Result<Vec<McpServerEntry>> {
+    let path = workspace.join(MCP_CONFIG);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(Vec::new());
+    };
+    enforce_signature(workspace, &path, ManifestKind::Mcp, require_signature)
+        .map_err(BeastError::PermissionDenied)?;
+    parse_mcp(&text)
+}
+
+/// The named entry, checked against `policy`: starting a process needs `exec`.
+pub fn mcp_server_for(
+    workspace: &Path,
+    require_signature: bool,
+    policy: &Policy,
+    name: &str,
+) -> Result<McpServerEntry> {
+    let entry = load_mcp_servers(workspace, require_signature)?
+        .into_iter()
+        .find(|entry| entry.name == name)
+        .ok_or_else(|| BeastError::NotFound(format!("MCP server '{name}' in {MCP_CONFIG}")))?;
+    if !policy.allows(&Capability::Exec) {
+        return Err(BeastError::PermissionDenied(format!(
+            "starting MCP server '{name}' needs the exec capability, which the policy does not grant"
+        )));
+    }
+    Ok(entry)
+}
+
+// ---- importer ------------------------------------------------------------------
+
+/// Something the importer left out, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Skipped {
+    pub server: String,
+    /// `server`, `env NAME`, or `field NAME`.
+    pub item: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ImportReport {
+    pub imported: Vec<McpServerEntry>,
+    pub skipped: Vec<Skipped>,
+}
+
+/// Convert a `.mcp.json` file (`{"mcpServers": {name: {command, args, env}}}`)
+/// into entries. `existing` are the names already configured. The result
+/// holds only entries that pass [`validate_mcp_entry`]; an environment value
+/// that looks like a secret or is a `${VAR}` reference is left out and listed.
+pub fn import_mcp_json(text: &str, existing: &[String]) -> Result<ImportReport> {
+    let root: serde_json::Value = serde_json::from_str(text)
+        .map_err(|error| BeastError::Invalid(format!("not valid JSON: {error}")))?;
+    let servers = root
+        .get("mcpServers")
+        .and_then(|servers| servers.as_object())
+        .ok_or_else(|| BeastError::Invalid("no \"mcpServers\" object in the file".into()))?;
+    let mut report = ImportReport::default();
+    for (name, definition) in servers {
+        let skip = |report: &mut ImportReport, item: &str, reason: String| {
+            report.skipped.push(Skipped { server: name.clone(), item: item.into(), reason });
+        };
+        if existing.contains(name) || report.imported.iter().any(|entry| &entry.name == name) {
+            skip(&mut report, "server", format!("already configured in {MCP_CONFIG}"));
+            continue;
+        }
+        let Some(command) = definition.get("command").and_then(|command| command.as_str()) else {
+            let remote = definition.get("url").is_some();
+            let reason = if remote {
+                "remote (url) servers are not supported: BEAST starts stdio servers only"
+            } else {
+                "no \"command\""
+            };
+            skip(&mut report, "server", reason.into());
+            continue;
+        };
+        let args: Option<Vec<String>> = match definition.get("args") {
+            None => Some(Vec::new()),
+            Some(args) => args
+                .as_array()
+                .and_then(|args| args.iter().map(|arg| arg.as_str().map(str::to_string)).collect()),
+        };
+        let Some(args) = args else {
+            skip(&mut report, "server", "\"args\" is not a list of strings".into());
+            continue;
+        };
+        let mut env = BTreeMap::new();
+        if let Some(values) = definition.get("env").and_then(|env| env.as_object()) {
+            for (key, value) in values {
+                let item = format!("env {key}");
+                match value.as_str() {
+                    None => skip(&mut report, &item, "not a string".into()),
+                    Some(value) if value.contains('$') => skip(
+                        &mut report,
+                        &item,
+                        "an environment reference is not expanded; set it in the environment that starts beast".into(),
+                    ),
+                    Some(value) if looks_secret(key, value) => {
+                        skip(&mut report, &item, "looks like a secret; not imported".into());
+                    }
+                    Some(value) => {
+                        env.insert(key.clone(), value.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(fields) = definition.as_object() {
+            for field in fields.keys() {
+                if !matches!(field.as_str(), "command" | "args" | "env") {
+                    skip(
+                        &mut report,
+                        &format!("field {field}"),
+                        "not used by BEAST; the policy decides what a server may do".into(),
+                    );
+                }
+            }
+        }
+        let entry = McpServerEntry { name: name.clone(), program: command.to_string(), args, env };
+        match validate_mcp_entry(&entry) {
+            Ok(()) => report.imported.push(entry),
+            Err(reason) => skip(&mut report, "server", reason),
+        }
+    }
+    Ok(report)
+}
+
+/// Append `report.imported` to `.beast/mcp.toml`, leaving what is there alone.
+/// Returns true when the file had a signature, which no longer matches.
+pub fn write_imported(workspace: &Path, report: &ImportReport) -> Result<bool> {
+    let path = workspace.join(MCP_CONFIG);
+    let current = std::fs::read_to_string(&path).unwrap_or_default();
+    let known = parse_mcp(&current)?;
+    if report.imported.iter().any(|entry| known.iter().any(|old| old.name == entry.name)) {
+        return Err(BeastError::Conflict("a server in the import is already configured".into()));
+    }
+    let added = toml::to_string(&McpFile { server: report.imported.clone() })
+        .map_err(|error| BeastError::Other(error.to_string()))?;
+    std::fs::create_dir_all(workspace.join(".beast"))?;
+    let separator = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
+    std::fs::write(&path, format!("{current}{separator}{added}"))?;
+    Ok(signature_path(&path).is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace_with(file: &str, text: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    fn key(byte: u8) -> SigningKey {
+        SigningKey::from_bytes(&[byte; 32])
+    }
+
+    fn public(key: &SigningKey) -> String {
+        hex::encode(key.verifying_key().to_bytes())
+    }
+
+    const HOOKS: &str = "[[hook]]\nname = \"pre_tool\"\nprogram = \"true\"\nargs = []\n";
+
+    #[test]
+    fn sign_verify_roundtrip_needs_a_trusted_key() {
+        let (dir, path) = workspace_with(".beast/hooks.toml", HOOKS);
+        let signer = key(1);
+        sign_manifest(&path, None, &signer).unwrap();
+        let state = |only: Option<&str>| signature_state(dir.path(), &path, None, only).unwrap();
+        assert!(matches!(state(None), SignatureState::Untrusted { .. }));
+        trust_key(dir.path(), &public(&signer), "me").unwrap();
+        assert!(matches!(state(None), SignatureState::Trusted { label, .. } if label == "me"));
+        // CRLF line ends do not change the signed bytes.
+        std::fs::write(&path, HOOKS.replace('\n', "\r\n")).unwrap();
+        assert!(state(None).is_trusted());
+    }
+
+    #[test]
+    fn a_tampered_manifest_and_a_wrong_key_are_refused() {
+        let (dir, path) = workspace_with(".beast/hooks.toml", HOOKS);
+        let (signer, other) = (key(1), key(2));
+        sign_manifest(&path, None, &signer).unwrap();
+        trust_key(dir.path(), &public(&signer), "").unwrap();
+        std::fs::write(&path, HOOKS.replace("true", "false")).unwrap();
+        let state = signature_state(dir.path(), &path, None, None).unwrap();
+        assert!(matches!(state, SignatureState::Invalid { .. }), "{state:?}");
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, true)
+            .unwrap_err()
+            .contains("changed after signing"));
+        // A good signature by a key that is not the one asked for.
+        std::fs::write(&path, HOOKS).unwrap();
+        sign_manifest(&path, None, &other).unwrap();
+        let wrong = signature_state(dir.path(), &path, None, Some(&public(&signer))).unwrap();
+        assert!(matches!(wrong, SignatureState::Untrusted { .. }));
+        let by_trust_list = signature_state(dir.path(), &path, None, None).unwrap();
+        assert!(matches!(by_trust_list, SignatureState::Untrusted { .. }));
+        // A signature for one kind does not verify as another.
+        let as_plugin =
+            signature_state(dir.path(), &path, Some(ManifestKind::Plugins), Some(&public(&other)))
+                .unwrap();
+        assert!(matches!(as_plugin, SignatureState::Invalid { .. }));
+    }
+
+    #[test]
+    fn unsigned_is_refused_only_when_required_and_untrust_removes_the_key() {
+        let (dir, path) = workspace_with(".beast/hooks.toml", HOOKS);
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, false).is_ok());
+        let error = enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).unwrap_err();
+        assert!(error.contains("unsigned") && error.contains("require_signature"), "{error}");
+        let signer = key(3);
+        sign_manifest(&path, None, &signer).unwrap();
+        let id = trust_key(dir.path(), &public(&signer), "ci").unwrap();
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).is_ok());
+        assert_eq!(trusted_keys(dir.path()).len(), 1);
+        assert!(untrust_key(dir.path(), &id).unwrap());
+        assert!(!untrust_key(dir.path(), &id).unwrap());
+        let error = enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).unwrap_err();
+        assert!(error.contains("not in"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_must_be_mode_600_and_keygen_writes_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signer.key");
+        let public_hex = generate_key(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let loaded = load_signing_key_file(&path).unwrap();
+        assert_eq!(public(&loaded), public_hex);
+        assert!(matches!(generate_key(&path), Err(BeastError::Conflict(_))));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = load_signing_key_file(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("chmod 600")
+                && !error.contains(&std::fs::read_to_string(&path).unwrap().trim().to_string()),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_key_env_takes_a_name_not_a_key() {
+        let literal = "ab".repeat(32);
+        let error = load_signing_key_env(&literal).unwrap_err().to_string();
+        assert!(error.contains("NAME") && !error.contains(&literal));
+        assert!(load_signing_key_env("BEAST_TEST_UNSET_KEY_VAR").is_err());
+    }
+
+    #[test]
+    fn the_importer_skips_secrets_references_and_remote_servers() {
+        let json = r#"{"mcpServers": {
+            "files": {"command": "mcp-files", "args": ["--root", "."],
+                      "env": {"LOG_LEVEL": "info", "GITHUB_TOKEN": "ghp_abcdefghijklmnop1234", "HOME_DIR": "${HOME}"},
+                      "alwaysAllow": ["read"]},
+            "web": {"url": "https://example.com/mcp"},
+            "shell": {"command": "bash", "args": ["-c", "x"]}
+        }}"#;
+        let report = import_mcp_json(json, &[]).unwrap();
+        assert_eq!(report.imported.len(), 1);
+        let entry = &report.imported[0];
+        assert_eq!(entry.name, "files");
+        assert_eq!(entry.env.keys().collect::<Vec<_>>(), ["LOG_LEVEL"]);
+        let skipped: Vec<_> =
+            report.skipped.iter().map(|s| (s.server.as_str(), s.item.as_str())).collect();
+        assert!(skipped.contains(&("files", "env GITHUB_TOKEN")));
+        assert!(skipped.contains(&("files", "env HOME_DIR")));
+        assert!(skipped.contains(&("files", "field alwaysAllow")));
+        assert!(skipped.contains(&("web", "server")));
+        assert!(skipped.contains(&("shell", "server")));
+        assert!(!serde_json::to_string(&report).unwrap().contains("ghp_abcdefghijklmnop1234"));
+        // Existing names are not imported twice.
+        assert!(import_mcp_json(json, &["files".to_string()]).unwrap().imported.is_empty());
+    }
+
+    #[test]
+    fn written_entries_load_back_and_a_hand_written_secret_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = import_mcp_json(
+            r#"{"mcpServers": {"a": {"command": "srv", "env": {"MODE": "x"}}}}"#,
+            &[],
+        )
+        .unwrap();
+        assert!(!write_imported(dir.path(), &report).unwrap());
+        let loaded = load_mcp_servers(dir.path(), false).unwrap();
+        assert_eq!(loaded, report.imported);
+        assert!(write_imported(dir.path(), &report).is_err());
+        std::fs::write(
+            dir.path().join(MCP_CONFIG),
+            "[[server]]\nname = \"b\"\nprogram = \"srv\"\n[server.env]\nAPI_TOKEN = \"hunter2hunter2\"\n",
+        )
+        .unwrap();
+        assert!(load_mcp_servers(dir.path(), false)
+            .unwrap_err()
+            .to_string()
+            .contains("looks like a secret"));
+    }
+
+    #[test]
+    fn mcp_config_obeys_require_signature_and_exec() {
+        let (dir, path) =
+            workspace_with(MCP_CONFIG, "[[server]]\nname = \"a\"\nprogram = \"srv\"\n");
+        assert!(load_mcp_servers(dir.path(), false).is_ok());
+        assert!(matches!(load_mcp_servers(dir.path(), true), Err(BeastError::PermissionDenied(_))));
+        let signer = key(4);
+        sign_manifest(&path, None, &signer).unwrap();
+        trust_key(dir.path(), &public(&signer), "").unwrap();
+        assert_eq!(load_mcp_servers(dir.path(), true).unwrap().len(), 1);
+        let mut policy = Policy::workspace_default(dir.path().to_path_buf());
+        assert!(mcp_server_for(dir.path(), true, &policy, "a").is_ok());
+        policy.allow.retain(|capability| *capability != Capability::Exec);
+        policy.deny.push(Capability::Exec);
+        assert!(mcp_server_for(dir.path(), true, &policy, "a").is_err());
+    }
+}

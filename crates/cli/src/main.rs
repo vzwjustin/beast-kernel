@@ -28,8 +28,10 @@ fn emit(line: std::fmt::Arguments<'_>) {
 mod bisect;
 mod chat_tui;
 mod mcp_serve;
+mod merge;
 mod mission;
 mod mutate;
+mod worker;
 
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -139,6 +141,33 @@ enum Commands {
         #[arg(long)]
         base_url: Option<String>,
     },
+    /// Send one request to the configured model: no tools, no session.
+    ///
+    /// An image is read from inside the workspace and sent only when the
+    /// model's card declares vision. A schema makes the reply a checked JSON
+    /// value, repaired once. A request the card cannot take is refused before
+    /// anything is sent. This calls the provider's endpoint.
+    Ask {
+        prompt: String,
+        /// An image file inside the workspace. May be repeated.
+        #[arg(long)]
+        image: Vec<PathBuf>,
+        /// A JSON Schema file the reply must match.
+        #[arg(long)]
+        schema: Option<PathBuf>,
+        /// The name the provider is told for the schema.
+        #[arg(long, default_value = "response", requires = "schema")]
+        schema_name: String,
+        /// Ask the provider for its strict schema mode where it has one.
+        #[arg(long, requires = "schema")]
+        strict: bool,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+    },
     /// Show how a task would be run. No model is called and no session is created.
     Plan {
         #[arg(long)]
@@ -148,8 +177,11 @@ enum Commands {
         #[arg(long)]
         contract: Option<PathBuf>,
     },
-    /// List the tasks recorded in this workspace with their status.
-    Tasks,
+    /// List the tasks recorded in this workspace with their status, or plan, run and read a task graph of sub-agents.
+    Tasks {
+        #[command(subcommand)]
+        action: Option<TasksAction>,
+    },
     /// List a session's memories with their class and verification state.
     Memory {
         session: String,
@@ -170,7 +202,12 @@ enum Commands {
     /// Explain how a session ended: the events that stopped or redirected it, the unmet checks, the last tool errors.
     Debug { session: String },
     /// List a session's requirement versions (the task and each follow-up) and the files changed that no instruction points at. Advisory; text only.
-    Intent { session: String },
+    #[command(args_conflicts_with_subcommands = true)]
+    Intent {
+        session: Option<String>,
+        #[command(subcommand)]
+        action: Option<IntentAction>,
+    },
     /// Show two sessions side by side and name the fields that differ.
     Compare { left: String, right: String },
     /// List skills in .beast/skills and the capabilities the policy grants each one.
@@ -221,11 +258,20 @@ enum Commands {
         #[command(subcommand)]
         action: LessonAction,
     },
-    /// Run a local worker command and record the outcome.
+    /// Run a local worker command and record the outcome, or work with workers over TCP.
+    ///
+    /// `beast workers <session> --command <cmd>` runs one shell command and records it on the
+    /// session. `beast workers serve|register|list|remove|submit` starts a worker, keeps a
+    /// registry of them, and sends a job to one. Remote workers use a shared secret and no
+    /// TLS: loopback or a trusted network only.
+    #[command(visible_alias = "worker", args_conflicts_with_subcommands = true)]
     Workers {
-        session: String,
-        #[arg(long)]
-        command: String,
+        /// The session to record a local command on.
+        session: Option<String>,
+        #[arg(long, requires = "session")]
+        command: Option<String>,
+        #[command(subcommand)]
+        action: Option<worker::WorkerAction>,
     },
     /// Check a contract file.
     Verify {
@@ -319,6 +365,27 @@ enum Commands {
         /// Render the event timeline with this row selected. With `--keys`, `j` and `k` move the selection first.
         #[arg(long, conflicts_with = "interactive")]
         timeline: Option<usize>,
+    },
+    /// Follow a running session live, read-only, until it ends.
+    ///
+    /// Polls the session database from a second connection, so the run does not
+    /// need to cooperate. Without a session id it follows the next session that
+    /// starts. Without `--plain` or `--json-lines` it draws a Ratatui view and
+    /// needs a terminal; `q` leaves without touching the run.
+    Watch {
+        session: Option<String>,
+        /// Print one text line per event instead of drawing the view.
+        #[arg(long, conflicts_with = "json_lines")]
+        plain: bool,
+        /// Print one JSON event per line instead of drawing the view.
+        #[arg(long)]
+        json_lines: bool,
+        /// Milliseconds between polls of the database.
+        #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u64).range(10..))]
+        interval_ms: u64,
+        /// Give up after this many seconds. Without it a run that never writes a final status is followed until you stop it.
+        #[arg(long)]
+        timeout_secs: Option<u64>,
     },
     /// Index the workspace and print symbol counts.
     Graph {
@@ -421,7 +488,9 @@ enum Commands {
     /// and the test command runs in each one, one after another. A candidate is verified when it
     /// applies, the command exits 0, and it fails no test the base passed. Verified candidates are
     /// ranked by change size, then by measured test duration. Nothing is applied to the workspace.
-    /// Exits 1 when none is verified. Test commands run directly on this machine, not in a
+    /// For each pair of candidates that changed a common file it also runs a three-way merge of
+    /// the two diffs and reports whether they conflict in a definition or in the same lines
+    /// (`merge_check`), without running `beast conflicts`. Exits 1 when none is verified. Test commands run directly on this machine, not in a
     /// container or VM.
     Compete {
         /// Shell command run in each worktree, as `beast run --test-command` runs one.
@@ -453,6 +522,35 @@ enum Commands {
         /// Unified diff files, at least two. Each is named by its file stem.
         #[arg(required = true, num_args = 2..)]
         diffs: Vec<PathBuf>,
+    },
+    /// Merge two git revisions against a base, three-way, knowing definitions.
+    ///
+    /// Files only one side changed are taken from that side. A file both sides changed is
+    /// merged from the lines each side changed; two edits conflict when they share lines or
+    /// fall in the same function, struct or other definition (its extent comes from the
+    /// Tree-sitter index), so edits to two different functions merge even on adjacent lines.
+    /// The work is done in a scratch worktree of OURS: your checkout, index and HEAD are not
+    /// touched. Prints the files, the conflicts (file, symbol, both hunks) and a diff to apply
+    /// to OURS. A file with a conflict is left as OURS has it. `--write-to` and `--branch` write
+    /// the merged tree only to a new directory or a new branch you name, and only without
+    /// conflicts. Renames are read as a delete and an add; a binary file, symlink or submodule
+    /// both sides changed is a conflict; a clean merge is not proof the code builds. Exits 1
+    /// when there is a conflict.
+    Merge {
+        /// The common ancestor (any revision `git` resolves).
+        base: String,
+        /// Our side.
+        ours: String,
+        /// Their side.
+        theirs: String,
+        /// Write the merged tree to this new or empty directory (inside the workspace only
+        /// under `.beast/`).
+        #[arg(long, value_name = "DIR")]
+        write_to: Option<PathBuf>,
+        /// Commit the merged tree (parents: ours, theirs) on this new branch. The checkout does
+        /// not move to it.
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
     },
     /// Find the first commit in `good..bad` where a test command starts failing.
     ///
@@ -530,8 +628,11 @@ enum Commands {
     /// Call one tool on an MCP server started as a child process. The policy decides first.
     McpCall {
         /// Server program.
+        #[arg(long, required_unless_present = "server", conflicts_with = "server")]
+        program: Option<String>,
+        /// A server from `.beast/mcp.toml` instead of `--program`.
         #[arg(long)]
-        program: String,
+        server: Option<String>,
         #[arg(long = "arg", allow_hyphen_values = true)]
         args: Vec<String>,
         #[arg(long)]
@@ -542,10 +643,22 @@ enum Commands {
     },
     /// List the tools an MCP server started as a child process offers.
     McpTools {
+        #[arg(long, required_unless_present = "server", conflicts_with = "server")]
+        program: Option<String>,
+        /// A server from `.beast/mcp.toml` instead of `--program`.
         #[arg(long)]
-        program: String,
+        server: Option<String>,
         #[arg(long = "arg", allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// Signed extension manifests, the trust list, and the `.mcp.json` importer.
+    ///
+    /// A signature proves who vouched for a manifest, not that it is safe: a
+    /// signed manifest is still held to the policy. There is no revocation
+    /// list, key rotation, or timestamping.
+    Ext {
+        #[command(subcommand)]
+        action: ExtAction,
     },
     /// Read ACP JSON-RPC from stdin and write one response line per request.
     ///
@@ -655,6 +768,22 @@ enum ImproveAction {
 }
 
 #[derive(Subcommand)]
+enum TasksAction {
+    /// Check a task graph file (TOML, or JSON for a `.json` name) and show the order it would
+    /// run in. Cycles, unknown dependencies, repeated work and an oversized queue are refused
+    /// here. No model is called and no session is made.
+    Plan { file: PathBuf },
+    /// Run a task graph file through the sub-agent scheduler: a task starts only after the tasks
+    /// it waits for ended done, higher priority first. Needs `spawn_agent` in `[policy] allow`
+    /// and `budget.max_delegations` of at least the number of tasks in `.beast/config.toml`.
+    /// Exits 0 only when every task ended done.
+    Run { file: PathBuf },
+    /// Show what a task-graph session recorded: each task's state, the order they ended in, and
+    /// any task that never ran with the reason.
+    Status { session: String },
+}
+
+#[derive(Subcommand)]
 enum SessionAction {
     List,
     Show {
@@ -725,6 +854,12 @@ enum ModelAction {
         /// Drop models whose input price per million tokens, in micro-dollars, is above this.
         #[arg(long)]
         max_input_price: Option<u64>,
+        /// The request carries an image: drop cards that do not declare vision.
+        #[arg(long)]
+        needs_vision: bool,
+        /// The request needs the provider's native structured output: drop cards that do not declare it.
+        #[arg(long)]
+        needs_native_structured_output: bool,
     },
     /// Print the context windows in a model catalog file. Rows are offline, never live limits.
     Limits {
@@ -738,6 +873,12 @@ enum ModelAction {
         /// http://127.0.0.1:PORT/... or http://localhost:PORT/...
         url: String,
     },
+}
+
+#[derive(Subcommand)]
+enum IntentAction {
+    /// Show what changed between two intent versions (default: 1 and the latest): the instructions added or removed, the paths they name, the acceptance criteria. Stored data; no model.
+    Diff { session: String, from: Option<usize>, to: Option<usize> },
 }
 
 #[derive(Subcommand)]
@@ -880,6 +1021,29 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             chat_tui::run(&workspace, application, chat_tui::Options { session, contract, script })
                 .await
         }
+        Commands::Ask { prompt, image, schema, schema_name, strict, provider, model, base_url } => {
+            let mut application = App::open(&workspace)?;
+            apply_model_flags(&mut application, provider, model, base_url);
+            let schema = match schema {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path)?;
+                    let value: serde_json::Value =
+                        serde_json::from_str(&text).map_err(|error| {
+                            beast_kernel::BeastError::Invalid(format!(
+                                "{} is not JSON: {error}",
+                                path.display()
+                            ))
+                        })?;
+                    Some((schema_name, value))
+                }
+                None => None,
+            };
+            let answer = application
+                .ask(beast_runtime::AskRequest { prompt, images: image, schema, strict })
+                .await?;
+            print_value(cli.json, &answer);
+            Ok(0)
+        }
         Commands::Plan { task, profile, contract } => {
             let application = App::open(&workspace)?;
             let profile = profile.as_deref().map(parse_profile).transpose()?;
@@ -887,11 +1051,43 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &application.plan(&task, profile, contract.as_ref())?);
             Ok(0)
         }
-        Commands::Tasks => {
+        Commands::Tasks { action: None } => {
             let application = App::open(&workspace)?;
             let tasks = application.store.tasks_in_workspace(&workspace.display().to_string())?;
             print_value(cli.json, &tasks);
             Ok(0)
+        }
+        Commands::Tasks { action: Some(TasksAction::Plan { file }) } => {
+            let application = App::open(&workspace)?;
+            let graph = read_task_graph(&file)?;
+            let plan = application.plan_task_graph(&graph);
+            if cli.json {
+                print_value(true, &plan);
+            } else {
+                print_task_plan_text(&plan);
+            }
+            Ok(0)
+        }
+        Commands::Tasks { action: Some(TasksAction::Run { file }) } => {
+            let application = App::open(&workspace)?;
+            let graph = read_task_graph(&file)?;
+            let report = application.run_task_graph(&graph).await?;
+            if cli.json {
+                print_value(true, &report);
+            } else {
+                print_task_report_text(&report);
+            }
+            Ok(u8::from(!report.complete))
+        }
+        Commands::Tasks { action: Some(TasksAction::Status { session }) } => {
+            let application = App::open(&workspace)?;
+            let report = application.task_graph_status(&session)?;
+            if cli.json {
+                print_value(true, &report);
+            } else {
+                print_task_report_text(&report);
+            }
+            Ok(u8::from(!report.complete))
         }
         Commands::Memory { session, all } => {
             let application = App::open(&workspace)?;
@@ -924,7 +1120,15 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &application.debug_report(&session)?);
             Ok(0)
         }
-        Commands::Intent { session } => {
+        Commands::Intent { action: Some(IntentAction::Diff { session, from, to }), .. } => {
+            let application = App::open(&workspace)?;
+            print_value(cli.json, &application.intent_diff(&session, from, to)?);
+            Ok(0)
+        }
+        Commands::Intent { session, .. } => {
+            let session = session.ok_or_else(|| {
+                beast_kernel::BeastError::Invalid("intent needs a session id or `diff`".into())
+            })?;
             let application = App::open(&workspace)?;
             print_value(cli.json, &application.intent_report(&session)?);
             Ok(0)
@@ -1054,10 +1258,26 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             );
             Ok(0)
         }
-        Commands::Model { action: ModelAction::Route { profile, max_input_price } } => {
+        Commands::Model {
+            action:
+                ModelAction::Route {
+                    profile,
+                    max_input_price,
+                    needs_vision,
+                    needs_native_structured_output,
+                },
+        } => {
             let application = App::open(&workspace)?;
-            let decision =
-                application.route_decision(parse_profile(&profile)?, 512, max_input_price)?;
+            let decision = application.route_decision_requiring(
+                parse_profile(&profile)?,
+                512,
+                max_input_price,
+                beast_provider::RequiredCapabilities {
+                    vision: needs_vision,
+                    native_structured_output: needs_native_structured_output,
+                    streaming: false,
+                },
+            )?;
             print_value(cli.json, &decision);
             Ok(0)
         }
@@ -1148,7 +1368,16 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &files);
             Ok(0)
         }
-        Commands::Workers { session, command } => {
+        Commands::Workers { action: Some(action), .. } => {
+            worker::worker_command(&workspace, action, cli.json).await
+        }
+        Commands::Workers { session, command, action: None } => {
+            let (Some(session), Some(command)) = (session, command) else {
+                return Err(beast_kernel::BeastError::Invalid(
+                    "give a session and --command, or one of serve, register, list, remove, submit"
+                        .into(),
+                ));
+            };
             let application = App::open(&workspace)?;
             let report = application.supervise_worker(&session, &command)?;
             print_value(
@@ -1177,6 +1406,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 baseline_failures: &baseline_failures,
                 current_failures: &current_failures,
                 diff: diff.as_deref(),
+                intent: None,
             };
             let outcome = match diff.as_deref() {
                 Some(diff) => beast_verify::verify_with_counterfactual(
@@ -1286,6 +1516,22 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             println!("{}", cockpit_text(&cockpit));
             Ok(0)
         }
+        Commands::Watch { session, plain, json_lines, interval_ms, timeout_secs } => {
+            let format = if json_lines {
+                Some(beast_tui::LineFormat::JsonLines)
+            } else {
+                plain.then_some(beast_tui::LineFormat::Plain)
+            };
+            mission::run_watch(
+                &workspace,
+                mission::WatchArgs {
+                    session,
+                    format,
+                    interval: std::time::Duration::from_millis(interval_ms),
+                    timeout: timeout_secs.map(std::time::Duration::from_secs),
+                },
+            )
+        }
         Commands::Graph { importers, impact, cycles, definitions } => {
             let index = beast_runtime::index_workspace(&workspace)?;
             if let Some(target) = importers {
@@ -1364,6 +1610,10 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             compete_command(&workspace, &test_command, &options, &diffs, cli.json)
         }
         Commands::Conflicts { diffs } => conflicts_command(&workspace, &diffs, cli.json),
+        Commands::Merge { base, ours, theirs, write_to, branch } => {
+            let args = merge::MergeArgs { base, ours, theirs, write_to, branch, json: cli.json };
+            merge::merge_command(&workspace, &args)
+        }
         Commands::Bisect { good, bad, test_command, timeout_secs } => {
             let args = bisect::BisectArgs { good, bad, test_command, timeout_secs, json: cli.json };
             bisect::bisect_command(&workspace, args).await
@@ -1407,9 +1657,12 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             let policy = mcp_serve::load_policy(&workspace)?;
             mcp_serve::serve_stdio(&policy)
         }
-        Commands::McpCall { program, args, tool, arguments } => {
+        Commands::McpCall { program, server, args, tool, arguments } => {
             let policy = mcp_serve::load_policy(&workspace)?;
-            let call = beast_runtime::mcp_call_tool(&program, &args, &policy, &tool, &arguments)?;
+            let (program, args, env) = mcp_target(&workspace, &policy, program, server, args)?;
+            let call = beast_runtime::mcp_call_tool_with_env(
+                &program, &args, &env, &policy, &tool, &arguments,
+            )?;
             print_value(
                 cli.json,
                 &serde_json::json!({
@@ -1420,10 +1673,13 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             );
             Ok(u8::from(call.denied) * 3)
         }
-        Commands::McpTools { program, args } => {
-            print_value(cli.json, &beast_runtime::mcp_list_tools(&program, &args)?);
+        Commands::McpTools { program, server, args } => {
+            let policy = mcp_serve::load_policy(&workspace)?;
+            let (program, args, env) = mcp_target(&workspace, &policy, program, server, args)?;
+            print_value(cli.json, &beast_runtime::mcp_list_tools_with_env(&program, &args, &env)?);
             Ok(0)
         }
+        Commands::Ext { action } => ext_command(&workspace, cli.json, action),
         Commands::Acp => {
             let policy = mcp_serve::load_policy(&workspace)?;
             let mut state = beast_runtime::AcpState::default();
@@ -1577,6 +1833,30 @@ fn compete_command(
         match &report.winner {
             Some(name) => println!("winner: {name}"),
             None => println!("no candidate was verified"),
+        }
+        let check = &report.merge_check;
+        if let Some(error) = &check.error {
+            println!("merge check did not run: {error}");
+        }
+        for item in &check.unchecked {
+            println!("merge check: {} was not merged: {}", item.name, item.reason);
+        }
+        for pair in &check.pairs {
+            if pair.clean {
+                println!(
+                    "merge check: {} and {} both change {} and can be merged as text",
+                    pair.a,
+                    pair.b,
+                    pair.files.join(", ")
+                );
+            }
+            for found in &pair.conflicts {
+                let place = found.symbol.as_deref().map_or("the same lines", |name| name);
+                println!(
+                    "merge check: {} and {} conflict in {} ({}, {place})",
+                    pair.a, pair.b, found.file, found.kind
+                );
+            }
         }
         println!("{}", report.note);
     }
@@ -1939,6 +2219,160 @@ async fn improve_command(
         }
         if let Some(out) = &out {
             println!("report written to {}", out.display());
+        }
+    }
+    Ok(0)
+}
+
+/// The program, arguments and environment of an MCP server named on the
+/// command line or in `.beast/mcp.toml`.
+fn mcp_target(
+    workspace: &Path,
+    policy: &beast_kernel::Policy,
+    program: Option<String>,
+    server: Option<String>,
+    args: Vec<String>,
+) -> beast_kernel::Result<(String, Vec<String>, std::collections::BTreeMap<String, String>)> {
+    match (program, server) {
+        (_, Some(name)) => {
+            let require = BeastConfig::load(workspace)
+                .map(|config| config.extensions.require_signature)
+                .unwrap_or(false);
+            let entry = beast_runtime::mcp_server_for(workspace, require, policy, &name)?;
+            Ok((entry.program, entry.args, entry.env))
+        }
+        (Some(program), None) => Ok((program, args, std::collections::BTreeMap::new())),
+        (None, None) => Err(beast_kernel::BeastError::Invalid("give --program or --server".into())),
+    }
+}
+
+#[derive(Subcommand)]
+enum ExtAction {
+    /// Write a new private key (mode 600) and print its public key.
+    Keygen {
+        /// Where to write the private key. An existing file is not overwritten.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Write `<manifest>.sig`. The private key comes from a mode-600 file or from
+    /// an environment variable you name, never from the command line.
+    Sign {
+        manifest: PathBuf,
+        #[arg(long, conflicts_with = "key_env", required_unless_present = "key_env")]
+        key_file: Option<PathBuf>,
+        /// The NAME of an environment variable that holds the private key.
+        #[arg(long)]
+        key_env: Option<String>,
+        /// hooks, mcp, filters, plugins, or skills. Inferred from the path when omitted.
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// Check a manifest's signature against the trust list. Exits 1 unless it is good and trusted.
+    Verify {
+        manifest: PathBuf,
+        #[arg(long)]
+        kind: Option<String>,
+        /// Trust only this public key (hex) instead of the trust list.
+        #[arg(long)]
+        public_key: Option<String>,
+    },
+    /// Add a public key (hex, or a file holding it) to `.beast/trust/`.
+    Trust {
+        key: String,
+        #[arg(long, default_value = "")]
+        label: String,
+    },
+    /// Remove a key from the trust list by id or public key.
+    Untrust { key: String },
+    /// List trusted keys and the signature state of each manifest.
+    List,
+    /// Convert a `.mcp.json` file to `.beast/mcp.toml` entries. Shows a preview
+    /// unless `--write` is given. Secret-looking environment values are skipped.
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        write: bool,
+    },
+}
+
+fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel::Result<u8> {
+    use beast_kernel::BeastError;
+    use beast_runtime::ManifestKind;
+    let kind_of = |kind: Option<String>| kind.as_deref().map(ManifestKind::parse).transpose();
+    match action {
+        ExtAction::Keygen { out } => {
+            let public_key = beast_runtime::generate_key(&out)?;
+            print_value(
+                json,
+                &serde_json::json!({"public_key": public_key, "private_key_file": out}),
+            );
+        }
+        ExtAction::Sign { manifest, key_file, key_env, kind } => {
+            let key = match (key_file, key_env) {
+                (Some(path), _) => beast_runtime::load_signing_key_file(&path)?,
+                (None, Some(name)) => beast_runtime::load_signing_key_env(&name)?,
+                (None, None) => {
+                    return Err(BeastError::Invalid("give --key-file or --key-env".into()))
+                }
+            };
+            let signature = beast_runtime::sign_manifest(&manifest, kind_of(kind)?, &key)?;
+            print_value(json, &serde_json::json!({"signature_file": signature}));
+        }
+        ExtAction::Verify { manifest, kind, public_key } => {
+            let state = beast_runtime::signature_state(
+                workspace,
+                &manifest,
+                kind_of(kind)?,
+                public_key.as_deref(),
+            )?;
+            print_value(json, &state);
+            return Ok(u8::from(!state.is_trusted()));
+        }
+        ExtAction::Trust { key, label } => {
+            let key = std::fs::read_to_string(&key).unwrap_or(key);
+            let id = beast_runtime::trust_key(workspace, &key, &label)?;
+            print_value(json, &serde_json::json!({"trusted": id}));
+        }
+        ExtAction::Untrust { key } => {
+            let removed = beast_runtime::untrust_key(workspace, &key)?;
+            print_value(json, &serde_json::json!({"removed": removed}));
+            return Ok(u8::from(!removed));
+        }
+        ExtAction::List => {
+            let require = BeastConfig::load(workspace)
+                .map(|config| config.extensions.require_signature)
+                .unwrap_or(false);
+            let keys: Vec<_> = beast_runtime::trusted_keys(workspace)
+                .into_iter()
+                .map(|key| serde_json::json!({"id": key.id(), "label": key.label}))
+                .collect();
+            print_value(
+                json,
+                &serde_json::json!({
+                    "require_signature": require,
+                    "trusted_keys": keys,
+                    "manifests": beast_runtime::list_manifests(workspace),
+                }),
+            );
+        }
+        ExtAction::Import { file, write } => {
+            let existing: Vec<String> = beast_runtime::load_mcp_servers(workspace, false)?
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect();
+            let report =
+                beast_runtime::import_mcp_json(&std::fs::read_to_string(&file)?, &existing)?;
+            let stale =
+                if write { beast_runtime::write_imported(workspace, &report)? } else { false };
+            print_value(
+                json,
+                &serde_json::json!({
+                    "written": write,
+                    "imported": report.imported,
+                    "skipped": report.skipped,
+                    "signature_stale": stale,
+                }),
+            );
         }
     }
     Ok(0)
@@ -2355,6 +2789,69 @@ fn print_agents_text(report: &serde_json::Value) {
             agent["state"].as_str().unwrap_or("?"),
         );
     }
+}
+
+/// Read and check a task graph file. The path is as given, like `--script`.
+fn read_task_graph(file: &Path) -> beast_kernel::Result<beast_runtime::TaskGraph> {
+    let text = fs::read_to_string(file)?;
+    beast_runtime::TaskGraph::from_file(&file.display().to_string(), &text)
+}
+
+fn print_task_plan_text(plan: &beast_runtime::TaskPlan) {
+    println!("{} tasks in {} waves", plan.tasks, plan.waves.len());
+    for (number, wave) in plan.waves.iter().enumerate() {
+        println!("wave {number}:");
+        for task in wave {
+            let waits = if task.after.is_empty() {
+                String::new()
+            } else {
+                format!(" after {}", task.after.join(", "))
+            };
+            println!("  {:<16} {:<13} priority {}{waits}", task.id, task.role, task.priority);
+        }
+    }
+    for joined in &plan.joined {
+        println!("joined: {} repeats {} and will not run separately", joined.id, joined.into);
+    }
+    if plan.cannot_run.is_empty() {
+        println!("this workspace can run the graph");
+    }
+    for reason in &plan.cannot_run {
+        println!("cannot run here: {reason}");
+    }
+}
+
+fn print_task_report_text(report: &beast_runtime::TaskReport) {
+    println!("session {}", report.session_id);
+    for task in &report.tasks {
+        let how = match (&task.status, &task.verdict) {
+            (Some(status), Some(verdict)) => format!(" status {status}, verdict {verdict}"),
+            _ => String::new(),
+        };
+        let change = if task.applied {
+            format!(", applied {}", task.files.join(" "))
+        } else {
+            String::new()
+        };
+        println!("  {:<16} {:<13} {}{how}{change}", task.id, task.role, task.state);
+    }
+    if !report.finished_order.is_empty() {
+        println!("ended in this order: {}", report.finished_order.join(", "));
+    }
+    for joined in &report.joined {
+        println!("joined: {} repeats {}", joined.id, joined.into);
+    }
+    for stuck in &report.stuck {
+        println!("never ran: {} ({}): {}", stuck.task, stuck.kind, stuck.reason);
+    }
+    println!(
+        "{}",
+        if report.complete {
+            "every task ended done (done is the sub-agent's own end state, not a contract check)"
+        } else {
+            "the graph is not complete"
+        }
+    );
 }
 
 fn print_value(json: bool, value: &impl serde::Serialize) {
