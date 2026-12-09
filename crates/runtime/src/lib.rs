@@ -20,9 +20,11 @@ mod mcp;
 mod mcp_server;
 mod raw_output;
 mod report;
+mod sbom;
 pub use agents::reap_crashed_agents;
 pub use experiment::{commit_experiment_result, run_checked_experiment};
 pub use report::agents_report;
+pub use sbom::{sbom, sbom_from_lock};
 mod lsp;
 pub use lsp::handle_lsp_request;
 
@@ -555,6 +557,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "shell_in_filesystem_sandbox",
         sandbox.available && BeastConfig::load(workspace).is_ok_and(|config| config.filesystem_sandbox),
         "off unless filesystem_sandbox = true in .beast/config.toml. When on, a shell call is refused if bwrap cannot start",
+    ));
+    reports.push(report(
+        "sbom",
+        true,
+        "beast sbom prints a CycloneDX 1.5 bill of materials from Cargo.lock: components, SHA-256 checksums the lockfile holds, package URLs, dependency edges. No licenses, suppliers, vulnerability data, or signature, because the lockfile has none. Cargo workspaces only",
     ));
     reports.push(report(
         "workspace_hooks",

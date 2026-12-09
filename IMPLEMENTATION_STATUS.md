@@ -134,6 +134,6 @@ The brief has 46 sections. This table is the honest state of each build section.
 | 34 Benchmark lab | Unimplemented | A filter timing fixture, `beast eval` that records no official score | SWE-bench, Terminal-Bench, ablations |
 | 35 Resource governor | Partial | Per-session request, tool, token, cost, and wall limits. A cost limit over 24 hours for the workspace's database | CPU, memory, disk. A budget across workspaces |
 | 36 Mission control | Partial | One Ratatui view and a status page | Live streaming, the macOS app is unbuilt |
-| 37 CLI | Partial | 54 commands, `test` and `review` among them | `debug` |
+| 37 CLI | Partial | 55 commands, `test`, `review` and `sbom` among them | `debug` |
 | 38 Research features | Unimplemented | Specification mining, counterfactual class | The rest |
-| 43 Release | Unimplemented | | Packaging, SBOM, signatures, migrations |
+| 43 Release | Partial | `beast sbom` prints a CycloneDX 1.5 bill of materials from `Cargo.lock`: components, the lockfile's SHA-256 checksums, package URLs, dependency edges. Checked on this repository's lockfile (387 packages, no dangling reference). Sparse registries are handled | Packaging, signatures, migrations, licenses and vulnerability data in the SBOM, non-Cargo ecosystems |

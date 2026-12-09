@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Release:
+
+- New: `beast sbom` prints a CycloneDX 1.5 JSON bill of materials for the workspace's `Cargo.lock`: one component for each locked package with its package URL and the SHA-256 checksum the lockfile holds, packages with no source marked `beast:local_path_package` (the lockfile cannot tell a workspace member from a path dependency outside the workspace), and the dependency edges. It carries no timestamp, so one lockfile gives the same bytes every time. It reads the lockfile and writes nothing. It has no licenses, suppliers, vulnerability data or signature, because the lockfile has none. Registry, sparse registry (the crates.io sparse index needs no repository URL), and git sources get a package URL. Tested on small lockfiles (registry, other registry, sparse, git, local path package, two versions of one crate, a name clash) and through the CLI; run on this repository's lockfile it listed all 387 packages and every dependency reference resolved.
+
 Stagnation:
 
 - The digest the escalation stop compares hashes each finding on its own before combining them, so one finding whose output holds a newline and a finding-shaped line can no longer equal two findings. Unit-tested.
