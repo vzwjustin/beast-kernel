@@ -472,6 +472,9 @@ pub async fn execute(
     config: &BeastConfig,
     mut request: RunRequest,
 ) -> Result<RunReport> {
+    if let Some(reason) = config.mock_refusal(request.script.is_some()) {
+        return Err(BeastError::PermissionDenied(reason));
+    }
     let renamed = subscription_config(config, &request);
     let config = renamed.as_ref().unwrap_or(config);
     let workspace =

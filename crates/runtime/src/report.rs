@@ -468,7 +468,10 @@ impl App {
         max_input_micros_per_mtok: Option<u64>,
         required: beast_provider::RequiredCapabilities,
     ) -> Result<beast_provider::RouteDecision> {
-        let registry = self.registry()?;
+        let mut registry = self.registry()?;
+        if !self.config.allow_mock {
+            registry.retain(|card| card.provider != "mock");
+        }
         let request = RouteRequest {
             profile,
             needs_tools: true,

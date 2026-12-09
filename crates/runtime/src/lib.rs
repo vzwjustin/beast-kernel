@@ -174,6 +174,11 @@ pub struct BeastConfig {
     /// Signed-manifest rules for `.beast/` extensions.
     #[serde(default)]
     pub extensions: ExtensionsConfig,
+    /// Whether the scripted `mock` provider may be used: as the configured
+    /// provider, for a scripted run, or when the router picks a model. Turn it
+    /// off in production so a run can only talk to a real provider.
+    #[serde(default = "yes")]
+    pub allow_mock: bool,
 }
 
 /// Extension settings in `.beast/config.toml`:
@@ -317,6 +322,7 @@ impl BeastConfig {
             agents: AgentsConfig::default(),
             max_escalations: 0,
             extensions: ExtensionsConfig::default(),
+            allow_mock: true,
         }
     }
 
@@ -350,6 +356,19 @@ impl BeastConfig {
             }
         }
         policy
+    }
+
+    /// Why a run may not use the mock provider, when `allow_mock` is off and the
+    /// run would: the configured provider is `mock`, or a script was given.
+    #[must_use]
+    pub fn mock_refusal(&self, scripted: bool) -> Option<String> {
+        if self.allow_mock || !(scripted || self.provider == "mock") {
+            return None;
+        }
+        Some(
+            "the mock provider is turned off (`allow_mock = false` in .beast/config.toml); set a real provider and model, and run without a script"
+                .into(),
+        )
     }
 
     pub fn load(workspace: &Path) -> Result<Self> {
@@ -753,9 +772,24 @@ pub struct CapabilityReport {
 }
 
 #[must_use]
+/// Whether this workspace lets runs use the scripted mock provider.
+fn mock_provider_report(workspace: &Path) -> CapabilityReport {
+    let allowed = BeastConfig::load(workspace).map_or(true, |config| config.allow_mock);
+    report(
+        "mock_provider",
+        allowed,
+        if allowed {
+            "the scripted mock provider is allowed (the default); set `allow_mock = false` in .beast/config.toml to refuse it for runs, scripted runs and routing, so only a real provider can answer"
+        } else {
+            "the scripted mock provider is turned off: a run with provider `mock` or a script is refused, and the router never picks a mock card"
+        },
+    )
+}
+
 pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     let mut reports = vec![
         report("sqlite", true, "embedded rusqlite, no external database"),
+        mock_provider_report(workspace),
         report("openai_chat_protocol", true, "streaming chat completions adapter"),
         report("anthropic_messages_protocol", true, "streaming messages adapter"),
         report(
@@ -802,7 +836,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "code_index_reexports",
         true,
-        "Re-exports are followed from the file an import names to the file that defines the name: Python `from .mod import f [as g]` and `from .mod import *`, TS/JS `export { f [as g] } from`, `export { default as X } from` and `export * from`, at most four hops, loop-safe. A bare call of `from pkg import f` or `import { f } from \"./dir\"`, `pkg.f()`, and a default import resolve to the defining file, and a Rust `module::f()` naming one indexed module file or inline `mod` that defines `f` is checked against it. Not followed: Rust `pub use` and `use` renames, `__all__`, assignment re-exports, `export * as`, `module.exports =` and path aliases. Python `from` statements anywhere count as re-exports. `impact` follows a chain at file level without checking name use. An unresolved or ambiguous name stays a name-based match",
+        "Re-exports are followed from the file an import names to the file that defines the name: Python `from .mod import f [as g]` and `from .mod import *` (honouring `__all__`), TS/JS `export { f [as g] } from`, `export { default as X } from` and `export * from`, and Rust `pub use path::Item [as Alias];`, `pub use path::*;`, `use a::b as c;` and `mod x;` with `#[path]`, at most four hops, loop-safe, for the name actually imported. `impact` follows a named import through the chain for that name only and uses a resolved Rust `use` instead of the stem match. Not followed: macro-generated re-exports, `#[cfg]` variants, glob conflicts, type-level paths, assignment re-exports, `export * as`, `module.exports =`, path aliases, Cargo crate names. An unresolved or ambiguous name stays a name-based match; a `use` that names no indexed file, Python/TS import lines and Go imports keep the stem-substring match in `impact`",
     ));
     reports.push(report(
         "git_bisect",
@@ -823,6 +857,31 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "distributed_workers",
         true,
         "Workers can run over TCP: `beast workers serve` listens (127.0.0.1 unless `--allow-non-loopback`), a coordinator registers and lists workers with heartbeat expiry, and `submit` sends a task and a workspace snapshot. Blobs are SHA-256 verified and size-capped, and unpacking refuses unsafe paths. A job runs under the worker's own policy: the coordinator cannot set the provider, model, budget or policy, and a contract command runs only if the worker was started with `--allow-command` for it. There is NO TLS: the shared secret authenticates peers and each frame has a MAC, but nothing is encrypted, so use loopback or a trusted network. Tested over loopback on one machine only. No queue, retry or cancel; a worker is pinged for its heartbeat, it does not push one",
+    ));
+    reports.push(report(
+        "provider_capabilities",
+        true,
+        "Model cards declare vision and structured-output support (undeclared is not assumed) plus tools, streaming and context window. A request is checked against the card before it is sent: it falls back with a note or fails with a clear error. `beast ask` carries workspace images and a JSON schema (validated and repaired once through the same adapter), and a native Gemini generateContent adapter is chosen by a card's adapter kind. Limits: none of this has run against a real endpoint (there is no API key here); reply shapes come from provider docs and local mock servers; Gemini responseJsonSchema is unconfirmed by a REST example; the agent loop sends no images or schemas; the seeded cards declare no vision or structured output; provider id gemini stays the Gemini CLI, so use another id with adapter = gemini_generate_content",
+    ));
+    reports.push(report(
+        "pty_http_tools",
+        true,
+        "`pty` runs a program on a terminal under the shell tool's exec rules (workspace, no network, resource limits, protected files restored, scrubbed environment) and ends with the run or a stop. `http_request` does GET and HEAD of http and https URLs only when `network` is allowed and the exact host is listed in `[policy] network_hosts`; redirects are re-checked, no credential or environment is sent, and the body is capped and redacted. Limits: no browser, no database tool, no cookies or client certificate, no proxy; the TLS handshake is untested here; `pty` is Linux-tested only and a secret split across two reads can escape redaction",
+    ));
+    reports.push(report(
+        "semantic_merge",
+        true,
+        "`beast merge` and the compete and sub-agent merge check do a line-level three-way merge with Tree-sitter definition extents: edits to different definitions merge, edits to the same one conflict. Limits: no type or build awareness, renames are delete plus add, binary, symlink and submodule changes on both sides conflict, files parsed by the line fallback have no extent, and the merged tree is not compiled or tested",
+    ));
+    reports.push(report(
+        "signed_extensions",
+        true,
+        "Hook sets, `mcp.toml`, filter packs, plugin manifests and skills can carry a detached Ed25519 signature checked against `.beast/trust/`. With `[extensions] require_signature = true` the loaders refuse unsigned or untrusted manifests; the default is off. A signature proves which key vouched for the bytes, not that the manifest is safe, and the policy still decides what it may do. No revocation list, key rotation or timestamps; key files need Unix; the WASM runtime is not built",
+    ));
+    reports.push(report(
+        "live_session_watch",
+        true,
+        "`beast watch` follows a session by polling the event table from a read-only connection, so the run need not cooperate, and stops when the session reaches a final status. The Ratatui view is tested only through TestBackend and an in-process loop, not on a real terminal. Budget limits shown are read from the config. A run killed before it writes a final status is followed until a timeout or `q`. The macOS app has no live view",
     ));
     reports.push(report(
         "mutation_testing",
@@ -852,7 +911,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "intent_tracking",
         true,
-        "beast intent <session> lists the requirement versions a session holds (version 1 is the task, each follow-up adds the next, all mandatory) with the path-like words each names, the files the run changed, and the changed files that no instruction points at (the same path, a path under a named directory, the same file name, or a neighbour of a named file). Advisory and text only: it cannot tell a needed side effect from a stray edit, it finds nothing when no instruction names a file or directory, and a path written another way (a module name, a description) is not seen. It reads the record and asks no model. It is not a gate, and no contract requirement uses it",
+        "beast intent <session> lists the requirement versions a session holds (version 1 is the task, each follow-up adds the next, all mandatory) with the path-like words each names, the files the run changed, and the changed files that no instruction points at; this report is advisory and matches loosely. A contract may also carry `type = \"intent\"`, which rejects a run whose changed files (reported by its tools, plus the diff) are outside the path words of the task, the requirement's `scope`, or recorded mandatory follow-ups, and names the paths. `beast intent diff <session> [vA vB]` shows instructions, scope paths and acceptance criteria that changed between versions, from the record with no model. Scope is path words only: symbols and meaning are not seen, shell changes the tools did not report are missed, a task that names no path fails the requirement, and the requirement is Blocked where there is no session (`beast verify`)",
     ));
     reports.push(report(
         "prompt_prefix_tracking",

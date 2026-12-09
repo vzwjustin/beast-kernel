@@ -6041,3 +6041,81 @@ fn ext_import_previews_then_writes_and_the_server_runs_with_its_env() {
 fn json_of_text(text: &str) -> serde_json::Value {
     serde_json::from_str(text).unwrap()
 }
+
+/// Turn the mock provider off the way a user does: edit the saved config.
+fn turn_mock_off(dir: &std::path::Path) {
+    let path = dir.join(".beast/config.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("allow_mock = true"), "{text}");
+    std::fs::write(&path, text.replace("allow_mock = true", "allow_mock = false")).unwrap();
+}
+
+#[test]
+fn turning_the_mock_provider_off_refuses_scripted_runs_routing_and_reports_it_in_doctor() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let doctor = |dir: &std::path::Path| {
+        let out = beast(dir, &["doctor", "--json"]);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(doctor(dir.path()).contains("\"name\":\"mock_provider\",\"available\":true"));
+    let before = json_of(&beast(dir.path(), &["model", "route", "--json"]));
+    assert_eq!(before["provider"], "mock");
+
+    let script = dir.path().join("script.json");
+    std::fs::write(&script, r#"[{"type":"text","text":"done"}]"#).unwrap();
+    let run_args = ["run", "--task", "say done", "--script", script.to_str().unwrap(), "--json"];
+    assert!(beast(dir.path(), &run_args).status.code().is_some());
+    let allowed = beast(dir.path(), &run_args);
+    assert!(!String::from_utf8_lossy(&allowed.stderr).contains("turned off"));
+
+    turn_mock_off(dir.path());
+    assert!(doctor(dir.path()).contains("\"name\":\"mock_provider\",\"available\":false"));
+    // A scripted run and a run whose provider is `mock` are both refused, and
+    // nothing is recorded for them.
+    let refused = beast(dir.path(), &run_args);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("mock provider is turned off"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let unscripted = beast(dir.path(), &["run", "--task", "say done", "--json"]);
+    assert!(!unscripted.status.success());
+    assert!(String::from_utf8_lossy(&unscripted.stderr).contains("mock provider is turned off"));
+    // The router never picks a mock card, and no fallback is one.
+    let route = beast(dir.path(), &["model", "route", "--json"]);
+    assert!(route.status.success(), "{}", String::from_utf8_lossy(&route.stderr));
+    let route = json_of(&route);
+    assert!(!route["model_id"].as_str().unwrap().starts_with("mock"));
+    assert!(route["fallbacks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|id| !id.as_str().unwrap().starts_with("mock")));
+}
+
+#[test]
+fn a_real_provider_still_answers_with_the_mock_provider_turned_off() {
+    let dir = ask_workspace();
+    turn_mock_off(dir.path());
+    std::fs::write(
+        dir.path().join(".beast/models.toml"),
+        card_toml("real-model", "openai", "supports_vision = true"),
+    )
+    .unwrap();
+    let (base, _seen) = serve_capturing(vec![(
+        "application/json",
+        r#"{"choices":[{"message":{"role":"assistant","content":"Real answer."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#.into(),
+    )]);
+    let out = beast_ask(
+        dir.path(),
+        &base,
+        "openai",
+        "real-model",
+        ("OPENAI_API_KEY", "o-key"),
+        &["hello"],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(json_of(&out)["text"], "Real answer.");
+}
