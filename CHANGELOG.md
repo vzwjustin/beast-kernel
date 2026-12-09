@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A command that needs `.beast/config.toml` (`compete`, `conflicts`, `genome`, ...) in a workspace that was never initialized now says the file does not exist and to run `beast init`, instead of `io: No such file or directory`. `beast conflicts` and `beast compete --jobs 3` were run on three real diffs of this repository: two disjoint ones applied cleanly together, two edits of the same line were reported as colliding, and no worktree was left behind.
+
 - `beast compete --jobs N` applies and tests up to N candidates at once (default one at a time). The worktrees are still made one after another; only the apply and the test command run in threads, and the ranking does not depend on finish order. A test shows two candidates that can only pass by running together, and a CLI test shows the same ranking with `--jobs 2`. The test commands share the machine, so a fixed port or shared database can still collide.
 
 - `beast genome` now reads the root `Cargo.toml`'s `[workspace] members` (a directory, or `dir/*`, minus `exclude`) instead of only the directories under `crates/`, so members in `tools/` or `apps/` are in the baseline and the drift report. A pattern it cannot expand (`**`, `?`, a `*` that is not the last segment, `..`, an absolute path) or a listed directory with no `Cargo.toml` is an error rather than a skipped crate. A workspace with no `members` list behaves as before. Tests on members outside `crates/`, an exclude, and each error; on this repository the baseline is unchanged.

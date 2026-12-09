@@ -2623,6 +2623,14 @@ fn conflicts_exits_zero_for_disjoint_diffs_and_names_the_collision_otherwise() {
     assert!(std::fs::read_to_string(dir.path().join("lib.rs")).unwrap().contains("    1\n"));
     // One diff is not a batch.
     assert!(!beast(dir.path(), &["conflicts", "first.diff"]).status.success());
+    // A workspace that was never initialized says what to run.
+    let bare = tempfile::tempdir().unwrap();
+    for name in ["a.diff", "b.diff"] {
+        std::fs::write(bare.path().join(name), "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-1\n+2\n").unwrap();
+    }
+    let output = beast(bare.path(), &["conflicts", "a.diff", "b.diff"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("beast init"), "{output:?}");
 }
 
 const MUTATE_SOURCE: &str =

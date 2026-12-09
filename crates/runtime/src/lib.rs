@@ -274,7 +274,17 @@ impl BeastConfig {
     }
 
     pub fn load(workspace: &Path) -> Result<Self> {
-        let text = fs::read_to_string(workspace.join(".beast/config.toml"))?;
+        let path = workspace.join(".beast/config.toml");
+        let text = fs::read_to_string(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                BeastError::Invalid(format!(
+                    "{} does not exist; run `beast init` in the workspace first",
+                    path.display()
+                ))
+            } else {
+                BeastError::from(error)
+            }
+        })?;
         toml::from_str(&text).map_err(|error| BeastError::Invalid(error.to_string()))
     }
 
