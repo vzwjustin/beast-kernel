@@ -25,6 +25,20 @@ pub struct ShellLimits {
     pub file_mb: u64,
 }
 
+/// Phrases an allocator, the C library, or a language runtime prints when an
+/// allocation fails. Exact text, case as printed.
+const OUT_OF_MEMORY: &[&str] = &[
+    "Cannot allocate memory",
+    "out of memory",
+    "Out of memory",
+    "memory allocation of",
+    "std::bad_alloc",
+    "MemoryError",
+    "JavaScript heap out of memory",
+    "can't allocate region",
+    "unable to allocate",
+];
+
 /// Exit status when `ulimit` could not set a limit; the command did not run.
 /// The message on stderr says so, but a command may exit 125 itself, so the
 /// status alone is not explained.
@@ -77,10 +91,22 @@ impl ShellLimits {
     /// limit when the exit status is the one a limit's signal produces. The
     /// status is all that is known here: a command, or a shell that ran it,
     /// can exit 152 or 153 for its own reasons, so the note says "most likely"
-    /// and says so. A failed allocation under the memory limit looks like any
-    /// other error, so none is reported for it.
+    /// and says so. A failed allocation under the memory limit has no signal
+    /// and no status of its own: the note is given only when a memory limit is
+    /// set, the command failed, and its output holds a phrase an allocator or
+    /// runtime prints when memory runs out, and it says only that the output
+    /// reads that way. A command that fails for another reason and prints such
+    /// a phrase gets the note too.
     #[must_use]
-    pub fn explain(&self, exit: i32) -> Option<String> {
+    pub fn explain(&self, exit: i32, output: &str) -> Option<String> {
+        if exit != 0 && self.memory_mb > 0 && exit != SIGXCPU_EXIT && exit != SIGXFSZ_EXIT {
+            if let Some(phrase) = OUT_OF_MEMORY.iter().find(|phrase| output.contains(**phrase)) {
+                return Some(format!(
+                    "the output says {phrase:?}, and shell_memory_mb = {} limits the address space of each process. The command may have run into that limit (it may also have used the real memory of the machine, or failed for another reason)",
+                    self.memory_mb
+                ));
+            }
+        }
         match exit {
             SIGXCPU_EXIT if self.cpu_seconds > 0 => Some(format!(
                 "exit {SIGXCPU_EXIT} is what SIGXCPU gives, which the CPU time limit (shell_cpu_seconds = {}) sends to a process that has used that many seconds of CPU time. The command was most likely stopped by it; a command that exits {SIGXCPU_EXIT} by itself looks the same",
@@ -126,7 +152,8 @@ mod tests {
     fn no_limit_leaves_the_command_alone() {
         let command = "echo 'hi'; ulimit -t unlimited";
         assert_eq!(ShellLimits::default().wrap(command), command);
-        assert!(ShellLimits::default().explain(152).is_none());
+        assert!(ShellLimits::default().explain(152, "").is_none());
+        assert!(ShellLimits::default().explain(1, "Cannot allocate memory").is_none());
     }
 
     #[test]
@@ -176,17 +203,33 @@ mod tests {
     #[test]
     fn only_the_signals_a_limit_sends_are_explained() {
         let cpu = ShellLimits { cpu_seconds: 2, ..ShellLimits::default() };
-        let note = cpu.explain(152).unwrap();
+        let note = cpu.explain(152, "").unwrap();
         assert!(note.contains("shell_cpu_seconds = 2"));
         // The status cannot prove a signal, so the note must not claim one.
         assert!(note.contains("most likely") && note.contains("exits 152 by itself"), "{note}");
-        assert!(cpu.explain(153).is_none());
-        assert!(cpu.explain(137).is_none());
+        assert!(cpu.explain(153, "").is_none());
+        assert!(cpu.explain(137, "").is_none());
         let file = ShellLimits { file_mb: 1, ..ShellLimits::default() };
-        assert!(file.explain(153).unwrap().contains("shell_file_mb = 1"));
-        assert!(file.explain(152).is_none());
-        // No claim about memory: a failed allocation is an ordinary error.
+        assert!(file.explain(153, "").unwrap().contains("shell_file_mb = 1"));
+        assert!(file.explain(152, "").is_none());
+        // No claim about memory from the status alone: a failed allocation is an ordinary error.
         let memory = ShellLimits { memory_mb: 64, ..ShellLimits::default() };
-        assert!(memory.explain(1).is_none() && memory.explain(137).is_none());
+        assert!(memory.explain(1, "").is_none() && memory.explain(137, "").is_none());
+    }
+
+    #[test]
+    fn an_out_of_memory_phrase_under_a_memory_limit_is_noted_with_its_doubt() {
+        let memory = ShellLimits { memory_mb: 64, ..ShellLimits::default() };
+        let note = memory.explain(1, "python: MemoryError").unwrap();
+        assert!(note.contains("MemoryError") && note.contains("shell_memory_mb = 64"), "{note}");
+        assert!(note.contains("may have"), "{note}");
+        // A success, a failure with no such phrase, and no memory limit give nothing.
+        assert!(memory.explain(0, "MemoryError was handled").is_none());
+        assert!(memory.explain(1, "no such file").is_none());
+        let none = ShellLimits { cpu_seconds: 2, ..ShellLimits::default() };
+        assert!(none.explain(1, "Cannot allocate memory").is_none());
+        // A limit's own signal keeps its own note.
+        let both = ShellLimits { cpu_seconds: 2, memory_mb: 64, ..ShellLimits::default() };
+        assert!(both.explain(152, "out of memory").unwrap().contains("SIGXCPU"));
     }
 }

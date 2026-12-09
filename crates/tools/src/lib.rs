@@ -495,7 +495,7 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
                 redact(&output),
                 context
                     .shell_limits
-                    .explain(exit)
+                    .explain(exit, &output)
                     .map(|note| format!("\n[harness] {note}"))
                     .unwrap_or_default()
             ),
@@ -2174,6 +2174,25 @@ diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-two\n+TWO\n"
         // The 100 MB limit leaves an ordinary command alone.
         let small = run(&limited_context(root.path(), 0, 100, 0), "echo fine");
         assert_eq!(small.content.trim(), "fine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_allocation_that_prints_a_known_phrase_gets_a_hedged_note() {
+        if std::process::Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let command = "python3 -c 'x = bytearray(400 * 1024 * 1024)'";
+        let limited = run(&limited_context(root.path(), 0, 100, 0), command);
+        assert!(limited.is_error, "{}", limited.content);
+        assert!(limited.content.contains("MemoryError"), "{}", limited.content);
+        assert!(limited.content.contains("[harness]"), "{}", limited.content);
+        assert!(limited.content.contains("shell_memory_mb = 100"), "{}", limited.content);
+        assert!(limited.content.contains("may have"), "{}", limited.content);
+        // With no memory limit the same failure text is not attributed to one.
+        let other = run(&limited_context(root.path(), 0, 0, 0), "echo MemoryError >&2; exit 1");
+        assert!(other.is_error && !other.content.contains("[harness]"), "{}", other.content);
     }
 
     #[cfg(unix)]

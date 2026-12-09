@@ -667,7 +667,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "shell_resource_limits",
         BeastConfig::load(workspace).is_ok_and(|config| config.shell_limits().any()),
-        "off unless shell_cpu_seconds, shell_memory_mb or shell_file_mb is above 0 in .beast/config.toml. Per process, not per process tree. Memory is address space (ulimit -v), not resident memory. Exit 152 (CPU) or 153 (file size) gets a note saying the limit most likely caused it, because a command can exit with those numbers itself; a memory-limit failure gets none. Tested on Linux with dash, with and without bwrap; not on macOS",
+        "off unless shell_cpu_seconds, shell_memory_mb or shell_file_mb is above 0 in .beast/config.toml. Per process, not per process tree. Memory is address space (ulimit -v), not resident memory. Exit 152 (CPU) or 153 (file size) gets a note saying the limit most likely caused it, because a command can exit with those numbers itself; a failure that prints an out-of-memory phrase (Cannot allocate memory, MemoryError, std::bad_alloc and a few more) under shell_memory_mb gets a note that says the limit may have caused it, and nothing else about memory is reported. Tested on Linux with dash, with and without bwrap; not on macOS",
     ));
     reports.push(report(
         "contract_budget",
