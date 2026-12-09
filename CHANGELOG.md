@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: `fingerprint` kept no output when a background process held a pipe open after the command exited; it now keeps what was read. `--suggest` writes the case's `env`. `compete` names its worktrees per run, so concurrent runs no longer delete each other's. An escalated leg after `resume` with a follow-up keeps that leg's budget allowance instead of being charged the whole session's spend.
+
 - Escalation (`max_escalations`, `model = "auto"`) now also continues a run that was stopped as stagnated, not only one the contract rejected, on the next stronger model with a note of what repeated. It stops when the stronger model stalls the same way, and a stagnated run records no lesson candidate.
 
 - Fixed: the code index returned nothing for a workspace that itself sits under `.beast`, `target`, `.git` or `node_modules` (for example a sub-agent's worktree in `.beast/worktrees/<name>`), because the skip rule read the absolute path. It now reads the part below the index root. `beast compete` also reports the `file:symbol` places each candidate touches and which candidates overlap.

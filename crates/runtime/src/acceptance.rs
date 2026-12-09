@@ -1564,6 +1564,26 @@ async fn a_stagnated_run_is_not_continued_when_escalation_is_off_or_it_stalls_ag
 }
 
 #[tokio::test]
+async fn an_escalated_leg_after_a_follow_up_is_charged_like_the_follow_up_leg() {
+    let dir = workspace();
+    let mut application = escalating_app(dir.path(), 0);
+    let budget = Budget { max_requests: 5, ..Budget::default() };
+    let mut first = demo_request("return a * b", &[]);
+    first.budget = Some(budget.clone());
+    let first = application.run(first).await.unwrap();
+    assert_eq!(first.verdict, Verdict::Rejected, "{first:?}");
+    // The first leg spent two requests. The follow-up gets a fresh budget of
+    // five, spends two, and the stronger model needs two more: four of five.
+    application.config.max_escalations = 1;
+    let mut again = demo_request("return a * b", &["return a + b"]);
+    again.budget = Some(budget);
+    again.follow_up = Some("The contract rejected the last attempt; fix it.".into());
+    let resumed = application.resume(&first.session_id, again).await.unwrap();
+    assert_eq!(resumed.verdict, Verdict::Verified, "{resumed:?}");
+    assert_eq!(events_of(&application, &first.session_id, "model_escalated").len(), 1);
+}
+
+#[tokio::test]
 async fn an_escalation_buys_no_new_budget() {
     let dir = workspace();
     let application = escalating_app(dir.path(), 1);

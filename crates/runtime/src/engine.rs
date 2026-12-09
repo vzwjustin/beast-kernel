@@ -1316,6 +1316,23 @@ fn prepare_resume(
     if let Some(text) = &continuation {
         transcript.push(Message::text(Role::User, text.clone()));
     }
+    // A message from the user grants a fresh budget: this leg counts only what
+    // it spends itself. A resume without one, such as after a crash, keeps
+    // counting against the old one. A stronger model that takes over a leg
+    // keeps that leg's allowance, so the continuation is charged the same way.
+    let allowance = if follow_up.is_some() {
+        recorded.usage.clone()
+    } else if escalation.is_some() {
+        events
+            .iter()
+            .rev()
+            .find(|event| event.kind == "session_resumed")
+            .and_then(|event| event.payload.get("allowance").cloned())
+            .and_then(|value| serde_json::from_value::<Usage>(value).ok())
+            .unwrap_or_default()
+    } else {
+        Usage::default()
+    };
     store.update_session(session_id, "running", &config.model, &config.provider)?;
     store.put_task(&Task { status: TaskStatus::Running, ..task.clone() })?;
     store.append_event(
@@ -1329,6 +1346,7 @@ fn prepare_resume(
             "model": config.model,
             "provider": config.provider,
             "budget_tightened": tightened,
+            "allowance": allowance,
         }),
     )?;
     let objective = task.objective.clone();
@@ -1340,9 +1358,7 @@ fn prepare_resume(
         session_id: session_id.to_string(),
         task_id: task.id,
         transcript,
-        // A message from the user grants a fresh budget. A resume without one,
-        // such as after a crash, keeps counting against the old one.
-        allowance: if follow_up.is_some() { recorded.usage.clone() } else { Usage::default() },
+        allowance,
         usage: Usage { started_ms: now_ms(), ..recorded.usage },
         lease_owner: lease_owner.to_string(),
         fallbacks: Vec::new(),

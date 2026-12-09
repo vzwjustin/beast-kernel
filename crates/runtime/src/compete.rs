@@ -255,11 +255,6 @@ impl Drop for Scratch<'_> {
 }
 
 fn scratch<'a>(repo: &'a Path, name: &str) -> Result<(Scratch<'a>, String)> {
-    // A worktree a crashed run left behind has the same name.
-    let leftover = repo.join(".beast/worktrees").join(name);
-    if leftover.exists() {
-        let _ = remove_experiment_worktree(repo, &leftover);
-    }
     let tree = create_experiment_worktree(repo, name).map_err(BeastError::Other)?;
     Ok((Scratch { repo, path: tree.path }, tree.revision))
 }
@@ -294,14 +289,18 @@ pub fn compete(
         return Err(BeastError::Invalid("compete needs a test command".into()));
     }
 
-    let (base_tree, revision) = scratch(workspace, "compete-base")?;
+    // Every run names its worktrees apart, so two runs at once do not share or
+    // remove each other's. A run that is killed leaves its worktrees behind.
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    let run = &run[..8];
+    let (base_tree, revision) = scratch(workspace, &format!("compete-{run}-base"))?;
     let base = run_test_command(&base_tree.path, test_command)?;
     let base_failures: BTreeSet<String> = base.failure_set().into_iter().collect();
 
     let base_index = beast_index::index_path(&base_tree.path).map_err(BeastError::Other)?;
     let mut results = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
-        let (tree, _) = scratch(workspace, &format!("compete-{index}"))?;
+        let (tree, _) = scratch(workspace, &format!("compete-{run}-{index}"))?;
         let (lines_added, lines_removed) = changed_lines(&candidate.diff);
         let mut result = CandidateResult {
             name: candidate.name.clone(),
@@ -496,6 +495,26 @@ mod tests {
         assert_eq!(changed_lines(two), (2, 1));
         let files: Vec<String> = old_side_lines(two).into_keys().collect();
         assert_eq!(files, ["a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn two_runs_at_once_on_one_repository_do_not_share_or_remove_each_others_worktrees() {
+        let dir = repo();
+        let candidates = vec![
+            Candidate { name: "right".into(), diff: diff("answer.txt", "0", "42") },
+            Candidate { name: "wrong".into(), diff: diff("answer.txt", "0", "41") },
+        ];
+        let config = config(dir.path());
+        let run = || compete(dir.path(), &config, &candidates, "sleep 0.5; sh check.sh");
+        let (first, second) = std::thread::scope(|scope| {
+            let a = scope.spawn(run);
+            let b = scope.spawn(run);
+            (a.join().unwrap().unwrap(), b.join().unwrap().unwrap())
+        });
+        for report in [first, second] {
+            assert_eq!(report.winner.as_deref(), Some("right"), "{report:?}");
+        }
+        assert_eq!(fs::read_dir(dir.path().join(".beast/worktrees")).unwrap().count(), 0);
     }
 
     #[test]
