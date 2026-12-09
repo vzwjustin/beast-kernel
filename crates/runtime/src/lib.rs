@@ -39,6 +39,7 @@ pub use improve::{
     apply_sweep_winner, parse_sweep_params, render_sweep, run_sweep, AppliedImprovement,
     CandidateVerdict, SweepOptions, SweepParam, SweepReport, MAX_SWEEP_GRID,
 };
+mod ext;
 mod intent;
 mod mcp;
 mod mcp_server;
@@ -103,7 +104,14 @@ pub use engine::{
     execute, explain_session, run_test_command, visible_tool_names, RunReport, RunRequest,
     StagnationDetector, TestRun, Watch,
 };
-pub use mcp::{mcp_call_tool, mcp_list_tools, McpCall};
+pub use ext::{
+    enforce_signature, generate_key, import_mcp_json, list_manifests, load_mcp_servers,
+    load_signing_key_env, load_signing_key_file, mcp_server_for, sign_manifest, signature_state,
+    trust_key, trusted_keys, untrust_key, write_imported, ManifestKind, McpServerEntry,
+};
+pub use mcp::{
+    mcp_call_tool, mcp_call_tool_with_env, mcp_list_tools, mcp_list_tools_with_env, McpCall,
+};
 pub use mcp_server::handle_mcp_request;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -163,6 +171,27 @@ pub struct BeastConfig {
     /// original budget: it grants no new one.
     #[serde(default)]
     pub max_escalations: u32,
+    /// Signed-manifest rules for `.beast/` extensions.
+    #[serde(default)]
+    pub extensions: ExtensionsConfig,
+}
+
+/// Extension settings in `.beast/config.toml`:
+///
+/// ```toml
+/// [extensions]
+/// require_signature = true
+/// ```
+///
+/// With it set, the loaders refuse a hook set, MCP server file, filter pack,
+/// plugin manifest, or skill that is unsigned or signed by a key that is not
+/// in `.beast/trust/`. A signature proves origin, not safety: a loaded
+/// manifest is still held to the policy. Off by default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionsConfig {
+    #[serde(default)]
+    pub require_signature: bool,
 }
 
 /// Capabilities the user grants or takes away in `.beast/config.toml`:
@@ -287,6 +316,7 @@ impl BeastConfig {
             policy: PolicyConfig::default(),
             agents: AgentsConfig::default(),
             max_escalations: 0,
+            extensions: ExtensionsConfig::default(),
         }
     }
 

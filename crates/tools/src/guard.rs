@@ -21,7 +21,7 @@ const FILES: usize = 2000;
 
 /// Configuration files and directories under `.beast/`. The database and
 /// worktrees are not here: the harness itself writes them while a command runs.
-const STATE_DIRS: [&str; 4] = ["filters", "skills", "plugins", "contracts"];
+const STATE_DIRS: [&str; 5] = ["filters", "skills", "plugins", "contracts", "trust"];
 const CRITERIA_DIRS: [&str; 2] = ["contracts/protected", "eval/holdout"];
 
 struct Kept {
@@ -51,7 +51,10 @@ impl Guard {
             if let Ok(entries) = fs::read_dir(&state) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.extension().is_some_and(|extension| extension == "toml") {
+                    if path
+                        .extension()
+                        .is_some_and(|extension| extension == "toml" || extension == "sig")
+                    {
                         roots.push(path);
                     }
                 }

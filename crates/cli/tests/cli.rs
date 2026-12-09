@@ -5831,3 +5831,175 @@ fn watch_follows_a_background_run_in_order_and_exits_when_the_session_ends() {
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("no terminal"), "refused");
 }
+
+fn ext_state(dir: &std::path::Path, manifest: &std::path::Path, extra: &[&str]) -> (bool, String) {
+    let mut args = vec!["ext", "verify", manifest.to_str().unwrap(), "--json"];
+    args.extend_from_slice(extra);
+    let output = beast(dir, &args);
+    (output.status.success(), String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+#[cfg(unix)]
+#[test]
+fn ext_signs_verifies_trusts_and_require_signature_refuses_the_unsigned() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let plugins = dir.path().join(".beast/plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    let manifest = plugins.join("a.toml");
+    std::fs::write(&manifest, "name = \"a\"\ntools = [\"get\"]\nrequested = [\"read_file\"]\n")
+        .unwrap();
+
+    let (key_a, key_b) = (dir.path().join("a.key"), dir.path().join("b.key"));
+    let keygen = |path: &std::path::Path| {
+        let output =
+            beast(dir.path(), &["ext", "keygen", "--out", path.to_str().unwrap(), "--json"]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let body = String::from_utf8(output.stdout).unwrap();
+        assert!(!body.contains(&std::fs::read_to_string(path).unwrap().trim().to_string()));
+        json_of_text(&body)["public_key"].as_str().unwrap().to_string()
+    };
+    let (public_a, public_b) = (keygen(&key_a), keygen(&key_b));
+    assert_eq!(std::fs::metadata(&key_a).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(!beast(dir.path(), &["ext", "keygen", "--out", key_a.to_str().unwrap()])
+        .status
+        .success());
+
+    // An unsigned manifest verifies as unsigned; the default config still lists it.
+    assert!(!ext_state(dir.path(), &manifest, &[]).0);
+    assert_eq!(json_of(&beast(dir.path(), &["plugins", "--json"]))[0]["granted"][0], "read_file");
+
+    // A key file that others can read is refused, and the signature is not written.
+    std::fs::set_permissions(&key_a, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let loose = beast(
+        dir.path(),
+        &["ext", "sign", manifest.to_str().unwrap(), "--key-file", key_a.to_str().unwrap()],
+    );
+    assert!(!loose.status.success());
+    assert!(String::from_utf8_lossy(&loose.stderr).contains("chmod 600"));
+    assert!(!dir.path().join(".beast/plugins/a.toml.sig").exists());
+    std::fs::set_permissions(&key_a, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let sign = beast(
+        dir.path(),
+        &["ext", "sign", manifest.to_str().unwrap(), "--key-file", key_a.to_str().unwrap()],
+    );
+    assert!(sign.status.success(), "{}", String::from_utf8_lossy(&sign.stderr));
+    // Signed, but nobody trusts the key yet.
+    let (ok, body) = ext_state(dir.path(), &manifest, &[]);
+    assert!(!ok && body.contains("untrusted"), "{body}");
+    assert!(beast(dir.path(), &["ext", "trust", &public_a, "--label", "me"]).status.success());
+    assert!(ext_state(dir.path(), &manifest, &[]).0);
+    assert!(!ext_state(dir.path(), &manifest, &["--public-key", &public_b]).0);
+
+    // Turning the switch on keeps a trusted manifest and refuses a changed one.
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("require_signature = false", "require_signature = true"))
+        .unwrap();
+    assert_eq!(json_of(&beast(dir.path(), &["plugins", "--json"]))[0]["granted"][0], "read_file");
+    std::fs::write(
+        &manifest,
+        "name = \"a\"\ntools = [\"get\"]\nrequested = [\"read_file\", \"exec\"]\n",
+    )
+    .unwrap();
+    let refused = json_of(&beast(dir.path(), &["plugins", "--json"]));
+    assert!(refused[0]["refused"].as_str().unwrap().contains("changed after signing"), "{refused}");
+
+    // Another key signs it, from an environment variable; its key is not trusted.
+    let seed = std::fs::read_to_string(&key_b).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_beast"));
+    command.arg("--workspace").arg(dir.path()).args([
+        "ext",
+        "sign",
+        manifest.to_str().unwrap(),
+        "--key-env",
+        "BEAST_TEST_SIGNING_KEY",
+    ]);
+    assert!(command.env("BEAST_TEST_SIGNING_KEY", seed.trim()).output().unwrap().status.success());
+    let refused = json_of(&beast(dir.path(), &["plugins", "--json"]));
+    assert!(refused[0]["refused"].as_str().unwrap().contains("not in .beast/trust"), "{refused}");
+    // A literal key on the command line is not accepted as a name.
+    assert!(!beast(
+        dir.path(),
+        &["ext", "sign", manifest.to_str().unwrap(), "--key-env", seed.trim()]
+    )
+    .status
+    .success());
+
+    let listed = json_of(&beast(dir.path(), &["ext", "list", "--json"]));
+    assert_eq!(listed["require_signature"], true);
+    assert_eq!(listed["trusted_keys"][0]["label"], "me");
+    assert_eq!(listed["manifests"][0]["signature"]["state"], "untrusted");
+    assert!(beast(dir.path(), &["ext", "untrust", &public_a]).status.success());
+    assert!(!beast(dir.path(), &["ext", "untrust", &public_a]).status.success());
+    assert_eq!(
+        json_of(&beast(dir.path(), &["ext", "list", "--json"]))["trusted_keys"],
+        serde_json::json!([])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ext_import_previews_then_writes_and_the_server_runs_with_its_env() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let server = dir.path().join("srv.sh");
+    std::fs::write(
+        &server,
+        "#!/bin/sh\nread a\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\nread b\necho \"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"result\\\":{\\\"tools\\\":[{\\\"name\\\":\\\"tool_$MODE\\\"}]}}\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let import = dir.path().join("mcp.json");
+    std::fs::write(
+        &import,
+        serde_json::json!({"mcpServers": {
+            "demo": {"command": server, "env": {"MODE": "blue", "API_TOKEN": "supersecretvalue123"}},
+            "remote": {"url": "https://example.com/mcp"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let preview = beast(dir.path(), &["ext", "import", import.to_str().unwrap(), "--json"]);
+    assert!(preview.status.success(), "{}", String::from_utf8_lossy(&preview.stderr));
+    let body = String::from_utf8(preview.stdout).unwrap();
+    assert!(!body.contains("supersecretvalue123"), "{body}");
+    let report = json_of_text(&body);
+    assert_eq!(report["written"], false);
+    assert_eq!(report["imported"][0]["env"], serde_json::json!({"MODE": "blue"}));
+    assert!(body.contains("env API_TOKEN") && body.contains("remote"));
+    assert!(!dir.path().join(".beast/mcp.toml").exists());
+
+    assert!(beast(dir.path(), &["ext", "import", import.to_str().unwrap(), "--write"])
+        .status
+        .success());
+    let written = std::fs::read_to_string(dir.path().join(".beast/mcp.toml")).unwrap();
+    assert!(
+        written.contains("name = \"demo\"") && !written.contains("supersecretvalue123"),
+        "{written}"
+    );
+    // A second import adds nothing: the name is taken.
+    let again = json_of(&beast(dir.path(), &["ext", "import", import.to_str().unwrap(), "--json"]));
+    assert_eq!(again["imported"], serde_json::json!([]));
+
+    let tools = beast(dir.path(), &["mcp-tools", "--server", "demo", "--json"]);
+    assert!(tools.status.success(), "{}", String::from_utf8_lossy(&tools.stderr));
+    assert_eq!(json_of(&tools), serde_json::json!(["tool_blue"]));
+
+    // With the switch on, the unsigned file is not used to start anything.
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("require_signature = false", "require_signature = true"))
+        .unwrap();
+    let refused = beast(dir.path(), &["mcp-tools", "--server", "demo"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("unsigned"));
+}
+
+fn json_of_text(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap()
+}

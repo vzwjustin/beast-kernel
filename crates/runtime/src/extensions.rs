@@ -43,23 +43,37 @@ impl Extensions {
 
 /// Read hooks and filter packs from `workspace/.beast`. A file that does not
 /// parse is skipped and named in `problems`; it never stops the run.
-pub(crate) fn load_extensions(workspace: &Path) -> Extensions {
+///
+/// With `require_signature` a file that is not signed by a trusted key is
+/// skipped the same way, and its problem says why.
+pub(crate) fn load_extensions(workspace: &Path, require_signature: bool) -> Extensions {
+    use crate::ext::{enforce_signature, ManifestKind};
     let mut extensions = Extensions::default();
     let state = workspace.join(".beast");
     if let Ok(text) = std::fs::read_to_string(state.join("hooks.toml")) {
-        match load_hooks(&text) {
-            Ok(hooks) => {
-                for hook in hooks {
-                    match hook.name.as_str() {
+        let allowed = enforce_signature(
+            workspace,
+            &state.join("hooks.toml"),
+            ManifestKind::Hooks,
+            require_signature,
+        );
+        if let Err(reason) = allowed {
+            extensions.problems.push(reason);
+        } else {
+            match load_hooks(&text) {
+                Ok(hooks) => {
+                    for hook in hooks {
+                        match hook.name.as_str() {
                         PRE_TOOL => extensions.pre_tool.push(hook),
                         POST_TOOL => extensions.post_tool.push(hook),
                         other => extensions.problems.push(format!(
                             "hooks.toml: hook '{other}' is not run; the name must be {PRE_TOOL} or {POST_TOOL}"
                         )),
                     }
+                    }
                 }
+                Err(error) => extensions.problems.push(format!("hooks.toml: {error}")),
             }
-            Err(error) => extensions.problems.push(format!("hooks.toml: {error}")),
         }
     }
     let mut files: Vec<_> = std::fs::read_dir(state.join("filters"))
@@ -72,6 +86,12 @@ pub(crate) fn load_extensions(workspace: &Path) -> Extensions {
     for path in files {
         let name = path.file_name().map(|name| name.to_string_lossy().to_string());
         let name = name.unwrap_or_default();
+        if let Err(reason) =
+            enforce_signature(workspace, &path, ManifestKind::Filters, require_signature)
+        {
+            extensions.problems.push(reason);
+            continue;
+        }
         match std::fs::read_to_string(&path).map_err(|error| error.to_string()) {
             Ok(text) => match parse_pack_toml(&text) {
                 Ok(pack) => extensions.packs.push(pack),
@@ -536,6 +556,25 @@ mod tests {
     #[test]
     fn a_workspace_without_extension_files_loads_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(load_extensions(dir.path()).is_empty());
+        assert!(load_extensions(dir.path(), false).is_empty());
+    }
+
+    #[test]
+    fn require_signature_skips_unsigned_hooks_and_filter_packs() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(".beast");
+        std::fs::create_dir_all(state.join("filters")).unwrap();
+        std::fs::write(
+            state.join("hooks.toml"),
+            "[[hook]]\nname = \"pre_tool\"\nprogram = \"true\"\nargs = []\n",
+        )
+        .unwrap();
+        std::fs::write(state.join("filters/p.toml"), "this is not a pack").unwrap();
+        let open = load_extensions(dir.path(), false);
+        assert_eq!(open.pre_tool.len(), 1);
+        let closed = load_extensions(dir.path(), true);
+        assert!(closed.pre_tool.is_empty());
+        assert_eq!(closed.problems.len(), 2);
+        assert!(closed.problems.iter().all(|problem| problem.contains("refused: unsigned")));
     }
 }

@@ -1709,6 +1709,7 @@ async fn drive_leased(
     let tools = tool_definitions(&names);
     let extensions = std::sync::Arc::new(load_extensions(
         request.extensions_root.as_deref().unwrap_or(&workspace),
+        config.extensions.require_signature,
     ));
     if !extensions.is_empty() {
         store.append_event(
