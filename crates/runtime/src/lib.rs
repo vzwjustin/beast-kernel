@@ -8,6 +8,7 @@ pub use ssh_worker::{classify_ssh_result, plan_ssh_worker, run_ssh_worker, SshPl
 mod dap;
 pub use dap::handle_dap_request;
 mod acp;
+pub mod dist;
 pub use acp::{handle_acp_request, AcpState};
 mod agent_graph;
 mod agents;

@@ -19,6 +19,7 @@ beast-verify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
+sha2.workspace = true
 futures.workspace = true
 tokio.workspace = true
 toml.workspace = true

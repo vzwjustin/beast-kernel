@@ -30,6 +30,7 @@ mod chat_tui;
 mod mcp_serve;
 mod mission;
 mod mutate;
+mod worker;
 
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -224,11 +225,20 @@ enum Commands {
         #[command(subcommand)]
         action: LessonAction,
     },
-    /// Run a local worker command and record the outcome.
+    /// Run a local worker command and record the outcome, or work with workers over TCP.
+    ///
+    /// `beast workers <session> --command <cmd>` runs one shell command and records it on the
+    /// session. `beast workers serve|register|list|remove|submit` starts a worker, keeps a
+    /// registry of them, and sends a job to one. Remote workers use a shared secret and no
+    /// TLS: loopback or a trusted network only.
+    #[command(visible_alias = "worker", args_conflicts_with_subcommands = true)]
     Workers {
-        session: String,
-        #[arg(long)]
-        command: String,
+        /// The session to record a local command on.
+        session: Option<String>,
+        #[arg(long, requires = "session")]
+        command: Option<String>,
+        #[command(subcommand)]
+        action: Option<worker::WorkerAction>,
     },
     /// Check a contract file.
     Verify {
@@ -1199,7 +1209,16 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &files);
             Ok(0)
         }
-        Commands::Workers { session, command } => {
+        Commands::Workers { action: Some(action), .. } => {
+            worker::worker_command(&workspace, action, cli.json).await
+        }
+        Commands::Workers { session, command, action: None } => {
+            let (Some(session), Some(command)) = (session, command) else {
+                return Err(beast_kernel::BeastError::Invalid(
+                    "give a session and --command, or one of serve, register, list, remove, submit"
+                        .into(),
+                ));
+            };
             let application = App::open(&workspace)?;
             let report = application.supervise_worker(&session, &command)?;
             print_value(

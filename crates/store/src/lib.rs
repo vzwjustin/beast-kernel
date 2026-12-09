@@ -202,7 +202,37 @@ CREATE TABLE IF NOT EXISTS lessons (
     test_name TEXT,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workers (
+    id TEXT PRIMARY KEY,
+    addr TEXT NOT NULL,
+    capabilities TEXT NOT NULL,
+    max_jobs INTEGER NOT NULL,
+    registered_ms INTEGER NOT NULL,
+    last_heartbeat_ms INTEGER NOT NULL
+);
 "#;
+
+/// A worker a coordinator knows about: where it listens, what it said it can
+/// run, how many jobs it takes at once, and when it last answered.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerRow {
+    pub id: String,
+    pub addr: String,
+    pub capabilities: Vec<String>,
+    pub max_jobs: u32,
+    pub registered_ms: u64,
+    pub last_heartbeat_ms: u64,
+}
+
+impl WorkerRow {
+    /// Whether the last heartbeat is within `ttl_ms` of `now_ms`. A heartbeat
+    /// dated in the future (a clock that moved back) counts as live, so a
+    /// registry is never emptied by a clock step.
+    #[must_use]
+    pub fn is_live(&self, now_ms: u64, ttl_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_heartbeat_ms) <= ttl_ms
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionRow {
@@ -1214,6 +1244,65 @@ impl Store {
         .map_err(|_| BeastError::NotFound(format!("job {job_id}")))
     }
 
+    /// Add a worker, or update the one with this id: its address, capabilities,
+    /// limit and heartbeat. The time it was first registered is kept.
+    pub fn upsert_worker(&self, worker: &WorkerRow) -> Result<()> {
+        let capabilities = serde_json::to_string(&worker.capabilities)
+            .map_err(|error| BeastError::Storage(error.to_string()))?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO workers (id, addr, capabilities, max_jobs, registered_ms, last_heartbeat_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                addr = ?2, capabilities = ?3, max_jobs = ?4, last_heartbeat_ms = ?6",
+            params![
+                worker.id,
+                worker.addr,
+                capabilities,
+                i64::from(worker.max_jobs),
+                worker.registered_ms as i64,
+                worker.last_heartbeat_ms as i64
+            ],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    /// Every registered worker, ordered by id.
+    pub fn workers(&self) -> Result<Vec<WorkerRow>> {
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT id, addr, capabilities, max_jobs, registered_ms, last_heartbeat_ms
+                 FROM workers ORDER BY id",
+            )
+            .map_err(storage)?;
+        let rows = statement
+            .query_map([], |row| {
+                let capabilities: String = row.get(2)?;
+                Ok(WorkerRow {
+                    id: row.get(0)?,
+                    addr: row.get(1)?,
+                    capabilities: serde_json::from_str(&capabilities).unwrap_or_default(),
+                    max_jobs: row.get::<_, i64>(3)? as u32,
+                    registered_ms: row.get::<_, i64>(4)? as u64,
+                    last_heartbeat_ms: row.get::<_, i64>(5)? as u64,
+                })
+            })
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        Ok(rows)
+    }
+
+    /// Forget a worker. `false` when no worker has this id.
+    pub fn remove_worker(&self, id: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed =
+            conn.execute("DELETE FROM workers WHERE id = ?1", params![id]).map_err(storage)?;
+        Ok(changed > 0)
+    }
+
     pub fn record_model_stat(&self, model: &str, success: bool, latency_ms: u64) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
@@ -1553,6 +1642,50 @@ mod tests {
     fn recorded_version(path: &std::path::Path) -> String {
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |row| row.get(0)).unwrap()
+    }
+
+    fn worker_row(id: &str, heartbeat: u64) -> super::WorkerRow {
+        super::WorkerRow {
+            id: id.into(),
+            addr: "127.0.0.1:9".into(),
+            capabilities: vec!["tool:read_file".into()],
+            max_jobs: 2,
+            registered_ms: 1_000,
+            last_heartbeat_ms: heartbeat,
+        }
+    }
+
+    #[test]
+    fn a_worker_is_live_until_its_heartbeat_is_older_than_the_ttl() {
+        let row = worker_row("w", 10_000);
+        assert!(row.is_live(10_000, 5_000));
+        assert!(row.is_live(15_000, 5_000), "exactly the ttl old is still live");
+        assert!(!row.is_live(15_001, 5_000));
+        assert!(row.is_live(9_000, 5_000), "a heartbeat from the future is not expired");
+    }
+
+    #[test]
+    fn registered_workers_persist_and_a_refresh_keeps_the_first_registration_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(dir.path());
+        let store = Store::open(&path).unwrap();
+        store.upsert_worker(&worker_row("b", 5_000)).unwrap();
+        store.upsert_worker(&worker_row("a", 6_000)).unwrap();
+        let mut refreshed = worker_row("b", 9_000);
+        refreshed.registered_ms = 8_000;
+        refreshed.max_jobs = 4;
+        store.upsert_worker(&refreshed).unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        let workers = store.workers().unwrap();
+        assert_eq!(workers.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        let b = &workers[1];
+        assert_eq!((b.last_heartbeat_ms, b.max_jobs, b.registered_ms), (9_000, 4, 1_000));
+        assert_eq!(b.capabilities, vec!["tool:read_file".to_string()]);
+        assert!(store.remove_worker("a").unwrap());
+        assert!(!store.remove_worker("a").unwrap());
+        assert_eq!(store.workers().unwrap().len(), 1);
     }
 
     #[test]
