@@ -53,6 +53,9 @@ fn debug_names_the_stop_of_a_stalled_session_and_fails_on_an_unknown_one() {
         &["run", "--task", "read it", "--script", script.to_str().unwrap(), "--json"],
     );
     let session = json_of(&run)["session_id"].as_str().unwrap().to_string();
+    // A run that did not succeed points at `debug` on stderr and keeps stdout as JSON.
+    let hint = String::from_utf8_lossy(&run.stderr).to_string();
+    assert!(hint.contains(&format!("beast debug {session}")), "{hint}");
 
     let debug = beast(dir.path(), &["debug", &session, "--json"]);
     assert!(debug.status.success(), "{}", String::from_utf8_lossy(&debug.stderr));

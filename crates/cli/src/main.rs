@@ -597,6 +597,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 application.run(request).await?
             };
             print_report(cli.json, &report);
+            debug_hint(&report);
             Ok(exit_for_verdict(&report.verdict))
         }
         Commands::Resume { session, script, contract, provider, model, base_url, message } => {
@@ -607,6 +608,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             request.follow_up = message;
             let report = application.resume(&session, request).await?;
             print_report(cli.json, &report);
+            debug_hint(&report);
             Ok(exit_for_verdict(&report.verdict))
         }
         Commands::Chat { session, contract } => {
@@ -1467,6 +1469,14 @@ fn parse_profile(value: &str) -> beast_kernel::Result<ExecutionProfile> {
         "deep" => Ok(ExecutionProfile::Deep),
         "critical" => Ok(ExecutionProfile::Critical),
         other => Err(beast_kernel::BeastError::Invalid(format!("unknown profile {other}"))),
+    }
+}
+
+/// On stderr, so stdout stays what a script reads: a run that did not succeed
+/// points at the command that explains it.
+fn debug_hint(report: &beast_runtime::RunReport) {
+    if !beast_runtime::verdict_is_success(&report.verdict) {
+        eprintln!("`beast debug {}` explains how this session ended", report.session_id);
     }
 }
 
