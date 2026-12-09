@@ -5362,3 +5362,346 @@ fn improve_sweep_caps_the_grid_and_checks_its_arguments() {
     assert_eq!(report["candidates"][0]["verdict"], "no_train_gain");
     assert!(report["conclusion"].as_str().unwrap().contains("by at least 75.0 points"));
 }
+
+// ---- ask: capability negotiation, images, structured output, Gemini ---------
+//
+// The endpoints here are loopback servers started by the test. The reply
+// shapes are written from the providers' documentation. None of this has run
+// against a real provider.
+
+type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>;
+
+/// Answer one canned reply per request, in order, and record the path, the
+/// lower-cased header block and the JSON body of each request.
+fn serve_capturing(replies: Vec<(&'static str, String)>) -> (String, Seen) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let seen: Seen = Seen::default();
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for (content_type, body) in replies {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let at = loop {
+                let n = socket.read(&mut chunk).unwrap();
+                assert!(n > 0, "client closed early");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..at]).to_ascii_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |value| value.trim().parse().unwrap());
+            let mut rest = buf.split_off(at + 4);
+            while rest.len() < length {
+                let n = socket.read(&mut chunk).unwrap();
+                rest.extend_from_slice(&chunk[..n]);
+            }
+            let path = head.lines().next().unwrap().split(' ').nth(1).unwrap().to_string();
+            log.lock().unwrap().push((path, head, serde_json::from_slice(&rest).unwrap()));
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes());
+        }
+    });
+    (url, seen)
+}
+
+fn card_toml(id: &str, provider: &str, extra: &str) -> String {
+    format!(
+        "[[models]]\nid = \"{id}\"\nprovider = \"{provider}\"\ncontext_window = 100000\n\
+         input_cost_per_mtok_micros = 0\noutput_cost_per_mtok_micros = 0\nsupports_tools = true\n\
+         supports_streaming = false\nlocal = false\ntier = \"fast\"\nverified_limits = false\n{extra}\n"
+    )
+}
+
+fn ask_workspace() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    // The first bytes of a PNG: the type is read from them, not from the name.
+    std::fs::write(
+        dir.path().join("shot.png"),
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0],
+    )
+    .unwrap();
+    dir
+}
+
+fn beast_ask(
+    dir: &std::path::Path,
+    base: &str,
+    provider: &str,
+    model: &str,
+    key_env: (&str, &str),
+    args: &[&str],
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_beast"));
+    command
+        .arg("--workspace")
+        .arg(dir)
+        .args(["ask"])
+        .args(args)
+        .args(["--provider", provider, "--model", model, "--base-url", base, "--json"])
+        .env(key_env.0, key_env.1);
+    command.output().expect("beast binary")
+}
+
+#[test]
+fn ask_refuses_an_image_for_a_card_without_vision_and_an_image_outside_the_workspace_before_any_request(
+) {
+    let dir = ask_workspace();
+    let (base, seen) = serve_capturing(vec![]);
+    std::fs::write(
+        dir.path().join(".beast/models.toml"),
+        card_toml("undeclared-model", "openai", "")
+            + &card_toml("text-only-model", "openai", "supports_vision = false"),
+    )
+    .unwrap();
+
+    // A card that says nothing about vision is not assumed to have it.
+    for (model, said) in
+        [("undeclared-model", "not declare"), ("text-only-model", "no image input")]
+    {
+        let out = beast_ask(
+            dir.path(),
+            &base,
+            "openai",
+            model,
+            ("OPENAI_API_KEY", "k"),
+            &["what is this", "--image", "shot.png"],
+        );
+        assert!(!out.status.success(), "{model}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("1 image") && err.contains(said), "{model}: {err}");
+    }
+    // A model with no card at all is refused the same way.
+    let out = beast_ask(
+        dir.path(),
+        &base,
+        "openai",
+        "no-such-card",
+        ("OPENAI_API_KEY", "k"),
+        &["what is this", "--image", "shot.png"],
+    );
+    assert!(!out.status.success());
+
+    // An image outside the workspace never reaches the card check.
+    let outside = tempfile::tempdir().unwrap();
+    let elsewhere = outside.path().join("secret.png");
+    std::fs::write(&elsewhere, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]).unwrap();
+    std::fs::write(
+        dir.path().join(".beast/models.toml"),
+        card_toml("vision-model", "openai", "supports_vision = true"),
+    )
+    .unwrap();
+    let out = beast_ask(
+        dir.path(),
+        &base,
+        "openai",
+        "vision-model",
+        ("OPENAI_API_KEY", "k"),
+        &["what is this", "--image", elsewhere.to_str().unwrap()],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("workspace"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // A file that is not an image is refused by its bytes, not its name.
+    std::fs::write(dir.path().join("fake.png"), b"just text").unwrap();
+    let out = beast_ask(
+        dir.path(),
+        &base,
+        "openai",
+        "vision-model",
+        ("OPENAI_API_KEY", "k"),
+        &["what is this", "--image", "fake.png"],
+    );
+    assert!(!out.status.success());
+
+    assert!(seen.lock().unwrap().is_empty(), "a refused request must open no connection");
+}
+
+#[test]
+fn ask_sends_an_image_and_a_schema_through_the_openai_adapter_and_reports_a_repair() {
+    let dir = ask_workspace();
+    std::fs::write(
+        dir.path().join(".beast/models.toml"),
+        card_toml(
+            "vision-model",
+            "openai",
+            "supports_vision = true\nsupports_structured_output = true",
+        ),
+    )
+    .unwrap();
+    let schema = dir.path().join("schema.json");
+    std::fs::write(
+        &schema,
+        r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#,
+    )
+    .unwrap();
+    // The first reply does not match the schema, the repair does.
+    let (base, seen) = serve_capturing(vec![
+        (
+            "application/json",
+            r#"{"choices":[{"message":{"content":"{\"n\":\"seven\"}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":4}}"#.into(),
+        ),
+        (
+            "application/json",
+            r#"{"choices":[{"message":{"content":"{\"n\":7}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":40,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":16}}}"#.into(),
+        ),
+    ]);
+    let out = beast_ask(
+        dir.path(),
+        &base,
+        "openai",
+        "vision-model",
+        ("OPENAI_API_KEY", "key-abc"),
+        &["what number", "--image", "shot.png", "--schema", schema.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let answer = json_of(&out);
+    assert_eq!(answer["structured"], true);
+    assert_eq!(answer["valid"], true);
+    assert_eq!(answer["repaired"], true);
+    assert_eq!(answer["mode"], "native");
+    assert_eq!(answer["adapter"], "openai_chat");
+    let text: serde_json::Value = serde_json::from_str(answer["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, serde_json::json!({"n": 7}));
+    // Usage adds both requests; cached tokens come from the one that reported them.
+    assert_eq!(answer["usage"]["input_tokens"], 60);
+    assert_eq!(answer["usage"]["output_tokens"], 7);
+    assert_eq!(answer["usage"]["cached_tokens"], 16);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "one request and exactly one repair");
+    let (path, head, first) = &seen[0];
+    assert_eq!(path, "/chat/completions");
+    assert!(head.contains("authorization: bearer key-abc"), "{head}");
+    assert_eq!(first["response_format"]["type"], "json_schema");
+    assert_eq!(first["response_format"]["json_schema"]["name"], "response");
+    assert_eq!(first["stream"], false);
+    let parts = first["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(parts[0], serde_json::json!({"type": "text", "text": "what number"}));
+    assert_eq!(parts[1]["type"], "image_url");
+    assert!(parts[1]["image_url"]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,iVBORw0KGgo"));
+    // The repair goes to the same endpoint with the problem listed and the image kept.
+    let repair = &seen[1].2;
+    let messages = repair["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[1]["content"], "{\"n\":\"seven\"}");
+    assert!(messages[2]["content"].as_str().unwrap().contains("did not match"));
+    assert_eq!(messages[0]["content"][1]["type"], "image_url");
+}
+
+#[test]
+fn ask_uses_the_gemini_adapter_a_card_names_and_maps_usage_metadata() {
+    let dir = ask_workspace();
+    std::fs::write(
+        dir.path().join(".beast/models.toml"),
+        card_toml(
+            "gemini-test",
+            "google",
+            "adapter = \"gemini_generate_content\"\nsupports_vision = true",
+        ),
+    )
+    .unwrap();
+    let (base, seen) = serve_capturing(vec![(
+        "application/json",
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"A small image."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":60,"candidatesTokenCount":5,"thoughtsTokenCount":2,"totalTokenCount":107}}"#.into(),
+    )]);
+    let out = beast_ask(
+        dir.path(),
+        &base,
+        "google",
+        "gemini-test",
+        ("GEMINI_API_KEY", "g-key"),
+        &["describe", "--image", "shot.png"],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let answer = json_of(&out);
+    assert_eq!(answer["text"], "A small image.");
+    assert_eq!(answer["adapter"], "gemini_generate_content");
+    assert_eq!(answer["usage"]["input_tokens"], 100);
+    assert_eq!(answer["usage"]["cached_tokens"], 60);
+    assert_eq!(answer["usage"]["output_tokens"], 7);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let (path, head, body) = &seen[0];
+    assert_eq!(path, "/v1beta/models/gemini-test:generatecontent");
+    assert!(head.contains("x-goog-api-key: g-key"), "{head}");
+    let parts = &body["contents"][0]["parts"];
+    // The image part comes first and the text after it, as Gemini documents for one image.
+    assert_eq!(parts[0]["inlineData"]["mimeType"], "image/png");
+    assert!(parts[0]["inlineData"]["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+    assert_eq!(parts[1], serde_json::json!({"text": "describe"}));
+}
+
+#[test]
+fn ask_names_the_conflict_when_a_card_wants_the_gemini_rest_adapter_under_the_gemini_cli_id() {
+    let dir = ask_workspace();
+    std::fs::write(
+        dir.path().join(".beast/models.toml"),
+        card_toml("gemini-test", "gemini", "adapter = \"gemini_generate_content\""),
+    )
+    .unwrap();
+    let (base, seen) = serve_capturing(vec![]);
+    let out = beast_ask(
+        dir.path(),
+        &base,
+        "gemini",
+        "gemini-test",
+        ("GEMINI_API_KEY", "g-key"),
+        &["hello"],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("official CLI") && err.contains("google"), "{err}");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn model_route_excludes_cards_that_lack_a_required_capability_and_says_why() {
+    let dir = ask_workspace();
+    std::fs::write(
+        dir.path().join(".beast/models.toml"),
+        card_toml("sees", "openai", "supports_vision = true")
+            + &card_toml("blind", "openai", "supports_vision = false")
+            + &card_toml("silent", "openai", ""),
+    )
+    .unwrap();
+    let decision = json_of(&beast(dir.path(), &["model", "route", "--needs-vision", "--json"]));
+    let excluded = decision["excluded"].as_array().unwrap();
+    let reason = |id: &str| {
+        excluded
+            .iter()
+            .find(|row| row["model_id"] == id)
+            .map(|row| row["reason"].as_str().unwrap().to_string())
+            .unwrap_or_default()
+    };
+    // The built-in cards declare nothing, so they are excluded too.
+    assert!(reason("mock-fast").contains("not declare"), "{decision}");
+    assert!(reason("blind").contains("no image input"), "{decision}");
+    assert!(reason("silent").contains("not declare"), "{decision}");
+    assert_eq!(decision["model_id"], "sees", "{decision}");
+    assert!(reason("sees").is_empty());
+
+    // With only cards that lack it, the router errors and lists the reasons.
+    std::fs::write(dir.path().join(".beast/models.toml"), card_toml("blind", "openai", ""))
+        .unwrap();
+    let none = beast(dir.path(), &["model", "route", "--needs-vision", "--max-input-price", "0"]);
+    assert!(!none.status.success());
+    assert!(String::from_utf8_lossy(&none.stderr).contains("vision"));
+}

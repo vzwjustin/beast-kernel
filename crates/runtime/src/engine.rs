@@ -14,8 +14,8 @@ use beast_kernel::{
 };
 use beast_provider::{
     builtin_registry, estimate_cost_micros, subscription_spec, ActivityHandler, DeltaHandler,
-    GenerateRequest, GenerateResponse, HttpProvider, ModelCard, ModelProvider, Protocol,
-    ScriptStep, ScriptedProvider, SubscriptionProvider, ToolSpec,
+    GenerateRequest, GenerateResponse, HttpProvider, ModelCard, ModelProvider, ScriptStep,
+    ScriptedProvider, SubscriptionProvider, ToolSpec,
 };
 use beast_store::Store;
 use beast_tools::{execute_tool, network_isolation_available, tool_specs, ToolContext};
@@ -901,6 +901,7 @@ fn route_model(
         estimated_tokens: beast_kernel::estimate_tokens(task).saturating_add(2_000),
         stats,
         allow_parallel_premium: false,
+        required: beast_provider::RequiredCapabilities::default(),
     };
     let decision = beast_provider::route_nonzero_window(&candidates, &asked)
         .map_err(|error| BeastError::Invalid(format!("model = \"auto\": {error}")))?;
@@ -1679,7 +1680,6 @@ async fn drive_leased(
     let mut switched: Option<BeastConfig> = None;
     let granted_before = policy.allow.clone();
     let api_key = read_api_key(config);
-    let provider = build_provider(config, &workspace, request.script.clone());
     let mut failover_pending = request.failover_script.clone();
     let mut status = TaskStatus::Running;
     let mut provider_error = None;
@@ -1737,6 +1737,8 @@ async fn drive_leased(
     let mut transcript_budget =
         self::transcript_budget(config.transcript_token_budget, card.as_ref());
     let mut output_cap = output_limit(config.max_output_tokens, card.as_ref());
+    // The adapter is the card's, when the card names one.
+    let provider = build_provider(config, &workspace, request.script.clone(), card.as_ref());
     let compiled = compile_context(store, &session_id, &request.task, &request.contract)?;
     let report = redact(&beast_context::budget_report(&compiled, 8_000));
     store.append_event(
@@ -1837,6 +1839,7 @@ async fn drive_leased(
             api_key: &api_key,
             request,
             max_output_tokens: output_cap,
+            capabilities: card.as_ref().map(ModelCard::capabilities),
         };
         let generated = match ask_model(asking, provider.as_ref(), &mut failover_pending).await? {
             Ok(response) => response,
@@ -2306,6 +2309,9 @@ struct ModelAsk<'a> {
     request: &'a RunRequest,
     /// The reply cap for this model: the configured one, lowered to the card's.
     max_output_tokens: u32,
+    /// What the model's card declares, so the request is checked against it
+    /// before it is sent. `None` when no card has the configured id.
+    capabilities: Option<beast_provider::Capabilities>,
 }
 
 /// Send one request, keeping the lease alive while it is out, and record the
@@ -2327,6 +2333,7 @@ async fn ask_model(
         api_key,
         request,
         max_output_tokens,
+        capabilities,
     } = ask;
     let failure = |error: &dyn std::fmt::Display| {
         store.append_event(
@@ -2348,6 +2355,7 @@ async fn ask_model(
         api_key,
         Some((request, session_id)),
         max_output_tokens,
+        capabilities,
     );
     let answer = keep_lease(store, session_id, lease_owner, provider.generate(generate)).await?;
     // The user stopped the run: that says nothing about the model, so it is
@@ -2595,10 +2603,13 @@ fn subscription_config(config: &BeastConfig, request: &RunRequest) -> Option<Bea
     Some(BeastConfig { model: format!("{}-cli", spec.id), ..config.clone() })
 }
 
-fn build_provider(
+/// The provider a run or an `ask` talks to. A card that names an adapter
+/// chooses the wire protocol; without one the provider name decides, as before.
+pub(crate) fn build_provider(
     config: &BeastConfig,
     workspace: &std::path::Path,
     script: Option<Vec<ScriptStep>>,
+    card: Option<&ModelCard>,
 ) -> Box<dyn ModelProvider> {
     if script.is_some() || config.provider == "mock" {
         return Box::new(ScriptedProvider::new(script.unwrap_or_default()));
@@ -2606,22 +2617,10 @@ fn build_provider(
     if subscription_spec(&config.provider).is_some() {
         return Box::new(SubscriptionProvider::new(config.provider.clone(), workspace));
     }
-    let base =
-        config.base_url.clone().filter(|url| !url.is_empty()).unwrap_or_else(|| {
-            match config.provider.as_str() {
-                "anthropic" => "https://api.anthropic.com".into(),
-                _ => "https://api.openai.com/v1".into(),
-            }
-        });
-    if config.provider == "anthropic" {
-        Box::new(HttpProvider::anthropic(base))
-    } else {
-        Box::new(HttpProvider {
-            name: config.provider.clone(),
-            protocol: Protocol::OpenAiChat,
-            base_url: base,
-        })
-    }
+    let adapter = card
+        .and_then(|card| card.adapter)
+        .unwrap_or_else(|| beast_provider::AdapterKind::for_provider(&config.provider));
+    Box::new(HttpProvider::for_adapter(adapter, &config.provider, config.base_url.as_deref()))
 }
 
 fn generate_request(
@@ -2631,6 +2630,7 @@ fn generate_request(
     api_key: &str,
     run: Option<(&RunRequest, &str)>,
     max_output_tokens: u32,
+    capabilities: Option<beast_provider::Capabilities>,
 ) -> GenerateRequest {
     let request = run.map(|(request, _)| request);
     let watch = request.and_then(|request| request.watch.as_ref());
@@ -2650,6 +2650,8 @@ fn generate_request(
         continues: transcript.iter().any(|message| message.role == Role::Assistant),
         permission_mode: request.and_then(|request| request.permission_mode.clone()),
         max_output_tokens,
+        capabilities,
+        ..GenerateRequest::default()
     }
 }
 
@@ -2665,7 +2667,15 @@ async fn take_failover(
     let provider = ScriptedProvider::new(script);
     Some(
         provider
-            .generate(generate_request(config, transcript, tools, api_key, None, max_output_tokens))
+            .generate(generate_request(
+                config,
+                transcript,
+                tools,
+                api_key,
+                None,
+                max_output_tokens,
+                None,
+            ))
             .await,
     )
 }
@@ -3391,9 +3401,10 @@ fn memory(
     }
 }
 
-fn read_api_key(config: &BeastConfig) -> String {
+pub(crate) fn read_api_key(config: &BeastConfig) -> String {
     let name = config.api_key_env.as_deref().unwrap_or(match config.provider.as_str() {
         "anthropic" => "ANTHROPIC_API_KEY",
+        "gemini" | "google" => "GEMINI_API_KEY",
         _ => "OPENAI_API_KEY",
     });
     std::env::var(name).unwrap_or_default()

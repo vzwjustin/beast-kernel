@@ -141,6 +141,33 @@ enum Commands {
         #[arg(long)]
         base_url: Option<String>,
     },
+    /// Send one request to the configured model: no tools, no session.
+    ///
+    /// An image is read from inside the workspace and sent only when the
+    /// model's card declares vision. A schema makes the reply a checked JSON
+    /// value, repaired once. A request the card cannot take is refused before
+    /// anything is sent. This calls the provider's endpoint.
+    Ask {
+        prompt: String,
+        /// An image file inside the workspace. May be repeated.
+        #[arg(long)]
+        image: Vec<PathBuf>,
+        /// A JSON Schema file the reply must match.
+        #[arg(long)]
+        schema: Option<PathBuf>,
+        /// The name the provider is told for the schema.
+        #[arg(long, default_value = "response", requires = "schema")]
+        schema_name: String,
+        /// Ask the provider for its strict schema mode where it has one.
+        #[arg(long, requires = "schema")]
+        strict: bool,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+    },
     /// Show how a task would be run. No model is called and no session is created.
     Plan {
         #[arg(long)]
@@ -786,6 +813,12 @@ enum ModelAction {
         /// Drop models whose input price per million tokens, in micro-dollars, is above this.
         #[arg(long)]
         max_input_price: Option<u64>,
+        /// The request carries an image: drop cards that do not declare vision.
+        #[arg(long)]
+        needs_vision: bool,
+        /// The request needs the provider's native structured output: drop cards that do not declare it.
+        #[arg(long)]
+        needs_native_structured_output: bool,
     },
     /// Print the context windows in a model catalog file. Rows are offline, never live limits.
     Limits {
@@ -940,6 +973,29 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             apply_model_flags(&mut application, provider, model, base_url);
             chat_tui::run(&workspace, application, chat_tui::Options { session, contract, script })
                 .await
+        }
+        Commands::Ask { prompt, image, schema, schema_name, strict, provider, model, base_url } => {
+            let mut application = App::open(&workspace)?;
+            apply_model_flags(&mut application, provider, model, base_url);
+            let schema = match schema {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path)?;
+                    let value: serde_json::Value =
+                        serde_json::from_str(&text).map_err(|error| {
+                            beast_kernel::BeastError::Invalid(format!(
+                                "{} is not JSON: {error}",
+                                path.display()
+                            ))
+                        })?;
+                    Some((schema_name, value))
+                }
+                None => None,
+            };
+            let answer = application
+                .ask(beast_runtime::AskRequest { prompt, images: image, schema, strict })
+                .await?;
+            print_value(cli.json, &answer);
+            Ok(0)
         }
         Commands::Plan { task, profile, contract } => {
             let application = App::open(&workspace)?;
@@ -1147,10 +1203,26 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             );
             Ok(0)
         }
-        Commands::Model { action: ModelAction::Route { profile, max_input_price } } => {
+        Commands::Model {
+            action:
+                ModelAction::Route {
+                    profile,
+                    max_input_price,
+                    needs_vision,
+                    needs_native_structured_output,
+                },
+        } => {
             let application = App::open(&workspace)?;
-            let decision =
-                application.route_decision(parse_profile(&profile)?, 512, max_input_price)?;
+            let decision = application.route_decision_requiring(
+                parse_profile(&profile)?,
+                512,
+                max_input_price,
+                beast_provider::RequiredCapabilities {
+                    vision: needs_vision,
+                    native_structured_output: needs_native_structured_output,
+                    streaming: false,
+                },
+            )?;
             print_value(cli.json, &decision);
             Ok(0)
         }

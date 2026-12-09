@@ -12,8 +12,10 @@ pub mod dist;
 pub use acp::{handle_acp_request, AcpState};
 mod agent_graph;
 mod agents;
+mod ask;
 mod bench;
 mod bisect;
+pub use ask::AskRequest;
 pub use bench::{
     ablatable_keys, compare_results, load_suite, parse_ablations, read_results, render_comparison,
     render_summary, results_path_refusal, run_suite, write_results, BenchOptions, BenchResults,

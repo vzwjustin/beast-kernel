@@ -434,6 +434,23 @@ impl App {
         estimated_tokens: u32,
         max_input_micros_per_mtok: Option<u64>,
     ) -> Result<beast_provider::RouteDecision> {
+        self.route_decision_requiring(
+            profile,
+            estimated_tokens,
+            max_input_micros_per_mtok,
+            beast_provider::RequiredCapabilities::default(),
+        )
+    }
+
+    /// Like `route_decision`, for a request that also needs `required`: a card
+    /// that does not declare one of them is excluded, and the decision says why.
+    pub fn route_decision_requiring(
+        &self,
+        profile: ExecutionProfile,
+        estimated_tokens: u32,
+        max_input_micros_per_mtok: Option<u64>,
+        required: beast_provider::RequiredCapabilities,
+    ) -> Result<beast_provider::RouteDecision> {
         let registry = self.registry()?;
         let request = RouteRequest {
             profile,
@@ -441,6 +458,7 @@ impl App {
             estimated_tokens,
             stats: self.route_stats()?,
             allow_parallel_premium: false,
+            required,
         };
         match max_input_micros_per_mtok {
             Some(ceiling) => route_under_ceiling(&registry, &request, ceiling),
