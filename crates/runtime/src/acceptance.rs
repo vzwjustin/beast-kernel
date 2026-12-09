@@ -1818,6 +1818,161 @@ async fn the_model_can_read_a_definitions_source_from_the_code_index() {
     assert!(results[1]["output"].as_str().unwrap().contains("no match"), "{}", results[1]);
 }
 
+const DEBUG_PROGRAM: &str = "#include <stdio.h>\n\
+static int compute(int a) {\n\
+    int result = a * 2;\n\
+    result += 2;\n\
+    return result;\n\
+}\n\
+int main(void) {\n\
+    int x = 42;\n\
+    int y = compute(x);\n\
+    printf(\"answer %d\\n\", y);\n\
+    return 0;\n\
+}\n";
+
+/// Compile `DEBUG_PROGRAM` with debug info. A machine without gdb or gcc fails
+/// here, loudly: these tests do not pass by skipping.
+fn build_debug_program(dir: &Path) {
+    let gdb = std::process::Command::new("gdb").arg("--version").output();
+    assert!(
+        gdb.is_ok_and(|out| out.status.success()),
+        "gdb is not installed; install it (apt-get install gdb) to run the debug tests"
+    );
+    fs::write(dir.join("prog.c"), DEBUG_PROGRAM).unwrap();
+    let built = std::process::Command::new("gcc")
+        .args(["-g", "-O0", "-o", "prog", "prog.c"])
+        .current_dir(dir)
+        .output()
+        .unwrap_or_else(|error| {
+            panic!("gcc is not installed ({error}); install it (apt-get install gcc)")
+        });
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+}
+
+fn debug_script() -> Vec<ScriptStep> {
+    vec![
+        tool("debug", serde_json::json!({"action": "start", "program": "prog"})),
+        tool("debug", serde_json::json!({"action": "set_breakpoint", "file": "prog.c", "line": 4})),
+        tool("debug", serde_json::json!({"action": "continue"})),
+        tool("debug", serde_json::json!({"action": "stack"})),
+        tool("debug", serde_json::json!({"action": "locals"})),
+        tool("debug", serde_json::json!({"action": "locals", "frame": 1})),
+        tool("debug", serde_json::json!({"action": "evaluate", "expression": "a + result"})),
+        tool("debug", serde_json::json!({"action": "step_over"})),
+        tool("debug", serde_json::json!({"action": "locals", "frame": 0})),
+        tool("debug", serde_json::json!({"action": "stop"})),
+        done(),
+    ]
+}
+
+fn assert_debug_run_saw_the_programs_values(application: &App, session: &str) {
+    let results = events_of(application, session, "tool_result");
+    assert_eq!(results.len(), 10, "{results:?}");
+    let text = |at: usize| {
+        assert_eq!(results[at]["is_error"], false, "{}", results[at]);
+        results[at]["output"].as_str().unwrap().to_string()
+    };
+    assert!(text(0).contains("stopped at the start of main"), "{}", text(0));
+    assert!(text(1).contains("set at prog.c:4"), "{}", text(1));
+    let hit = text(2);
+    assert!(hit.contains("stopped: breakpoint") && hit.contains("#0 compute at prog.c:4"), "{hit}");
+    let stack = text(3);
+    assert!(
+        stack.contains("#0 compute at prog.c:4") && stack.contains("#1 main at prog.c:9"),
+        "{stack}"
+    );
+    let inner = text(4);
+    assert!(inner.contains("a=42") && inner.contains("result=84"), "{inner}");
+    assert!(text(5).contains("x=42"), "{}", text(5));
+    assert!(text(6).contains("a + result = 126"), "{}", text(6));
+    let stepped = text(7);
+    assert!(stepped.contains("#0 compute at prog.c:5"), "{stepped}");
+    assert!(text(8).contains("result=86"), "{}", text(8));
+    assert!(text(9).contains("stopped"), "{}", text(9));
+    // The run ended with the session already stopped, and nothing is left.
+    assert_eq!(beast_tools::debug_session_count(session), 0);
+}
+
+#[tokio::test]
+async fn the_model_can_debug_a_real_program_and_read_its_values() {
+    let dir = workspace();
+    build_debug_program(dir.path());
+    let application = app(dir.path());
+    let mut request = RunRequest::task("find out what compute returns for 42");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(debug_script());
+    let report = application.run(request).await.unwrap();
+    assert_debug_run_saw_the_programs_values(&application, &report.session_id);
+}
+
+// Needs bubblewrap, which only exists on Linux.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_debugger_runs_inside_the_filesystem_sandbox_when_it_is_on() {
+    let dir = workspace();
+    build_debug_program(dir.path());
+    let mut application = app(dir.path());
+    application.config.filesystem_sandbox = true;
+    let mut request = RunRequest::task("find out what compute returns for 42");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(debug_script());
+    let report = application.run(request).await.unwrap();
+    assert_debug_run_saw_the_programs_values(&application, &report.session_id);
+}
+
+#[tokio::test]
+async fn a_debugger_left_running_dies_with_the_run() {
+    let dir = workspace();
+    build_debug_program(dir.path());
+    let application = app(dir.path());
+    let mut request = RunRequest::task("start and walk away");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        tool("debug", serde_json::json!({"action": "start", "program": "prog"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], false, "{}", results[0]);
+    assert_eq!(beast_tools::debug_session_count(&report.session_id), 0);
+}
+
+#[tokio::test]
+async fn debug_start_is_refused_when_the_run_may_not_exec() {
+    let dir = workspace();
+    let _ = app(dir.path());
+    let path = dir.path().join(".beast/config.toml");
+    let base = fs::read_to_string(&path).unwrap();
+    fs::write(&path, base.replace("deny = []", "deny = [\"exec\"]")).unwrap();
+    let application = App::open(dir.path()).unwrap();
+    assert!(!application.config.policy_for(dir.path()).allows(&Capability::Exec));
+    // The program exists and, if it ran, would leave a mark.
+    fs::write(dir.path().join("prog"), "#!/bin/sh\necho ran > ran.txt\n").unwrap();
+    let mut request = RunRequest::task("debug it");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        tool("debug", serde_json::json!({"action": "start", "program": "prog"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results[0]["is_error"], true, "{}", results[0]);
+    assert!(
+        results[0]["output"].as_str().unwrap().contains("Exec is not granted"),
+        "{}",
+        results[0]
+    );
+    assert!(!dir.path().join("ran.txt").exists());
+    assert_eq!(beast_tools::debug_session_count(&report.session_id), 0);
+}
+
+#[test]
+fn the_debug_tool_is_offered_except_to_a_lightweight_task() {
+    assert!(visible_tool_names(&ExecutionProfile::Standard).contains(&"debug"));
+    assert!(!visible_tool_names(&ExecutionProfile::Lightweight).contains(&"debug"));
+}
+
 #[tokio::test]
 async fn the_code_index_sees_a_file_written_between_two_questions_in_one_run() {
     let dir = workspace();
