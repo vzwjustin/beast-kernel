@@ -2132,3 +2132,26 @@ fn output_to_a_reader_that_left_ends_quietly_without_a_panic() {
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert_eq!(output.status.code(), Some(141), "{stderr}");
 }
+
+#[test]
+fn sbom_prints_a_bill_of_materials_from_the_lockfile_and_fails_without_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = beast(dir.path(), &["sbom"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cargo generate-lockfile"));
+
+    std::fs::write(
+        dir.path().join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"itoa\"\nversion = \"1.0.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aaaa\"\n",
+    )
+    .unwrap();
+    let printed = beast(dir.path(), &["sbom"]);
+    assert!(printed.status.success(), "{}", String::from_utf8_lossy(&printed.stderr));
+    let bom = json_of(&printed);
+    assert_eq!(bom["bomFormat"], "CycloneDX");
+    assert_eq!(bom["components"][0]["purl"], "pkg:cargo/itoa@1.0.0");
+    assert_eq!(bom["components"][0]["hashes"][0]["content"], "aaaa");
+    // The command only reads: nothing was written beside the lockfile.
+    assert!(!dir.path().join(".beast").exists());
+}

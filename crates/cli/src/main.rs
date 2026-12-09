@@ -316,6 +316,8 @@ enum Commands {
         #[arg(long)]
         definitions: Option<String>,
     },
+    /// Print a CycloneDX bill of materials for the workspace's Cargo.lock.
+    Sbom,
     /// Print source lines that contain a literal query.
     Search {
         /// Literal text to find. An empty string is rejected.
@@ -1006,6 +1008,11 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                     }),
                 );
             }
+            Ok(0)
+        }
+        Commands::Sbom => {
+            let bom = beast_runtime::sbom(&workspace)?;
+            println!("{}", serde_json::to_string_pretty(&bom).unwrap_or_default());
             Ok(0)
         }
         Commands::Search { query } => search_workspace(&workspace, &query),
