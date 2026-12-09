@@ -118,6 +118,91 @@ impl App {
         }))
     }
 
+    /// Why a session ended the way it did, from its stored events and
+    /// certificate: the events that stop or redirect a run, the checks the
+    /// contract did not accept, and the last tool errors. Read-only; no model
+    /// is asked, and each line is something the record shows.
+    pub fn debug_report(&self, session_id: &str) -> Result<Value> {
+        /// Event kinds that stop, redirect or limit a run, and what each means.
+        const NOTABLE: &[(&str, &str)] = &[
+            ("stagnation", "an identical tool call, or six identical tool errors, stopped the run"),
+            (
+                "stagnation_warning",
+                "the same tool error repeated and a note was added to the result",
+            ),
+            ("budget_exhausted", "a budget limit ended the run"),
+            ("capability_denied", "the policy refused a tool call"),
+            ("claim_conflict", "another session held a file this run tried to write"),
+            ("delegation_denied", "a sub-agent was refused"),
+            ("provider_failure", "the provider returned an error"),
+            ("provider_failover", "another model of the same provider took over after a failure"),
+            ("output_truncated", "the model reached its reply cap"),
+            ("model_escalated", "the contract rejected the work and a stronger model continued"),
+            ("escalation_stopped", "escalation ended"),
+            ("session_resumed", "the session was resumed"),
+            ("lesson_candidate", "a rejected run was fixed and a candidate lesson was recorded"),
+        ];
+        const CUT: usize = 300;
+        let cut = |text: &str| -> String {
+            let redacted = beast_kernel::redact(text);
+            let mut head: String = redacted.chars().take(CUT).collect();
+            if redacted.chars().count() > CUT {
+                head.push_str("...");
+            }
+            head
+        };
+        let session = self.store.session(session_id)?;
+        let task = self.store.task_for_session(session_id)?;
+        let certificate = self.store.certificate(&task.id)?;
+        let events = self.store.events(session_id)?;
+        let mut notable = Vec::new();
+        let mut errors = Vec::new();
+        let mut error_counts = std::collections::BTreeMap::<String, u32>::new();
+        for event in &events {
+            if let Some((_, meaning)) = NOTABLE.iter().find(|(kind, _)| *kind == event.kind) {
+                notable.push(json!({
+                    "event": event.id,
+                    "kind": event.kind,
+                    "meaning": meaning,
+                    "payload": cut(&event.payload.to_string()),
+                }));
+            }
+            if event.kind == "tool_result" && event.payload["is_error"] == true {
+                let name = event.payload["name"].as_str().unwrap_or("?").to_string();
+                *error_counts.entry(name.clone()).or_default() += 1;
+                errors.push(json!({
+                    "event": event.id,
+                    "tool": name,
+                    "exit_code": event.payload["exit_code"],
+                    "output": cut(event.payload["output"].as_str().unwrap_or("")),
+                }));
+            }
+        }
+        let skip = errors.len().saturating_sub(5);
+        let last_errors: Vec<Value> = errors.into_iter().skip(skip).collect();
+        let unmet: Vec<Value> = certificate
+            .iter()
+            .flat_map(|item| &item.verification)
+            .filter(|check| check.status != beast_kernel::CheckStatus::Satisfied)
+            .map(|check| {
+                json!({"id": check.id, "status": format!("{:?}", check.status), "detail": cut(&check.detail)})
+            })
+            .collect();
+        Ok(json!({
+            "session_id": session_id,
+            "status": session.status,
+            "model": session.model,
+            "objective": cut(&task.objective),
+            "verdict": certificate.as_ref().map(|item| item.verdict.to_string()),
+            "no_certificate": certificate.is_none(),
+            "unmet_checks": unmet,
+            "new_failures": certificate.as_ref().map(|item| item.new_failures.clone()).unwrap_or_default(),
+            "notable_events": notable,
+            "tool_errors_by_tool": error_counts,
+            "last_tool_errors": last_errors,
+        }))
+    }
+
     /// Two sessions side by side, with the fields that differ named.
     pub fn compare(&self, left: &str, right: &str) -> Result<Value> {
         let side = |id: &str| -> Result<Value> {

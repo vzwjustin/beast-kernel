@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+CLI:
+
+- New: `beast debug <session>` explains how a stored session ended, from its events and certificate and without asking a model: the events that stop, redirect or limit a run (stagnation, budget, a denied capability, a claim conflict, a provider failure or failover, a truncated reply, an escalation, a resume) each with a one-line meaning and its redacted payload; the checks the contract did not accept; new failing tests; tool errors counted by tool; and the last five tool errors with their output cut to 300 characters. Reading it appends no event. Acceptance tests on a stalled run and on a rejected run, and a CLI test on a stalled session and an unknown id.
+
 Failure immunity:
 
 - New: `beast lessons list --candidates` prints only the lessons that have no invariant yet, so a person can find the candidates a run recorded. One CLI test.

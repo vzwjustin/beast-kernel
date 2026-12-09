@@ -324,6 +324,61 @@ async fn budget_stops_a_runaway_tool_loop() {
 }
 
 #[tokio::test]
+async fn debug_explains_a_stalled_run_from_its_record_and_changes_nothing() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("investigate the same file");
+    let read = ScriptStep::Tool {
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path": "missing.txt"}),
+    };
+    request.script = Some(vec![read.clone(), read.clone(), read.clone(), read]);
+    let stalled = application.run(request).await.unwrap();
+    let before = application.store.events(&stalled.session_id).unwrap().len();
+
+    let report = application.debug_report(&stalled.session_id).unwrap();
+    assert_eq!(report["status"], "blocked");
+    let kinds: Vec<&str> = report["notable_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"stagnation"), "{kinds:?}");
+    let stop = report["notable_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "stagnation")
+        .unwrap();
+    assert!(stop["meaning"].as_str().unwrap().contains("stopped the run"));
+    // The failed reads are listed by tool, with the output the tool gave.
+    assert!(report["tool_errors_by_tool"]["read_file"].as_u64().unwrap() >= 1, "{report}");
+    let last = report["last_tool_errors"].as_array().unwrap();
+    assert!(!last.is_empty() && last.len() <= 5, "{report}");
+    assert_eq!(last[0]["tool"], "read_file");
+    // No contract ran, so there is no certificate to read checks from.
+    assert!(report["unmet_checks"].as_array().unwrap().is_empty());
+    // Reading the record writes nothing to it, and an unknown id fails.
+    assert_eq!(application.store.events(&stalled.session_id).unwrap().len(), before);
+    assert!(application.debug_report("no-such-session").is_err());
+}
+
+#[tokio::test]
+async fn debug_lists_the_checks_a_rejected_run_missed_and_the_escalation() {
+    let dir = workspace();
+    let application = escalating_app(dir.path(), 0);
+    let report = application.run(demo_request("return a * b", &["return a + b"])).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Rejected, "{report:?}");
+    let debug = application.debug_report(&report.session_id).unwrap();
+    assert_eq!(debug["verdict"], "rejected");
+    let unmet = debug["unmet_checks"].as_array().unwrap();
+    assert_eq!(unmet.len(), 1, "{debug}");
+    assert_eq!(unmet[0]["id"], "body");
+    assert_eq!(unmet[0]["status"], "Unmet");
+}
+
+#[tokio::test]
 async fn repeated_calls_stall_but_stress_commands_get_more_room() {
     let dir = workspace();
     let application = app(dir.path());

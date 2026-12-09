@@ -42,6 +42,31 @@ fn doctor_reports_unavailable_capabilities_and_a_scripted_run_stays_single_agent
 }
 
 #[test]
+fn debug_names_the_stop_of_a_stalled_session_and_fails_on_an_unknown_one() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let script = dir.path().join("script.json");
+    let call = r#"{"type":"tool","name":"read_file","arguments":{"path":"missing.txt"}}"#;
+    std::fs::write(&script, format!("[{call},{call},{call},{call}]")).unwrap();
+    let run = beast(
+        dir.path(),
+        &["run", "--task", "read it", "--script", script.to_str().unwrap(), "--json"],
+    );
+    let session = json_of(&run)["session_id"].as_str().unwrap().to_string();
+
+    let debug = beast(dir.path(), &["debug", &session, "--json"]);
+    assert!(debug.status.success(), "{}", String::from_utf8_lossy(&debug.stderr));
+    let report = json_of(&debug);
+    assert_eq!(report["status"], "blocked");
+    assert!(report["notable_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["kind"] == "stagnation"));
+    assert!(!beast(dir.path(), &["debug", "no-such-session"]).status.success());
+}
+
+#[test]
 fn subscriptions_probe_official_clis_and_connect_does_not_spawn_an_empty_login() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");

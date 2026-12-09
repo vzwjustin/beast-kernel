@@ -165,6 +165,8 @@ enum Commands {
     Tokens { session: String },
     /// Show a session's certificate and re-check the event chain and the certificate hash.
     Inspect { session: String },
+    /// Explain how a session ended: the events that stopped or redirected it, the unmet checks, the last tool errors.
+    Debug { session: String },
     /// Show two sessions side by side and name the fields that differ.
     Compare { left: String, right: String },
     /// List skills in .beast/skills and the capabilities the policy grants each one.
@@ -654,6 +656,11 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Tokens { session } => {
             let application = App::open(&workspace)?;
             print_value(cli.json, &application.token_report(&session)?);
+            Ok(0)
+        }
+        Commands::Debug { session } => {
+            let application = App::open(&workspace)?;
+            print_value(cli.json, &application.debug_report(&session)?);
             Ok(0)
         }
         Commands::Inspect { session } => {
