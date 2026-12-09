@@ -38,3 +38,11 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace --no-fail-fast
+      # `beast sbom` output must stay valid CycloneDX 1.5. The library is
+      # pinned so a schema bump cannot turn this red without a change here.
+      - name: SBOM schema
+        run: |
+          python3 -m venv "$RUNNER_TEMP/sbom-venv"
+          "$RUNNER_TEMP/sbom-venv/bin/pip" install --quiet 'cyclonedx-python-lib[json-validation]==11.14.0'
+          cargo run --quiet --bin beast -- sbom > "$RUNNER_TEMP/sbom.json"
+          "$RUNNER_TEMP/sbom-venv/bin/python" -I .github/scripts/validate_sbom.py "$RUNNER_TEMP/sbom.json"

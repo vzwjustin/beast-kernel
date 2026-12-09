@@ -70,6 +70,32 @@ fn debug_names_the_stop_of_a_stalled_session_and_fails_on_an_unknown_one() {
 }
 
 #[test]
+fn intent_lists_the_task_as_version_one_and_flags_a_stray_file() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let script = dir.path().join("script.json");
+    let write = |path: &str| {
+        format!(
+            r#"{{"type":"tool","name":"write_file","arguments":{{"path":"{path}","content":"x\n"}}}}"#
+        )
+    };
+    std::fs::write(&script, format!("[{},{}]", write("notes/a.txt"), write("stray.txt"))).unwrap();
+    let run = beast(
+        dir.path(),
+        &["run", "--task", "create notes/a.txt", "--script", script.to_str().unwrap(), "--json"],
+    );
+    let session = json_of(&run)["session_id"].as_str().unwrap().to_string();
+
+    let intent = beast(dir.path(), &["intent", &session, "--json"]);
+    assert!(intent.status.success(), "{}", String::from_utf8_lossy(&intent.stderr));
+    let report = json_of(&intent);
+    assert_eq!(report["versions"][0]["version"], 1);
+    assert_eq!(report["versions"][0]["paths"][0], "notes/a.txt");
+    assert_eq!(report["drift"]["outside_the_instructions"], serde_json::json!(["stray.txt"]));
+    assert!(!beast(dir.path(), &["intent", "no-such-session"]).status.success());
+}
+
+#[test]
 fn subscriptions_probe_official_clis_and_connect_does_not_spawn_an_empty_login() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");
@@ -2530,6 +2556,22 @@ fn compete_ranks_candidate_diffs_by_a_test_command_and_applies_nothing() {
     assert_eq!(report["ranking"][0]["name"], "right");
     assert_eq!(report["ranking"][1]["verified"], false);
     assert_eq!(std::fs::read_to_string(dir.path().join("answer.txt")).unwrap(), "0\n");
+    // Testing both at once gives the same ranking.
+    let output = beast(
+        dir.path(),
+        &[
+            "--json",
+            "compete",
+            "--jobs",
+            "2",
+            "--test-command",
+            "sh check.sh",
+            "wrong.diff",
+            "right.diff",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(json_of(&output)["ranking"][0]["name"], "right");
 
     // With only wrong candidates there is no winner, and the exit says so.
     patch("also-wrong", "40");
@@ -2542,6 +2584,53 @@ fn compete_ranks_candidate_diffs_by_a_test_command_and_applies_nothing() {
     // One diff is not a competition.
     let output = beast(dir.path(), &["compete", "--test-command", "true", "right.diff"]);
     assert!(!output.status.success());
+}
+
+#[test]
+fn conflicts_exits_zero_for_disjoint_diffs_and_names_the_collision_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::write(
+        dir.path().join("lib.rs"),
+        "pub fn one() -> i32 {\n    1\n}\n\npub fn two() -> i32 {\n    2\n}\n",
+    )
+    .unwrap();
+    commit_all(dir.path(), "base");
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let patch = |name: &str, line: u32, from: &str, to: &str| {
+        std::fs::write(
+            dir.path().join(format!("{name}.diff")),
+            format!("--- a/lib.rs\n+++ b/lib.rs\n@@ -{line} +{line} @@\n-    {from}\n+    {to}\n"),
+        )
+        .unwrap();
+    };
+    patch("first", 2, "1", "10");
+    patch("second", 6, "2", "20");
+    patch("third", 2, "1", "11");
+
+    let output = beast(dir.path(), &["--json", "conflicts", "first.diff", "second.diff"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(json_of(&output)["clean"], true);
+
+    let output = beast(dir.path(), &["--json", "conflicts", "first.diff", "third.diff"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["steps"][1]["applies"], false, "{report}");
+    assert_eq!(report["overlaps"][0]["shared"][0], "lib.rs:one");
+    // The text form says which one collided, and nothing reached the workspace.
+    let text = beast(dir.path(), &["conflicts", "first.diff", "third.diff"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("third: does not apply"));
+    assert!(std::fs::read_to_string(dir.path().join("lib.rs")).unwrap().contains("    1\n"));
+    // One diff is not a batch.
+    assert!(!beast(dir.path(), &["conflicts", "first.diff"]).status.success());
+    // A workspace that was never initialized says what to run.
+    let bare = tempfile::tempdir().unwrap();
+    for name in ["a.diff", "b.diff"] {
+        std::fs::write(bare.path().join(name), "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-1\n+2\n").unwrap();
+    }
+    let output = beast(bare.path(), &["conflicts", "a.diff", "b.diff"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("beast init"), "{output:?}");
 }
 
 const MUTATE_SOURCE: &str =

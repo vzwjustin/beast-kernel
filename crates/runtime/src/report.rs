@@ -41,7 +41,33 @@ impl App {
     /// estimate or as reported by the provider.
     pub fn token_report(&self, session_id: &str) -> Result<Value> {
         self.store.session(session_id)?;
-        let usage = rebuild_transcript(&self.store.events(session_id)?)?.usage;
+        let events = self.store.events(session_id)?;
+        let usage = rebuild_transcript(&events)?.usage;
+        // A request that starts with every message of the one before it can be
+        // served from a provider's prompt cache; one that does not has had an
+        // earlier message changed, removed or reordered (compaction, a new
+        // system text, a model change). Only requests with a previous one in the
+        // same leg are measured: a session's first request, and the first after
+        // a resume, have none.
+        let mut measured = 0u64;
+        let mut broken = Vec::new();
+        for event in events.iter().filter(|event| event.kind == "model_request") {
+            let (Some(previous), Some(shared)) = (
+                event.payload["previous_messages"].as_u64(),
+                event.payload["shared_prefix_messages"].as_u64(),
+            ) else {
+                continue;
+            };
+            measured += 1;
+            if shared < previous {
+                broken.push(json!({
+                    "event": event.id,
+                    "previous_messages": previous,
+                    "shared_prefix_messages": shared,
+                    "messages": event.payload["messages"],
+                }));
+            }
+        }
         let saved = usage.filter_bytes_in.saturating_sub(usage.filter_bytes_out);
         Ok(json!({
             "session_id": session_id,
@@ -58,6 +84,12 @@ impl App {
                 "output_tokens": usage.actual_output_tokens,
                 "cached_tokens": usage.cached_tokens,
                 "cost_micros": usage.actual_cost_micros,
+            },
+            "prompt_prefix": {
+                "requests_measured": measured,
+                "extended_the_previous_request": measured - broken.len() as u64,
+                "changed_an_earlier_message": broken,
+                "note": "compares the messages this program sends, as stored JSON; it does not know a provider's cache breakpoints, tokenization or time-to-live, so a request that extends the previous one may still miss a provider's cache. Compare with provider_reported.cached_tokens",
             },
             "shell_filter": {
                 "bytes_in": usage.filter_bytes_in,

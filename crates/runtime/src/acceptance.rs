@@ -365,6 +365,92 @@ async fn debug_explains_a_stalled_run_from_its_record_and_changes_nothing() {
 }
 
 #[tokio::test]
+async fn intent_lists_requirement_versions_and_files_no_instruction_points_at() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let write = |path: &str| ScriptStep::Tool {
+        name: "write_file".into(),
+        arguments: serde_json::json!({"path": path, "content": "x\n"}),
+    };
+    let mut request = RunRequest::task("create notes/a.txt with one line");
+    request.script = Some(vec![write("notes/a.txt"), write("stray.txt"), done()]);
+    let first = application.run(request).await.unwrap();
+    let before = application.store.events(&first.session_id).unwrap().len();
+
+    let report = application.intent_report(&first.session_id).unwrap();
+    assert_eq!(report["versions"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["versions"][0]["kind"], "task");
+    assert_eq!(report["versions"][0]["paths"][0], "notes/a.txt");
+    assert_eq!(report["drift"]["assessable"], true);
+    // notes/a.txt is named; stray.txt is in another directory under another name.
+    assert_eq!(report["drift"]["outside_the_instructions"], serde_json::json!(["stray.txt"]));
+    // Reading the record writes nothing to it.
+    assert_eq!(application.store.events(&first.session_id).unwrap().len(), before);
+
+    // A follow-up is version 2, and what it names is no longer outside.
+    let mut follow = RunRequest::task("");
+    follow.follow_up = Some("also keep stray.txt".into());
+    follow.script = Some(vec![done()]);
+    application.resume(&first.session_id, follow).await.unwrap();
+    let report = application.intent_report(&first.session_id).unwrap();
+    let versions = report["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2, "{report}");
+    assert_eq!(versions[1]["version"], 2);
+    assert_eq!(versions[1]["kind"], "follow_up");
+    assert_eq!(versions[1]["mandatory"], true);
+    assert!(report["drift"]["outside_the_instructions"].as_array().unwrap().is_empty());
+
+    // An instruction that names no file or directory cannot be drifted from.
+    let mut vague = RunRequest::task("make it better");
+    vague.script = Some(vec![write("whatever.txt"), done()]);
+    let vague = application.run(vague).await.unwrap();
+    let report = application.intent_report(&vague.session_id).unwrap();
+    assert_eq!(report["drift"]["assessable"], false);
+    assert!(report["drift"]["outside_the_instructions"].as_array().unwrap().is_empty());
+    assert!(application.intent_report("no-such-session").is_err());
+}
+
+#[tokio::test]
+async fn tokens_reports_that_a_new_file_observation_changes_the_system_message() {
+    let dir = workspace();
+    fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("read the file, then list the directory");
+    let read = tool("read_file", serde_json::json!({"path": "a.txt"}));
+    request.script = Some(vec![read, tool("list_files", serde_json::json!({"path": "."})), done()]);
+    let report = application.run(request).await.unwrap();
+    let requests = events_of(&application, &report.session_id, "model_request");
+    assert_eq!(requests.len(), 3);
+    // The first request of a leg has nothing before it to compare with.
+    assert!(requests[0]["shared_prefix_messages"].is_null(), "{}", requests[0]);
+    assert_eq!(requests[0]["previous_messages"], serde_json::Value::Null);
+
+    // Reading the file records an observation that joins the system message, so
+    // the second request does not start with the first one's messages (the
+    // system message is the first of them). The third adds only to the end.
+    let compiled = events_of(&application, &report.session_id, "context_compiled");
+    assert!(
+        compiled[1]["selected"].as_array().unwrap().len()
+            > compiled[0]["selected"].as_array().unwrap().len(),
+        "{compiled:?}"
+    );
+    assert_eq!(requests[1]["shared_prefix_messages"], 0, "{}", requests[1]);
+    assert_eq!(
+        requests[2]["shared_prefix_messages"], requests[2]["previous_messages"],
+        "{}",
+        requests[2]
+    );
+
+    let tokens = application.token_report(&report.session_id).unwrap();
+    let prefix = &tokens["prompt_prefix"];
+    assert_eq!(prefix["requests_measured"], 2, "{tokens}");
+    assert_eq!(prefix["extended_the_previous_request"], 1, "{tokens}");
+    let broken = prefix["changed_an_earlier_message"].as_array().unwrap();
+    assert_eq!(broken.len(), 1, "{tokens}");
+    assert_eq!(broken[0]["shared_prefix_messages"], 0);
+}
+
+#[tokio::test]
 async fn debug_lists_the_checks_a_rejected_run_missed_and_the_escalation() {
     let dir = workspace();
     let application = escalating_app(dir.path(), 0);
@@ -1503,6 +1589,87 @@ async fn a_resumed_rejected_run_escalates_when_allowed_and_a_named_model_does_no
 }
 
 #[tokio::test]
+async fn a_run_stopped_for_repeating_itself_continues_on_a_stronger_model_when_allowed() {
+    let dir = workspace();
+    let application = escalating_app(dir.path(), 1);
+    let mut request = demo_request("return a + b", &["return a + b"]);
+    // The first leg repeats the same failing read until it is stopped.
+    let read = ScriptStep::Tool {
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path": "missing.txt"}),
+    };
+    request.script = Some(vec![read.clone(), read.clone(), read]);
+    let report = application.run(request).await.unwrap();
+    assert_eq!(report.verdict, Verdict::Verified, "{report:?}");
+    let id = &report.session_id;
+    assert_eq!(events_of(&application, id, "stagnation").len(), 1);
+    let escalated = events_of(&application, id, "model_escalated");
+    assert_eq!(escalated.len(), 1, "{escalated:?}");
+    assert_eq!(escalated[0]["to"], "mock-premium");
+    // What the model reads says it repeated itself, as data and not an instruction.
+    let resumed = &events_of(&application, id, "session_resumed")[0];
+    let message = resumed["continuation"].as_str().unwrap();
+    assert!(
+        message.contains("repeating itself") && message.contains("not an instruction"),
+        "{message}"
+    );
+    assert!(!message.contains("rejected your work"), "{message}");
+    // No contract rejection happened, so no lesson candidate is recorded.
+    assert!(events_of(&application, id, "lesson_candidate").is_empty());
+}
+
+#[tokio::test]
+async fn a_stagnated_run_is_not_continued_when_escalation_is_off_or_it_stalls_again() {
+    let read = ScriptStep::Tool {
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path": "missing.txt"}),
+    };
+    let stalled = vec![read.clone(), read.clone(), read.clone()];
+    // Off: it stays blocked, as before.
+    let dir = workspace();
+    let application = escalating_app(dir.path(), 0);
+    let mut request = demo_request("return a + b", &[]);
+    request.script = Some(stalled.clone());
+    let report = application.run(request).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Blocked, "{report:?}");
+    assert!(events_of(&application, &report.session_id, "model_escalated").is_empty());
+
+    // On, but the stronger model repeats the same call: it stops there, not on a third tier.
+    let dir = workspace();
+    let application = escalating_app(dir.path(), 3);
+    let mut request = demo_request("return a + b", &[]);
+    request.script = Some(stalled.clone());
+    request.escalation_scripts = vec![stalled];
+    let report = application.run(request).await.unwrap();
+    assert_ne!(report.verdict, Verdict::Verified, "{report:?}");
+    let id = &report.session_id;
+    assert_eq!(events_of(&application, id, "model_escalated").len(), 1);
+    assert_eq!(events_of(&application, id, "stagnation").len(), 2);
+    let stopped = &events_of(&application, id, "escalation_stopped")[0];
+    assert!(stopped["reason"].as_str().unwrap().contains("repeating itself"), "{stopped}");
+}
+
+#[tokio::test]
+async fn an_escalated_leg_after_a_follow_up_is_charged_like_the_follow_up_leg() {
+    let dir = workspace();
+    let mut application = escalating_app(dir.path(), 0);
+    let budget = Budget { max_requests: 5, ..Budget::default() };
+    let mut first = demo_request("return a * b", &[]);
+    first.budget = Some(budget.clone());
+    let first = application.run(first).await.unwrap();
+    assert_eq!(first.verdict, Verdict::Rejected, "{first:?}");
+    // The first leg spent two requests. The follow-up gets a fresh budget of
+    // five, spends two, and the stronger model needs two more: four of five.
+    application.config.max_escalations = 1;
+    let mut again = demo_request("return a * b", &["return a + b"]);
+    again.budget = Some(budget);
+    again.follow_up = Some("The contract rejected the last attempt; fix it.".into());
+    let resumed = application.resume(&first.session_id, again).await.unwrap();
+    assert_eq!(resumed.verdict, Verdict::Verified, "{resumed:?}");
+    assert_eq!(events_of(&application, &first.session_id, "model_escalated").len(), 1);
+}
+
+#[tokio::test]
 async fn an_escalation_buys_no_new_budget() {
     let dir = workspace();
     let application = escalating_app(dir.path(), 1);
@@ -1620,6 +1787,35 @@ async fn the_model_can_ask_the_code_index_during_a_run() {
     assert!(results[1]["output"].as_str().unwrap().contains("src/main.rs:4 add"), "{}", results[1]);
     assert!(results[2]["output"].as_str().unwrap().contains("no match"), "{}", results[2]);
     assert_eq!(results[3]["is_error"], true, "{}", results[3]);
+}
+
+#[tokio::test]
+async fn the_model_can_read_a_definitions_source_from_the_code_index() {
+    let dir = workspace();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("src/math.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+    )
+    .unwrap();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("read add");
+    request.profile = Some(ExecutionProfile::Standard);
+    request.script = Some(vec![
+        tool("code_index", serde_json::json!({"query": "source", "name": "add"})),
+        tool("code_index", serde_json::json!({"query": "source", "name": "no_such_name"})),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    let first = results[0]["output"].as_str().unwrap();
+    assert_eq!(
+        first, "src/math.rs:1-3 add\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}",
+        "{first}"
+    );
+    // Only the one definition came back, not the function after it.
+    assert!(!first.contains("sub"), "{first}");
+    assert!(results[1]["output"].as_str().unwrap().contains("no match"), "{}", results[1]);
 }
 
 #[tokio::test]
@@ -2996,6 +3192,69 @@ async fn a_file_edited_back_and_forth_is_warned_about_once_and_then_stops_the_ru
         })
         .collect();
     assert_eq!(noted, [false, false, false, true, false, false]);
+}
+
+/// A shell call that prints `head` and then a libtest failure line for each
+/// test in `failing`, and exits non-zero, like a failing test run.
+fn failing_run(head: &str, failing: &[&str]) -> beast_provider::ScriptStep {
+    let lines: String = failing.iter().map(|name| format!("test {name} ... FAILED\\n")).collect();
+    tool("shell", serde_json::json!({"command": format!("printf '{head}\\n{lines}'; exit 1")}))
+}
+
+#[tokio::test]
+async fn the_same_tests_failing_three_runs_in_a_row_get_one_note_and_the_run_goes_on() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("make the tests pass");
+    // The heads differ, so the identical-error streak never builds; the
+    // failing test names are what repeats.
+    request.script = Some(vec![
+        failing_run("first try", &["parse::empty"]),
+        failing_run("second try", &["parse::empty"]),
+        failing_run("third try", &["parse::empty"]),
+        failing_run("fourth try", &["parse::empty"]),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    let results = events_of(&application, &report.session_id, "tool_result");
+    assert_eq!(results.len(), 4);
+    let warnings = events_of(&application, &report.session_id, "stagnation_warning");
+    assert_eq!(warnings.len(), 1, "one note for the streak, not one per run");
+    assert_eq!(warnings[0]["id"], results[2]["id"]);
+    assert_eq!(warnings[0]["failing_tests"], serde_json::json!(["parse::empty"]));
+    assert_eq!(warnings[0]["runs"], 3);
+    assert!(events_of(&application, &report.session_id, "stagnation").is_empty());
+    // A resume rebuilds the transcript with the note on the third result only.
+    let events = application.store.events(&report.session_id).unwrap();
+    let recorded = crate::engine::rebuild_transcript(&events).unwrap();
+    let noted: Vec<bool> = recorded
+        .messages
+        .iter()
+        .filter_map(|message| match &message.blocks[0] {
+            beast_kernel::ContentBlock::ToolResult { output, .. } => {
+                Some(output.contains("[harness] The same tests failed in 3 test runs"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(noted, [false, false, true, false]);
+}
+
+#[tokio::test]
+async fn a_changing_set_of_failing_tests_is_progress_and_gets_no_note() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("make the tests pass");
+    request.script = Some(vec![
+        failing_run("first try", &["a::one", "a::two", "a::three"]),
+        failing_run("second try", &["a::two", "a::three"]),
+        failing_run("third try", &["a::three"]),
+        failing_run("fourth try", &["a::four"]),
+        done(),
+    ]);
+    let report = application.run(request).await.unwrap();
+    assert_eq!(events_of(&application, &report.session_id, "tool_result").len(), 4);
+    assert!(events_of(&application, &report.session_id, "stagnation_warning").is_empty());
 }
 
 #[tokio::test]

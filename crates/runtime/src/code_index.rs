@@ -15,8 +15,10 @@ pub(crate) const CODE_INDEX: &str = "code_index";
 
 pub(crate) const DESCRIPTION: &str =
     "Ask the code index instead of reading files. query \"definitions\" lists where name is \
-     defined, \"callers\" lists where name is called, and \"impact\" lists the files that import \
-     the file named by name. Each answer line is file:line name. A callers line for a call \
+     defined, \"callers\" lists where name is called, \"impact\" lists the files that import \
+     the file named by name, and \"source\" returns the text of each definition of name, from \
+     its first line to the last line of its syntax node (at most 120 lines each, five definitions), \
+     without its doc comment. Each other answer line is file:line name. A callers line for a call \
      through a path, such as math::add(1, 2), ends with (path math::add); a method call such as \
      obj.add() ends with (method, receiver type unknown), because the index does not know which \
      type's add it reaches. Calls inside standard macros such as assert_eq! and println! are \
@@ -25,12 +27,16 @@ pub(crate) const DESCRIPTION: &str =
 
 /// The most lines one answer returns.
 const ANSWER_LINES: usize = 200;
+/// The most lines of one definition a `source` answer returns, and the most
+/// definitions it returns.
+const SOURCE_LINES: usize = 120;
+const SOURCE_DEFINITIONS: usize = 5;
 
 pub(crate) fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "query": {"type": "string", "description": "definitions, callers, or impact"},
+            "query": {"type": "string", "description": "definitions, callers, impact, or source"},
             "name": {"type": "string", "description": "A symbol name, or for impact a file path"},
         },
         "required": ["query", "name"],
@@ -72,9 +78,19 @@ pub(crate) fn handle(workspace: &Path, arguments: &Value) -> ToolOutput {
         "definitions" => beast_index::definitions_named(&index, name),
         "callers" => beast_index::callers_of(&index, name),
         "impact" => beast_index::impact(&index, name),
+        "source" => {
+            let mut answers =
+                beast_index::definition_sources(&index, workspace, name, SOURCE_LINES);
+            if answers.len() > SOURCE_DEFINITIONS {
+                let more = answers.len() - SOURCE_DEFINITIONS;
+                answers.truncate(SOURCE_DEFINITIONS);
+                answers.push(format!("[{more} more definitions not shown]"));
+            }
+            answers
+        }
         other => {
             return ToolOutput::error(format!(
-                "unknown query \"{other}\": use definitions, callers, or impact"
+                "unknown query \"{other}\": use definitions, callers, impact, or source"
             ))
         }
     };

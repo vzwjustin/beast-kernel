@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use beast_kernel::{BeastError, Result};
@@ -233,22 +233,32 @@ impl Normalizer {
     }
 }
 
-/// Read a pipe to its end, keeping the first `CHANNEL_CAP` bytes.
-fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
-    let (sender, receiver) = mpsc::channel();
+/// A pipe being read on its own thread. The bytes read so far are kept in
+/// `buffer` as they arrive, so they can be taken even if the pipe never ends.
+struct Drain {
+    buffer: Arc<Mutex<Vec<u8>>>,
+    /// Sent to when the pipe reached its end.
+    ended: mpsc::Receiver<()>,
+}
+
+/// Read a pipe to its end on a thread, keeping the first `CHANNEL_CAP` bytes.
+fn drain(mut pipe: impl Read + Send + 'static) -> Drain {
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let (sender, ended) = mpsc::channel();
+    let shared = Arc::clone(&buffer);
     std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut buffer = [0u8; 8192];
-        while let Ok(read) = pipe.read(&mut buffer) {
+        let mut chunk = [0u8; 8192];
+        while let Ok(read) = pipe.read(&mut chunk) {
             if read == 0 {
                 break;
             }
+            let mut kept = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let room = CHANNEL_CAP.saturating_sub(kept.len());
-            kept.extend_from_slice(&buffer[..read.min(room)]);
+            kept.extend_from_slice(&chunk[..read.min(room)]);
         }
-        let _ = sender.send(kept);
+        let _ = sender.send(());
     });
-    receiver
+    Drain { buffer, ended }
 }
 
 /// Run `argv` once on `case` in `dir` and observe it.
@@ -298,12 +308,19 @@ fn observe(argv: &[String], dir: &Path, case: &Case, timeout: Duration) -> Resul
     };
     let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let _ = writer.join();
-    // A grandchild can keep a pipe open after its parent is gone; what was
-    // read so far is not worth waiting for past this.
-    let collect = |receiver: Option<mpsc::Receiver<Vec<u8>>>| {
-        receiver
-            .and_then(|receiver| receiver.recv_timeout(Duration::from_secs(2)).ok())
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    // A grandchild can keep a pipe open after its parent is gone; the output
+    // read until then is kept, and the wait for the rest ends after two seconds.
+    // One deadline covers both pipes, so the wait is two seconds at most.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let collect = |drain: Option<Drain>| {
+        drain
+            .map(|drain| {
+                // Wait for the end of the pipe, then take what arrived, ended or not.
+                let _ =
+                    drain.ended.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                let bytes = drain.buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                String::from_utf8_lossy(&bytes).into_owned()
+            })
             .unwrap_or_default()
     };
     Ok(Observation {
@@ -590,6 +607,14 @@ pub fn suggested_cases(
                 .unwrap_or_else(|_| "[]".into()),
             toml_string(&case.stdin),
         ));
+        if !case.env.is_empty() {
+            let pairs: Vec<String> = case
+                .env
+                .iter()
+                .map(|(key, value)| format!("{} = {}", toml_string(key), toml_string(value)))
+                .collect();
+            text.push_str(&format!("env = {{ {} }}\n", pairs.join(", ")));
+        }
         if let Some(code) = reference.exit_code {
             text.push_str(&format!("expect_exit = {code}\n"));
         }
@@ -774,6 +799,34 @@ mod tests {
         let reparsed =
             FingerprintSpec::from_toml(&format!("candidate = [\"true\"]\n{text}")).unwrap();
         assert_eq!(reparsed.cases[0].expect_stdout.as_deref(), Some(seen["c"].stdout.as_str()));
+    }
+
+    #[test]
+    fn output_written_before_a_background_process_keeps_the_pipe_open_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        // The shell exits at once; the background `sleep` still holds stdout open.
+        let spec = spec("echo out; sleep 4 &", "echo out; sleep 4 &", "[[case]]\nname = \"c\"\n");
+        let started = Instant::now();
+        let seen = observe_reference(&spec, dir.path()).unwrap();
+        assert_eq!(seen["c"].stdout, "out\n", "{:?}", seen["c"]);
+        assert!(started.elapsed() < Duration::from_secs(4), "it waited for the background job");
+    }
+
+    #[test]
+    fn a_suggested_case_keeps_the_env_the_reference_ran_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(
+            "echo \"$FOO\"",
+            "echo other",
+            "[[case]]\nname = \"c\"\nenv = {FOO = \"bar baz\"}\n",
+        );
+        let report = compare_commands(&spec, dir.path()).unwrap();
+        let seen = observe_reference(&spec, dir.path()).unwrap();
+        let text = suggested_cases(&spec, &seen, &report);
+        let reparsed =
+            FingerprintSpec::from_toml(&format!("candidate = [\"true\"]\n{text}")).unwrap();
+        assert_eq!(reparsed.cases[0].env["FOO"], "bar baz");
+        assert_eq!(reparsed.cases[0].expect_stdout.as_deref(), Some("bar baz\n"));
     }
 
     #[test]

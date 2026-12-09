@@ -58,6 +58,12 @@ pub struct Symbol {
     pub kind: String,
     pub path: String,
     pub line: u32,
+    /// The last line of the definition's syntax node, for a definition
+    /// Tree-sitter parsed. `0` when it is not known: a call, or a definition
+    /// the line parser found. It is where the node ends in the text, so a
+    /// definition that carries its doc comment above it starts one or more
+    /// lines after that comment.
+    pub end_line: u32,
     pub relationship: Relationship,
     pub parser: ParserKind,
     /// How a symbol of kind `call` names its callee. [`None`] for a definition.
@@ -472,7 +478,14 @@ fn collect_rust_symbols(path: &str, source: &[u8], node: Node<'_>, index: &mut C
         if node.kind() == "function_item" && rust_test_attribute(node, source) {
             push_test(index, path, &name, node);
         }
-        push_parsed_symbol(index, name, kind, path, node_line(node), ParserKind::TreeSitter);
+        push_parsed_symbol(
+            index,
+            name,
+            kind,
+            path,
+            (node_line(node), node_end_line(node)),
+            ParserKind::TreeSitter,
+        );
     } else if let Some((name, form)) = rust_call(node, source) {
         push_call(index, name, form, path, node_line(node));
     } else if node.kind() == "macro_invocation" {
@@ -602,7 +615,14 @@ fn collect_definitions_and_calls(
         if is_test(path, &name, kind) {
             push_test(index, path, &name, node);
         }
-        push_parsed_symbol(index, name, kind, path, node_line(node), ParserKind::TreeSitter);
+        push_parsed_symbol(
+            index,
+            name,
+            kind,
+            path,
+            (node_line(node), node_end_line(node)),
+            ParserKind::TreeSitter,
+        );
     } else if let Some((name, form)) = call(node, source) {
         push_call(index, name, form, path, node_line(node));
     }
@@ -1024,6 +1044,10 @@ fn node_line(node: Node<'_>) -> u32 {
     u32::try_from(node.start_position().row.saturating_add(1)).unwrap_or(u32::MAX)
 }
 
+fn node_end_line(node: Node<'_>) -> u32 {
+    u32::try_from(node.end_position().row.saturating_add(1)).unwrap_or(u32::MAX)
+}
+
 /// Line-parser symbols for Rust. Used when Tree-sitter returns no tree.
 /// Every symbol recorded here is [`ParserKind::Line`].
 fn parse_rust_lines(path: &str, text: &str, index: &mut CodeIndex) {
@@ -1137,7 +1161,7 @@ fn capture_prefix(path: &str, line: u32, trimmed: &str, prefixes: &[&str], index
             if name.is_empty() {
                 continue;
             }
-            push_parsed_symbol(index, name, prefix.trim(), path, line, ParserKind::Line);
+            push_parsed_symbol(index, name, prefix.trim(), path, (line, 0), ParserKind::Line);
         }
     }
 }
@@ -1147,7 +1171,7 @@ fn push_parsed_symbol(
     name: String,
     kind: &str,
     path: &str,
-    line: u32,
+    (line, end_line): (u32, u32),
     parser: ParserKind,
 ) {
     push_symbol(
@@ -1157,6 +1181,7 @@ fn push_parsed_symbol(
             kind: kind.to_string(),
             path: path.to_string(),
             line,
+            end_line,
             relationship: Relationship::Parsed,
             parser,
             call_form: None,
@@ -1174,6 +1199,7 @@ fn push_call(index: &mut CodeIndex, name: String, form: CallForm, path: &str, li
             kind: "call".to_string(),
             path: path.to_string(),
             line,
+            end_line: 0,
             relationship: Relationship::Inferred,
             parser: ParserKind::TreeSitter,
             call_form: Some(form),
@@ -1403,6 +1429,58 @@ pub fn definitions_named(index: &CodeIndex, name: &str) -> Vec<String> {
     hits
 }
 
+/// The source text of each definition of `name`, read from `root`.
+///
+/// Each answer is a header line, `file:first-last name`, and then the lines of
+/// the definition from its first line to the last line of its syntax node, cut
+/// at `max_lines` with a note saying so. A definition with no recorded end (one
+/// the line parser found) gives only its first line, and the header says the
+/// end is unknown. A file that cannot be read gives the header and says so. The
+/// same file and line are returned once, and an unknown name returns nothing.
+/// A definition's doc comment, written above the node, is not included.
+#[must_use]
+pub fn definition_sources(
+    index: &CodeIndex,
+    root: &Path,
+    name: &str,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut seen = Vec::<(&str, u32)>::new();
+    let mut answers = Vec::new();
+    for symbol in &index.symbols {
+        if symbol.kind == "call" || symbol.name != name {
+            continue;
+        }
+        if seen.iter().any(|(path, line)| *path == symbol.path && *line == symbol.line) {
+            continue;
+        }
+        seen.push((symbol.path.as_str(), symbol.line));
+        let Ok(text) = fs::read_to_string(root.join(&symbol.path)) else {
+            answers.push(format!(
+                "{}:{} {name} (the file could not be read)",
+                symbol.path, symbol.line
+            ));
+            continue;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let start = (symbol.line as usize).saturating_sub(1).min(lines.len());
+        let known = symbol.end_line >= symbol.line && symbol.end_line > 0;
+        let end =
+            if known { (symbol.end_line as usize).min(lines.len()) } else { symbol.line as usize };
+        let end = end.max(start);
+        let shown = end.min(start.saturating_add(max_lines.max(1)));
+        let mut header = format!("{}:{}-{} {name}", symbol.path, symbol.line, end);
+        if !known {
+            header.push_str(" (the end of the definition is not known; first line only)");
+        }
+        if shown < end {
+            header.push_str(&format!(" (cut after {} lines)", shown - start));
+        }
+        answers.push(format!("{header}\n{}", lines[start..shown.min(lines.len())].join("\n")));
+    }
+    answers
+}
+
 /// Groups of indexed files that import each other, directly or through others.
 ///
 /// An import target is text such as `crate::b`, not a path. It is resolved to
@@ -1626,10 +1704,112 @@ fn dependency_package<'a>(
     key
 }
 
+/// The directories that may hold workspace members, and the directory named in
+/// an error when there are none.
+///
+/// A root `Cargo.toml` with `[workspace] members = [...]` decides: each entry
+/// is a directory, or a directory followed by `/*` (every directory directly
+/// under it), minus `exclude` entries. A workspace with no such list falls back
+/// to the directories under `crates/`, or under the workspace itself when there
+/// is no `crates/`. Any other glob (`**`, `?`, `[..]`, or `*` anywhere but the
+/// last segment) and any path that is absolute or contains `..` is an error
+/// rather than a silent skip, so a baseline never lacks a crate it should have.
+fn member_directories(workspace: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let manifest = workspace.join("Cargo.toml");
+    let declared = fs::read_to_string(&manifest)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .and_then(|value| value.get("workspace").cloned())
+        .and_then(|table| {
+            let strings = |key: &str| {
+                table.get(key).and_then(|list| list.as_array()).map(|list| {
+                    list.iter().filter_map(|item| item.as_str().map(str::to_string)).collect()
+                })
+            };
+            let members: Option<Vec<String>> = strings("members");
+            members
+                .filter(|list| !list.is_empty())
+                .map(|list| (list, strings("exclude").unwrap_or_default()))
+        });
+    let Some((members, exclude)) = declared else {
+        let root = member_root(workspace);
+        let entries = fs::read_dir(&root)
+            .map_err(|error| format!("could not read {}: {error}", root.display()))?;
+        let directories = entries.flatten().map(|entry| entry.path()).collect();
+        return Ok((root, directories));
+    };
+    let clean = |pattern: &str| -> Result<String, String> {
+        let pattern = pattern.strip_prefix("./").unwrap_or(pattern).trim_end_matches('/');
+        let unsafe_path =
+            Path::new(pattern).is_absolute() || pattern.split('/').any(|part| part == "..");
+        let body = pattern.strip_suffix("/*").unwrap_or(pattern);
+        if unsafe_path || body.contains(['*', '?', '[', '{']) {
+            return Err(format!(
+                "workspace member pattern {pattern:?} is not supported: use a directory or `dir/*`, inside the workspace"
+            ));
+        }
+        Ok(pattern.to_string())
+    };
+    let relative = |path: &Path| {
+        path.strip_prefix(workspace)
+            .map(|rest| rest.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default()
+    };
+    // An `exclude` entry is expanded the way a member is, so `tools/*` drops
+    // each directory under `tools/`. An entry that names nothing is harmless.
+    let mut excluded = BTreeSet::<String>::new();
+    for pattern in &exclude {
+        let pattern = clean(pattern)?;
+        match pattern.strip_suffix("/*") {
+            Some(parent) => {
+                for entry in fs::read_dir(workspace.join(parent)).into_iter().flatten().flatten() {
+                    excluded.insert(relative(&entry.path()));
+                }
+            }
+            None => {
+                excluded.insert(pattern);
+            }
+        }
+    }
+    let mut directories = BTreeSet::new();
+    for pattern in &members {
+        let pattern = clean(pattern)?;
+        let found: Vec<PathBuf> = match pattern.strip_suffix("/*") {
+            Some(parent) => {
+                let parent_path = workspace.join(parent);
+                fs::read_dir(&parent_path)
+                    .map_err(|error| format!("could not read {}: {error}", parent_path.display()))?
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect()
+            }
+            None => {
+                let path = workspace.join(&pattern);
+                if !path.join("Cargo.toml").exists() {
+                    return Err(format!(
+                        "workspace member {pattern:?} has no Cargo.toml at {}",
+                        path.display()
+                    ));
+                }
+                vec![path]
+            }
+        };
+        for path in found {
+            if !excluded.contains(&relative(&path)) {
+                directories.insert(path);
+            }
+        }
+    }
+    Ok((workspace.to_path_buf(), directories.into_iter().collect()))
+}
+
 /// The dependency graph between the crates of a Cargo workspace.
 ///
-/// Members are found the way [`check_workspace_boundaries`] finds them: each
-/// directory under `crates/` (or under the workspace, when it has no `crates/`)
+/// Members are the directories the root `Cargo.toml`'s `[workspace] members`
+/// names (see `member_directories`), or, with no such list, each directory under
+/// `crates/` (or under the workspace, when it has no `crates/`), as
+/// [`check_workspace_boundaries`] finds them. A member is a directory
 /// that holds a `Cargo.toml` with a `[package]` name. A dependency becomes an
 /// edge only when the package it names is one of those members, so a registry
 /// crate adds nothing. A `path` dependency is matched by the same name; an entry
@@ -1637,7 +1817,8 @@ fn dependency_package<'a>(
 /// workspace's own `Cargo.toml` when that table renames the package.
 /// `[dependencies]`, `[dev-dependencies]` and `[build-dependencies]` stay apart
 /// as [`DependencyKind`], including under `[target.<cfg>.*]`. Cargo workspaces
-/// only: the `members` list is not read, and nothing is run.
+/// only: `members` patterns beyond a directory or `dir/*` are an error, and
+/// nothing is run.
 ///
 /// # Errors
 /// When the member directory cannot be read, a manifest cannot be read or is not
@@ -1659,12 +1840,10 @@ pub fn workspace_dependency_graph(workspace: &Path) -> Result<DependencyGraph, S
     } else {
         toml::Table::new()
     };
-    let root = member_root(workspace);
-    let entries = fs::read_dir(&root)
-        .map_err(|error| format!("could not read {}: {error}", root.display()))?;
+    let (root, directories) = member_directories(workspace)?;
     let mut members = Vec::<(String, toml::Value)>::new();
-    for entry in entries.flatten() {
-        let manifest = entry.path().join("Cargo.toml");
+    for directory in directories {
+        let manifest = directory.join("Cargo.toml");
         if !manifest.exists() {
             continue;
         }
@@ -1747,11 +1926,12 @@ pub fn unmatched_boundaries(workspace: &Path, rules: &[Boundary]) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::{
-        boundary_forbids, callers_of, check_workspace_boundaries, definitions_named, impact,
-        importers_of, index_path, index_path_cached, parse_go_lines, parse_python_lines,
-        parse_rust_lines, parse_typescript_lines, search_content, tests_affected,
-        workspace_dependency_graph, AffectedRule, Boundary, CallForm, CodeIndex, ContentHit,
-        DependencyEdge, DependencyKind, ImportEdge, IndexCache, ParserKind, Relationship, Symbol,
+        boundary_forbids, callers_of, check_workspace_boundaries, definition_sources,
+        definitions_named, impact, importers_of, index_path, index_path_cached, parse_go_lines,
+        parse_python_lines, parse_rust_lines, parse_typescript_lines, search_content,
+        tests_affected, workspace_dependency_graph, AffectedRule, Boundary, CallForm, CodeIndex,
+        ContentHit, DependencyEdge, DependencyKind, ImportEdge, IndexCache, ParserKind,
+        Relationship, Symbol,
     };
     use std::collections::BTreeSet;
     use std::fs;
@@ -1898,6 +2078,76 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(graph.edges, expected);
+    }
+
+    fn write_at(root: &std::path::Path, dir: &str, manifest: &str) {
+        let path = root.join(dir);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("Cargo.toml"), manifest).unwrap();
+    }
+
+    #[test]
+    fn dependency_graph_follows_the_declared_members_beyond_crates_and_honors_exclude() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\", \"tools/*\", \"apps/web\"]\nexclude = [\"tools/old\"]\n",
+        )
+        .unwrap();
+        write_member(dir.path(), "core", "[package]\nname = \"core\"\n");
+        write_at(dir.path(), "tools/gen", "[package]\nname = \"gen\"\n\n[dependencies]\ncore = { path = \"../../crates/core\" }\n");
+        write_at(dir.path(), "tools/old", "[package]\nname = \"old\"\n");
+        write_at(
+            dir.path(),
+            "apps/web",
+            "[package]\nname = \"web\"\n\n[dependencies]\ngen = { path = \"../../tools/gen\" }\n",
+        );
+        // Not a member: it is not listed.
+        write_at(dir.path(), "apps/other", "[package]\nname = \"other\"\n");
+        // A glob in `exclude` drops every directory under it, as the same glob would in `members`.
+        write_at(dir.path(), "legacy/a", "[package]\nname = \"legacy-a\"\n");
+        write_at(dir.path(), "legacy/b", "[package]\nname = \"legacy-b\"\n");
+        let manifest = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            manifest.replace("\"apps/web\"]", "\"apps/web\", \"legacy/*\"]").replace(
+                "exclude = [\"tools/old\"]",
+                "exclude = [\"tools/old\", \"legacy/*\", \"nowhere/*\"]",
+            ),
+        )
+        .unwrap();
+        let graph = workspace_dependency_graph(dir.path()).unwrap();
+        assert_eq!(
+            graph.crates.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["core", "gen", "web"]
+        );
+        let expected: BTreeSet<DependencyEdge> = [
+            edge("gen", "core", DependencyKind::Normal),
+            edge("web", "gen", DependencyKind::Normal),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(graph.edges, expected);
+    }
+
+    #[test]
+    fn a_member_pattern_it_cannot_expand_or_a_missing_member_is_an_error_not_a_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        write_member(dir.path(), "core", "[package]\nname = \"core\"\n");
+        for (members, wanted) in [
+            ("\"crates/**\"", "not supported"),
+            ("\"cr*/core\"", "not supported"),
+            ("\"../outside\"", "not supported"),
+            ("\"crates/missing\"", "has no Cargo.toml"),
+        ] {
+            fs::write(
+                dir.path().join("Cargo.toml"),
+                format!("[workspace]\nmembers = [{members}]\n"),
+            )
+            .unwrap();
+            let error = workspace_dependency_graph(dir.path()).unwrap_err();
+            assert!(error.contains(wanted), "{members}: {error}");
+        }
     }
 
     #[test]
@@ -2474,6 +2724,7 @@ func documented() {
             kind: "call".into(),
             path: path.into(),
             line,
+            end_line: 0,
             relationship: Relationship::Inferred,
             parser: ParserKind::TreeSitter,
             call_form: Some(form),
@@ -2487,6 +2738,7 @@ func documented() {
                     kind: "fn".into(),
                     path: "lib.rs".into(),
                     line: 1,
+                    end_line: 0,
                     relationship: Relationship::Parsed,
                     parser: ParserKind::TreeSitter,
                     call_form: None,
@@ -2562,12 +2814,73 @@ func documented() {
     }
 
     #[test]
+    fn a_definition_records_where_it_ends_and_its_source_can_be_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("lib.rs"),
+            "pub fn one() -> i32 {\n    1\n}\n\n// gap\n\npub fn two() -> i32 {\n    let x = 2;\n    x\n}\n",
+        )
+        .unwrap();
+        let index = index_path(dir.path()).unwrap();
+        let ends: Vec<(String, u32, u32)> = index
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind != "call")
+            .map(|symbol| (symbol.name.clone(), symbol.line, symbol.end_line))
+            .collect();
+        assert!(ends.contains(&("one".to_string(), 1, 3)), "{ends:?}");
+        assert!(ends.contains(&("two".to_string(), 7, 10)), "{ends:?}");
+        assert!(index
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind == "call")
+            .all(|c| c.end_line == 0));
+
+        let two = definition_sources(&index, dir.path(), "two", 50);
+        assert_eq!(two.len(), 1, "{two:?}");
+        assert_eq!(two[0], "lib.rs:7-10 two\npub fn two() -> i32 {\n    let x = 2;\n    x\n}");
+        // The answer is cut at the line cap and says so.
+        let cut = definition_sources(&index, dir.path(), "two", 2);
+        assert!(cut[0].starts_with("lib.rs:7-10 two (cut after 2 lines)\n"), "{cut:?}");
+        assert_eq!(cut[0].lines().count(), 3);
+        assert!(definition_sources(&index, dir.path(), "missing", 50).is_empty());
+    }
+
+    #[test]
+    fn a_definition_with_no_recorded_end_gives_its_first_line_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.rs"), "fn alpha() {\n    body();\n}\n").unwrap();
+        let index = CodeIndex {
+            symbols: vec![Symbol {
+                name: "alpha".into(),
+                kind: "fn".into(),
+                path: "a.rs".into(),
+                line: 1,
+                end_line: 0,
+                relationship: Relationship::Parsed,
+                parser: ParserKind::Line,
+                call_form: None,
+            }],
+            ..CodeIndex::default()
+        };
+        let answer = definition_sources(&index, dir.path(), "alpha", 50);
+        assert_eq!(answer.len(), 1);
+        assert!(answer[0].starts_with("a.rs:1-1 alpha (the end of the definition is not known"));
+        assert!(answer[0].ends_with("fn alpha() {"), "{answer:?}");
+        // A file that is gone is said so, not skipped.
+        let gone =
+            definition_sources(&index, std::path::Path::new("/nonexistent-root"), "alpha", 5);
+        assert!(gone[0].contains("could not be read"), "{gone:?}");
+    }
+
+    #[test]
     fn definitions_named_keeps_index_order_without_duplicate_file_line() {
         let defined = |path: &str, line: u32, name: &str, kind: &str| Symbol {
             name: name.into(),
             kind: kind.into(),
             path: path.into(),
             line,
+            end_line: 0,
             relationship: Relationship::Parsed,
             parser: ParserKind::TreeSitter,
             call_form: None,
@@ -2577,6 +2890,7 @@ func documented() {
             kind: "call".into(),
             path: path.into(),
             line,
+            end_line: 0,
             relationship: Relationship::Inferred,
             parser: ParserKind::TreeSitter,
             call_form: Some(CallForm::Bare),

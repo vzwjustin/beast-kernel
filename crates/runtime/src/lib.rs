@@ -19,13 +19,18 @@ mod extensions;
 mod fingerprint;
 mod genome;
 mod hypotheses;
+mod intent;
 mod mcp;
 mod mcp_server;
 mod raw_output;
 mod report;
 mod sbom;
+mod test_failures;
 pub use agents::reap_crashed_agents;
-pub use compete::{compete, Candidate as CompeteCandidate, CandidateResult, CompeteReport};
+pub use compete::{
+    compete, compete_with_jobs, conflicts, Candidate as CompeteCandidate, CandidateResult,
+    CompeteReport, ConflictReport, MergeStep,
+};
 pub use experiment::{commit_experiment_result, run_checked_experiment};
 pub use fingerprint::{
     check as fingerprint_check, compare_commands as fingerprint_compare, load as fingerprint_load,
@@ -270,7 +275,17 @@ impl BeastConfig {
     }
 
     pub fn load(workspace: &Path) -> Result<Self> {
-        let text = fs::read_to_string(workspace.join(".beast/config.toml"))?;
+        let path = workspace.join(".beast/config.toml");
+        let text = fs::read_to_string(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                BeastError::Invalid(format!(
+                    "{} does not exist; run `beast init` in the workspace first",
+                    path.display()
+                ))
+            } else {
+                BeastError::from(error)
+            }
+        })?;
         toml::from_str(&text).map_err(|error| BeastError::Invalid(error.to_string()))
     }
 
@@ -618,7 +633,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "architecture_genome",
         true,
-        "beast genome snapshot records a deterministic baseline of the Cargo workspace's crate-to-crate dependency graph in .beast/genome.json, and beast genome drift reports crates and edges added or removed since, flagging added edges a declared boundary forbids. Manifests only: no features, versions, or symbol-level graph; crates one level under crates/; a manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
+        "beast genome snapshot records a deterministic baseline of the Cargo workspace's crate-to-crate dependency graph in .beast/genome.json, and beast genome drift reports crates and edges added or removed since, flagging added edges a declared boundary forbids. Manifests only: no features, versions, or symbol-level graph; members are the root Cargo.toml's [workspace] members (a directory or dir/*, minus exclude; any other glob is an error), else the directories under crates/; a manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
     ));
     reports.push(report(
         "mutation_testing",
@@ -628,12 +643,32 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "competing_patches",
         true,
-        "beast compete --test-command CMD a.diff b.diff ... applies each diff in its own detached git worktree of HEAD, through the run's applier and policy (a protected path is refused), runs the command in each, and ranks them: verified (applies, exits 0, fails no test the base passed) first, by change size, then the rest. Each result lists the file:symbol places it touches (the nearest definition above each changed line, an approximation) and the report lists candidates that touch the same place. Nothing is applied to the workspace and the worktrees are removed. Candidates run one after another. Only tests and change size are scored, not maintainability, performance or security; nothing generates the candidates. The test command is run as written by whoever runs the command. Tested with sh scripts on a throwaway git repository",
+        "beast compete --test-command CMD a.diff b.diff ... applies each diff in its own detached git worktree of HEAD, through the run's applier and policy (a protected path is refused), runs the command in each, and ranks them: verified (applies, exits 0, fails no test the base passed) first, by change size, then the rest. Each result lists the file:symbol places it touches (the innermost definition whose syntax node contains each changed line; the nearest one above for a definition the line parser found) and the report lists candidates that touch the same place. Nothing is applied to the workspace and the worktrees are removed. Candidates run one after another unless --jobs N tests up to N at once (each in its own worktree, but the test commands share the machine, so a fixed port, a shared database or a timing-sensitive test can fail only because of a neighbor); the ranking does not depend on finish order. Only tests and change size are scored, not maintainability, performance or security; nothing generates the candidates. The test command is run as written by whoever runs the command. Tested with sh scripts on a throwaway git repository",
+    ));
+    reports.push(report(
+        "diff_conflict_check",
+        true,
+        "beast conflicts a.diff b.diff ... applies the diffs in the order given to one scratch copy of HEAD, through the run's applier and policy, and reports which diff does not apply after the earlier ones and which pairs touch the same file or symbol (the innermost definition containing each changed line in the base). It runs no test, applies nothing to the workspace, and exits 1 unless every diff applies and no two overlap. A clean result is a text check, not proof the combined code builds or passes. It merges nothing: it does not produce a combined diff, and nothing calls it on its own between sub-agents or parallel runs. The order given matters; a different order can apply differently. Tested on a throwaway git repository",
     ));
     reports.push(report(
         "behavioral_fingerprint",
         true,
         "beast fingerprint <spec.toml> runs a reference and a candidate command on the spec's cases and compares exit code, timeout, stdout and stderr after the spec's regex normalization rules; wall time is advisory only. --record stores the reference's observations in .beast/fingerprints/<name>.json and --against checks a candidate with no reference run. A case's expect_* fields are written requirements, reported as required; everything else found is behavior observed in that reference and says the two differ, not which is right. --suggest prints [[case]] fragments that pin the reference's output for divergent cases. Not captured: files, network, memory, thread ordering, timing distributions. The commands run as written, outside the agent's policy, by whoever runs the command; a too-wide normalize rule hides real differences. Tested with sh scripts only",
+    ));
+    reports.push(report(
+        "stagnation_signals",
+        true,
+        "a run is told, and in some cases stopped, when it repeats itself. The same tool error three times in a row (standalone numbers ignored) adds a note and six times stops the run as blocked. A file whose content goes back to an earlier version twice adds a note and four times stops the run. Three shell results in a row that fail the same set of tests (read from libtest, pytest and go test output only) add one note and never stop the run. With model = \"auto\" and max_escalations > 0 a stopped run continues on a stronger model. Only the scripted provider has driven these; no real model's reaction to the notes is measured, and a test runner with another output format gives no test signal.",
+    ));
+    reports.push(report(
+        "intent_tracking",
+        true,
+        "beast intent <session> lists the requirement versions a session holds (version 1 is the task, each follow-up adds the next, all mandatory) with the path-like words each names, the files the run changed, and the changed files that no instruction points at (the same path, a path under a named directory, the same file name, or a neighbour of a named file). Advisory and text only: it cannot tell a needed side effect from a stray edit, it finds nothing when no instruction names a file or directory, and a path written another way (a module name, a description) is not seen. It reads the record and asks no model. It is not a gate, and no contract requirement uses it",
+    ));
+    reports.push(report(
+        "prompt_prefix_tracking",
+        true,
+        "each model_request event records how many of its messages repeat the start of the previous request of the same leg (shared_prefix_messages of previous_messages), and beast tokens lists the requests that changed an earlier message. It compares the messages this program sends as stored JSON; it does not know a provider's cache breakpoints, tokenization or time-to-live, and it measures nothing for the first request of a leg. Observed: the system message is compiled again every turn and gains a component whenever a memory is added, such as the file observation after a read, so that request shares no messages with the one before. Nothing yet keeps the prefix stable or marks a cache breakpoint; provider_reported.cached_tokens is the only evidence of a cache hit",
     ));
     reports.push(report(
         "regression_test_selection",
@@ -643,7 +678,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "shell_resource_limits",
         BeastConfig::load(workspace).is_ok_and(|config| config.shell_limits().any()),
-        "off unless shell_cpu_seconds, shell_memory_mb or shell_file_mb is above 0 in .beast/config.toml. Per process, not per process tree. Memory is address space (ulimit -v), not resident memory. Exit 152 (CPU) or 153 (file size) gets a note saying the limit most likely caused it, because a command can exit with those numbers itself; a memory-limit failure gets none. Tested on Linux with dash, with and without bwrap; not on macOS",
+        "off unless shell_cpu_seconds, shell_memory_mb or shell_file_mb is above 0 in .beast/config.toml. Per process, not per process tree. Memory is address space (ulimit -v), not resident memory. Exit 152 (CPU) or 153 (file size) gets a note saying the limit most likely caused it, because a command can exit with those numbers itself; a failure that prints an out-of-memory phrase (Cannot allocate memory, MemoryError, std::bad_alloc and a few more) under shell_memory_mb gets a note that says the limit may have caused it, and nothing else about memory is reported. Tested on Linux with dash, with and without bwrap; not on macOS",
     ));
     reports.push(report(
         "contract_budget",
@@ -738,7 +773,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "escalate_on_rejection",
         BeastConfig::load(workspace).is_ok_and(|config| config.max_escalations > 0 && config.model == "auto"),
-        "off unless max_escalations > 0 and model = \"auto\" in .beast/config.toml. A run the contract rejected is then continued on the next stronger card of the provider (higher tier, then price), up to that many times, against the run's original budget. A named model is never replaced. beast resume escalates a rejected continuation the same way, when the configuration asks for it and the session was routed. A sub-agent gets the model its parent was routed to, so it escalates only when its role has model = \"auto\" under [agents.roles.<role>] and a standing contract can reject it; its legs count against its share of the parent budget. Only the scripted provider has driven it; card prices and limits are placeholders unless verified",
+        "off unless max_escalations > 0 and model = \"auto\" in .beast/config.toml. A run the contract rejected, or one that was stopped for repeating itself (the same tool call, the same tool error, or a file edited back and forth), is then continued on the next stronger card of the provider (higher tier, then price), up to that many times, against the run's original budget. A named model is never replaced. beast resume escalates a rejected continuation the same way, when the configuration asks for it and the session was routed. A sub-agent gets the model its parent was routed to, so it escalates only when its role has model = \"auto\" under [agents.roles.<role>] and a standing contract can reject it; its legs count against its share of the parent budget. Only the scripted provider has driven it; card prices and limits are placeholders unless verified",
     ));
     reports.push(report(
         "compose_nested_calls",
