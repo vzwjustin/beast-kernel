@@ -125,10 +125,13 @@ impl App {
     pub fn debug_report(&self, session_id: &str) -> Result<Value> {
         /// Event kinds that stop, redirect or limit a run, and what each means.
         const NOTABLE: &[(&str, &str)] = &[
-            ("stagnation", "an identical tool call, or six identical tool errors, stopped the run"),
+            (
+                "stagnation",
+                "an identical tool call, six identical tool errors, or a file edited back to earlier content four times stopped the run",
+            ),
             (
                 "stagnation_warning",
-                "the same tool error repeated and a note was added to the result",
+                "the same tool error repeated, or a file went back to earlier content twice, and a note was added to the result",
             ),
             ("budget_exhausted", "a budget limit ended the run"),
             ("capability_denied", "the policy refused a tool call"),

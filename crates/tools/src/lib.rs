@@ -550,6 +550,16 @@ fn dirty_files(workspace: &Path) -> Option<HashMap<String, String>> {
     Some(files)
 }
 
+/// The workspace-relative paths `git status` lists as modified, added,
+/// deleted, renamed to, or untracked, sorted. `.beast/` is left out. `None`
+/// under the same conditions as `dirty_files`.
+#[must_use]
+pub fn dirty_paths(workspace: &Path) -> Option<Vec<String>> {
+    let mut paths: Vec<String> = dirty_files(workspace)?.into_keys().collect();
+    paths.sort();
+    Some(paths)
+}
+
 /// The paths whose entry differs between two `dirty_files` listings, sorted.
 /// Empty when either listing is unavailable.
 fn changed_files(

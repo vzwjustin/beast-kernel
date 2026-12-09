@@ -611,6 +611,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "beast genome snapshot records a deterministic baseline of the Cargo workspace's crate-to-crate dependency graph in .beast/genome.json, and beast genome drift reports crates and edges added or removed since, flagging added edges a declared boundary forbids. Manifests only: no features, versions, or symbol-level graph; crates one level under crates/; a manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
     ));
     reports.push(report(
+        "regression_test_selection",
+        true,
+        "beast tests-for lists the tests a change can affect, from the symbol index: tests in a changed file, tests whose bare-name calls name a definition in a changed file, and (inferred) tests whose file imports a changed file. Rust #[test], Python test_*.py, Go *_test.go and JS/TS *.test.*/*.spec.* files are detected. It does not see method calls, path calls such as math::add(), calls inside macros, calls through helpers, dynamic dispatch or reflection. It reads no coverage data, runs nothing, and is not a substitute for the full suite",
+    ));
+    reports.push(report(
         "shell_resource_limits",
         BeastConfig::load(workspace).is_ok_and(|config| config.shell_limits().any()),
         "off unless shell_cpu_seconds, shell_memory_mb or shell_file_mb is above 0 in .beast/config.toml. Per process, not per process tree. Memory is address space (ulimit -v), not resident memory. Exit 152 (CPU) or 153 (file size) gets a note saying the limit most likely caused it, because a command can exit with those numbers itself; a memory-limit failure gets none. Tested on Linux with dash, with and without bwrap; not on macOS",

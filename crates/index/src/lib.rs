@@ -62,10 +62,27 @@ pub struct ImportEdge {
     pub relationship: Relationship,
 }
 
+/// A test the parser can name from a Tree-sitter tree.
+///
+/// A Rust function with a `#[test]` attribute, or one whose attribute path ends
+/// in `::test` such as `#[tokio::test]`. A Python `def test*` in a file named
+/// `test_*.py` or `*_test.py`. A Go `func Test*` in a `*_test.go` file. For
+/// JavaScript and TypeScript the whole `*.test.*` or `*.spec.*` file is one
+/// test and `function` is [`None`], because those tests are anonymous callbacks.
+/// `line..=end_line` is the span whose recorded calls belong to the test.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestSite {
+    pub function: Option<String>,
+    pub path: String,
+    pub line: u32,
+    pub end_line: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CodeIndex {
     pub symbols: Vec<Symbol>,
     pub imports: Vec<ImportEdge>,
+    pub tests: Vec<TestSite>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -102,6 +119,7 @@ struct CachedFile {
     hash: u64,
     symbols: Vec<Symbol>,
     imports: Vec<ImportEdge>,
+    tests: Vec<TestSite>,
 }
 
 /// Parsed files kept between calls of [`index_path_cached`], so a file whose
@@ -159,7 +177,12 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
             parse_file(&relative, kind, &text, &mut fresh);
             cache.files.insert(
                 relative.clone(),
-                CachedFile { hash, symbols: fresh.symbols, imports: fresh.imports },
+                CachedFile {
+                    hash,
+                    symbols: fresh.symbols,
+                    imports: fresh.imports,
+                    tests: fresh.tests,
+                },
             );
             parsed += 1;
         } else {
@@ -168,6 +191,7 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
         if let Some(file) = cache.files.get(&relative) {
             index.symbols.extend(file.symbols.iter().cloned());
             index.imports.extend(file.imports.iter().cloned());
+            index.tests.extend(file.tests.iter().cloned());
         }
         seen.insert(relative);
     }
@@ -292,6 +316,7 @@ fn parse_python(path: &str, text: &str, index: &mut CodeIndex) {
             index,
             &python_symbol,
             "call",
+            python_test,
         );
         capture_python_imports(path, text, index);
     } else {
@@ -313,6 +338,10 @@ fn parse_typescript_with(
     index: &mut CodeIndex,
     language: tree_sitter::Language,
 ) {
+    if javascript_test_file(path) {
+        let end_line = u32::try_from(text.lines().count()).unwrap_or(u32::MAX).max(1);
+        index.tests.push(TestSite { function: None, path: path.to_string(), line: 1, end_line });
+    }
     if let Some(tree) = syntax_tree(text, language) {
         collect_definitions_and_plain_calls(
             path,
@@ -321,6 +350,7 @@ fn parse_typescript_with(
             index,
             &typescript_symbol,
             "call_expression",
+            |_, _, _| false,
         );
         capture_typescript_imports(path, text, index);
     } else {
@@ -343,6 +373,7 @@ fn parse_go(path: &str, text: &str, index: &mut CodeIndex) {
             index,
             &go_symbol,
             "call_expression",
+            go_test,
         );
         capture_go_imports(path, text, index);
     } else {
@@ -370,6 +401,9 @@ fn syntax_tree(text: &str, language: tree_sitter::Language) -> Option<tree_sitte
 /// [`Relationship::Inferred`]. Both use [`ParserKind::TreeSitter`].
 fn collect_rust_symbols(path: &str, source: &[u8], node: Node<'_>, index: &mut CodeIndex) {
     if let Some((name, kind)) = rust_symbol(node, source) {
+        if node.kind() == "function_item" && rust_test_attribute(node, source) {
+            push_test(index, path, &name, node);
+        }
         push_parsed_symbol(index, name, kind, path, node_line(node), ParserKind::TreeSitter);
     } else if let Some(name) = rust_plain_call_name(node, source) {
         push_inferred_symbol(index, name, "call", path, node_line(node), ParserKind::TreeSitter);
@@ -385,7 +419,8 @@ fn collect_rust_symbols(path: &str, source: &[u8], node: Node<'_>, index: &mut C
 /// A call node whose `function` or `callee` field is a bare identifier is an
 /// extra symbol of kind `call` and [`Relationship::Inferred`]. Both use
 /// [`ParserKind::TreeSitter`]. `call_kind` is `call` for Python and
-/// `call_expression` for TypeScript, TSX, and Go.
+/// `call_expression` for TypeScript, TSX, and Go. A definition for which
+/// `is_test(path, name, kind)` holds is also a [`TestSite`].
 fn collect_definitions_and_plain_calls(
     path: &str,
     source: &[u8],
@@ -393,17 +428,80 @@ fn collect_definitions_and_plain_calls(
     index: &mut CodeIndex,
     symbol: &impl Fn(Node<'_>, &[u8]) -> Option<(String, &'static str)>,
     call_kind: &str,
+    is_test: fn(&str, &str, &str) -> bool,
 ) {
     if let Some((name, kind)) = symbol(node, source) {
+        if is_test(path, &name, kind) {
+            push_test(index, path, &name, node);
+        }
         push_parsed_symbol(index, name, kind, path, node_line(node), ParserKind::TreeSitter);
     } else if let Some(name) = plain_identifier_call_name(node, source, call_kind) {
         push_inferred_symbol(index, name, "call", path, node_line(node), ParserKind::TreeSitter);
     }
     for child_index in 0..node.named_child_count() {
         if let Some(child) = node.named_child(child_index) {
-            collect_definitions_and_plain_calls(path, source, child, index, symbol, call_kind);
+            collect_definitions_and_plain_calls(
+                path, source, child, index, symbol, call_kind, is_test,
+            );
         }
     }
+}
+
+fn push_test(index: &mut CodeIndex, path: &str, name: &str, node: Node<'_>) {
+    let end_line = u32::try_from(node.end_position().row.saturating_add(1)).unwrap_or(u32::MAX);
+    index.tests.push(TestSite {
+        function: Some(name.to_string()),
+        path: path.to_string(),
+        line: node_line(node),
+        end_line,
+    });
+}
+
+/// Whether the attributes directly above a Rust `function_item` include one
+/// whose path is `test` or ends in `::test`, such as `#[test]` or
+/// `#[tokio::test(flavor = "multi_thread")]`. `#[cfg(test)]` is not one.
+/// Comments between the attributes and the function are skipped.
+fn rust_test_attribute(node: Node<'_>, source: &[u8]) -> bool {
+    let mut sibling = node.prev_named_sibling();
+    while let Some(previous) = sibling {
+        match previous.kind() {
+            "attribute_item" => {
+                let text = node_text(previous, source).unwrap_or_default();
+                let inner = text.trim_start_matches("#[").trim_end_matches(']');
+                let attribute_path = inner.split('(').next().unwrap_or("").trim();
+                if attribute_path == "test" || attribute_path.ends_with("::test") {
+                    return true;
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => return false,
+        }
+        sibling = previous.prev_named_sibling();
+    }
+    false
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// A `def test*` in `test_*.py` or `*_test.py`, as pytest collects by default.
+fn python_test(path: &str, name: &str, kind: &str) -> bool {
+    let file = file_name(path);
+    kind == "def"
+        && name.starts_with("test")
+        && (file.starts_with("test_") || file.ends_with("_test.py"))
+}
+
+/// A `func Test*` in a `*_test.go` file.
+fn go_test(path: &str, name: &str, kind: &str) -> bool {
+    kind == "func" && name.starts_with("Test") && file_name(path).ends_with("_test.go")
+}
+
+/// A `*.test.*` or `*.spec.*` JavaScript or TypeScript file.
+fn javascript_test_file(path: &str) -> bool {
+    let file = file_name(path);
+    file.contains(".test.") || file.contains(".spec.")
 }
 
 /// Name of a `call_kind` node whose function or callee field is an identifier.
@@ -709,6 +807,108 @@ pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
             hits.push(edge.from.clone());
         }
     }
+    hits
+}
+
+/// Which rule selected an [`AffectedTest`]. The order is the ranking: a test
+/// in a changed file first, then one that calls a changed definition, then one
+/// whose file imports a changed file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AffectedRule {
+    /// The test is in a changed file.
+    InChangedFile,
+    /// The test records a bare-name call to a name a changed file defines.
+    CallsChangedSymbol,
+    /// The test's file has an inferred import that [`impact`] matches to a
+    /// changed file.
+    ImportsChangedFile,
+}
+
+impl AffectedRule {
+    /// The first two rules read the test itself. The import rule is inferred.
+    #[must_use]
+    pub fn direct(self) -> bool {
+        self != Self::ImportsChangedFile
+    }
+}
+
+/// A test [`tests_affected`] selected, with the rule that selected it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AffectedTest {
+    pub path: String,
+    /// [`None`] when the whole file is the test (JavaScript and TypeScript).
+    pub function: Option<String>,
+    pub line: u32,
+    pub rule: AffectedRule,
+    pub reason: String,
+}
+
+/// Tests in `index` a change to `changed` files can affect.
+///
+/// Each [`TestSite`] is reported at most once, under the first rule that
+/// matches, in [`AffectedRule`] order: it is in a changed file; or a bare-name
+/// call recorded inside its span names a definition in a changed file; or its
+/// file imports a changed file by [`impact`]'s inferred, stem-based match.
+/// Results are sorted by rule, then path, then line. Paths are compared as the
+/// index stores them, relative to the indexed root with `/` separators, and a
+/// leading `./` on a changed path is ignored.
+///
+/// This is static and name-based. A method call, a path call such as
+/// `math::add()`, and a call inside a macro are not recorded, so a test that
+/// reaches changed code only that way, or only through a helper, is missed. A
+/// common name defined in a changed file can select tests that call another
+/// function of that name. It reads no coverage data and runs nothing.
+#[must_use]
+pub fn tests_affected(index: &CodeIndex, changed: &[String]) -> Vec<AffectedTest> {
+    let changed: BTreeSet<&str> =
+        changed.iter().map(|path| path.trim_start_matches("./")).collect();
+    let mut defined: Vec<(&str, &str)> = index
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.kind != "call" && changed.contains(symbol.path.as_str()))
+        .map(|symbol| (symbol.name.as_str(), symbol.path.as_str()))
+        .collect();
+    defined.sort_unstable();
+    defined.dedup_by_key(|(name, _)| *name);
+    let importers: Vec<(String, &str)> = changed
+        .iter()
+        .flat_map(|file| impact(index, file).into_iter().map(move |from| (from, *file)))
+        .collect();
+    let mut hits = Vec::new();
+    for test in &index.tests {
+        let selected = if changed.contains(test.path.as_str()) {
+            Some((AffectedRule::InChangedFile, format!("in changed file {}", test.path)))
+        } else if let Some((name, file)) = index
+            .symbols
+            .iter()
+            .filter(|symbol| {
+                symbol.kind == "call"
+                    && symbol.path == test.path
+                    && (test.line..=test.end_line).contains(&symbol.line)
+            })
+            .find_map(|call| defined.iter().find(|(name, _)| *name == call.name).copied())
+        {
+            Some((AffectedRule::CallsChangedSymbol, format!("calls {name} defined in {file}")))
+        } else {
+            importers.iter().find(|(from, _)| *from == test.path).map(|(_, file)| {
+                (
+                    AffectedRule::ImportsChangedFile,
+                    format!("file imports changed file {file} (inferred)"),
+                )
+            })
+        };
+        if let Some((rule, reason)) = selected {
+            hits.push(AffectedTest {
+                path: test.path.clone(),
+                function: test.function.clone(),
+                line: test.line,
+                rule,
+                reason,
+            });
+        }
+    }
+    hits.sort_by(|a, b| (a.rule, &a.path, a.line).cmp(&(b.rule, &b.path, b.line)));
     hits
 }
 
@@ -1125,9 +1325,9 @@ mod tests {
     use super::{
         boundary_forbids, callers_of, check_workspace_boundaries, definitions_named, impact,
         importers_of, index_path, index_path_cached, parse_go_lines, parse_python_lines,
-        parse_rust_lines, parse_typescript_lines, search_content, workspace_dependency_graph,
-        Boundary, CodeIndex, ContentHit, DependencyEdge, DependencyKind, ImportEdge, IndexCache,
-        ParserKind, Relationship, Symbol,
+        parse_rust_lines, parse_typescript_lines, search_content, tests_affected,
+        workspace_dependency_graph, AffectedRule, Boundary, CodeIndex, ContentHit, DependencyEdge,
+        DependencyKind, ImportEdge, IndexCache, ParserKind, Relationship, Symbol,
     };
     use std::collections::BTreeSet;
     use std::fs;
@@ -2361,5 +2561,202 @@ func (c Crate) Method() {}
         let mut targets: Vec<_> = index.imports.iter().map(|edge| edge.target.clone()).collect();
         targets.sort();
         targets
+    }
+
+    fn workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            let full = dir.path().join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, text).unwrap();
+        }
+        dir
+    }
+
+    fn selected(dir: &tempfile::TempDir, changed: &[&str]) -> Vec<(String, AffectedRule, String)> {
+        let index = index_path(dir.path()).unwrap();
+        let changed: Vec<String> = changed.iter().map(|path| (*path).to_string()).collect();
+        tests_affected(&index, &changed)
+            .into_iter()
+            .map(|test| {
+                let name = test.function.unwrap_or_else(|| "<file>".into());
+                (format!("{}::{name}", test.path), test.rule, test.reason)
+            })
+            .collect()
+    }
+
+    const RUST_MATH: &str = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn adds() {\n        assert_eq!(super::add(1, 2), 3);\n    }\n}\n";
+    const RUST_OTHER: &str = "pub fn other() -> i32 {\n    1\n}\n";
+
+    #[test]
+    fn rust_test_attributes_are_recorded_and_cfg_test_is_not_a_test() {
+        let dir = workspace(&[(
+            "src/lib.rs",
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn plain() {}\n\n    /// doc\n    #[tokio::test(flavor = \"multi_thread\")]\n    async fn tokio_one() {}\n\n    fn helper() {}\n}\n",
+        )]);
+        let index = index_path(dir.path()).unwrap();
+        let names: Vec<_> = index.tests.iter().map(|test| test.function.clone().unwrap()).collect();
+        assert_eq!(names, vec!["plain".to_string(), "tokio_one".to_string()]);
+        assert_eq!((index.tests[0].line, index.tests[0].end_line), (4, 4));
+        let mut cache = IndexCache::default();
+        let cached = index_path_cached(dir.path(), &mut cache).unwrap();
+        assert_eq!(cached.index.tests, index.tests);
+    }
+
+    #[test]
+    fn tests_affected_selects_a_test_in_a_changed_file() {
+        let dir = workspace(&[("src/math.rs", RUST_MATH), ("src/other.rs", RUST_OTHER)]);
+        let hits = selected(&dir, &["./src/math.rs"]);
+        assert_eq!(
+            hits,
+            vec![(
+                "src/math.rs::adds".to_string(),
+                AffectedRule::InChangedFile,
+                "in changed file src/math.rs".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn tests_affected_selects_a_test_that_calls_a_changed_definition() {
+        let dir = workspace(&[
+            ("src/math.rs", "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"),
+            ("src/checks.rs", "#[test]\nfn uses_add() {\n    let sum = add(1, 2);\n    assert_eq!(sum, 3);\n}\n\n#[test]\nfn unrelated() {\n    assert_eq!(other(), 1);\n}\n"),
+            ("src/other.rs", RUST_OTHER),
+        ]);
+        let hits = selected(&dir, &["src/math.rs"]);
+        assert_eq!(
+            hits,
+            vec![(
+                "src/checks.rs::uses_add".to_string(),
+                AffectedRule::CallsChangedSymbol,
+                "calls add defined in src/math.rs".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn tests_affected_selects_a_test_whose_file_imports_a_changed_file_and_ranks_it_last() {
+        let dir = workspace(&[
+            ("src/math.rs", RUST_MATH),
+            (
+                "tests/integration.rs",
+                "use mycrate::math::add;\n\n#[test]\nfn through_path() {\n    assert_eq!(mycrate::math::add(1, 2), 3);\n}\n",
+            ),
+            ("tests/other.rs", "#[test]\nfn untouched() {\n    assert_eq!(1, 1);\n}\n"),
+        ]);
+        let hits = selected(&dir, &["src/math.rs"]);
+        assert_eq!(
+            hits,
+            vec![
+                (
+                    "src/math.rs::adds".to_string(),
+                    AffectedRule::InChangedFile,
+                    "in changed file src/math.rs".to_string()
+                ),
+                (
+                    "tests/integration.rs::through_path".to_string(),
+                    AffectedRule::ImportsChangedFile,
+                    "file imports changed file src/math.rs (inferred)".to_string()
+                ),
+            ]
+        );
+        assert!(AffectedRule::CallsChangedSymbol.direct());
+        assert!(!AffectedRule::ImportsChangedFile.direct());
+    }
+
+    #[test]
+    fn tests_affected_does_not_select_an_unrelated_test() {
+        let dir = workspace(&[
+            ("src/math.rs", RUST_MATH),
+            ("src/other.rs", "pub fn other() -> i32 {\n    1\n}\n\n#[test]\nfn other_works() {\n    assert_eq!(other(), 1);\n}\n"),
+        ]);
+        assert_eq!(selected(&dir, &["src/math.rs"]).len(), 1);
+        assert!(selected(&dir, &["README.md"]).is_empty());
+    }
+
+    #[test]
+    fn tests_affected_misses_a_test_that_reaches_changed_code_only_by_a_path_or_macro_call() {
+        let dir = workspace(&[
+            ("src/math.rs", "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"),
+            ("src/checks.rs", "#[test]\nfn path_call() {\n    let sum = crate::math::add(1, 2);\n    assert_eq!(sum, 3);\n}\n\n#[test]\nfn macro_call() {\n    assert_eq!(add(1, 2), 3);\n}\n"),
+        ]);
+        assert!(selected(&dir, &["src/math.rs"]).is_empty());
+    }
+
+    #[test]
+    fn tests_affected_reads_python_test_functions() {
+        let dir = workspace(&[
+            ("calc.py", "def add(a, b):\n    return a + b\n"),
+            ("tests/test_calc.py", "from calc import add\n\ndef helper():\n    return 0\n\ndef test_add():\n    assert add(1, 2) == 3\n"),
+            ("tests/test_other.py", "def test_other():\n    assert 1 == 1\n"),
+            ("tests/notes.py", "def test_not_collected():\n    assert add(1, 2) == 3\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        let mut names: Vec<_> =
+            index.tests.iter().map(|test| test.function.clone().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, vec!["test_add".to_string(), "test_other".to_string()]);
+        let hits = selected(&dir, &["calc.py"]);
+        assert_eq!(
+            hits,
+            vec![(
+                "tests/test_calc.py::test_add".to_string(),
+                AffectedRule::CallsChangedSymbol,
+                "calls add defined in calc.py".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn tests_affected_reads_python_attribute_calls_only_through_imports() {
+        let dir = workspace(&[
+            ("calc.py", "def add(a, b):\n    return a + b\n"),
+            ("test_calc.py", "import calc\n\ndef test_add():\n    assert calc.add(1, 2) == 3\n"),
+        ]);
+        assert_eq!(
+            selected(&dir, &["calc.py"]),
+            vec![(
+                "test_calc.py::test_add".to_string(),
+                AffectedRule::ImportsChangedFile,
+                "file imports changed file calc.py (inferred)".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn tests_affected_reads_go_test_functions() {
+        let dir = workspace(&[
+            ("calc/calc.go", "package calc\n\nfunc Add(a int, b int) int {\n\treturn a + b\n}\n"),
+            ("calc/calc_test.go", "package calc\n\nimport \"testing\"\n\nfunc helper() int { return 0 }\n\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 2) != 3 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n\nfunc TestOther(t *testing.T) {\n\tif helper() != 0 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n"),
+        ]);
+        assert_eq!(
+            selected(&dir, &["calc/calc.go"]),
+            vec![(
+                "calc/calc_test.go::TestAdd".to_string(),
+                AffectedRule::CallsChangedSymbol,
+                "calls Add defined in calc/calc.go".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn tests_affected_treats_a_typescript_test_file_as_one_test() {
+        let dir = workspace(&[
+            ("src/math.ts", "export function add(a: number, b: number): number {\n  return a + b;\n}\n"),
+            ("src/math.test.ts", "import { add } from \"./math\";\n\ntest(\"adds\", () => {\n  expect(add(1, 2)).toBe(3);\n});\n"),
+            ("src/other.spec.js", "test(\"other\", () => {\n  expect(1).toBe(1);\n});\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(index.tests.len(), 2);
+        assert!(index.tests.iter().all(|test| test.function.is_none()));
+        assert_eq!(
+            selected(&dir, &["src/math.ts"]),
+            vec![(
+                "src/math.test.ts::<file>".to_string(),
+                AffectedRule::CallsChangedSymbol,
+                "calls add defined in src/math.ts".to_string()
+            )]
+        );
     }
 }

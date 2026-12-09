@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Stagnation:
+
+- New: a file edited back to content it held earlier is counted. The second return adds a note to the tool result (`stagnation_warning` with `oscillating_file` and `returns`, and the note is put back when a session is rebuilt), and the fourth stops the run as blocked. Writing the same content again, or new content each time, is not counted. Only what a file holds after each of the run's writes is compared, so restoring the content it had before the run's first write is not seen. Unit test, and two acceptance tests (an edit-revert loop and a run of new content each time).
+
 Limits:
 
 - New: opt-in per-command resource limits for the shell tool. `shell_cpu_seconds`, `shell_memory_mb` and `shell_file_mb` in `.beast/config.toml` (0 or absent means no limit) wrap each shell command in `ulimit` before it runs. A command that hits the CPU limit exits 152 and one that hits the file-size limit exits 153, and the tool result says which limit it most likely was (the number alone cannot prove a signal). A limit that cannot be applied refuses the command (exit 125). A process killed by a signal now reports 128 plus the signal number instead of 1, for every shell command whether or not a limit is set (tested with no limit). An inherited hard CPU limit equal to `shell_cpu_seconds` no longer refuses the command: the limit holds and the kill is a plain SIGKILL. Acceptance test with a CPU-bound command and a large write.
@@ -14,6 +18,7 @@ Architecture:
 
 CLI:
 
+- New: `beast tests-for [FILES...] [--json]` lists the tests a change can affect, from the symbol index. The index now records test sites: Rust `#[test]` and `#[...::test]` functions (not `#[cfg(test)]`), Python `def test*` in `test_*.py` and `*_test.py`, Go `func Test*` in `*_test.go`, and whole `*.test.*` and `*.spec.*` JS/TS files. A test is selected when it is in a changed file, when a bare-name call inside it names something a changed file defines, or, marked inferred, when its file imports a changed file; results are ranked in that order, each with a reason. With no files it uses what `git status` lists as changed. It runs nothing and exits 0 with `no affected tests found` when none match. Ten index unit tests, one of which pins the macro and path-call gap, and a CLI test through the real binary.
 - New: `beast debug <session>` explains how a stored session ended, from its events and certificate and without asking a model: the events that stop, redirect or limit a run (stagnation, budget, a denied capability, a claim conflict, a provider failure or failover, a truncated reply, an escalation, a resume) each with a one-line meaning and its redacted payload; the checks the contract did not accept; new failing tests; tool errors counted by tool; and the last five tool errors with their output cut to 300 characters. Reading it appends no event. Acceptance tests on a stalled run and on a rejected run, and a CLI test on a stalled session and an unknown id. A `run` or `resume` that does not end in success now prints `` `beast debug <id>` explains how this session ended `` on stderr; stdout and the exit code are unchanged.
 
 Failure immunity:
