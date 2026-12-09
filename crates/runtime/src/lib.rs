@@ -727,12 +727,27 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "symbol_search",
         true,
-        "beast code-search and the code_index search query rank indexed definitions against a task description by lexical BM25-style word match over symbol name, file path and the comment above the definition, with a light stemmer, a call-site (by name) nudge, an uncommitted-file nudge, and printed score parts. It is not semantic: no embeddings or synonyms, the boosts are untuned and no relevance benchmark has been run (test functions with long descriptive names can outrank the code they test). Parent and signature are not scored (the index keeps neither). It runs only on request; nothing ranks or prefetches symbols into a run's context automatically",
+        "beast code-search and the code_index search query rank indexed definitions against a task description by lexical BM25-style word match over symbol name, file path and the comment above the definition, with a light stemmer, a call-site (by name) nudge, an uncommitted-file nudge, and printed score parts. It is not semantic: no embeddings or synonyms. Test code is demoted to 0.3 of its word-match score unless the task mentions tests. Ranking quality is measured only as a smoke test: 27 task descriptions labelled by hand against this repository's own source gave hit@1 .222, hit@3 .481, hit@10 .704 and MRR .378 (before the tuning: .148, .370, .593, .279). The gain is clear on the 18 queries it was tuned on and weak on the 9 held-out ones (MRR .185 to .197), 8 of the 27 tasks find nothing in the first ten, and it is one repo and one labeller, not a benchmark. Parent and signature are not scored (the index keeps neither). It runs only on request; nothing ranks or prefetches symbols into a run's context automatically",
     ));
     reports.push(report(
         "import_bindings",
         true,
         "Python from-imports of modules and import-as, and TS/JS default, namespace and require bindings of relative paths, are resolved to the indexed file they name, so callers, graph --impact and tests-for follow them (a test is selected for a change to that file only, not another file defining the same name). A name that does not resolve to exactly one indexed file stays a method call. Not handled: shadowing, re-export chains through __init__.py or index.ts, module.exports =, TS path aliases, and calls more than one segment below the bound name",
+    ));
+    reports.push(report(
+        "code_index_reexports",
+        true,
+        "Re-exports are followed from the file an import names to the file that defines the name: Python `from .mod import f [as g]` and `from .mod import *`, TS/JS `export { f [as g] } from`, `export { default as X } from` and `export * from`, at most four hops, loop-safe. A bare call of `from pkg import f` or `import { f } from \"./dir\"`, `pkg.f()`, and a default import resolve to the defining file, and a Rust `module::f()` naming one indexed module file or inline `mod` that defines `f` is checked against it. Not followed: Rust `pub use` and `use` renames, `__all__`, assignment re-exports, `export * as`, `module.exports =` and path aliases. Python `from` statements anywhere count as re-exports. `impact` follows a chain at file level without checking name use. An unresolved or ambiguous name stays a name-based match",
+    ));
+    reports.push(report(
+        "git_bisect",
+        true,
+        "beast bisect --good REV --bad REV --test-command CMD searches the first-parent commits of good..bad with a command you supply, in a scratch worktree under .beast/worktrees that is removed afterwards; your checkout, index, HEAD and branches are not touched. The command runs through the shell tool's guarded path (Exec check, network isolation, configured limits, sandbox if enabled); exit 0 passes, 125 skips, anything else fails, and a run killed at --timeout-secs counts as a failure. It is git-history bisection, not checkpoint or session time travel. It assumes the test passes up to one commit and fails from then on, searches first-parent history only (a culprit in a merged branch shows as the merge commit), does not update submodules, does not reuse build caches between commits, does not record its result, and was only run on Linux (the bubblewrap path was not exercised for it)",
+    ));
+    reports.push(report(
+        "compete_early_stop_and_flakiness",
+        true,
+        "beast compete --stop-at-first-verified cancels the test commands of candidates still running (SIGKILL to the process group) once one verifies and skips candidates not yet started, reporting both as cancelled or skipped, not failed; the winner is the first verified candidate in input order among those that finished, which with --jobs can differ from the wall-clock order. --repeat K runs each verified candidate K times in the same worktree and marks it flaky if the runs disagree; a flaky candidate ranks below verified ones and is never the winner. Each candidate's test wall time is measured and used only as a tiebreak after verified status and change size. Limits: test commands run directly on the host (no container, VM or network cut-off); a descendant that left the process group survives a cancel; repeats share one worktree; durations are noisy under --jobs; maintainability, performance and security are not scored; nothing is applied to the workspace",
     ));
     reports.push(report(
         "mutation_testing",
