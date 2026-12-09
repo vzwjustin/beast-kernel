@@ -27,7 +27,7 @@ pub struct Policy {
     /// When true, shell runs only if the OS can isolate the network, or the call is refused.
     pub require_os_network_isolation: bool,
     pub fail_closed: bool,
-    /// Hostnames the `http_fetch` tool may contact. Empty, the default, allows
+    /// Hostnames the `http_request` tool may contact. Empty, the default, allows
     /// none. It narrows `Capability::Network` and never grants it: a host is
     /// reachable only when the capability is allowed and the name is listed.
     #[serde(default)]

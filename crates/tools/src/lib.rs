@@ -19,7 +19,7 @@ pub use debug::{debug_session_count, end_debug_sessions};
 mod hooks;
 pub use hooks::{load_hooks, run_hook, Hook};
 
-mod http_fetch;
+mod http_request;
 
 mod pty;
 pub use pty::{end_pty_sessions, pty_session_count};
@@ -235,7 +235,7 @@ fn execute_inner(
         "apply_patch" => apply_patch(context, arguments),
         "git" => git(context, arguments),
         "pty" => pty::pty(context, arguments),
-        "http_fetch" => http_fetch::http_fetch(context, arguments),
+        "http_request" => http_request::http_request(context, arguments),
         "compose" => compose(context, arguments, depth, gate),
         other => ToolOutput::error(format!("unknown tool {other}")),
     }
@@ -1279,7 +1279,7 @@ pub fn tool_specs(include_extended: bool) -> Vec<serde_json::Value> {
             object_schema(json!({"diff": {"type": "string"}}), &["diff"]),
         ));
         specs.push(spec(
-            "http_fetch",
+            "http_request",
             "Fetch one URL with GET or HEAD (http or https) and read the start of the response. \
              Needs the network capability, which the default policy denies, and the host must be \
              listed in [policy] network_hosts: any other host is refused, and so is a redirect to \
@@ -1908,7 +1908,7 @@ diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-two\n+TWO\n"
         let root = tempfile::tempdir().unwrap();
         let output = execute_tool(
             &context(root.path(), false),
-            "http_fetch",
+            "http_request",
             &serde_json::json!({"url": "http://127.0.0.1:9/"}),
         );
         assert!(output.is_error);

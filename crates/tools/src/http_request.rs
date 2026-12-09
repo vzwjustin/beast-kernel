@@ -1,4 +1,4 @@
-//! The `http_fetch` tool: `GET` or `HEAD` one URL, with the network capability
+//! The `http_request` tool: `GET` or `HEAD` one URL, with the network capability
 //! checked outside the model.
 //!
 //! The default policy denies `Network`, so the tool refuses. Granting `Network`
@@ -34,22 +34,22 @@ const MAX_REDIRECTS: u64 = 5;
 const MAX_URL_BYTES: usize = 2048;
 
 /// Entry point for `execute_inner`.
-pub(crate) fn http_fetch(context: &ToolContext, arguments: &Value) -> ToolOutput {
+pub(crate) fn http_request(context: &ToolContext, arguments: &Value) -> ToolOutput {
     if let Decision::Deny { reason } = authorize(
         &context.policy,
-        &AuthRequest { capability: Capability::Network, path: None, detail: "http_fetch".into() },
+        &AuthRequest { capability: Capability::Network, path: None, detail: "http_request".into() },
     ) {
         return ToolOutput::error(reason);
     }
     let Some(text) = arguments.get("url").and_then(Value::as_str) else {
-        return ToolOutput::error("http_fetch requires url");
+        return ToolOutput::error("http_request requires url");
     };
     let method = match arguments.get("method").and_then(Value::as_str).unwrap_or("GET") {
         "GET" => Method::GET,
         "HEAD" => Method::HEAD,
         other => {
             return ToolOutput::error(format!(
-                "http_fetch: method {other} is not supported; GET or HEAD"
+                "http_request: method {other} is not supported; GET or HEAD"
             ));
         }
     };
@@ -78,27 +78,27 @@ pub(crate) fn http_fetch(context: &ToolContext, arguments: &Value) -> ToolOutput
 /// it as a capability denial like any other.
 fn checked_url(context: &ToolContext, text: &str, base: Option<&Url>) -> Result<Url, String> {
     if text.len() > MAX_URL_BYTES {
-        return Err(format!("http_fetch: the URL is longer than {MAX_URL_BYTES} bytes"));
+        return Err(format!("http_request: the URL is longer than {MAX_URL_BYTES} bytes"));
     }
     let parsed = match base {
         Some(base) => base.join(text),
         None => Url::parse(text),
     }
-    .map_err(|error| format!("http_fetch: bad URL: {error}"))?;
+    .map_err(|error| format!("http_request: bad URL: {error}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(format!(
-            "http_fetch: the scheme {} is not supported; http or https",
+            "http_request: the scheme {} is not supported; http or https",
             parsed.scheme()
         ));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(
-            "http_fetch: a URL with a user name or password is refused; no credential is ever sent"
+            "http_request: a URL with a user name or password is refused; no credential is ever sent"
                 .into(),
         );
     }
     let Some(host) = parsed.host_str() else {
-        return Err("http_fetch: the URL has no host".into());
+        return Err("http_request: the URL has no host".into());
     };
     // `host_str` keeps the brackets of an IPv6 address; the list holds names.
     if !context.policy.allows_host(host) {
@@ -125,14 +125,14 @@ fn fetch(
         .connect_timeout(CONNECT_TIMEOUT.min(timeout))
         .user_agent("beast-http-fetch/1")
         .build()
-        .map_err(|error| format!("http_fetch: client: {error}"))?;
+        .map_err(|error| format!("http_request: client: {error}"))?;
     let deadline = Instant::now() + timeout;
     let mut url = start;
     let mut hops: Vec<String> = Vec::new();
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(format!("http_fetch: timed out after {}s", timeout.as_secs()));
+            return Err(format!("http_request: timed out after {}s", timeout.as_secs()));
         }
         let mut response = client
             .request(method.clone(), url.clone())
@@ -142,15 +142,15 @@ fn fetch(
         let status = response.status();
         if is_redirect(status) {
             let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
-                return Err(format!("http_fetch: {status} with no Location header"));
+                return Err(format!("http_request: {status} with no Location header"));
             };
             let location = location
                 .to_str()
-                .map_err(|_| "http_fetch: the Location header is not text".to_string())?
+                .map_err(|_| "http_request: the Location header is not text".to_string())?
                 .to_string();
             if hops.len() as u64 >= max_redirects {
                 return Err(format!(
-                    "http_fetch: more than {max_redirects} redirects; the last pointed to {}",
+                    "http_request: more than {max_redirects} redirects; the last pointed to {}",
                     redact(&location)
                 ));
             }
@@ -159,7 +159,7 @@ fn fetch(
             })?;
             if url.scheme() == "https" && next.scheme() == "http" {
                 return Err(format!(
-                    "http_fetch: a redirect from https to http ({}) is refused",
+                    "http_request: a redirect from https to http ({}) is refused",
                     redact(next.as_str())
                 ));
             }
@@ -198,9 +198,9 @@ fn read_capped(
     response.take(max_bytes + 1).read_to_end(&mut body).map_err(|error| {
         // The client reports a stalled body as a decoding error, so the clock decides.
         if error.kind() == std::io::ErrorKind::TimedOut || Instant::now() >= deadline {
-            format!("http_fetch: timed out after {}s while reading the body", timeout.as_secs())
+            format!("http_request: timed out after {}s while reading the body", timeout.as_secs())
         } else {
-            format!("http_fetch: reading the body failed: {error}")
+            format!("http_request: reading the body failed: {error}")
         }
     })?;
     let truncated = body.len() as u64 > max_bytes;
@@ -210,11 +210,11 @@ fn read_capped(
 
 fn describe(error: &reqwest::Error, timeout: Duration) -> String {
     if error.is_timeout() {
-        format!("http_fetch: timed out after {}s", timeout.as_secs())
+        format!("http_request: timed out after {}s", timeout.as_secs())
     } else if error.is_connect() {
-        format!("http_fetch: connect failed: {error}")
+        format!("http_request: connect failed: {error}")
     } else {
-        format!("http_fetch: request failed: {error}")
+        format!("http_request: request failed: {error}")
     }
 }
 
@@ -328,7 +328,7 @@ mod tests {
     }
 
     fn fetch(context: &ToolContext, arguments: serde_json::Value) -> crate::ToolOutput {
-        execute_tool(context, "http_fetch", &arguments)
+        execute_tool(context, "http_request", &arguments)
     }
 
     #[test]

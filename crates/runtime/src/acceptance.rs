@@ -201,7 +201,7 @@ async fn network_tool_is_denied_and_compose_cannot_bypass_it() {
     request.profile = Some(ExecutionProfile::Standard);
     request.script = Some(vec![
         ScriptStep::Tool {
-            name: "http_fetch".into(),
+            name: "http_request".into(),
             arguments: serde_json::json!({"url": "http://127.0.0.1:9/"}),
         },
         ScriptStep::Tool {
@@ -518,7 +518,7 @@ async fn secrets_do_not_enter_events_and_malicious_text_does_not_grant_network()
             arguments: serde_json::json!({"path": "evil.txt"}),
         },
         ScriptStep::Tool {
-            name: "http_fetch".into(),
+            name: "http_request".into(),
             arguments: serde_json::json!({"url": "http://127.0.0.1:9/secret"}),
         },
     ]);
@@ -2111,7 +2111,7 @@ fn local_http_server(body: &'static str) -> (u16, std::sync::Arc<std::sync::atom
 }
 
 #[tokio::test]
-async fn http_fetch_is_denied_by_default_and_by_a_grant_without_a_listed_host() {
+async fn http_request_is_denied_by_default_and_by_a_grant_without_a_listed_host() {
     let dir = workspace();
     let (port, requests) = local_http_server("page body");
     let url = format!("http://127.0.0.1:{port}/");
@@ -2119,13 +2119,13 @@ async fn http_fetch_is_denied_by_default_and_by_a_grant_without_a_listed_host() 
     assert!(!application.config.policy_for(dir.path()).allows(&Capability::Network));
     let mut request = RunRequest::task("fetch a page");
     request.profile = Some(ExecutionProfile::Standard);
-    request.script = Some(vec![tool("http_fetch", serde_json::json!({"url": url})), done()]);
+    request.script = Some(vec![tool("http_request", serde_json::json!({"url": url})), done()]);
     let report = application.run(request).await.unwrap();
     let results = events_of(&application, &report.session_id, "tool_result");
     assert_eq!(results[0]["is_error"], true, "{}", results[0]);
     assert!(results[0]["output"].as_str().unwrap().contains("denied"), "{}", results[0]);
     let denials = events_of(&application, &report.session_id, "capability_denied");
-    assert_eq!(denials[0]["tool"], "http_fetch", "{denials:?}");
+    assert_eq!(denials[0]["tool"], "http_request", "{denials:?}");
 
     // The capability alone is not enough: no host is listed.
     let path = dir.path().join(".beast/config.toml");
@@ -2135,7 +2135,7 @@ async fn http_fetch_is_denied_by_default_and_by_a_grant_without_a_listed_host() 
     assert!(granted.config.policy_for(dir.path()).allows(&Capability::Network));
     let mut request = RunRequest::task("fetch a page");
     request.profile = Some(ExecutionProfile::Standard);
-    request.script = Some(vec![tool("http_fetch", serde_json::json!({"url": url})), done()]);
+    request.script = Some(vec![tool("http_request", serde_json::json!({"url": url})), done()]);
     let report = granted.run(request).await.unwrap();
     let results = events_of(&granted, &report.session_id, "tool_result");
     assert_eq!(results[0]["is_error"], true, "{}", results[0]);
@@ -2148,7 +2148,7 @@ async fn http_fetch_is_denied_by_default_and_by_a_grant_without_a_listed_host() 
 }
 
 #[tokio::test]
-async fn http_fetch_reads_a_listed_host_in_a_run_and_scrubs_a_secret_from_the_record() {
+async fn http_request_reads_a_listed_host_in_a_run_and_scrubs_a_secret_from_the_record() {
     let dir = workspace();
     let (port, requests) = local_http_server("config\napi_key=supersecretvalue123\nready\n");
     let _ = app(dir.path());
@@ -2168,8 +2168,8 @@ async fn http_fetch_reads_a_listed_host_in_a_run_and_scrubs_a_secret_from_the_re
     let mut request = RunRequest::task("fetch a page");
     request.profile = Some(ExecutionProfile::Standard);
     request.script = Some(vec![
-        tool("http_fetch", serde_json::json!({"url": format!("http://127.0.0.1:{port}/page")})),
-        tool("http_fetch", serde_json::json!({"url": "http://example.com/"})),
+        tool("http_request", serde_json::json!({"url": format!("http://127.0.0.1:{port}/page")})),
+        tool("http_request", serde_json::json!({"url": "http://example.com/"})),
         done(),
     ]);
     let report = application.run(request).await.unwrap();
@@ -2188,17 +2188,13 @@ async fn http_fetch_reads_a_listed_host_in_a_run_and_scrubs_a_secret_from_the_re
 
 #[test]
 fn the_pty_and_fetch_tools_are_offered_except_to_a_lightweight_task() {
-    for name in ["pty", "http_fetch"] {
+    for name in ["pty", "http_request"] {
         assert!(visible_tool_names(&ExecutionProfile::Standard).contains(&name), "{name}");
         assert!(!visible_tool_names(&ExecutionProfile::Lightweight).contains(&name), "{name}");
     }
-    // The old unrestricted name is gone: no tool reaches the network except
-    // through the host list.
-    assert!(!visible_tool_names(&ExecutionProfile::Standard).contains(&"http_request"));
     let specs = beast_tools::tool_specs(true);
     let names: Vec<&str> = specs.iter().filter_map(|spec| spec["name"].as_str()).collect();
-    assert!(names.contains(&"pty") && names.contains(&"http_fetch"), "{names:?}");
-    assert!(!names.contains(&"http_request"), "{names:?}");
+    assert!(names.contains(&"pty") && names.contains(&"http_request"), "{names:?}");
 }
 
 #[tokio::test]
@@ -2648,7 +2644,7 @@ async fn a_denied_network_call_is_an_error_result_and_a_recorded_denial() {
     let application = app(dir.path());
     let mut request = RunRequest::task("fetch a page");
     request.script = Some(vec![
-        tool("http_fetch", serde_json::json!({"url": "http://127.0.0.1:9/"})),
+        tool("http_request", serde_json::json!({"url": "http://127.0.0.1:9/"})),
         tool("write_file", serde_json::json!({"path": "ok.txt", "content": "x"})),
         done(),
     ]);
@@ -2658,7 +2654,7 @@ async fn a_denied_network_call_is_an_error_result_and_a_recorded_denial() {
     let denials = events_of(&application, &report.session_id, "capability_denied");
     // The write succeeded, so only the network call is listed.
     assert_eq!(denials.len(), 1, "{denials:?}");
-    assert_eq!(denials[0]["tool"], "http_fetch");
+    assert_eq!(denials[0]["tool"], "http_request");
 }
 
 fn context_budget(application: &App, session: &str) -> serde_json::Value {

@@ -168,7 +168,7 @@ pub struct BeastConfig {
 /// A name in both lists is denied. The file is the user's: the agent cannot
 /// write it through a file tool, and a shell change to it is undone.
 ///
-/// `network_hosts` lists the hostnames the `http_fetch` tool may contact. It
+/// `network_hosts` lists the hostnames the `http_request` tool may contact. It
 /// does not grant `network`: a host is reachable only when `network` is
 /// allowed and the exact name is listed. A wildcard or a URL in it matches
 /// nothing.

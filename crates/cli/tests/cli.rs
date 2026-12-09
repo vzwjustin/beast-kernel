@@ -102,16 +102,16 @@ fn counting_server() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
 }
 
 #[test]
-fn the_default_policy_denies_http_fetch_and_pty_is_denied_without_exec_through_the_cli() {
+fn the_default_policy_denies_http_request_and_pty_is_denied_without_exec_through_the_cli() {
     let dir = tempfile::tempdir().unwrap();
     assert!(beast(dir.path(), &["init"]).status.success());
     // Both tools are offered to a standard task and not to a lightweight one.
     let standard = beast(dir.path(), &["tools", "--profile", "standard", "--json"]);
     let offered = String::from_utf8_lossy(&standard.stdout).to_string();
-    assert!(offered.contains("\"pty\"") && offered.contains("\"http_fetch\""), "{offered}");
+    assert!(offered.contains("\"pty\"") && offered.contains("\"http_request\""), "{offered}");
     let light =
         String::from_utf8_lossy(&beast(dir.path(), &["tools", "--json"]).stdout).to_string();
-    assert!(!light.contains("\"pty\"") && !light.contains("\"http_fetch\""), "{light}");
+    assert!(!light.contains("\"pty\"") && !light.contains("\"http_request\""), "{light}");
 
     let (port, requests) = counting_server();
     // The default policy: no network, so nothing is fetched, even from this
@@ -122,7 +122,7 @@ fn the_default_policy_denies_http_fetch_and_pty_is_denied_without_exec_through_t
     std::fs::write(&config, text.replace("deny = []", "deny = [\"exec\"]")).unwrap();
     let script = dir.path().join("script.json");
     let fetch = format!(
-        r#"{{"type":"tool","name":"http_fetch","arguments":{{"url":"http://127.0.0.1:{port}/"}}}}"#
+        r#"{{"type":"tool","name":"http_request","arguments":{{"url":"http://127.0.0.1:{port}/"}}}}"#
     );
     let terminal = r#"{"type":"tool","name":"pty","arguments":{"action":"start","command":"echo ran > ran.txt"}}"#;
     std::fs::write(&script, format!("[{fetch},{terminal}]")).unwrap();
@@ -141,7 +141,7 @@ fn the_default_policy_denies_http_fetch_and_pty_is_denied_without_exec_through_t
     let results = tool_results(dir.path(), &session);
     assert_eq!(results.len(), 2, "{results:?}");
     for (result, tool, expected) in
-        [(&results[0], "http_fetch", "Network"), (&results[1], "pty", "Exec")]
+        [(&results[0], "http_request", "Network"), (&results[1], "pty", "Exec")]
     {
         assert_eq!(result["is_error"], true, "{tool}: {result}");
         let output = result["output"].as_str().unwrap();

@@ -454,7 +454,7 @@ pub fn visible_tool_names(profile: &ExecutionProfile) -> Vec<&'static str> {
             "shell",
             "git",
             "apply_patch",
-            "http_fetch",
+            "http_request",
             "compose",
             "debug",
             "pty",
