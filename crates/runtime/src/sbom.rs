@@ -179,9 +179,190 @@ fn resolve<'a>(packages: &[Package], refs: &'a [String], entry: &str) -> Vec<&'a
         .collect()
 }
 
+/// [`sbom`] with the license each package declares in its `Cargo.toml`.
+///
+/// The lockfile holds no licenses, so this asks Cargo: `cargo metadata
+/// --format-version 1 --locked --offline` in the workspace. `--locked` keeps
+/// it from changing `Cargo.lock`, and `--offline` keeps it off the network, so
+/// every package of the lockfile must already be in Cargo's cache. A build
+/// fetches only the packages for its own platform, so run `cargo fetch
+/// --locked` first.
+///
+/// # Errors
+/// When [`sbom`] fails, `cargo` cannot run, or `cargo metadata` fails.
+pub fn sbom_with_licenses(workspace: &Path) -> Result<Value> {
+    let mut bom = sbom(workspace)?;
+    let output = std::process::Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--locked", "--offline"])
+        .current_dir(workspace)
+        .output()
+        .map_err(|error| BeastError::Invalid(format!("cannot run cargo: {error}")))?;
+    if !output.status.success() {
+        return Err(BeastError::Invalid(format!(
+            "cargo metadata failed: {}\nIt runs offline and needs every package in the \
+             lockfile, including ones for other platforms that a build does not download. \
+             Run `cargo fetch --locked` first",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    add_licenses(&mut bom, &String::from_utf8_lossy(&output.stdout))?;
+    Ok(bom)
+}
+
+#[derive(Debug, Deserialize)]
+struct Metadata {
+    #[serde(default)]
+    packages: Vec<MetadataPackage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetadataPackage {
+    name: String,
+    version: String,
+    license: Option<String>,
+}
+
+/// Put the license of each component that has one into `bom`, from the JSON
+/// `cargo metadata` prints. A package is matched on name and version; two
+/// packages with the same name and version (from different sources) are
+/// skipped on both sides, because the match could pick the wrong one. Returns
+/// how many components got a license; `metadata.properties` records that count
+/// against the total, because a package with only a `license-file` has none here.
+///
+/// # Errors
+/// When the text is not `cargo metadata` JSON.
+pub fn add_licenses(bom: &mut Value, metadata: &str) -> Result<usize> {
+    let metadata: Metadata = serde_json::from_str(metadata)
+        .map_err(|error| BeastError::Invalid(format!("cargo metadata output: {error}")))?;
+    let mut declared = std::collections::HashMap::<(&str, &str), Vec<Option<&str>>>::new();
+    for package in &metadata.packages {
+        let license = package.license.as_deref().map(str::trim).filter(|text| !text.is_empty());
+        declared
+            .entry((package.name.as_str(), package.version.as_str()))
+            .or_default()
+            .push(license);
+    }
+    let total = bom["components"].as_array().map_or(0, Vec::len);
+    let mut matched = 0;
+    let mut seen = std::collections::HashMap::<(String, String), usize>::new();
+    if let Some(components) = bom["components"].as_array() {
+        for component in components {
+            if let (Some(name), Some(version)) =
+                (component["name"].as_str(), component["version"].as_str())
+            {
+                *seen.entry((name.to_string(), version.to_string())).or_default() += 1;
+            }
+        }
+    }
+    if let Some(components) = bom["components"].as_array_mut() {
+        for component in components {
+            let (Some(name), Some(version)) =
+                (component["name"].as_str(), component["version"].as_str())
+            else {
+                continue;
+            };
+            let count = seen.get(&(name.to_string(), version.to_string())).copied().unwrap_or(0);
+            let Some([Some(license)]) = declared.get(&(name, version)).map(Vec::as_slice) else {
+                continue;
+            };
+            if count != 1 {
+                continue;
+            }
+            component["licenses"] = license_entry(license);
+            matched += 1;
+        }
+    }
+    let note =
+        json!({"name": "beast:licenses", "value": format!("{matched} of {total} components")});
+    match bom["metadata"]["properties"].as_array_mut() {
+        Some(properties) => properties.push(note),
+        None => bom["metadata"]["properties"] = json!([note]),
+    }
+    Ok(matched)
+}
+
+/// The CycloneDX `licenses` array for one declared license. Cargo's field is an
+/// SPDX expression, older crates use `/` for OR. A string made only of SPDX
+/// tokens becomes an `expression`; anything else is kept as a license name,
+/// not claimed to be an SPDX id.
+fn license_entry(declared: &str) -> Value {
+    let expression = declared.replace('/', " OR ");
+    let spdx_text = expression.split_whitespace().all(|word| {
+        matches!(word, "OR" | "AND" | "WITH")
+            || word
+                .trim_matches(['(', ')'])
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".+-".contains(c))
+    });
+    if spdx_text && !expression.trim().is_empty() {
+        json!([{"expression": expression.split_whitespace().collect::<Vec<_>>().join(" ")}])
+    } else {
+        json!([{"license": {"name": declared}}])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn two_package_bom() -> Value {
+        sbom_from_lock(
+            "version = 4\n\
+             [[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             [[package]]\nname = \"itoa\"\nversion = \"1.0.0\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aa\"\n\
+             [[package]]\nname = \"nolic\"\nversion = \"2.0.0\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"bb\"\n",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn declared_licenses_land_on_their_components_and_the_count_is_recorded() {
+        let mut bom = two_package_bom();
+        let metadata = r#"{"packages":[
+            {"name":"app","version":"0.1.0","license":"MIT/Apache-2.0"},
+            {"name":"itoa","version":"1.0.0","license":"(MIT OR Apache-2.0) AND Unicode-3.0"},
+            {"name":"nolic","version":"2.0.0","license":null,"license_file":"LICENSE"},
+            {"name":"unrelated","version":"9.9.9","license":"MIT"}]}"#;
+        assert_eq!(add_licenses(&mut bom, metadata).unwrap(), 2);
+        let by = |name: &str| {
+            bom["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        // A legacy `/` is read as OR, and an expression stays an expression.
+        assert_eq!(by("app")["licenses"][0]["expression"], "MIT OR Apache-2.0");
+        assert_eq!(by("itoa")["licenses"][0]["expression"], "(MIT OR Apache-2.0) AND Unicode-3.0");
+        // A package with only a license file gets no license, and is counted out.
+        assert!(by("nolic").get("licenses").is_none());
+        assert_eq!(bom["metadata"]["properties"][0]["value"], "2 of 3 components");
+        // A second call on text that is not cargo metadata fails and changes nothing.
+        assert!(add_licenses(&mut bom, "not json").is_err());
+    }
+
+    #[test]
+    fn text_that_is_not_an_spdx_expression_is_kept_as_a_name_and_two_packages_of_one_version_are_skipped(
+    ) {
+        assert_eq!(license_entry("MIT")[0]["expression"], "MIT");
+        assert_eq!(license_entry("Custom License v2!")[0]["license"]["name"], "Custom License v2!");
+        let mut bom = sbom_from_lock(
+            "version = 4\n\
+             [[package]]\nname = \"twin\"\nversion = \"1.0.0\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aa\"\n\
+             [[package]]\nname = \"twin\"\nversion = \"1.0.0\"\nsource = \"git+https://example.com/t#abc\"\n",
+        )
+        .unwrap();
+        let metadata = r#"{"packages":[
+            {"name":"twin","version":"1.0.0","license":"MIT"},
+            {"name":"twin","version":"1.0.0","license":"GPL-3.0"}]}"#;
+        assert_eq!(add_licenses(&mut bom, metadata).unwrap(), 0);
+        assert!(bom["components"].as_array().unwrap().iter().all(|c| c.get("licenses").is_none()));
+    }
 
     const LOCK: &str = r#"
 version = 4

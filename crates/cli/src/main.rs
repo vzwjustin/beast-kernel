@@ -317,7 +317,11 @@ enum Commands {
         definitions: Option<String>,
     },
     /// Print a CycloneDX bill of materials for the workspace's Cargo.lock.
-    Sbom,
+    Sbom {
+        /// Add each package's declared license, read with `cargo metadata --locked --offline`.
+        #[arg(long)]
+        licenses: bool,
+    },
     /// Print source lines that contain a literal query.
     Search {
         /// Literal text to find. An empty string is rejected.
@@ -1029,8 +1033,12 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             }
             Ok(0)
         }
-        Commands::Sbom => {
-            let bom = beast_runtime::sbom(&workspace)?;
+        Commands::Sbom { licenses } => {
+            let bom = if licenses {
+                beast_runtime::sbom_with_licenses(&workspace)?
+            } else {
+                beast_runtime::sbom(&workspace)?
+            };
             println!("{}", serde_json::to_string_pretty(&bom).unwrap_or_default());
             Ok(0)
         }

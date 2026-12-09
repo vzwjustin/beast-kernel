@@ -2157,6 +2157,38 @@ fn sbom_prints_a_bill_of_materials_from_the_lockfile_and_fails_without_one() {
 }
 
 #[test]
+fn sbom_licenses_come_from_cargo_metadata_and_cargo_does_not_touch_the_lockfile() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"licdemo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         license = \"MIT/Apache-2.0\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+    // Without a lockfile the flag fails the way the plain command does.
+    assert!(!beast(dir.path(), &["sbom", "--licenses"]).status.success());
+    let generated = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(dir.path())
+        .output()
+        .expect("cargo");
+    assert!(generated.status.success(), "{}", String::from_utf8_lossy(&generated.stderr));
+    let lock = std::fs::read(dir.path().join("Cargo.lock")).unwrap();
+
+    let plain = json_of(&beast(dir.path(), &["sbom"]));
+    assert!(plain["components"][0].get("licenses").is_none());
+    let printed = beast(dir.path(), &["sbom", "--licenses"]);
+    assert!(printed.status.success(), "{}", String::from_utf8_lossy(&printed.stderr));
+    let bom = json_of(&printed);
+    assert_eq!(bom["components"][0]["name"], "licdemo");
+    assert_eq!(bom["components"][0]["licenses"][0]["expression"], "MIT OR Apache-2.0");
+    assert_eq!(bom["metadata"]["properties"][0]["value"], "1 of 1 components");
+    assert_eq!(std::fs::read(dir.path().join("Cargo.lock")).unwrap(), lock);
+}
+
+#[test]
 fn a_lesson_without_an_invariant_is_promoted_by_a_person_and_nothing_else_changes() {
     let dir = tempfile::tempdir().unwrap();
     assert!(beast(dir.path(), &["init"]).status.success());

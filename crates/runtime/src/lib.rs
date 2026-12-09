@@ -24,7 +24,7 @@ mod sbom;
 pub use agents::reap_crashed_agents;
 pub use experiment::{commit_experiment_result, run_checked_experiment};
 pub use report::agents_report;
-pub use sbom::{sbom, sbom_from_lock};
+pub use sbom::{add_licenses, sbom, sbom_from_lock, sbom_with_licenses};
 mod lsp;
 pub use lsp::handle_lsp_request;
 
@@ -581,7 +581,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "sbom",
         true,
-        "beast sbom prints a CycloneDX 1.5 bill of materials from Cargo.lock: components, SHA-256 checksums the lockfile holds, package URLs, dependency edges. No licenses, suppliers, vulnerability data, or signature, because the lockfile has none. Cargo workspaces only",
+        "beast sbom prints a CycloneDX 1.5 bill of materials from Cargo.lock: components, SHA-256 checksums the lockfile holds, package URLs, dependency edges. Licenses only with --licenses, which asks cargo metadata --locked --offline (every package must be in Cargo's cache, so run cargo fetch --locked first; a package with only a license-file gets none). No suppliers, vulnerability data, or signature. Cargo workspaces only",
     ));
     reports.push(report(
         "workspace_hooks",

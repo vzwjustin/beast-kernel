@@ -19,6 +19,6 @@
 17. Without the filesystem sandbox a shell write to a file another session holds is only recorded afterwards. Decide whether the sandbox becomes the default; `bwrap` would then be required for every shell call.
 
 18. Candidate lessons (PR #23): a run that the contract rejected and a stronger model fixed records one with no invariant. Nobody has promoted one from a real run yet, and no live model has been asked to act on a promoted lesson. Watch what the root cause text looks like on a real escalation before building anything that suggests an invariant.
-19. `beast sbom` covers Cargo only and has not been run through the CycloneDX schema validator. Licenses need `cargo metadata`; do not add them without a test that runs it.
+19. `beast sbom` covers Cargo only and has not been run through the CycloneDX schema validator. `--licenses` runs `cargo metadata --locked --offline`, which needs every package of the lockfile in Cargo's cache (`cargo fetch --locked`); it was run on this repository and on a throwaway crate in a test. Still open: vulnerability data (needs an advisory source and a decision on network use), and the schema validator.
 
 Do not start a swarm, a vector database, or a Kubernetes runner for these tasks.
