@@ -611,6 +611,16 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "beast genome snapshot records a deterministic baseline of the Cargo workspace's crate-to-crate dependency graph in .beast/genome.json, and beast genome drift reports crates and edges added or removed since, flagging added edges a declared boundary forbids. Manifests only: no features, versions, or symbol-level graph; crates one level under crates/; a manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
     ));
     reports.push(report(
+        "shell_resource_limits",
+        BeastConfig::load(workspace).is_ok_and(|config| config.shell_limits().any()),
+        "off unless shell_cpu_seconds, shell_memory_mb or shell_file_mb is above 0 in .beast/config.toml. Per process, not per process tree. Memory is address space (ulimit -v), not resident memory. A CPU or file-size stop is named in the tool result; a memory-limit failure is not. Tested on Linux with dash, with and without bwrap; not on macOS",
+    ));
+    reports.push(report(
+        "contract_budget",
+        true,
+        "a contract may carry a [budget] table (max_input_tokens, max_output_tokens, max_requests, max_cost_micros, max_tool_calls, max_wall_ms, max_loop_turns, each at least 1). It can only tighten the run's budget: the effective value is the smaller of the two, standing contracts under contracts/protected count too, and the change is recorded as budget_tightened on contract_bound and session_resumed. A misspelled field is refused; a misspelled table name is still ignored",
+    ));
+    reports.push(report(
         "sbom",
         true,
         "beast sbom prints a CycloneDX 1.5 bill of materials from Cargo.lock: components, SHA-256 checksums the lockfile holds, package URLs, dependency edges. Licenses only with --licenses, which asks cargo metadata --locked --offline (every package must be in Cargo's cache, so run cargo fetch --locked first; a package with only a license-file gets none). No suppliers, vulnerability data, or signature. Cargo workspaces only",
