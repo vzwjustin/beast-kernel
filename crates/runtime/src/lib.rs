@@ -761,6 +761,16 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "beast compete --stop-at-first-verified cancels the test commands of candidates still running (SIGKILL to the process group) once one verifies and skips candidates not yet started, reporting both as cancelled or skipped, not failed; the winner is the first verified candidate in input order among those that finished, which with --jobs can differ from the wall-clock order. --repeat K runs each verified candidate K times in the same worktree and marks it flaky if the runs disagree; a flaky candidate ranks below verified ones and is never the winner. Each candidate's test wall time is measured and used only as a tiebreak after verified status and change size. Limits: test commands run directly on the host (no container, VM or network cut-off); a descendant that left the process group survives a cancel; repeats share one worktree; durations are noisy under --jobs; maintainability, performance and security are not scored; nothing is applied to the workspace",
     ));
     reports.push(report(
+        "task_graph",
+        true,
+        "beast tasks run FILE runs a TOML or JSON task graph through the sub-agent machinery (worktrees, role policy, budget split, depth one) when `[policy] allow` has `spawn_agent` and `budget.max_delegations` covers the tasks. Cycles, unknown dependencies, oversized queues (at most 64) and capability keys are refused at submit; repeated work is joined after normalising case, spacing and file order. Priority orders only tasks that can start together, nothing is preempted, the parent turn is generated from the file rather than by a model, and only the mock provider was tested. `done` is the sub-agent's own end state, not a contract check",
+    ));
+    reports.push(report(
+        "distributed_workers",
+        true,
+        "Workers can run over TCP: `beast workers serve` listens (127.0.0.1 unless `--allow-non-loopback`), a coordinator registers and lists workers with heartbeat expiry, and `submit` sends a task and a workspace snapshot. Blobs are SHA-256 verified and size-capped, and unpacking refuses unsafe paths. A job runs under the worker's own policy: the coordinator cannot set the provider, model, budget or policy, and a contract command runs only if the worker was started with `--allow-command` for it. There is NO TLS: the shared secret authenticates peers and each frame has a MAC, but nothing is encrypted, so use loopback or a trusted network. Tested over loopback on one machine only. No queue, retry or cancel; a worker is pinged for its heartbeat, it does not push one",
+    ));
+    reports.push(report(
         "mutation_testing",
         true,
         "beast mutate swaps comparison, arithmetic, &&/|| (and/or) and true/false operators in one git-tracked, unmodified Rust/Python/TS/JS/Go file. It runs a test command per mutant and restores the file after each, backed up under .beast/mutate-backup. It is a report, not a gate. It does not detect equivalent mutants, does not separate non-compiling mutants from killed ones, does not mutate inside Rust macros or test code, runs mutants in place one at a time (no isolation, no parallelism), and covers one file per run",
