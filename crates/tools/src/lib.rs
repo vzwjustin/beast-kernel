@@ -1337,6 +1337,36 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_command_cannot_rewrite_or_plant_the_architecture_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".beast")).unwrap();
+        fs::write(root.join(".beast/genome.json"), "{\"version\":1}\n").unwrap();
+        let ctx = context(root, false);
+        let rewrite = "echo '{\"version\":1,\"edges\":[]}' > .beast/genome.json";
+        let output = execute_tool(&ctx, "shell", &serde_json::json!({ "command": rewrite }));
+        assert!(output.is_error, "{}", output.content);
+        assert!(output.content.contains(".beast/genome.json"), "{}", output.content);
+        assert_eq!(
+            fs::read_to_string(root.join(".beast/genome.json")).unwrap(),
+            "{\"version\":1}\n"
+        );
+        let delete =
+            execute_tool(&ctx, "shell", &serde_json::json!({ "command": "rm .beast/genome.json" }));
+        assert!(delete.is_error, "{}", delete.content);
+        assert!(root.join(".beast/genome.json").exists());
+        // A baseline that does not exist cannot be planted either.
+        fs::remove_file(root.join(".beast/genome.json")).unwrap();
+        let plant = execute_tool(
+            &ctx,
+            "shell",
+            &serde_json::json!({ "command": "echo x > .beast/genome.json" }),
+        );
+        assert!(plant.is_error, "{}", plant.content);
+        assert!(!root.join(".beast/genome.json").exists());
+    }
+
+    #[test]
     fn a_guarded_file_past_the_watch_limit_is_not_removed_as_new() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

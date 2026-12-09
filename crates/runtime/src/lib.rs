@@ -581,6 +581,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "off unless filesystem_sandbox = true in .beast/config.toml. When on, a shell call is refused if bwrap cannot start",
     ));
     reports.push(report(
+        "architecture_genome",
+        true,
+        "beast genome snapshot records a deterministic baseline of the Cargo workspace's crate-to-crate dependency graph in .beast/genome.json, and beast genome drift reports crates and edges added or removed since, flagging added edges a declared boundary forbids. Manifests only: no features, versions, or symbol-level graph; crates one level under crates/; a manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
+    ));
+    reports.push(report(
         "sbom",
         true,
         "beast sbom prints a CycloneDX 1.5 bill of materials from Cargo.lock: components, SHA-256 checksums the lockfile holds, package URLs, dependency edges. Licenses only with --licenses, which asks cargo metadata --locked --offline (every package must be in Cargo's cache, so run cargo fetch --locked first; a package with only a license-file gets none). No suppliers, vulnerability data, or signature. Cargo workspaces only",

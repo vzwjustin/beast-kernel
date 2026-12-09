@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Architecture:
+
+- New: `beast genome snapshot [--overwrite]` and `beast genome drift`. The snapshot records the workspace's crate dependency graph (normal, dev and build edges kept apart; an edge is a dependency whose package name matches a workspace member, with `package =` renames and `workspace = true` resolved) in `.beast/genome.json`, sorted and with no timestamp. Drift lists crates and edges added or removed since the baseline and marks an added edge that a declared `architecture.toml` boundary forbids (the same first-rule semantics as the boundary check). Exit 1 on any drift, 2 with no or a broken baseline, 8 when `snapshot` would replace an existing baseline without `--overwrite`. Run on this repository: 11 crates, 21 edges, no drift against its own snapshot. Index, runtime and CLI tests, including one through the real binary on a two-crate workspace.
+- The shell write guard now watches `.beast/genome.json`, so a shell command cannot rewrite, delete or plant the baseline (the file tools already refused `.beast/` writes). Tested, and the test fails without the entry.
+
 CLI:
 
 - New: `beast debug <session>` explains how a stored session ended, from its events and certificate and without asking a model: the events that stop, redirect or limit a run (stagnation, budget, a denied capability, a claim conflict, a provider failure or failover, a truncated reply, an escalation, a resume) each with a one-line meaning and its redacted payload; the checks the contract did not accept; new failing tests; tool errors counted by tool; and the last five tool errors with their output cut to 300 characters. Reading it appends no event. Acceptance tests on a stalled run and on a rejected run, and a CLI test on a stalled session and an unknown id. A `run` or `resume` that does not end in success now prints `` `beast debug <id>` explains how this session ended `` on stderr; stdout and the exit code are unchanged.
