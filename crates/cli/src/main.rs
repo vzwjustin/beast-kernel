@@ -826,6 +826,18 @@ enum ImproveAction {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Put `.beast/config.toml` back as it was before an applied sweep.
+    ///
+    /// SESSION is the id `beast improve sweep --apply` printed ("recorded as event
+    /// config_improvement in session ..."). The old file text is read from that event and
+    /// written back through the same guarded path, and the revert is recorded as a
+    /// `config_revert` event. Refused if the config has changed since the sweep wrote it (revert
+    /// the later change first), if the event did not keep the old text (sweeps applied before
+    /// this command existed), or if the sweep was already reverted.
+    Revert {
+        /// The improvement session id.
+        session: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2355,7 +2367,26 @@ async fn improve_command(
     json: bool,
     action: ImproveAction,
 ) -> beast_kernel::Result<u8> {
-    let ImproveAction::Sweep { train, validate, param, repeat, min_gain, apply, out } = action;
+    let (train, validate, param, repeat, min_gain, apply, out) = match action {
+        ImproveAction::Sweep { train, validate, param, repeat, min_gain, apply, out } => {
+            (train, validate, param, repeat, min_gain, apply, out)
+        }
+        ImproveAction::Revert { session } => {
+            let reverted = beast_runtime::revert_config_improvement(workspace, &session)?;
+            if json {
+                print_value(true, &reverted);
+            } else {
+                for change in &reverted.changes {
+                    println!(
+                        "restored in {}: {} {} -> {}",
+                        reverted.path, change.key, change.to, change.from
+                    );
+                }
+                println!("recorded as event config_revert in session {}", reverted.session_id);
+            }
+            return Ok(0);
+        }
+    };
     let params = beast_runtime::parse_sweep_params(&param)?;
     // `--apply` needs a config to improve; say so before spending any run.
     if apply && !workspace.join(beast_runtime::IMPROVABLE_CONFIG).is_file() {

@@ -36,8 +36,9 @@ mod genome;
 mod hypotheses;
 mod improve;
 pub use improve::{
-    apply_sweep_winner, parse_sweep_params, render_sweep, run_sweep, AppliedImprovement,
-    CandidateVerdict, SweepOptions, SweepParam, SweepReport, MAX_SWEEP_GRID,
+    apply_sweep_winner, parse_sweep_params, render_sweep, revert_config_improvement, run_sweep,
+    AppliedImprovement, CandidateVerdict, RevertedImprovement, SweepOptions, SweepParam,
+    SweepReport, MAX_SWEEP_GRID,
 };
 mod ext;
 mod intent;

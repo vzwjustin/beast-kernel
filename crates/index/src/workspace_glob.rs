@@ -250,6 +250,50 @@ pub(crate) fn expand(root: &Path, pattern: &str, dialect: Dialect) -> Result<Vec
     Ok(found.into_iter().collect())
 }
 
+fn components_match(components: &[Component], text: &[&str], dialect: Dialect) -> bool {
+    let Some((first, rest)) = components.split_first() else {
+        return text.is_empty();
+    };
+    let Some((name, tail)) = text.split_first() else {
+        return matches!(first, Component::Recursive) && components_match(rest, text, dialect);
+    };
+    match first {
+        Component::Literal(expected) => expected == name && components_match(rest, tail, dialect),
+        Component::Glob(tokens) => {
+            name_matches(tokens, name, dialect) && components_match(rest, tail, dialect)
+        }
+        Component::Recursive => {
+            components_match(rest, text, dialect)
+                || (!skipped(name, dialect, true) && components_match(components, tail, dialect))
+        }
+    }
+}
+
+/// Whether `text`, read as a relative path rather than looked up on disk,
+/// matches `pattern` (braces included, in the npm dialect). `a/b/**` matches
+/// `a/b` itself, as `**` may match nothing. This is the question npm asks when it
+/// compares one `workspaces` entry with another.
+///
+/// # Errors
+/// When the pattern is malformed for `dialect`.
+pub(crate) fn path_matches(pattern: &str, text: &str, dialect: Dialect) -> Result<bool, String> {
+    let alternatives =
+        if dialect == Dialect::Npm { expand_braces(pattern)? } else { vec![pattern.to_string()] };
+    let text: Vec<&str> = text.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
+    for alternative in alternatives {
+        let components = alternative
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .map(|part| parse_component(part, dialect))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("invalid workspace pattern {pattern:?}: {error}"))?;
+        if components_match(&components, &text, dialect) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Expand `{a,b}` alternatives, as the npm dialect allows: `p/{a,b}/x` gives
 /// `p/a/x` and `p/b/x`. Braces nest. A `{` with no closing `}` is a literal.
 ///
@@ -387,6 +431,22 @@ mod tests {
         assert_eq!(expand_braces("p/{a").unwrap(), ["p/{a"]);
         assert_eq!(expand_braces("plain").unwrap(), ["plain"]);
         assert_eq!(expand_braces("{a}").unwrap(), ["a"]);
+    }
+
+    #[test]
+    fn a_pattern_is_matched_against_text_as_npm_compares_entries() {
+        let matches =
+            |pattern: &str, text: &str| path_matches(pattern, text, Dialect::Npm).unwrap();
+        assert!(matches("packages/b/**", "packages/b/a"));
+        assert!(matches("packages/b/**", "packages/b"));
+        assert!(matches("packages/*", "packages/b"));
+        assert!(matches("packages/{a,b}", "packages/b"));
+        assert!(matches("packages/b", "packages/b/"));
+        assert!(!matches("packages/b", "packages/b/a"));
+        assert!(!matches("packages/b/**", "packages/c"));
+        assert!(!matches("packages/*", "packages/.hidden"));
+        assert!(!matches("**", "node_modules/x"));
+        assert!(path_matches("a**", "a", Dialect::Npm).is_err());
     }
 
     #[test]

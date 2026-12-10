@@ -2169,6 +2169,8 @@ fn context_prints_the_selection_and_diagnostics_and_contradict_removes_a_memory(
 #[test]
 fn graph_prints_impact_definitions_and_cycles() {
     let dir = tempfile::tempdir().unwrap();
+    // `crate::b` resolves through the crate root, so the files need one.
+    std::fs::write(dir.path().join("lib.rs"), "mod a;\nmod b;\n").unwrap();
     std::fs::write(dir.path().join("a.rs"), "use crate::b;\npub fn alpha() {}\n").unwrap();
     std::fs::write(dir.path().join("b.rs"), "use crate::a;\npub fn beta() {}\n").unwrap();
     let impact = json_of(&beast(dir.path(), &["graph", "--impact", "b.rs", "--json"]));
@@ -2883,6 +2885,55 @@ fn genome_snapshots_an_npm_workspace_and_reports_drift_by_section() {
     let broken = beast(dir.path(), &["genome", "drift"]);
     assert_eq!(broken.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&broken.stderr).contains("not valid JSON"));
+}
+
+#[test]
+fn genome_reads_pnpm_workspace_yaml_and_dependency_features_enabled_by_features() {
+    let dir = tempfile::tempdir().unwrap();
+    // pnpm ignores `workspaces` in package.json, so only the yaml decides.
+    std::fs::write(
+        dir.path().join("package.json"),
+        "{\"name\":\"root\",\"workspaces\":[\"elsewhere/*\"]}",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("pnpm-workspace.yaml"),
+        "packages:\n  - 'web/*'\n  - '!web/old'\n",
+    )
+    .unwrap();
+    write_package_json(dir.path(), "web/a", "{\"name\":\"a\"}");
+    write_package_json(dir.path(), "web/b", "{\"name\":\"b\"}");
+    write_package_json(dir.path(), "web/old", "{\"name\":\"old\"}");
+    write_crate(dir.path(), "lib", "\n[features]\nfast = []\nslow = []\n");
+    write_crate(
+        dir.path(),
+        "app",
+        "\n[features]\nturbo = [\"lib/fast\"]\n[dependencies]\nlib = { path = \"../lib\", optional = true }\n",
+    );
+    let info = json_of(&beast(dir.path(), &["genome", "snapshot", "--json"]));
+    assert_eq!(strings(&info["ecosystems"]), ["cargo", "npm"]);
+    // `root`, `a` and `b`; `old` is excluded.
+    assert_eq!(info["npm_packages"].as_u64(), Some(3));
+    let file = std::fs::read_to_string(dir.path().join(".beast/genome.json")).unwrap();
+    assert!(!file.contains("\"old\"") && !file.contains("elsewhere"), "{file}");
+    assert!(file.contains("\"fast\""), "the feature lib/fast enables is recorded: {file}");
+
+    // Drift in either shows up: a new pnpm member, and a feature the edge stops enabling.
+    write_package_json(
+        dir.path(),
+        "web/c",
+        "{\"name\":\"c\",\"dependencies\":{\"a\":\"workspace:*\"}}",
+    );
+    write_crate(
+        dir.path(),
+        "app",
+        "\n[features]\nturbo = [\"lib/slow\"]\n[dependencies]\nlib = { path = \"../lib\", optional = true }\n",
+    );
+    let drift = json_of(&beast(dir.path(), &["genome", "drift", "--json"]));
+    assert_eq!(strings(&drift["npm"]["packages_added"]), ["c"]);
+    let change = &drift["edge_features_changed"][0];
+    assert_eq!(strings(&change["before"]["features"]), ["fast"]);
+    assert_eq!(strings(&change["after"]["features"]), ["slow"]);
 }
 
 #[test]
@@ -5982,6 +6033,48 @@ fn improve_sweep_apply_writes_only_the_config_and_logs_what_changed() {
     assert!(!missing.status.success());
     assert!(stderr_of(&missing).contains("beast init"), "{}", stderr_of(&missing));
     assert!(!bare.path().join(".beast").exists());
+}
+
+#[test]
+fn improve_revert_restores_the_config_an_applied_sweep_changed() {
+    let dir = improve_workspace();
+    let path = dir.path().join(".beast/config.toml");
+    let config_before = std::fs::read_to_string(&path).unwrap();
+    let run = sweep(dir.path(), &["--param", "budget.max_requests=1,4", "--apply"]);
+    assert!(run.status.success(), "{}", stderr_of(&run));
+    let session = json_of(&run)["applied"]["session_id"].as_str().unwrap().to_string();
+    let config_after = std::fs::read_to_string(&path).unwrap();
+    assert_ne!(config_after, config_before);
+
+    // A session that applied nothing is refused and the config stays.
+    let unknown = beast(dir.path(), &["improve", "revert", "improve-nothing"]);
+    assert!(!unknown.status.success());
+    assert!(stderr_of(&unknown).contains("no config_improvement event"), "{}", stderr_of(&unknown));
+
+    // A later edit of the config is not overwritten.
+    std::fs::write(&path, format!("{config_after}# edited later\n")).unwrap();
+    let edited = beast(dir.path(), &["improve", "revert", &session]);
+    assert!(!edited.status.success());
+    assert!(stderr_of(&edited).contains("has changed since"), "{}", stderr_of(&edited));
+    std::fs::write(&path, &config_after).unwrap();
+
+    let reverted = beast(dir.path(), &["improve", "revert", &session, "--json"]);
+    assert!(reverted.status.success(), "{}", stderr_of(&reverted));
+    let body = json_of(&reverted);
+    assert_eq!(body["reverted_session_id"], session.as_str());
+    assert_eq!(body["changes"][0]["key"], "budget.max_requests");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), config_before);
+    // The revert is an event, and the sweep is not reverted twice.
+    let replay = String::from_utf8(
+        beast(dir.path(), &["replay", body["session_id"].as_str().unwrap()]).stdout,
+    )
+    .unwrap();
+    assert!(replay.contains("config_revert"), "{replay}");
+    assert!(replay.contains(&session), "{replay}");
+    let twice = beast(dir.path(), &["improve", "revert", &session]);
+    assert!(!twice.status.success());
+    assert!(stderr_of(&twice).contains("already reverted"), "{}", stderr_of(&twice));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), config_before);
 }
 
 #[test]
