@@ -68,6 +68,10 @@ The OpenAI-compatible and Anthropic Messages calls above stay on the HTTP path. 
 
 `apps/macos` is a native SwiftUI app. It does not use a web view. On a Mac, `apps/macos/build-app.sh` builds it. Linux cannot compile it. The checks recorded for this tree have not compiled or launched it, and they have not produced a `.app`.
 
+## Linux app
+
+A native Linux window (egui, no web view) for the local `beast` CLI is in `crates/gui`. Build: `cargo build --release -p beast-gui -p beast-cli`, then `BEAST_BIN=target/release/beast target/release/beast-gui [WORKSPACE]`. It lists subscriptions, runs `beast connect` and `beast run`, and lists and follows sessions read-only; it reads no tokens and does not use the network. It needs an OpenGL driver and, on X11, `libxkbcommon-x11`. It was run only under Xvfb with software GL; `apps/linux/README.md` lists what is untested.
+
 ## Layout
 
 | Crate | Role |

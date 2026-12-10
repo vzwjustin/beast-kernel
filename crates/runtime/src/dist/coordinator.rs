@@ -316,10 +316,18 @@ pub fn submit_job(store: &Store, options: &SubmitOptions<'_>) -> Result<SubmitRe
         snapshot: BlobRef::of(&snapshot),
     };
     store.start_remote_job(&job_id, &worker.id, millis())?;
-    let recorded_job = options
+    let leased = options
         .session
         .map(|session| store.lease_job(session, &format!("remote:{}:{job_id}", worker.id)))
-        .transpose()?;
+        .transpose();
+    let recorded_job = match leased {
+        Ok(job) => job,
+        Err(error) => {
+            // The row is already `running`; nothing else would ever end it.
+            store.finish_remote_job(&job_id, "failed", &error.to_string())?;
+            return Err(error);
+        }
+    };
     let outcome = exchange(&worker, options, &spec, &snapshot);
     let (state, detail) = match &outcome {
         Ok(done) if done.record.verdict == "verified" => ("succeeded", "verified".to_string()),
@@ -327,7 +335,14 @@ pub fn submit_job(store: &Store, options: &SubmitOptions<'_>) -> Result<SubmitRe
         Err(BeastError::Interrupted) => ("cancelled", "cancelled by `beast workers cancel`".into()),
         Err(error) => ("failed", error.to_string()),
     };
-    store.finish_remote_job(&job_id, state, &detail)?;
+    // A `beast workers cancel` that ended the row first wins: this submit then reports
+    // the cancel, not the worker's result, and writes no result files.
+    let ended = store.finish_remote_job(&job_id, state, &detail)?;
+    let (state, detail) = if ended {
+        (state, detail)
+    } else {
+        ("cancelled", "cancelled by `beast workers cancel`".to_string())
+    };
     if let (Some(session), Some(job)) = (options.session, &recorded_job) {
         store.finish_job(job, state, &detail)?;
         store.append_event(
@@ -338,6 +353,9 @@ pub fn submit_job(store: &Store, options: &SubmitOptions<'_>) -> Result<SubmitRe
                 "worker": worker.id, "remote_job": job_id,
             }),
         )?;
+    }
+    if !ended && outcome.is_ok() {
+        return Err(BeastError::Interrupted);
     }
     let done = outcome?;
 

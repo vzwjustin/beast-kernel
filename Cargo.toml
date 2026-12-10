@@ -12,6 +12,7 @@ members = [
     "crates/runtime",
     "crates/tui",
     "crates/cli",
+    "crates/gui",
 ]
 default-members = ["crates/cli"]
 
@@ -64,6 +65,9 @@ petgraph = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 futures = "0.3"
+# The Linux desktop app only. The `beast` binary does not depend on it. X11 and
+# Wayland are loaded at run time, so no dev packages are needed to build.
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 
 # `beast package` compresses the whole binary, and the CLI test does so with a
 # debug build of about 200 MB. Without this the compression takes minutes.

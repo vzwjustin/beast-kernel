@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=BEAST
+Comment=Desktop window for the local beast CLI
+Exec=beast-gui
+Terminal=false
+Categories=Development;
+StartupWMClass=beast-gui

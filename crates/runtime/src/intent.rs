@@ -119,9 +119,16 @@ impl App {
             .iter()
             .rev()
             .find(|event| event.kind == "tests_measured" && event.payload["phase"] == "current")
-            .and_then(|event| {
-                serde_json::from_value::<Vec<String>>(event.payload["failures"].clone()).ok()
-            });
+            .map(|event| {
+                serde_json::from_value::<Vec<String>>(event.payload["failures"].clone()).map_err(
+                    |error| {
+                        BeastError::Invalid(format!(
+                            "session {session_id}: a tests_measured event has a malformed failures list ({error}); not verifying against different failures than were measured"
+                        ))
+                    },
+                )
+            })
+            .transpose()?;
         let from_git = inputs
             .diff_base
             .as_deref()

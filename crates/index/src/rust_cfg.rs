@@ -27,6 +27,9 @@ impl Tri {
     }
 }
 
+/// Nesting of `any`, `all` and `not` past which a predicate is read as unknown.
+const MAX_DEPTH: usize = 64;
+
 fn skip_space(text: &[u8], at: &mut usize) {
     while text.get(*at).is_some_and(u8::is_ascii_whitespace) {
         *at += 1;
@@ -36,7 +39,12 @@ fn skip_space(text: &[u8], at: &mut usize) {
 /// Evaluates one predicate (`feature = "x"`, `any(..)`, `all(..)`, `not(..)`,
 /// or any other atom, which is unknown). A predicate that does not parse is
 /// unknown.
-fn eval(text: &[u8], at: &mut usize, feature: &dyn Fn(&str) -> Tri) -> Tri {
+fn eval(text: &[u8], at: &mut usize, feature: &dyn Fn(&str) -> Tri, depth: usize) -> Tri {
+    // A source file can nest predicates without limit, and this runs over whatever
+    // repository is indexed, so past a depth no real code reaches it is unknown.
+    if depth > MAX_DEPTH {
+        return Tri::Unknown;
+    }
     skip_space(text, at);
     let start = *at;
     while text.get(*at).is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_') {
@@ -58,7 +66,7 @@ fn eval(text: &[u8], at: &mut usize, feature: &dyn Fn(&str) -> Tri) -> Tri {
                     Some(b',') => *at += 1,
                     Some(_) => {
                         let before = *at;
-                        values.push(eval(text, at, feature));
+                        values.push(eval(text, at, feature, depth + 1));
                         if *at == before {
                             return Tri::Unknown;
                         }
@@ -166,7 +174,7 @@ impl Judge<'_> {
                 Some(_) => Tri::No,
                 None => Tri::Unknown,
             };
-            match eval(predicate.as_bytes(), &mut 0, &lookup) {
+            match eval(predicate.as_bytes(), &mut 0, &lookup, 0) {
                 Tri::No => {
                     keep = false;
                     let manifest =
@@ -200,13 +208,27 @@ mod tests {
 
     fn decide(predicate: &str, on: &[&str]) -> Tri {
         let on: BTreeSet<String> = on.iter().map(|name| (*name).to_string()).collect();
-        eval(predicate.as_bytes(), &mut 0, &|name| {
-            if on.contains(name) {
-                Tri::Yes
-            } else {
-                Tri::No
-            }
-        })
+        eval(
+            predicate.as_bytes(),
+            &mut 0,
+            &|name| {
+                if on.contains(name) {
+                    Tri::Yes
+                } else {
+                    Tri::No
+                }
+            },
+            0,
+        )
+    }
+
+    #[test]
+    fn a_predicate_nested_past_the_depth_cap_is_unknown_and_does_not_overflow_the_stack() {
+        let depth = 200_000;
+        let nested = format!("{}feature = \"x\"{}", "all(".repeat(depth), ")".repeat(depth));
+        assert_eq!(decide(&nested, &["x"]), Tri::Unknown);
+        // Ordinary nesting is still decided.
+        assert_eq!(decide("all(any(feature = \"x\"), not(feature = \"y\"))", &["x"]), Tri::Yes);
     }
 
     #[test]

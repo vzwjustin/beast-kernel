@@ -897,6 +897,11 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         "`beast watch` follows a session by polling the event table from a read-only connection, so the run need not cooperate, and stops when the session reaches a final status. The Ratatui view ran on a real pseudo-terminal in one test (Linux, one size, the `q` key); resize, other keys, other terminals and macOS or Windows are untested. The meter reads the run's `run_budget` event, so sessions recorded before it show the config limits. A run killed before it writes a final status is followed until a timeout or `q`. The macOS app has no live view",
     ));
     reports.push(report(
+        "linux_app",
+        true,
+        "crates/gui builds `beast-gui`, a native egui window for the local `beast` CLI (no web view). It finds `beast` through BEAST_BIN, its own directory, /usr/local/bin, then PATH, spawns it for subscriptions, connect and run, and lists and follows sessions from .beast/beast.db read-only. It reads no tokens and uses no network. Its library is tested against the real `beast` binary, and the window ran once under Xvfb with software GL. Not verified: Wayland, a window manager, HiDPI, accessibility, other distros; it needs libxkbcommon-x11 on X11 and an OpenGL driver; there is no packaging. The macOS app has no session or watch view, so the two are not equal",
+    ));
+    reports.push(report(
         "mutation_testing",
         true,
         "beast mutate swaps comparison, arithmetic, &&/|| (and/or) and true/false operators in one git-tracked, unmodified Rust/Python/TS/JS/Go file. It runs a test command per mutant and restores the file after each, backed up under .beast/mutate-backup. It is a report, not a gate. It does not detect equivalent mutants, does not separate non-compiling mutants from killed ones, does not mutate inside Rust macros or test code, runs mutants in place one at a time (no isolation, no parallelism), and covers one file per run",

@@ -31,6 +31,8 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
+# The Linux app's non-drawing library is tested against this binary. Dev-only: `beast` does not link it.
+beast-gui = { path = "../gui" }
 tempfile.workspace = true
 
 [lints]

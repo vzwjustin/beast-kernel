@@ -51,3 +51,4 @@ Do not start a swarm, a vector database, or a Kubernetes runner for these tasks.
 46. Revoke per manifest, add key rotation and expiry, and let a revocation apply even when `require_signature` is off.
 47. Go `replace` and `go.work`, build tags, and `#[cfg]` from dependents' features or an enclosing inline `mod`.
 48. The default config still names the `mock` provider; `beast init --provider P --model M [--disable-mock]` writes a real one. Decide whether `allow_mock = false` should be the default in a release build.
+49. Run the Linux app on a real desktop (Wayland and X11, HiDPI) and fix what shows. Add the `accesskit` feature and test it with a screen reader. A folder picker and a remembered workspace need a decision on `rfd` or portal dependencies. `beast sbom` and `package --licenses` read the whole lockfile, so they list GUI crates the `beast` binary does not contain.
