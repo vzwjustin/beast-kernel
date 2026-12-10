@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Batch: merge, compete, bisect, extensions, imports, debugging and the Linux app.
+  - `beast merge` follows renames git detects, orders same-point insertions, and `--verify --contract FILE` runs a contract's commands and `file_contains` requirements on the merged tree; `beast compete --combine` lets `block_on_merge_conflict` block compete; intent scope is symbol-level from hunk headers; `beast verify` and the end of `beast run` run contract commands through the guarded shell.
+  - `beast compete --sandbox/--timeout-secs` (bubblewrap, network cut, own build dir); `beast bisect --descend-merges/--record-session` and stop kills a bwrap command; task graphs take a graph-wide `[contract]`, a per-task `contract_file`, and reuse a verified identical earlier task.
+  - Extensions: `ext revoke-manifest`, `trust --expires`, `ext rotate`; revocations apply with `require_signature` off. Index: Go `replace`, `go.work`, `//go:build`; Rust `#[cfg(feature)]` from dependents' features and enclosing inline `mod`; `rust_cfg::eval` renamed `evaluate_predicate`.
+  - Genome reads `pnpm-workspace.yaml`, npm negation in npm's order and Cargo `dep/feat`; `graph --impact` uses resolved edges only; a second code-search eval corpus (vendored semver); `beast improve revert`.
+  - `beast debug-script FILE`, watchpoints and conditional breakpoints in the `debug` tool; `http_request` per-call `extra_root` from `[policy] network_roots`, with expired and wrong-name certificates tested.
+  - Linux app: chat-style layout, tool-call cards, Changes panel with git diff, plain-language status, dark and light themes checked for WCAG AA, Browse folder dialog, remembered workspace, accesskit tree. Fixed: the composer text box could not be clicked or typed in.
+
 - Review follow-ups: the Rust `#[cfg]` evaluator stops at a nesting depth of 64 (unknown past it) instead of overflowing the stack; a failed job lease or a lost cancel race no longer leaves a remote job `running` or reports it as a success; `beast init` rejects blank `--provider` and `--model` and matches `mock` ignoring case and spacing; timestamp casts in the remote-job rows no longer wrap; `beast verify --session` refuses a malformed `tests_measured` payload instead of using other failures.
 - `beast-gui`, a native Linux desktop app (egui, no web view) that spawns the local `beast` CLI for subscriptions, connect and run, and lists and follows sessions read-only. It is a workspace member but not a default member, and `beast` does not link it. See `apps/linux/README.md`.
 - Provider loop: a failover rebuilds the provider from the new card's adapter. `beast run` takes `--image`, `--schema` and `--schema-name`, sent only to cards that declare vision or structured output, with recorded notes, one repair, and a failing run on a bad final answer.
