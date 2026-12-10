@@ -115,9 +115,10 @@ fn caches() -> &'static Mutex<HashMap<PathBuf, beast_index::IndexCache>> {
 /// for that workspace. Every file is still read and hashed, so an edit made
 /// between two calls is always seen.
 fn current_index(workspace: &Path) -> Result<beast_index::CodeIndex, String> {
+    let options = crate::index_options(workspace).map_err(|error| error.to_string())?;
     let mut caches = caches().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let cache = caches.entry(workspace.to_path_buf()).or_default();
-    beast_index::index_path_cached(workspace, cache).map(|cached| cached.index)
+    beast_index::index_path_cached_with(workspace, cache, &options).map(|cached| cached.index)
 }
 
 /// Answer one question from an index of `workspace` that is current when the
