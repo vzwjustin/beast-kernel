@@ -40,8 +40,10 @@
 //! A Go import is mapped to files through the `go.mod` `module` line (the
 //! longest module path that prefixes the import path; a `replace` in the
 //! importer's `go.mod` or in a `go.work`, and the `use` list of a `go.work`
-//! that holds the importer's module, are read too; a file whose `//go:build` is
-//! off with no build tags set is left out; see `go_resolve`): the package
+//! that holds the importer's module, are read too; a file whose `//go:build` or
+//! `// +build` constraint is off with no build tags set is left out; a module
+//! with `vendor/modules.txt` resolves outside imports through `vendor/`; see
+//! `go_resolve`): the package
 //! directory's non-test `.go` files. A call
 //! `pkg.F()` is followed to the one of them that defines `F`, and [`impact`]
 //! and [`tests_affected`] judge a Go file by its resolved imports. A Rust path
@@ -52,8 +54,8 @@
 //! syntax tree read as a binding or named import by its resolved edge only:
 //! one that resolves nowhere is external and reaches nothing. A stem-or-path
 //! text match is kept only for an import line that was not read that way (a
-//! file the parser could not read, a side-effect import) and for Go without a
-//! `go.mod`. A Rust `use` or `mod x;` under `#[cfg(feature = "x")]` (or inside
+//! file the parser could not read) and for Go without a `go.mod`. A TypeScript
+//! or JavaScript side-effect `import "./x";` is read as a module edge. A Rust `use` or `mod x;` under `#[cfg(feature = "x")]` (or inside
 //! an inline `mod` with one) is left out when `x` is neither a default feature
 //! of the crate's own `Cargo.toml` nor turned on by a crate of the repository
 //! that depends on it; any other `#[cfg]` is kept as active and noted in
@@ -79,7 +81,7 @@ mod rust_path;
 mod rust_use;
 mod workspace_glob;
 
-pub use go_resolve::{GoBuild, GoModule, GoReplace, GoWork};
+pub use go_resolve::{GoBuild, GoModule, GoReplace, GoVendor, GoWork};
 pub use mutation::{mutation_sites, sample_sites, MutationSite};
 pub use rust_use::{RustModDecl, RustUse};
 mod rank;
@@ -270,6 +272,10 @@ pub enum NamedKind {
     /// Python `from mod import *`, or TypeScript or JavaScript
     /// `export * from "./mod"`: every name `mod` exports is exported here.
     Star,
+    /// TypeScript or JavaScript `import "./mod";`: runs the module and binds
+    /// nothing (the name is empty and there is no local), so it forwards no name
+    /// and a file that imports it depends on the module as a whole.
+    SideEffect,
 }
 
 impl NamedKind {
@@ -279,6 +285,7 @@ impl NamedKind {
         match self {
             Self::ReExport | Self::Star | Self::ImportExport => true,
             Self::Import => file.ends_with(".py"),
+            Self::SideEffect => false,
         }
     }
 }
@@ -372,6 +379,8 @@ pub struct CodeIndex {
     /// `go.work` files, and the `//go:build` line of each Go file that has one.
     pub go_works: Vec<GoWork>,
     pub go_builds: Vec<GoBuild>,
+    /// Each `vendor/modules.txt` found.
+    pub go_vendors: Vec<GoVendor>,
     /// The library crates of the `Cargo.toml` files found, so a `use` that
     /// starts with a crate's name reaches that crate's files. See [`RustCrate`].
     pub rust_crates: Vec<RustCrate>,
@@ -409,6 +418,11 @@ pub fn index_path(root: &Path) -> Result<CodeIndex, String> {
         if path.file_name().is_some_and(|name| name == "go.work") {
             let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
             index.go_works.push(go_resolve::go_work(&relative, &text));
+            continue;
+        }
+        if path.file_name().is_some_and(|name| name == "modules.txt") {
+            let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+            index.go_vendors.extend(go_resolve::go_vendor(&relative, &text));
             continue;
         }
         if path.file_name().is_some_and(|name| name == "Cargo.toml") {
@@ -518,6 +532,11 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
         if path.file_name().is_some_and(|name| name == "go.work") {
             let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
             index.go_works.push(go_resolve::go_work(&relative, &text));
+            continue;
+        }
+        if path.file_name().is_some_and(|name| name == "modules.txt") {
+            let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+            index.go_vendors.extend(go_resolve::go_vendor(&relative, &text));
             continue;
         }
         if path.file_name().is_some_and(|name| name == "Cargo.toml") {
@@ -1342,7 +1361,8 @@ fn scan_named(
 /// JavaScript file.
 ///
 /// `import foo from "./foo"` binds `foo` ([`BindingKind::TsDefault`]),
-/// `import * as ns from "./x"` binds `ns` ([`BindingKind::TsNamespace`]), and
+/// `import * as ns from "./x"` binds `ns` ([`BindingKind::TsNamespace`]),
+/// `import "./x"` is a [`NamedKind::SideEffect`] edge, and
 /// `const x = require("./x")` or `import x = require("./x")` binds `x`
 /// ([`BindingKind::TsRequire`]). A named import binds no module (it is a
 /// [`NamedImport`], as are `export { a } from` and `export * from`), and neither
@@ -1422,6 +1442,14 @@ fn typescript_import_scan(path: &str, root: Node<'_>, source: &[u8]) -> Typescri
                     }
                     _ => {}
                 }
+            }
+            // `import "./x";` has a source and no clause at all.
+            let mut cursor = node.walk();
+            let clause = node
+                .named_children(&mut cursor)
+                .any(|child| matches!(child.kind(), "import_clause" | "import_require_clause"));
+            if !clause {
+                scan_named(&mut scan, path, (None, String::new()), spec, NamedKind::SideEffect);
             }
         }
         "variable_declarator" => {
@@ -2751,8 +2779,9 @@ impl<'a> Linker<'a> {
 /// Rust path outside the workspace, a Go package no `go.mod` module covers)
 /// reaches nothing. The one textual fallback guesses by the file's stem or
 /// path, and applies only to an import line the index did not read as a module
-/// edge: a file the syntax parser could not read, a side-effect `import "./x"`,
-/// and Go imports in a repository with no `go.mod`. A stem such as `lib` or
+/// edge: a file the syntax parser could not read, and Go imports in a
+/// repository with no `go.mod`. A side-effect `import "./x";` is read as an edge
+/// to the module, which reaches what the module forwards. A stem such as `lib` or
 /// `util` over-selects there.
 #[must_use]
 pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
@@ -2783,8 +2812,8 @@ pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
         )
         .collect();
     // Fallback, text only: an import line the index did not read as an edge to
-    // a module (a file the parser could not read as a syntax tree, a
-    // side-effect `import "./x"`) is matched by the file's stem or path. A
+    // a module (a file the parser could not read as a syntax tree) is matched by
+    // the file's stem or path. A
     // target that merely contains the stem matches, so a stem such as `lib` or
     // `util` over-selects. It is the only place `impact` guesses.
     for edge in index
@@ -2834,7 +2863,9 @@ pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
         let Some(module) = import.resolved.as_deref() else {
             continue;
         };
-        let reached = if import.name == "*" || import.kind == NamedKind::Star {
+        let reached = if import.name == "*"
+            || matches!(import.kind, NamedKind::Star | NamedKind::SideEffect)
+        {
             linker.closure(module)
         } else {
             let mut reached = BTreeSet::new();
@@ -3499,7 +3530,7 @@ fn path_components(path: &str) -> Vec<String> {
 /// back to the directories under `crates/`, or under the workspace itself when
 /// there is no `crates/`. A path that is absolute or contains `..` is an error
 /// rather than a silent skip, so a baseline never lacks a crate it should have.
-fn member_directories(workspace: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
+pub(crate) fn member_directories(workspace: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
     let manifest = workspace.join("Cargo.toml");
     let declared = fs::read_to_string(&manifest)
         .ok()
@@ -3569,7 +3600,78 @@ fn member_directories(workspace: &Path) -> Result<(PathBuf, Vec<PathBuf>), Strin
             }
         }
     }
+    add_implicit_members(workspace, &mut directories, &excluded);
     Ok((workspace.to_path_buf(), directories.into_iter().collect()))
+}
+
+/// Adds the members Cargo adds without a `members` entry: the root package when
+/// the root manifest has a `[package]`, and every `path` dependency (of any kind,
+/// also under `[target.<cfg>.*]`, or inherited with `workspace = true` from a
+/// `[workspace.dependencies]` path) of a member that lies inside the workspace
+/// directory, transitively. A directory under an `exclude` entry is not added,
+/// and a path that leaves the workspace directory is not followed.
+fn add_implicit_members(
+    workspace: &Path,
+    directories: &mut BTreeSet<PathBuf>,
+    excluded: &[Vec<String>],
+) {
+    let Some(root) = fs::read_to_string(workspace.join("Cargo.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+    else {
+        return;
+    };
+    let shared = root
+        .get("workspace")
+        .and_then(|table| table.get("dependencies"))
+        .and_then(|table| table.as_table())
+        .cloned()
+        .unwrap_or_default();
+    if root.get("package").is_some() {
+        directories.insert(workspace.to_path_buf());
+    }
+    let mut pending: Vec<PathBuf> = directories.iter().cloned().collect();
+    while let Some(directory) = pending.pop() {
+        let Some(manifest) = fs::read_to_string(directory.join("Cargo.toml"))
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        else {
+            continue;
+        };
+        let inside = directory
+            .strip_prefix(workspace)
+            .map(|rest| path_components(&rest.to_string_lossy().replace('\\', "/")))
+            .unwrap_or_default();
+        for (_, table) in dependency_tables(&manifest) {
+            for (key, spec) in table {
+                let inherited = spec.get("workspace").and_then(|flag| flag.as_bool()) == Some(true);
+                let (base, path) = if inherited {
+                    (Vec::new(), shared.get(key).and_then(|entry| entry.get("path")))
+                } else {
+                    (inside.clone(), spec.get("path"))
+                };
+                let Some(path) = path.and_then(|path| path.as_str()) else {
+                    continue;
+                };
+                let Some(relative) = normalized_path(
+                    base.iter()
+                        .map(String::as_str)
+                        .chain(path.split('/').filter(|p| !p.is_empty())),
+                ) else {
+                    continue;
+                };
+                let found = workspace.join(&relative);
+                let dropped =
+                    excluded.iter().any(|prefix| path_components(&relative).starts_with(prefix));
+                if !dropped
+                    && found.join("Cargo.toml").is_file()
+                    && directories.insert(found.clone())
+                {
+                    pending.push(found);
+                }
+            }
+        }
+    }
 }
 
 /// Whether `workspace` looks like a Cargo workspace: its root `Cargo.toml` has a
@@ -3691,8 +3793,11 @@ fn features_enabled_by_features(manifest: &toml::Value) -> BTreeMap<&str, BTreeS
 /// are recorded too (see [`EdgeFeatures`]); an edge's features include the ones
 /// a `[features]` entry `"dep/feat"` or `"dep?/feat"` enables, for a normal or
 /// build dependency (Cargo does not allow it for a dev-dependency). Nothing is
-/// run, and no lock file is read. Path dependencies outside `members` that Cargo would add as implicit
-/// members are not followed.
+/// run, and no lock file is read. The members Cargo adds on its own are added
+/// here too: the root package, and the `path` dependencies of members that lie
+/// inside the workspace directory and are not under an `exclude` entry (see
+/// `add_implicit_members`). A `[workspace]` root with no `members` list keeps the
+/// directory fallback and gets neither.
 ///
 /// # Errors
 /// When the member directory cannot be read, a member pattern is malformed, a
@@ -3935,6 +4040,104 @@ mod tests {
 
     fn edge(from: &str, to: &str, kind: DependencyKind) -> DependencyEdge {
         DependencyEdge { from: from.into(), to: to.into(), kind }
+    }
+
+    /// The names of the packages Cargo itself puts in the workspace at `root`.
+    fn cargo_members(root: &std::path::Path) -> BTreeSet<String> {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let output = std::process::Command::new(cargo)
+            .args(["metadata", "--offline", "--no-deps", "--format-version", "1"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let members: BTreeSet<String> = value["workspace_members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_str().unwrap().to_string())
+            .collect();
+        value["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|package| members.contains(package["id"].as_str().unwrap()))
+            .map(|package| package["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_graph_has_the_members_cargo_adds_without_a_members_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let full = dir.path().join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, text).unwrap();
+        };
+        // A root package that inherits from `[workspace.package]`, one listed
+        // member, and path dependencies of every kind that nothing lists.
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"rootpkg\"\nversion.workspace = true\nedition.workspace = true\n\n\
+             [workspace]\nmembers = [\"crates/app\"]\nexclude = [\"libs/skipped\"]\n\n\
+             [workspace.package]\nversion = \"0.3.0\"\nedition = \"2021\"\n\n\
+             [workspace.dependencies]\ninherited = { path = \"libs/inherited\" }\n",
+        );
+        write("src/lib.rs", "");
+        write(
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n\n\
+             [dependencies]\nshared = { path = \"../../libs/shared\" }\ninherited.workspace = true\n\n\
+             [dev-dependencies]\ndev_only = { path = \"../../libs/dev_only\" }\n\n\
+             [target.'cfg(unix)'.build-dependencies]\nbuilder = { path = \"../../libs/builder\" }\n",
+        );
+        write("crates/app/src/lib.rs", "");
+        write(
+            "libs/shared/Cargo.toml",
+            "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\ndeep = { path = \"../deep\" }\nskipped = { path = \"../skipped\" }\n",
+        );
+        for (name, extra) in
+            [("deep", ""), ("skipped", ""), ("inherited", ""), ("dev_only", ""), ("builder", "")]
+        {
+            write(
+                &format!("libs/{name}/Cargo.toml"),
+                &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra}"),
+            );
+        }
+        for name in ["shared", "deep", "skipped", "inherited", "dev_only", "builder"] {
+            write(&format!("libs/{name}/src/lib.rs"), "");
+        }
+        // A package outside the workspace directory is not a member.
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir_all(outside.path().join("src")).unwrap();
+        fs::write(
+            outside.path().join("Cargo.toml"),
+            "[package]\nname = \"outsider\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(outside.path().join("src/lib.rs"), "").unwrap();
+        let mut app = fs::read_to_string(dir.path().join("crates/app/Cargo.toml")).unwrap();
+        app.push_str(&format!("outsider = {{ path = {:?} }}\n", outside.path()));
+        fs::write(dir.path().join("crates/app/Cargo.toml"), app).unwrap();
+
+        let expected: BTreeSet<String> =
+            ["rootpkg", "app", "shared", "deep", "inherited", "dev_only", "builder"]
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect();
+        // Cargo itself agrees: this is the member list it computes.
+        assert_eq!(cargo_members(dir.path()), expected);
+        let graph = workspace_dependency_graph(dir.path()).unwrap();
+        assert_eq!(graph.crates, expected);
+        assert!(graph.edges.contains(&edge("app", "shared", DependencyKind::Normal)));
+        assert!(graph.edges.contains(&edge("app", "inherited", DependencyKind::Normal)));
+        assert!(graph.edges.contains(&edge("app", "dev_only", DependencyKind::Dev)));
+        assert!(graph.edges.contains(&edge("app", "builder", DependencyKind::Build)));
+        assert!(graph.edges.contains(&edge("shared", "deep", DependencyKind::Normal)));
+        // The excluded package is not a member, so no edge points at it.
+        assert!(!graph.edges.iter().any(|edge| edge.to == "skipped"));
     }
 
     #[test]
@@ -7055,7 +7258,7 @@ fn checks(f: &mut String, value: Option<i32>) {
             ("web/util.ts", "export const x = 1;\n"),
             ("web/libx.ts", "export const y = 1;\n"),
             ("web/lib.ts", "export const z = 1;\n"),
-            // A side-effect import binds nothing, so only its text names the file.
+            // A side-effect import is read as an edge to the module it names.
             ("web/side.ts", "import \"./util\";\n"),
             // The module resolves to `web/libx.ts`, not `web/lib.ts`, and a
             // package that resolves to nothing is external.
@@ -7063,10 +7266,58 @@ fn checks(f: &mut String, value: Option<i32>) {
                 "web/named.ts",
                 "import { y } from \"./libx\";\nimport { q } from \"lib-external\";\n",
             ),
+            // A side-effect import of a package: external, so it reaches no file
+            // whose stem its text happens to contain.
+            ("web/pkg.ts", "import \"lib-util-polyfill\";\nimport \"./missing-lib\";\n"),
         ]);
         let index = index_path(dir.path()).unwrap();
         assert_eq!(impact(&index, "web/util.ts"), ["web/side.ts"]);
         assert_eq!(impact(&index, "web/libx.ts"), ["web/named.ts"]);
         assert!(impact(&index, "web/lib.ts").is_empty());
+        // The edges are named imports of kind SideEffect, with no local and no name.
+        let side: Vec<_> = index
+            .named_imports
+            .iter()
+            .filter(|import| import.kind == super::NamedKind::SideEffect)
+            .map(|import| (import.file.as_str(), import.spec.as_str(), import.resolved.as_deref()))
+            .collect();
+        assert_eq!(
+            side,
+            [
+                ("web/pkg.ts", "lib-util-polyfill", None),
+                ("web/pkg.ts", "./missing-lib", None),
+                ("web/side.ts", "./util", Some("web/util.ts")),
+            ]
+        );
+        assert!(index
+            .named_imports
+            .iter()
+            .all(|import| import.kind != super::NamedKind::SideEffect
+                || (import.local.is_none() && import.name.is_empty())));
+    }
+
+    #[test]
+    fn a_side_effect_import_of_a_directory_reaches_the_files_it_forwards() {
+        let dir = workspace(&[
+            ("web/dir/index.ts", "export * from \"./a\";\nexport { b } from \"./b\";\n"),
+            ("web/dir/a.ts", "export const a = 1;\n"),
+            ("web/dir/b.ts", "export const b = 1;\n"),
+            ("web/dir/c.ts", "export const c = 1;\n"),
+            ("web/app.tsx", "import \"./dir\";\nexport const app = 1;\n"),
+            ("web/call.ts", "import \"./dir\";\nfunction run() { a(); }\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        let mut a = impact(&index, "web/dir/a.ts");
+        a.sort();
+        assert_eq!(a, ["web/app.tsx", "web/call.ts", "web/dir/index.ts"]);
+        let mut forwarded = impact(&index, "web/dir/index.ts");
+        forwarded.sort();
+        assert_eq!(forwarded, ["web/app.tsx", "web/call.ts"]);
+        // A file the directory does not forward is not reached, and the side-effect
+        // import binds nothing, so a bare `a()` in `call.ts` is not linked to `a.ts`.
+        assert!(impact(&index, "web/dir/c.ts").is_empty());
+        assert!(callers_of(&index, "a")
+            .iter()
+            .all(|hit| !hit.starts_with("web/call.ts") || !hit.contains("web/dir/a.ts")));
     }
 }

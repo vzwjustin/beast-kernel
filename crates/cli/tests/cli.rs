@@ -8018,6 +8018,90 @@ fn ext_revokes_one_manifest_with_signatures_optional_and_expires_and_rotates_key
 
 #[cfg(unix)]
 #[test]
+fn ext_revoke_import_merges_an_offline_feed_and_refuses_a_malformed_one() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let skills = dir.path().join(".beast/skills");
+    std::fs::create_dir_all(&skills).unwrap();
+    let skill = skills.join("s.toml");
+    std::fs::write(&skill, "name = \"s\"\ninstructions = \"x\"\nrequested = [\"read_file\"]\n")
+        .unwrap();
+    let key = dir.path().join("a.key");
+    let public =
+        json_of(&beast(dir.path(), &["ext", "keygen", "--out", key.to_str().unwrap(), "--json"]))
+            ["public_key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let sign = beast(
+        dir.path(),
+        &["ext", "sign", skill.to_str().unwrap(), "--key-file", key.to_str().unwrap()],
+    );
+    assert!(sign.status.success());
+    // The signature carries today's date, so the key's expiry is judged on it.
+    let signature = std::fs::read_to_string(dir.path().join(".beast/skills/s.toml.sig")).unwrap();
+    assert!(signature.contains("\"signed_at\""), "{signature}");
+    assert!(beast(dir.path(), &["ext", "trust", &public]).status.success());
+    assert!(ext_state(dir.path(), &skill, &[]).0);
+    let key_id = json_of(&beast(dir.path(), &["ext", "list", "--json"]))["trusted_keys"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The digest a feed names is what `revoke-manifest` records in another workspace.
+    let other = tempfile::tempdir().unwrap();
+    assert!(beast(other.path(), &["init"]).status.success());
+    assert!(beast(other.path(), &["ext", "revoke-manifest", skill.to_str().unwrap()])
+        .status
+        .success());
+    let digest = json_of(&beast(other.path(), &["ext", "list", "--json"]))["revoked_manifests"][0]
+        ["digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A feed with one bad entry is refused whole: the list is not written.
+    let bad = dir.path().join("bad.json");
+    std::fs::write(
+        &bad,
+        format!(r#"{{"revoked": [{{"key_id": "{key_id}"}}, {{"key_id": "nope"}}]}}"#),
+    )
+    .unwrap();
+    let refused = beast(dir.path(), &["ext", "revoke-import", bad.to_str().unwrap()]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("nothing was imported"));
+    assert!(!dir.path().join(".beast/trust/revoked.json").exists());
+    assert!(ext_state(dir.path(), &skill, &[]).0);
+
+    // A good feed revokes the key, offline, and the skill is refused.
+    let feed = dir.path().join("feed.json");
+    std::fs::write(
+        &feed,
+        format!(
+            r#"{{"revoked": [{{"key_id": "{key_id}", "reason": "leaked upstream"}}],
+                "manifests": [{{"digest": "{digest}", "reason": "bad"}}]}}"#
+        ),
+    )
+    .unwrap();
+    let merged =
+        json_of(&beast(dir.path(), &["ext", "revoke-import", feed.to_str().unwrap(), "--json"]));
+    assert_eq!(merged["keys_added"], 1);
+    assert_eq!(merged["manifests_added"], 1);
+    let (ok, body) = ext_state(dir.path(), &skill, &[]);
+    assert!(!ok && body.contains("revoked"), "{body}");
+    // Importing again adds nothing and removes nothing.
+    let again =
+        json_of(&beast(dir.path(), &["ext", "revoke-import", feed.to_str().unwrap(), "--json"]));
+    assert_eq!(
+        (again["keys_added"].clone(), again["keys_already_revoked"].clone()),
+        (0.into(), 1.into())
+    );
+    let listed = json_of(&beast(dir.path(), &["ext", "list", "--json"]));
+    assert_eq!(listed["revoked_keys"][0]["reason"], "leaked upstream");
+    assert_eq!(listed["revoked_manifests"].as_array().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
 fn ext_import_previews_then_writes_and_the_server_runs_with_its_env() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();

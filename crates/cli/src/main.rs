@@ -2575,8 +2575,9 @@ enum ExtAction {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Write `<manifest>.sig`. The private key comes from a mode-600 file or from
-    /// an environment variable you name, never from the command line.
+    /// Write `<manifest>.sig`, dated today (UTC). The private key comes from a
+    /// mode-600 file or from an environment variable you name, never from the
+    /// command line. A key's expiry is judged on the signing day.
     Sign {
         manifest: PathBuf,
         #[arg(long, conflicts_with = "key_env", required_unless_present = "key_env")]
@@ -2602,7 +2603,9 @@ enum ExtAction {
         key: String,
         #[arg(long, default_value = "")]
         label: String,
-        /// Trust the key through this day (YYYY-MM-DD, UTC); after it a manifest it signed is refused.
+        /// Trust the key through this day (YYYY-MM-DD, UTC). A manifest signed
+        /// on a later day is refused; one signed with `beast ext sign` on or
+        /// before it stays trusted. An undated signature is judged on today.
         #[arg(long)]
         expires: Option<String>,
     },
@@ -2636,6 +2639,10 @@ enum ExtAction {
         #[arg(long, default_value = "")]
         reason: String,
     },
+    /// Merge an offline revocation feed (a JSON file you downloaded, with
+    /// `revoked` key ids and `manifests` digests) into `.beast/trust/revoked.json`.
+    /// Only adds; a malformed feed is refused whole. The feed is not signed.
+    RevokeImport { file: PathBuf },
     /// List trusted keys and the signature state of each manifest.
     List,
     /// Convert a `.mcp.json` file to `.beast/mcp.toml` entries. Shows a preview
@@ -2695,6 +2702,10 @@ fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel:
             let digest =
                 beast_runtime::revoke_manifest(workspace, &manifest, kind_of(kind)?, &reason)?;
             print_value(json, &serde_json::json!({"revoked_manifest": digest}));
+        }
+        ExtAction::RevokeImport { file } => {
+            let report = beast_runtime::import_revocations(workspace, &file)?;
+            print_value(json, &report);
         }
         ExtAction::Untrust { key } => {
             let removed = beast_runtime::untrust_key(workspace, &key)?;

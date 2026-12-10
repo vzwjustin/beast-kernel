@@ -2,11 +2,16 @@
 //! configuration? Only a `feature = "x"` test is decided, from the features
 //! enabled for the nearest `Cargo.toml` with a `[package]`: its default features
 //! plus the features that crates of the repository depending on it turn on. A
-//! `#[cfg]` on an enclosing inline `mod` applies to what is inside it. Everything else
+//! `#[cfg]` on an enclosing inline `mod` applies to what is inside it. A
+//! package's default features count as on when it is a member of a workspace, or
+//! nothing in the repository depends on it, or some dependency on it that is
+//! active leaves `default-features` on; a package that is not a member and is
+//! only ever depended on with `default-features = false` does not get them.
+//! Everything else
 //! (`test`, `unix`, `target_os = ..`, `debug_assertions`, ..) depends on the
 //! target or the build flags and is unknown, so that item stays read as active.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -142,6 +147,8 @@ struct Edge {
     name: String,
     optional: bool,
     features: Vec<String>,
+    /// `default-features` is not `false` (the workspace entry's, when inherited).
+    default_features: bool,
 }
 
 /// Every `Cargo.toml` under `root`, by directory, parsed. A directory that has
@@ -211,11 +218,19 @@ fn dependency_edges(manifests: &HashMap<PathBuf, toml::Value>) -> Vec<Edge> {
         for (name, spec) in dependency_tables(manifest).into_iter().flatten() {
             let mut features: Vec<String> = feature_list(spec).collect();
             let mut optional = spec.get("optional").and_then(|v| v.as_bool()) == Some(true);
+            let defaults = |value: &toml::Value| {
+                ["default-features", "default_features"]
+                    .iter()
+                    .find_map(|key| value.get(key).and_then(|flag| flag.as_bool()))
+                    .unwrap_or(true)
+            };
+            let mut default_features = defaults(spec);
             let mut target =
                 spec.get("path").and_then(|path| path.as_str()).map(|p| (dir.as_path(), p));
             if spec.get("workspace").and_then(|value| value.as_bool()) == Some(true) {
                 let entry = shared.and_then(|shared| shared.get(name));
                 features.extend(entry.into_iter().flat_map(feature_list));
+                default_features = entry.is_none_or(defaults);
                 optional |= entry.and_then(|e| e.get("optional")?.as_bool()) == Some(true);
                 let path = entry.and_then(|entry| entry.get("path")?.as_str());
                 target = root.zip(path);
@@ -224,33 +239,72 @@ fn dependency_edges(manifests: &HashMap<PathBuf, toml::Value>) -> Vec<Edge> {
                 continue;
             };
             if manifests.get(&to).is_some_and(|manifest| manifest.get("package").is_some()) {
-                edges.push(Edge { from: dir.clone(), to, name: name.clone(), optional, features });
+                edges.push(Edge {
+                    from: dir.clone(),
+                    to,
+                    name: name.clone(),
+                    optional,
+                    features,
+                    default_features,
+                });
             }
         }
     }
     edges
 }
 
+/// The packages built directly: members of a workspace (its root package, its
+/// `members`, and the path dependencies Cargo adds), as `cargo build --workspace`
+/// builds them. A workspace whose members cannot be read counts all its packages.
+fn workspace_members(root: &Path, manifests: &HashMap<PathBuf, toml::Value>) -> HashSet<PathBuf> {
+    let mut members = HashSet::new();
+    let mut roots: Vec<&PathBuf> = manifests
+        .iter()
+        .filter(|(_, manifest)| manifest.get("workspace").is_some())
+        .map(|(dir, _)| dir)
+        .collect();
+    roots.sort();
+    for workspace in roots {
+        match crate::member_directories(&root.join(workspace)) {
+            Ok((_, directories)) => members.extend(
+                directories
+                    .iter()
+                    .filter_map(|dir| dir.strip_prefix(root).ok())
+                    .map(Path::to_path_buf),
+            ),
+            Err(_) => {
+                members.extend(manifests.keys().filter(|dir| dir.starts_with(workspace)).cloned())
+            }
+        }
+    }
+    members
+}
+
 /// The features on in each package of the repository: its default features, and
 /// what the packages that depend on it turn on (`features = [..]` on the
 /// dependency, and `dep/feature` in a feature of the dependent that is on).
-/// Packages are read as built together, so a dependent's request counts whether
-/// or not it sets `default-features = false`. A directory with a `Cargo.toml`
-/// that has no `[package]` is [`None`].
+/// A member of a workspace, and a package nothing in the repository depends on,
+/// has its default features. Any other package has them only when an active
+/// dependency on it leaves `default-features` on, so a dependent's
+/// `default-features = false` is honoured for the packages it alone builds. A
+/// dependent's own feature requests count either way. A directory with a
+/// `Cargo.toml` that has no `[package]` is [`None`].
 fn enabled_features(root: &Path) -> HashMap<PathBuf, Option<BTreeSet<String>>> {
     let manifests = read_manifests(root);
+    let edges = dependency_edges(&manifests);
+    let members = workspace_members(root, &manifests);
     let mut enabled: HashMap<PathBuf, Option<BTreeSet<String>>> = manifests
         .iter()
         .map(|(dir, manifest)| {
             let mut on = BTreeSet::new();
             let package = manifest.get("package").is_some();
-            if package {
+            let depended_on = edges.iter().any(|edge| &edge.to == dir);
+            if package && (members.contains(dir) || !depended_on) {
                 enable(manifest, &mut on, vec!["default".to_string()]);
             }
             (dir.clone(), package.then_some(on))
         })
         .collect();
-    let edges = dependency_edges(&manifests);
     loop {
         let mut changed = false;
         for edge in &edges {
@@ -271,6 +325,9 @@ fn enabled_features(root: &Path) -> HashMap<PathBuf, Option<BTreeSet<String>>> {
             let mut requested = Vec::new();
             if active {
                 requested.extend(edge.features.iter().cloned());
+                if edge.default_features {
+                    requested.push("default".to_string());
+                }
             }
             for entry in listed {
                 if let Some((dependency, feature)) = entry.split_once('/') {
@@ -433,6 +490,87 @@ mod tests {
             !kept && notes[0].contains("core/Cargo.toml") && notes[0].contains("dependent crates"),
             "{notes:?}"
         );
+    }
+
+    #[test]
+    fn default_features_false_on_every_dependency_leaves_a_non_member_without_its_defaults() {
+        let core =
+            "[package]\nname = \"core\"\n[features]\ndefault = [\"std\"]\nstd = []\nextra = []\n";
+        let off = |files: &[(&str, &str)], feature: &str| {
+            !keep_flags(files, "core/src/lib.rs", &format!("feature = \"{feature}\"")).0
+        };
+        // No workspace: `app` is the only dependent, and it turns the defaults off.
+        let narrow = [
+            ("core/Cargo.toml", core),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\n[dependencies]\ncore = { path = \"../core\", default-features = false, features = [\"extra\"] }\n"),
+        ];
+        assert!(off(&narrow, "std"));
+        // What the dependent asks for by name still counts.
+        assert!(!off(&narrow, "extra"));
+        // A second dependent that keeps the defaults turns them back on, in either spelling.
+        for keeps in [
+            "core = { path = \"../core\" }",
+            "core = { path = \"../core\", default_features = true }",
+        ] {
+            let mut files = narrow.to_vec();
+            let manifest = format!("[package]\nname = \"tool\"\n[dependencies]\n{keeps}\n");
+            files.push(("tool/Cargo.toml", &manifest));
+            assert!(!off(&files, "std"), "{keeps}");
+        }
+        // A second dependent that is optional and never enabled does not.
+        let mut files = narrow.to_vec();
+        files.push(("tool/Cargo.toml", "[package]\nname = \"tool\"\n[dependencies]\ncore = { path = \"../core\", optional = true }\n"));
+        assert!(off(&files, "std"));
+        // A package nothing depends on keeps its defaults.
+        assert!(!off(&[("core/Cargo.toml", core)], "std"));
+    }
+
+    #[test]
+    fn a_workspace_member_keeps_its_defaults_and_the_workspace_entry_decides_an_inherited_dependency(
+    ) {
+        let core = "[package]\nname = \"core\"\n[features]\ndefault = [\"std\"]\nstd = []\n";
+        let off =
+            |files: &[(&str, &str)]| !keep_flags(files, "core/src/lib.rs", "feature = \"std\"").0;
+        let app = "[package]\nname = \"app\"\n[dependencies]\ncore = { path = \"../core\", default-features = false }\n";
+        // Built with the workspace, `core` has its defaults whatever `app` asks.
+        let member = [
+            ("Cargo.toml", "[workspace]\nmembers = [\"core\", \"app\"]\n"),
+            ("core/Cargo.toml", core),
+            ("app/Cargo.toml", app),
+        ];
+        assert!(!off(&member));
+        // Not a member (outside `members`, not a path dependency Cargo adds because
+        // it is excluded), it is built as `app` builds it.
+        let excluded = [
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\"]\nexclude = [\"core\"]\n"),
+            ("core/Cargo.toml", core),
+            ("app/Cargo.toml", app),
+        ];
+        assert!(off(&excluded));
+        // An implicit member (a path dependency inside the workspace) has its defaults.
+        let implicit = [
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\"]\n"),
+            ("core/Cargo.toml", core),
+            ("app/Cargo.toml", app),
+        ];
+        assert!(!off(&implicit));
+        // `workspace = true` takes `default-features` from the workspace entry.
+        let inherited = |entry: &str| {
+            let root = format!(
+                "[workspace]\nmembers = [\"app\"]\nexclude = [\"core\"]\n[workspace.dependencies]\n{entry}\n"
+            );
+            let files = [
+                ("Cargo.toml", root.as_str()),
+                ("core/Cargo.toml", core),
+                (
+                    "app/Cargo.toml",
+                    "[package]\nname = \"app\"\n[dependencies]\ncore.workspace = true\n",
+                ),
+            ];
+            off(&files)
+        };
+        assert!(inherited("core = { path = \"core\", default-features = false }"));
+        assert!(!inherited("core = { path = \"core\" }"));
     }
 
     #[test]
