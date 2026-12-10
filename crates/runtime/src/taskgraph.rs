@@ -8,6 +8,11 @@
 //! normalised. A duplicate is joined to the first task that holds the same work
 //! or, when the two wait for different things, refused.
 //!
+//! A graph can carry a contract for every task (`contract`, or `contract_file`
+//! for one kept in a file of the workspace). A task that names its own
+//! `[task.contract]` or `contract_file` keeps it; a task that names neither is
+//! given the graph's, so it can end verified. A task that names both is refused.
+//!
 //! The graph is then run by the sub-agent machinery that already exists
 //! (`spawn_agent`, see `agents.rs`): [`App::run_task_graph`] makes one parent
 //! turn whose calls are the tasks, in priority order, with `id` and `after`
@@ -30,7 +35,7 @@
 //! for each other.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use beast_kernel::{
     delegation_ceiling, AgentRole, BeastError, ExecutionProfile, Message, Result, Role,
@@ -76,6 +81,10 @@ pub struct TaskSpec {
     /// sub-agent. A task without one cannot end verified.
     #[serde(default)]
     pub contract: Option<Contract>,
+    /// The same contract kept in a TOML file, by path from the workspace root
+    /// (the path must stay inside the workspace). Not together with `contract`.
+    #[serde(default)]
+    pub contract_file: Option<String>,
 }
 
 /// A graph file: `[[task]]` tables in TOML, or a `task` array in JSON.
@@ -85,6 +94,12 @@ pub struct GraphFile {
     /// The most tasks the file may hold. It can only lower the default.
     #[serde(default)]
     pub max_queue: Option<usize>,
+    /// The contract of every task that has none of its own (inline here, or
+    /// `contract_file`, not both).
+    #[serde(default)]
+    pub contract: Option<Contract>,
+    #[serde(default)]
+    pub contract_file: Option<String>,
     #[serde(default, rename = "task", alias = "tasks")]
     pub tasks: Vec<TaskSpec>,
 }
@@ -322,12 +337,30 @@ impl TaskGraph {
     }
 
     /// Read `file` and make the graph, with the queue limit the file asks for.
+    /// `workspace` is where a `contract_file` path is read from.
     ///
     /// # Errors
-    /// As [`parse_graph_file`] and [`TaskGraph::build`].
-    pub fn from_file(name: &str, text: &str) -> Result<Self> {
-        let file = parse_graph_file(name, text)?;
+    /// As [`parse_graph_file`] and [`TaskGraph::build`], and `Invalid` for a
+    /// contract that is given twice, a contract file that is outside the
+    /// workspace, cannot be read or is not a contract.
+    pub fn from_file(name: &str, text: &str, workspace: &Path) -> Result<Self> {
+        let mut file = parse_graph_file(name, text)?;
         let limit = file.max_queue.unwrap_or(DEFAULT_MAX_QUEUE);
+        let shared = contract_of(
+            "the graph",
+            file.contract.take(),
+            file.contract_file.as_deref(),
+            workspace,
+        )?;
+        for spec in &mut file.tasks {
+            let own = contract_of(
+                &format!("task `{}`", spec.id),
+                spec.contract.take(),
+                spec.contract_file.as_deref(),
+                workspace,
+            )?;
+            spec.contract = own.or_else(|| shared.clone());
+        }
         Self::build(file.tasks, limit)
     }
 
@@ -391,6 +424,99 @@ impl TaskGraph {
         order.sort_by_key(|&at| (std::cmp::Reverse(self.tasks[at].priority), at));
         order
     }
+}
+
+/// The contract `whose` names: the inline one, or the one in `path` (relative to
+/// `workspace`, kept inside it). `None` when it names neither.
+fn contract_of(
+    whose: &str,
+    inline: Option<Contract>,
+    path: Option<&str>,
+    workspace: &Path,
+) -> Result<Option<Contract>> {
+    let bad = |text: String| BeastError::Invalid(format!("task graph: {whose} {text}"));
+    let Some(path) = path else { return Ok(inline) };
+    if inline.is_some() {
+        return Err(bad("has both a contract and a contract_file; give one".into()));
+    }
+    let full = beast_kernel::resolve_in_workspace(workspace, Path::new(path))
+        .map_err(|error| bad(format!("names contract_file `{path}`, which is refused: {error}")))?;
+    let text = std::fs::read_to_string(&full).map_err(|error| {
+        bad(format!("names contract_file `{path}`, which cannot be read: {error}"))
+    })?;
+    beast_verify::load_contract(&text).map(Some).map_err(|error| {
+        bad(format!("names contract_file `{path}`, which is not a contract: {error}"))
+    })
+}
+
+/// What makes a task the same instruction as another in a later run: a digest
+/// of its role and its text (with the files it names), in normal form.
+pub(crate) fn instruction_hash(role: AgentRole, text: &str) -> String {
+    crate::fingerprint(work_key(role, text, &[]).as_bytes())
+}
+
+/// A digest of a contract, so that a task is only the same as one with the same check.
+pub(crate) fn contract_hash(contract: &Contract) -> String {
+    crate::fingerprint(serde_json::to_string(contract).unwrap_or_default().as_bytes())
+}
+
+/// The verified result of an earlier task that an identical task may reuse.
+pub(crate) struct Reusable {
+    pub session: String,
+    pub task: String,
+    /// Its final message, as the earlier session stored it.
+    pub summary: String,
+}
+
+/// The most recent task of an earlier session's graph in `workspace` that had
+/// the same instruction and the same contract as `work` and `contract` (see
+/// [`instruction_hash`] and [`contract_hash`]) and ended verified. `current`, the
+/// session asking, is not looked at.
+pub(crate) fn earlier_verified(
+    store: &Store,
+    workspace: &str,
+    current: &str,
+    work: &str,
+    contract: &str,
+) -> Result<Option<Reusable>> {
+    for session in store.sessions_in_workspace(workspace)?.iter().rev() {
+        if session.id == current
+            || !store.event_kind_counts(&session.id)?.iter().any(|(kind, _)| kind == "task_graph")
+        {
+            continue;
+        }
+        let events = store.events(&session.id)?;
+        let same: Vec<&str> = events
+            .iter()
+            .filter(|event| event.kind == "task_graph")
+            .flat_map(|event| event.payload["tasks"].as_array().into_iter().flatten())
+            .filter(|task| task["work"] == work && task["contract_hash"] == contract)
+            .filter_map(|task| task["id"].as_str())
+            .collect();
+        for id in same {
+            let agent = events
+                .iter()
+                .find(|event| event.kind == "agent_spawned" && event.payload["label"] == id)
+                .and_then(|event| event.payload["agent"].as_str());
+            let ended = events.iter().find(|event| {
+                event.kind == "agent_finished"
+                    && agent.is_some_and(|agent| event.payload["agent"] == agent)
+                    && event.payload["state"] == "done"
+                    && event.payload["status"] == "verified"
+            });
+            if let Some(ended) = ended {
+                return Ok(Some(Reusable {
+                    session: session.id.clone(),
+                    task: id.to_string(),
+                    summary: ended.payload["summary"]
+                        .as_str()
+                        .unwrap_or("(the earlier session did not store a final message)")
+                        .to_string(),
+                }));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// A cycle in `edges` (`edges[i]` is what `i` waits for), as the places on it
@@ -574,6 +700,9 @@ pub struct TaskLine {
     pub verdict: Option<String>,
     pub applied: bool,
     pub files: Vec<String>,
+    /// Set when the task was not run: an identical task of an earlier session
+    /// (`session` and `task`) had ended verified and the contract still passed.
+    pub reused_from: Option<String>,
     /// What the parent was told: the end state, the change, the final message.
     pub result: String,
 }
@@ -626,7 +755,8 @@ fn graph_record(store: &Store, workspace: &str, graph: &TaskGraph) -> Result<Val
                 "files": task.files,
                 "contract": task.contract.as_ref().map(|contract| contract.id.clone()),
                 // The digest lets a later graph find the same work.
-                "work": crate::fingerprint(work_key(task.role, &task.text, &[]).as_bytes()),
+                "work": instruction_hash(task.role, &task.text),
+                "contract_hash": task.contract.as_ref().map(contract_hash),
             })
         })
         .collect();
@@ -756,6 +886,7 @@ pub fn task_graph_report(store: &Store, session_id: &str) -> Result<TaskReport> 
             verdict: None,
             applied: false,
             files: Vec::new(),
+            reused_from: None,
             result: capped(output, RESULT_CHARS),
         };
         if let Some(agent) = agent_of_label.get(&id) {
@@ -769,6 +900,9 @@ pub fn task_graph_report(store: &Store, session_id: &str) -> Result<TaskReport> 
                 line.status = end["status"].as_str().map(str::to_string);
                 line.verdict = end["verdict"].as_str().map(str::to_string);
                 line.applied = end["applied"].as_bool().unwrap_or(false);
+                line.reused_from = end["reused_from"]["session"].as_str().map(|session| {
+                    format!("{session}:{}", end["reused_from"]["task"].as_str().unwrap_or("?"))
+                });
                 line.files = end["files"]
                     .as_array()
                     .map(|files| {
@@ -1010,6 +1144,7 @@ mod tests {
             priority,
             script: None,
             contract: None,
+            contract_file: None,
         }
     }
 
@@ -1280,14 +1415,14 @@ after = ["a"]
 type = "text"
 text = "done"
 "#;
-        let graph = TaskGraph::from_file("g.toml", toml).unwrap();
+        let graph = TaskGraph::from_file("g.toml", toml, Path::new(".")).unwrap();
         assert_eq!(graph.tasks().len(), 2);
         assert_eq!(graph.tasks()[1].after, vec![0]);
         assert!(graph.tasks()[1].script.is_some() && graph.tasks()[0].script.is_none());
 
         let json = r#"{"task":[{"id":"a","role":"security","task":"scan"}]}"#;
         assert_eq!(
-            TaskGraph::from_file("g.json", json).unwrap().tasks()[0].role,
+            TaskGraph::from_file("g.json", json, Path::new(".")).unwrap().tasks()[0].role,
             AgentRole::Security
         );
 
@@ -1296,7 +1431,69 @@ text = "done"
             "[policy]\nallow = [\"network\"]\n[[task]]\nid = \"a\"\nrole = \"reviewer\"\ntask = \"x\"\n",
             "[[task]]\nid = \"a\"\nrole = \"boss\"\ntask = \"x\"\n",
         ] {
-            assert!(TaskGraph::from_file("g.toml", sneaky).is_err(), "{sneaky}");
+            assert!(TaskGraph::from_file("g.toml", sneaky, Path::new(".")).is_err(), "{sneaky}");
         }
+    }
+
+    fn contract_text(text: &str) -> String {
+        format!(
+            "id = \"c\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"r\"\npath = \"a\"\n\
+             text = \"{text}\"\n"
+        )
+    }
+
+    #[test]
+    fn a_graph_wide_contract_goes_to_the_tasks_that_have_none_and_a_contract_file_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("contracts")).unwrap();
+        std::fs::write(dir.path().join("contracts/mine.toml"), contract_text("mine")).unwrap();
+        let graph = TaskGraph::from_file(
+            "g.toml",
+            r#"
+contract_file = "contracts/mine.toml"
+
+[[task]]
+id = "plain"
+role = "reviewer"
+task = "read a"
+
+[[task]]
+id = "own"
+role = "reviewer"
+task = "read b"
+[task.contract]
+id = "inline"
+
+[[task]]
+id = "other"
+role = "reviewer"
+task = "read c"
+contract_file = "contracts/mine.toml"
+"#,
+            dir.path(),
+        )
+        .unwrap();
+        let ids: Vec<Option<&str>> =
+            graph.tasks().iter().map(|t| t.contract.as_ref().map(|c| c.id.as_str())).collect();
+        assert_eq!(ids, [Some("c"), Some("inline"), Some("c")]);
+
+        // A file of the workspace only; one contract per place; and it must be a contract.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("x.toml"), contract_text("x")).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "not = [a contract").unwrap();
+        let refused = |task_extra: &str, head: &str| {
+            let text = format!(
+                "{head}[[task]]\nid = \"a\"\nrole = \"reviewer\"\ntask = \"x\"\n{task_extra}"
+            );
+            TaskGraph::from_file("g.toml", &text, dir.path()).unwrap_err().to_string()
+        };
+        let escape = format!("contract_file = \"{}\"\n", outside.path().join("x.toml").display());
+        assert!(refused(&escape, "").contains("refused"), "{}", refused(&escape, ""));
+        let both = "contract_file = \"contracts/mine.toml\"\n[task.contract]\nid = \"i\"\n";
+        assert!(refused(both, "").contains("task `a` has both"));
+        let head = "contract_file = \"contracts/mine.toml\"\n[contract]\nid = \"g\"\n";
+        assert!(refused("", head).contains("the graph has both"), "{}", refused("", head));
+        assert!(refused("contract_file = \"missing.toml\"\n", "").contains("cannot be read"));
+        assert!(refused("contract_file = \"notes.txt\"\n", "").contains("not a contract"));
     }
 }

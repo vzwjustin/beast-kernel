@@ -18,6 +18,9 @@ pub(crate) struct BisectArgs {
     pub bad: String,
     pub test_command: String,
     pub timeout_secs: u64,
+    pub descend_merges: bool,
+    /// Store the result as an `experiment_result` event of this session.
+    pub record_session: Option<String>,
     pub json: bool,
 }
 
@@ -56,8 +59,13 @@ fn run(workspace: &Path, args: &BisectArgs, stop: &AtomicBool) -> beast_kernel::
         bad: &args.bad,
         test_command: &args.test_command,
         timeout: Duration::from_secs(args.timeout_secs),
+        descend_merges: args.descend_merges,
     };
     let report = beast_runtime::bisect(workspace, &config, &options, stop)?;
+    if let Some(session) = &args.record_session {
+        let application = beast_runtime::App::open(workspace)?;
+        beast_runtime::record_bisect_result(&application.store, session, &report)?;
+    }
     if args.json {
         out(&serde_json::to_string(&report).unwrap_or_else(|_| "{}".into()));
     } else {
@@ -90,6 +98,9 @@ fn render(report: &BisectReport) -> Vec<String> {
         short(&report.bad)
     )];
     lines.push(report.message.clone());
+    for merge in &report.merge_path {
+        lines.push(format!("through merge {}  {}", short(&merge.commit), merge.subject));
+    }
     if let Some(culprit) = &report.culprit {
         lines.push(format!("commit:  {}", culprit.commit));
         lines.push(format!("subject: {}", culprit.subject));

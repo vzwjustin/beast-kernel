@@ -524,7 +524,9 @@ enum Commands {
     /// For each pair of candidates that changed a common file it also runs a three-way merge of
     /// the two diffs and reports whether they conflict in a definition or in the same lines
     /// (`merge_check`), without running `beast conflicts`. Exits 1 when none is verified, or when `[agents] block_on_merge_conflict = true` is set in `.beast/config.toml` and two candidates conflict. Test commands run directly on this machine, not in a
-    /// container or VM.
+    /// container or VM, unless `--sandbox` (or `filesystem_sandbox = true`) runs each inside bubblewrap
+    /// with only its worktree writable and the network cut. Each candidate builds into its own
+    /// `CARGO_TARGET_DIR` inside its worktree, and a command still running at `--timeout-secs` is killed.
     Compete {
         /// Shell command run in each worktree, as `beast run --test-command` runs one.
         #[arg(long)]
@@ -543,6 +545,15 @@ enum Commands {
         /// whose runs disagree is `flaky`: it ranks below verified candidates and is not a winner.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         repeat: u32,
+        /// Run each test command inside the bubblewrap filesystem sandbox (the shell tool's
+        /// guarded path): only its worktree is writable and the network is cut. Refused, not run
+        /// unconfined, when bubblewrap cannot start. Not used with `--worker`.
+        #[arg(long, conflicts_with = "worker")]
+        sandbox: bool,
+        /// Seconds one run of the test command may take before its process group is killed; the
+        /// run then counts as a failure. Not used with `--worker`.
+        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..), conflicts_with = "worker")]
+        timeout_secs: u64,
         /// Run the test command on this registered worker (see `beast workers`) instead of here.
         /// Each candidate is still applied here; its tree is sent to the worker as a job whose
         /// contract is the test command, so the worker needs `--allow-command` for exactly that
@@ -639,6 +650,14 @@ enum Commands {
         /// A run that is killed counts as a failure.
         #[arg(long, default_value_t = 60)]
         timeout_secs: u64,
+        /// When the first bad commit is a merge, search the merged branch (the merge's second
+        /// parent, from its merge base) for the commit that broke the test. If that parent
+        /// passes by itself the merge stays the answer: the sides fail only together.
+        #[arg(long)]
+        descend_merges: bool,
+        /// Store the result as an `experiment_result` event of this session (see `beast replay`).
+        #[arg(long, value_name = "SESSION")]
+        record_session: Option<String>,
     },
     /// Change one file in small ways and report whether a test command notices each change.
     ///
@@ -1139,7 +1158,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         }
         Commands::Tasks { action: Some(TasksAction::Plan { file }) } => {
             let application = App::open(&workspace)?;
-            let graph = read_task_graph(&file)?;
+            let graph = read_task_graph(&file, &workspace)?;
             let plan = application.plan_task_graph(&graph);
             if cli.json {
                 print_value(true, &plan);
@@ -1150,7 +1169,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         }
         Commands::Tasks { action: Some(TasksAction::Run { file }) } => {
             let application = App::open(&workspace)?;
-            let graph = read_task_graph(&file)?;
+            let graph = read_task_graph(&file, &workspace)?;
             let report = application.run_task_graph(&graph).await?;
             if cli.json {
                 print_value(true, &report);
@@ -1718,6 +1737,8 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             jobs,
             stop_at_first_verified,
             repeat,
+            sandbox,
+            timeout_secs,
             worker,
             secret,
             allow_non_loopback,
@@ -1727,6 +1748,8 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 jobs,
                 stop_at_first_verified,
                 repeat: repeat as usize,
+                sandbox,
+                timeout: std::time::Duration::from_secs(timeout_secs),
             };
             let remote = match worker {
                 Some(id) => Some((id, secret.load()?, allow_non_loopback)),
@@ -1765,8 +1788,23 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             };
             merge::merge_command(&workspace, &args)
         }
-        Commands::Bisect { good, bad, test_command, timeout_secs } => {
-            let args = bisect::BisectArgs { good, bad, test_command, timeout_secs, json: cli.json };
+        Commands::Bisect {
+            good,
+            bad,
+            test_command,
+            timeout_secs,
+            descend_merges,
+            record_session,
+        } => {
+            let args = bisect::BisectArgs {
+                good,
+                bad,
+                test_command,
+                timeout_secs,
+                descend_merges,
+                record_session,
+                json: cli.json,
+            };
             bisect::bisect_command(&workspace, args).await
         }
         Commands::Mutate { file, test_command, max, timeout_secs } => {
@@ -1985,6 +2023,9 @@ fn compete_command(
                 }
                 CandidateStatus::Skipped => {
                     "skipped: another candidate verified first (not run)".to_string()
+                }
+                CandidateStatus::Failed if result.timed_out => {
+                    "failed: the test command was killed at the time limit".to_string()
                 }
                 CandidateStatus::Failed => format!(
                     "exit {:?}, {} new failure(s)",
@@ -2987,10 +3028,14 @@ fn print_agents_text(report: &serde_json::Value) {
     }
 }
 
-/// Read and check a task graph file. The path is as given, like `--script`.
-fn read_task_graph(file: &Path) -> beast_kernel::Result<beast_runtime::TaskGraph> {
+/// Read and check a task graph file. The path is as given, like `--script`; a
+/// `contract_file` in it is read from the workspace.
+fn read_task_graph(
+    file: &Path,
+    workspace: &Path,
+) -> beast_kernel::Result<beast_runtime::TaskGraph> {
     let text = fs::read_to_string(file)?;
-    beast_runtime::TaskGraph::from_file(&file.display().to_string(), &text)
+    beast_runtime::TaskGraph::from_file(&file.display().to_string(), &text, workspace)
 }
 
 fn print_task_plan_text(plan: &beast_runtime::TaskPlan) {
@@ -3041,6 +3086,9 @@ fn print_task_report_text(report: &beast_runtime::TaskReport) {
             String::new()
         };
         println!("  {:<16} {:<13} {}{how}{change}", task.id, task.role, task.state);
+        if let Some(earlier) = &task.reused_from {
+            println!("    not run again: reused the verified result of {earlier}");
+        }
     }
     if !report.finished_order.is_empty() {
         println!("ended in this order: {}", report.finished_order.join(", "));
@@ -3050,7 +3098,7 @@ fn print_task_report_text(report: &beast_runtime::TaskReport) {
     }
     for same in &report.earlier {
         println!(
-            "same work as before: {} repeats {} of session {} (it is run again)",
+            "same work as before: {} repeats {} of session {}",
             same.task, same.earlier_task, same.session
         );
     }

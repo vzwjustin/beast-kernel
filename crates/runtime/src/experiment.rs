@@ -11,6 +11,8 @@ use beast_kernel::{BeastError, Result};
 use beast_store::Store;
 use beast_tools::{accept_experiment, create_experiment_worktree};
 
+use crate::bisect::BisectReport;
+
 /// Append an `experiment_result` event when the primary checkout still matches.
 ///
 /// `accept_experiment` runs first. Its error is returned and no event is
@@ -31,6 +33,28 @@ pub fn commit_experiment_result(
         serde_json::json!({
             "summary": accepted,
             "revision": expected_revision,
+        }),
+    )?;
+    Ok(())
+}
+
+/// Append an `experiment_result` event holding the result of a bisection: a
+/// summary line, the bad revision searched, and the whole report (the commits
+/// tested, the culprit and the merges descended through).
+///
+/// Whatever the outcome is gets recorded, including a bisection that found no
+/// culprit; the event says which. Unlike `commit_experiment_result` there is no
+/// worktree to check, because a bisection reads history and changes nothing.
+pub fn record_bisect_result(store: &Store, session_id: &str, report: &BisectReport) -> Result<()> {
+    let detail = serde_json::to_value(report)
+        .map_err(|error| BeastError::Other(format!("bisect report: {error}")))?;
+    store.append_event(
+        session_id,
+        "experiment_result",
+        serde_json::json!({
+            "summary": format!("bisect: {}", report.message),
+            "revision": report.bad,
+            "bisect": detail,
         }),
     )?;
     Ok(())

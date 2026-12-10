@@ -57,7 +57,7 @@ pub use compete::{
     Candidate as CompeteCandidate, CandidateResult, CandidateStatus, CompeteOptions, CompeteReport,
     ConflictReport, MergeStep, RemoteTests,
 };
-pub use experiment::{commit_experiment_result, run_checked_experiment};
+pub use experiment::{commit_experiment_result, record_bisect_result, run_checked_experiment};
 pub use fingerprint::{
     check as fingerprint_check, compare_commands as fingerprint_compare, load as fingerprint_load,
     observe_reference as fingerprint_observe_reference, record as fingerprint_record,
