@@ -70,6 +70,19 @@ impl Job {
     /// directory and `/usr/local/bin`, so official CLIs next to `beast` are found.
     #[must_use]
     pub fn spawn(binary: &Path, args: &[String], cwd: &Path) -> Self {
+        Self::spawn_with_env(binary, args, cwd, &[])
+    }
+
+    /// Like [`Job::spawn`], with `env` added to the child's environment. This is
+    /// how a secret reaches `beast` without being part of its argument list,
+    /// which any user on the machine can read with `ps`.
+    #[must_use]
+    pub fn spawn_with_env(
+        binary: &Path,
+        args: &[String],
+        cwd: &Path,
+        env: &[(String, String)],
+    ) -> Self {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let mut command = Command::new(binary);
         let prefixes = [
@@ -80,6 +93,7 @@ impl Job {
         command
             .args(args)
             .env("PATH", merged_path(&prefixes, &path))
+            .envs(env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -233,6 +247,19 @@ mod tests {
         let out = wait(&sh("echo quick; sleep 5 &"));
         assert_eq!(out.stdout, "quick\n");
         assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn an_environment_value_reaches_the_child_but_not_its_arguments() {
+        let secret = "env-only-value-123456";
+        let job = Job::spawn_with_env(
+            Path::new("/bin/sh"),
+            &["-c".into(), "echo \"args=$*\"; echo \"env=$GUI_TEST_SECRET\"".into(), "x".into()],
+            Path::new("/"),
+            &[("GUI_TEST_SECRET".into(), secret.into())],
+        );
+        let out = wait(&job);
+        assert_eq!(out.stdout, format!("args=\nenv={secret}\n"), "{out:?}");
     }
 
     #[test]

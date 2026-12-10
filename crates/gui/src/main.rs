@@ -13,7 +13,9 @@ mod tools_ui;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use beast_gui::remember::{config_dir, load, startup_workspace};
+use beast_gui::remember::{
+    config_dir, load, load_theme, save_theme, startup_workspace, ThemeChoice,
+};
 use beast_gui::{
     contract_chip, describe_missing_beast, group_sessions, locate, meter_summary, reply_items,
     status_tone, status_word, today_number, Human, Item, Model, Tone, Welcome,
@@ -64,7 +66,8 @@ fn main() -> eframe::Result {
     let config = config_dir();
     let chosen = workspace.is_some() || config.as_deref().and_then(load).is_some();
     let workspace = startup_workspace(workspace, config.as_deref());
-    let mut model = Model::new(workspace, locate()).remembering(config);
+    let saved_theme = config.as_deref().and_then(load_theme);
+    let mut model = Model::new(workspace, locate()).remembering(config.clone());
     if !chosen {
         model = model.folder_unchosen();
     }
@@ -81,7 +84,10 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             install_theme(&cc.egui_ctx);
-            Ok(Box::new(App::new(model)))
+            if let Some(choice) = saved_theme {
+                cc.egui_ctx.set_theme(preference_of(choice));
+            }
+            Ok(Box::new(App::new(model).with_config(config)))
         }),
     )
 }
@@ -107,6 +113,26 @@ struct App {
     palette: tools_ui::PaletteState,
     /// Whether the sidebar lists every session or only the recent ones.
     all_sessions: bool,
+    /// Where the theme choice is kept, next to the remembered workspace.
+    config: Option<PathBuf>,
+    /// Why the theme choice was not kept, when it was not.
+    theme_note: Option<String>,
+}
+
+fn preference_of(choice: ThemeChoice) -> egui::ThemePreference {
+    match choice {
+        ThemeChoice::System => egui::ThemePreference::System,
+        ThemeChoice::Dark => egui::ThemePreference::Dark,
+        ThemeChoice::Light => egui::ThemePreference::Light,
+    }
+}
+
+fn choice_of(preference: egui::ThemePreference) -> ThemeChoice {
+    match preference {
+        egui::ThemePreference::System => ThemeChoice::System,
+        egui::ThemePreference::Dark => ThemeChoice::Dark,
+        egui::ThemePreference::Light => ThemeChoice::Light,
+    }
 }
 
 impl App {
@@ -122,6 +148,23 @@ impl App {
             reveal: None,
             palette: tools_ui::PaletteState::default(),
             all_sessions: false,
+            config: None,
+            theme_note: None,
+        }
+    }
+
+    fn with_config(mut self, config: Option<PathBuf>) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Use `preference` now and keep it for the next launch.
+    fn choose_theme(&mut self, ctx: &egui::Context, preference: egui::ThemePreference) {
+        ctx.set_theme(preference);
+        if let Some(dir) = &self.config {
+            self.theme_note = save_theme(dir, choice_of(preference))
+                .err()
+                .map(|error| format!("The theme choice was not remembered: {error}"));
         }
     }
 }
@@ -279,13 +322,17 @@ impl App {
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui, width: f32) {
-        ui.horizontal(|ui| {
+        // Wraps, so a narrow window moves the buttons to a second line and clips nothing.
+        ui.horizontal_wrapped(|ui| {
             let label = ui.label("Workspace");
             let edit = ui
                 .add(
                     egui::TextEdit::singleline(&mut self.model.workspace_text)
                         .margin(Margin::symmetric(8, 6))
-                        .desired_width((ui.available_width() - 290.0).max(120.0)),
+                        // A wrapping row reports its whole width, so the label and the buttons are taken off it.
+                        .desired_width(
+                            (ui.available_width() - label.rect.width() - 260.0).max(120.0),
+                        ),
                 )
                 .labelled_by(label.id);
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -300,6 +347,7 @@ impl App {
             }
         });
         if self.model.beast().is_some() && self.model.welcome() != Some(Welcome::ChooseFolder) {
+            self.running_chips(ui);
             ui.horizontal(|ui| {
                 // The Changes toggle is laid out first, from the right, and the rest
                 // takes what is left, so a narrow window cuts the meters and nothing else.
@@ -338,6 +386,39 @@ impl App {
         if let Some(message) = &self.model.workspace_message {
             ui.small(message);
         }
+    }
+
+    /// One chip for the task and one for the tool that are running, each with its own Stop.
+    fn running_chips(&mut self, ui: &mut egui::Ui) {
+        let task = self.model.running();
+        let tool = self.model.running_tool().map(str::to_string);
+        if !task && tool.is_none() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if task {
+                let human =
+                    Human { tone: Tone::Working, headline: "Running: task".into(), hint: None };
+                theme::chip(ui, &human);
+                if secondary(ui, true, "Stop task", None)
+                    .on_hover_text("Ask the running task to stop. A tool that is running goes on.")
+                    .clicked()
+                {
+                    self.model.cancel();
+                }
+            }
+            if let Some(name) = tool {
+                let human =
+                    Human { tone: Tone::Working, headline: format!("Running: {name}"), hint: None };
+                theme::chip(ui, &human);
+                if secondary(ui, true, "Stop tool", None)
+                    .on_hover_text("Ask the running tool to stop. A task that is running goes on.")
+                    .clicked()
+                {
+                    self.model.cancel_tool();
+                }
+            }
+        });
     }
 
     fn welcome(&mut self, ui: &mut egui::Ui) {
@@ -530,7 +611,8 @@ impl App {
         let mut open = self.settings_open;
         egui::Window::new("Settings").open(&mut open).default_width(460.0).show(ctx, |ui| {
             ui.strong("Theme");
-            let mut preference = ctx.options(|options| options.theme_preference);
+            let before = ctx.options(|options| options.theme_preference);
+            let mut preference = before;
             ui.horizontal(|ui| {
                 for (value, name) in [
                     (egui::ThemePreference::System, "Follow the system"),
@@ -540,14 +622,19 @@ impl App {
                     ui.selectable_value(&mut preference, value, name);
                 }
             });
-            ctx.set_theme(preference);
+            if preference != before {
+                self.choose_theme(ctx, preference);
+            }
             ui.label(
                 RichText::new(
-                    "When the desktop does not report its theme, as X11 often does not, BEAST is dark.",
+                    "Your choice is kept for the next launch. When the desktop does not report its theme, as X11 often does not, \"Follow the system\" is dark.",
                 )
                 .small()
                 .weak(),
             );
+            if let Some(note) = &self.theme_note {
+                ui.label(RichText::new(note).small());
+            }
             ui.add_space(8.0);
             ui.strong("beast");
             match self.model.beast() {
@@ -1343,6 +1430,153 @@ mod tests {
         assert!(!app.palette.standalone);
     }
 
+    fn sleeping_app() -> (egui::Context, App) {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let script = dir.join("beast");
+        // Only a run or a tool sleeps; the reads at start-up end at once.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in run|sbom) exec sleep 30;; esac; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let located = Located { path: Some(script), ..Located::default() };
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        install_theme(&ctx);
+        let mut app = App::new(Model::new(dir, located));
+        settle(&ctx, &mut app);
+        (ctx, app)
+    }
+
+    #[test]
+    fn the_top_bar_shows_a_chip_and_a_stop_for_the_task_and_for_the_tool() {
+        let (ctx, mut app) = sleeping_app();
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        assert!(texts(&update).iter().all(|t| !t.starts_with("Running:")), "nothing runs yet");
+        app.model.task_text = "keep going".into();
+        app.model.run_task();
+        let sbom = beast_gui::tools::mode_by_id("sbom").unwrap();
+        app.model.run_tool(sbom);
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        let all = texts(&update);
+        assert!(all.contains(&"Running: task"), "{all:?}");
+        assert!(all.contains(&"Running: Bill of materials"), "{all:?}");
+        assert!(find(&update, Role::Button, "Stop task").is_some(), "{all:?}");
+        assert!(find(&update, Role::Button, "Stop tool").is_some(), "{all:?}");
+        // The tool's own page and the composer each keep working beside them.
+        app.model.cancel_tool();
+        let start = std::time::Instant::now();
+        while app.model.running_tool().is_some() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            frames(&ctx, &mut app, egui::RawInput::default(), 1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        let all = texts(&update);
+        assert!(all.contains(&"Running: task"), "{all:?}");
+        assert!(find(&update, Role::Button, "Stop tool").is_none(), "{all:?}");
+        app.model.cancel();
+        while app.model.running() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            frames(&ctx, &mut app, egui::RawInput::default(), 1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_workspace_bar_wraps_in_a_narrow_window_and_clips_nothing() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        install_theme(&ctx);
+        let mut app = app(Some("/bin/true"));
+        for width in [1180.0_f32, 520.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 700.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let update = frames(&ctx, &mut app, input, 3);
+            for name in ["Open", "Browse…"] {
+                let (_, node) = find(&update, Role::Button, name).expect(name);
+                let bounds = node.bounds().expect("the button has a position");
+                assert!(
+                    bounds.x1 <= f64::from(width) && bounds.x0 >= 0.0,
+                    "{name} is cut off at width {width}: {bounds:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_masked_secret_field_leaves_the_secret_out_of_the_accessibility_tree() {
+        const SECRET: &str = "tree-secret-0123456789-xyz";
+        let (ctx, mut app) = live_app();
+        let mode = beast_gui::tools::mode_by_id("workers-register").unwrap();
+        let tool = beast_gui::tools::all_tools().find(|t| t.id == "workers").unwrap();
+        app.model.open_tool(beast_gui::tools::Open::Tool(tool));
+        app.model.tool_mode = tool.modes.iter().position(|m| m.id == mode.id).unwrap();
+        let mut values = beast_gui::tools::defaults(mode, None);
+        values[0] = "127.0.0.1:7878".into();
+        values[1] = SECRET.into();
+        *app.model.form(mode) = values;
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 3);
+        let all = texts(&update);
+        assert!(all.contains(&"Shared secret"), "{all:?}");
+        let secret_box = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::PasswordInput)
+            .expect("the secret box is a password input");
+        assert!(text(&secret_box.1) != SECRET);
+        for (_, node) in &update.nodes {
+            let shown = format!("{:?} {:?}", node.label(), node.value());
+            assert!(!shown.contains(SECRET), "the tree holds the secret: {shown}");
+        }
+        // And the line that says what will run names the variable, not the value.
+        assert!(all.iter().any(|t| t.contains("--secret-env BEAST_GUI_SHARED_SECRET")), "{all:?}");
+        assert!(!all.iter().any(|t| t.contains(SECRET)));
+    }
+
+    #[test]
+    fn the_theme_choice_is_kept_and_comes_back_on_the_next_launch() {
+        let config = tempfile::tempdir().unwrap();
+        let dir = config.path().join("beast-gui");
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let mut app = app(Some("/bin/true")).with_config(Some(dir.clone()));
+        app.choose_theme(&ctx, egui::ThemePreference::Light);
+        assert_eq!(beast_gui::remember::load_theme(&dir), Some(ThemeChoice::Light));
+        assert_eq!(ctx.options(|o| o.theme_preference), egui::ThemePreference::Light);
+        app.choose_theme(&ctx, egui::ThemePreference::Dark);
+        assert_eq!(beast_gui::remember::load_theme(&dir), Some(ThemeChoice::Dark));
+        assert_eq!(app.theme_note, None);
+        // A new launch reads the file and applies it the way `main` does.
+        let next = egui::Context::default();
+        install_theme(&next);
+        if let Some(choice) = beast_gui::remember::load_theme(&dir) {
+            next.set_theme(preference_of(choice));
+        }
+        assert_eq!(next.options(|o| o.theme_preference), egui::ThemePreference::Dark);
+        // Without a config directory nothing is written and nothing is claimed.
+        let mut none = app_without_config();
+        none.choose_theme(&ctx, egui::ThemePreference::System);
+        assert_eq!(none.theme_note, None);
+        // A directory that cannot be written says so.
+        let blocked = config.path().join("file");
+        std::fs::write(&blocked, "x").unwrap();
+        let mut broken = app_without_config().with_config(Some(blocked.join("beast-gui")));
+        broken.choose_theme(&ctx, egui::ThemePreference::Light);
+        assert!(broken.theme_note.as_deref().unwrap().contains("not remembered"));
+    }
+
+    fn app_without_config() -> App {
+        app(Some("/bin/true"))
+    }
+
     fn palettes() -> [(&'static str, &'static Palette); 2] {
         [("dark", &DARK), ("light", &LIGHT)]
     }
@@ -1379,6 +1613,16 @@ mod tests {
                     let ratio = contrast_ratio(color, fill);
                     assert!(ratio >= 4.5, "{name}: {tone} on {surface} is {ratio:.2}");
                 }
+            }
+            // The outline of a text box or a button must be seen against the page it sits on (3:1 for non-text).
+            for (surface, fill) in [
+                ("window", p.window),
+                ("panel", p.panel),
+                ("text box", p.input),
+                ("code block", p.code_bg),
+            ] {
+                let ratio = contrast_ratio(p.border, fill);
+                assert!(ratio >= 3.0, "{name}: the border on {surface} is {ratio:.2}");
             }
             // Selected text, and the focus ring against what it is drawn on (3:1 for non-text).
             let ratio = contrast_ratio(p.ring, p.selection);
