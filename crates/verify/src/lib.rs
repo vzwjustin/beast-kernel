@@ -216,7 +216,8 @@ fn unquoted(name: &str) -> &str {
 
 /// Whether a standing contract applies to a change. Without a diff the
 /// changed files are unknown, so it applies.
-fn standing_applies(contract: &Contract, changed: Option<&[String]>) -> bool {
+#[must_use]
+pub fn standing_applies(contract: &Contract, changed: Option<&[String]>) -> bool {
     let Some(changed) = changed else {
         return true;
     };

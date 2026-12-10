@@ -18,7 +18,7 @@
 //! the line parser found has no recorded end; [`line_extents`] gives it one that
 //! reaches to the next definition, so it can only over-report. Where no
 //! definition holds them, insertions at one point are both kept, ordered by
-//! their text. A file one side renamed and the other edited is merged at its new
+//! their text, and reported in [`MergeReport::insertions`]. A file one side renamed and the other edited is merged at its new
 //! path. A file with a conflict is left as `ours` has it, and nothing is
 //! written to a directory or branch.
 //!
@@ -89,6 +89,30 @@ pub struct Conflict {
     pub detail: String,
 }
 
+/// Lines one side inserted at a point both sides inserted at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct InsertedBlock {
+    /// `ours` or `theirs`.
+    pub side: &'static str,
+    pub added: Vec<String>,
+    /// Lines left out of `added` to keep the report short.
+    pub elided: usize,
+}
+
+/// Two insertions at one point of the base, outside any shared definition, that
+/// the merge kept both of. Nothing says which should come first, so they are
+/// ordered by their text: the result is the same whichever side is `ours`. A
+/// reader may want the other order, which is why they are reported.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct OrderedInsertion {
+    pub file: String,
+    /// The base line the insertions go before (one past the last line when
+    /// they go at the end of the file).
+    pub line: usize,
+    /// The insertions in the order they were written to the merged file.
+    pub order: Vec<InsertedBlock>,
+}
+
 /// What merging one file gave.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileMerge {
@@ -96,6 +120,8 @@ pub struct FileMerge {
     /// conflicts this is `ours`, unchanged.
     pub content: Option<Vec<u8>>,
     pub conflicts: Vec<Conflict>,
+    /// Same-point insertions of both sides that were both kept, ordered by text.
+    pub insertions: Vec<OrderedInsertion>,
 }
 
 // ---- line diff ----
@@ -340,8 +366,15 @@ fn merge_text(
     base: &str,
     ours: &str,
     theirs: &str,
-) -> std::result::Result<String, Vec<Conflict>> {
+) -> std::result::Result<Merged, Vec<Conflict>> {
     merge_with_defs(path, &definitions(path, base), base, ours, theirs)
+}
+
+/// The text of a merge and the same-point insertions it ordered.
+#[derive(Debug)]
+struct Merged {
+    text: String,
+    insertions: Vec<OrderedInsertion>,
 }
 
 /// [`merge_text`] with the definitions of `base` given.
@@ -351,7 +384,7 @@ fn merge_with_defs(
     base: &str,
     ours: &str,
     theirs: &str,
-) -> std::result::Result<String, Vec<Conflict>> {
+) -> std::result::Result<Merged, Vec<Conflict>> {
     let (base_lines, our_lines, their_lines) =
         (split_lines(base), split_lines(ours), split_lines(theirs));
     let our_regions = diff_regions(&base_lines, &our_lines);
@@ -410,21 +443,46 @@ fn merge_with_defs(
         return Err(conflicts);
     }
 
-    let mut all: Vec<&Region<'_>> = our_regions.iter().collect();
-    all.extend(their_regions.iter().zip(&same_as_ours).filter(|(_, same)| !**same).map(|(r, _)| r));
+    let mut all: Vec<(&'static str, &Region<'_>)> =
+        our_regions.iter().map(|region| ("ours", region)).collect();
+    all.extend(
+        their_regions
+            .iter()
+            .zip(&same_as_ours)
+            .filter(|(_, same)| !**same)
+            .map(|(region, _)| ("theirs", region)),
+    );
     // An insertion at a line goes before a change that starts there. Insertions
     // at one point, which no shared definition holds, go in the order of their
     // text, so the result does not depend on which side is `ours`.
-    all.sort_by(|a, b| (a.start, a.end, &a.new).cmp(&(b.start, b.end, &b.new)));
-    let mut merged = String::new();
+    all.sort_by(|a, b| (a.1.start, a.1.end, &a.1.new).cmp(&(b.1.start, b.1.end, &b.1.new)));
+    // Two sides' insertions at one point are neighbours after the sort: a region
+    // that removes lines is not an insertion, and one side has one region per point.
+    let mut insertions = Vec::new();
+    for pair in all.windows(2) {
+        let [(first_side, first), (second_side, second)] = pair else { continue };
+        if first.start == first.end && second.start == second.end && first.start == second.start {
+            let block = |side: &'static str, region: &Region<'_>| {
+                let mut budget = MAX_HUNK_LINES;
+                let added = capped(&region.new, &mut budget);
+                InsertedBlock { side, elided: region.new.len() - added.len(), added }
+            };
+            insertions.push(OrderedInsertion {
+                file: path.to_string(),
+                line: first.start + 1,
+                order: vec![block(first_side, first), block(second_side, second)],
+            });
+        }
+    }
+    let mut text = String::new();
     let mut at = 0;
-    for region in all {
-        merged.extend(base_lines[at..region.start].iter().copied());
-        merged.extend(region.new.iter().copied());
+    for (_, region) in all {
+        text.extend(base_lines[at..region.start].iter().copied());
+        text.extend(region.new.iter().copied());
         at = region.end;
     }
-    merged.extend(base_lines[at..].iter().copied());
-    Ok(merged)
+    text.extend(base_lines[at..].iter().copied());
+    Ok(Merged { text, insertions })
 }
 
 /// Merge one file. `None` for a side means the file does not exist there.
@@ -439,6 +497,7 @@ pub fn merge_file(
     let take = |content: Option<&[u8]>| FileMerge {
         content: content.map(<[u8]>::to_vec),
         conflicts: Vec::new(),
+        insertions: Vec::new(),
     };
     if ours == theirs || theirs == base {
         return take(ours);
@@ -446,8 +505,11 @@ pub fn merge_file(
     if ours == base {
         return take(theirs);
     }
-    let blocked =
-        |conflicts: Vec<Conflict>| FileMerge { content: ours.map(<[u8]>::to_vec), conflicts };
+    let blocked = |conflicts: Vec<Conflict>| FileMerge {
+        content: ours.map(<[u8]>::to_vec),
+        conflicts,
+        insertions: Vec::new(),
+    };
     match (base, ours, theirs) {
         (None, Some(o), Some(t)) => {
             let view =
@@ -463,7 +525,10 @@ pub fn merge_file(
         (Some(b), None, Some(m)) => blocked(vec![delete_modify(path, b, m, true)]),
         (Some(b), Some(o), Some(t)) => match (as_text(b), as_text(o), as_text(t)) {
             (Some(b), Some(o), Some(t)) => match merge_text(path, b, o, t) {
-                Ok(merged) => take(Some(merged.as_bytes())),
+                Ok(merged) => FileMerge {
+                    insertions: merged.insertions,
+                    ..take(Some(merged.text.as_bytes()))
+                },
                 Err(conflicts) => blocked(conflicts),
             },
             _ => blocked(vec![conflict(
@@ -678,8 +743,11 @@ pub struct MergeCheck<'a> {
     /// sandbox decide how the commands run, as for the `shell` tool.
     pub config: &'a BeastConfig,
     /// The command to run with `sh -c`. Without one, the requirements of the
-    /// workspace's standing contracts (`contracts/protected/`) are run: their
-    /// commands and the rest as for `contract`, whatever their `paths`.
+    /// standing contracts (`contracts/protected/`) are run: their commands and
+    /// the rest as for `contract`. They are read from the merged tree, not from
+    /// the checkout or the base, so a contract either side added is run and one
+    /// either side removed is not. A contract with `paths` runs only when the
+    /// merge changes a file under one of them from the base.
     pub command: Option<&'a str>,
     /// A task contract. Its command requirements run with the others, and its
     /// other requirements are checked on the merged tree: `file_contains`
@@ -737,6 +805,15 @@ pub struct MergeVerify {
     pub commands: Vec<MergeCommand>,
     /// The contract's requirements other than commands, as `beast verify` reports them.
     pub checks: Vec<beast_kernel::CheckResult>,
+    /// Standing contracts of the merged tree that were not run because their
+    /// `paths` name no file the merge changes from the base.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub set_aside: Vec<String>,
+    /// Files of `contracts/protected/` the merge changes from the base. The
+    /// check ran the merged tree's version of them, so a side that loosened a
+    /// gate was checked against the loosened gate; this names them for review.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub contracts_changed: Vec<String>,
 }
 
 impl MergeVerify {
@@ -746,8 +823,66 @@ impl MergeVerify {
             reason: reason.into(),
             commands: Vec::new(),
             checks: Vec::new(),
+            set_aside: Vec::new(),
+            contracts_changed: Vec::new(),
         }
     }
+}
+
+/// The standing contracts of `tree` (a tree or commit of `repo`): every `*.toml`
+/// blob directly in `contracts/protected/`, in file-name order, as
+/// `beast_verify::load_standing_contracts` reads them from a checkout. A file
+/// that does not parse is an error that names it. A link is not followed.
+fn standing_contracts_at(
+    repo: &Path,
+    tree: &str,
+) -> std::result::Result<Vec<beast_verify::Contract>, String> {
+    let directory = format!("{}/", beast_verify::STANDING_CONTRACT_DIRECTORY);
+    let listing = git_bytes(repo, &["ls-tree", "-z", tree, &directory])
+        .map_err(|error| format!("reading {directory} of {tree}: {error}"))?;
+    let mut contracts = Vec::new();
+    for entry in listing.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
+        let entry = String::from_utf8_lossy(entry);
+        let Some((meta, name)) = entry.split_once('\t') else { continue };
+        let fields: Vec<&str> = meta.split_whitespace().collect();
+        let [mode, "blob", sha] = fields.as_slice() else { continue };
+        if !matches!(*mode, "100644" | "100755") || !name.ends_with(".toml") {
+            continue;
+        }
+        let text = blob(repo, sha).map_err(|error| format!("{name}: {error}"))?;
+        let text = String::from_utf8(text).map_err(|_| format!("{name}: not UTF-8 text"))?;
+        let mut contract =
+            beast_verify::load_contract(&text).map_err(|error| format!("{name}: {error}"))?;
+        contract.standing.clear();
+        contracts.push(contract);
+    }
+    Ok(contracts)
+}
+
+/// The files `to` changes from `from`, by path and without rename detection, in
+/// `repo`; limited to `under` when it is given.
+fn changed_paths(repo: &Path, from: &str, to: &str, under: Option<&str>) -> Result<Vec<String>> {
+    let mut args = vec![
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        from,
+        to,
+    ];
+    args.push("--");
+    args.extend(under);
+    let out = git_bytes(repo, &args)?;
+    out.split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            String::from_utf8(name.to_vec()).map_err(|_| {
+                BeastError::Invalid("a changed path is not UTF-8; it cannot be merged".into())
+            })
+        })
+        .collect()
 }
 
 /// Characters of a failed command's output a report keeps.
@@ -776,6 +911,10 @@ pub struct MergeReport {
     /// Every file either side changed.
     pub files: Vec<MergedFile>,
     pub conflicts: Vec<Conflict>,
+    /// Places where both sides inserted lines at one point and both were kept,
+    /// in the order they were written (by their text). A file with a conflict
+    /// lists none, since it is left as ours has it.
+    pub insertions: Vec<OrderedInsertion>,
     /// No conflicts: the merged tree is complete.
     pub clean: bool,
     /// The tree the merge gives. Files with a conflict are as `ours` has them.
@@ -890,7 +1029,6 @@ fn tail(text: &str) -> String {
 /// in order and the first one that does not pass ends the check. When they all
 /// pass, the task contract's other requirements are checked on the tree.
 fn check_merged_tree(
-    workspace: &Path,
     scratch: &Path,
     base: &str,
     merged_tree: &str,
@@ -904,11 +1042,30 @@ fn check_merged_tree(
         }
         plan.push(("--test-command".into(), command.to_string(), 0, check.timeout));
     }
-    // The workspace's standing contracts stand in for a command that was not given.
-    let standing = if check.command.is_none() {
-        beast_verify::load_standing_contracts(workspace).map_err(BeastError::Invalid)?
-    } else {
-        Vec::new()
+    // The standing contracts of the merged tree stand in for a command that was not given. One
+    // with `paths` applies only when the merge changes a file under them from the base, as a
+    // standing contract applies to a run's change.
+    let (mut standing, mut set_aside, mut contracts_changed) = (Vec::new(), Vec::new(), Vec::new());
+    if check.command.is_none() {
+        let changed = changed_paths(scratch, base, merged_tree, None)?;
+        for contract in standing_contracts_at(scratch, merged_tree).map_err(BeastError::Invalid)? {
+            if beast_verify::standing_applies(&contract, Some(&changed)) {
+                standing.push(contract);
+            } else {
+                set_aside.push(contract.id);
+            }
+        }
+        contracts_changed = changed_paths(
+            scratch,
+            base,
+            merged_tree,
+            Some(beast_verify::STANDING_CONTRACT_DIRECTORY),
+        )?;
+    }
+    let finish = |mut verify: MergeVerify| {
+        verify.set_aside.clone_from(&set_aside);
+        verify.contracts_changed.clone_from(&contracts_changed);
+        verify
     };
     for contract in standing.iter().chain(check.contract) {
         for requirement in &contract.requirements {
@@ -937,10 +1094,18 @@ fn check_merged_tree(
         })
         .collect();
     if plan.is_empty() && others.is_empty() {
-        return Ok(MergeVerify::unchecked(
-            "no --test-command was given and neither contracts/protected nor a --contract holds \
-             a requirement to run, so nothing was built or tested",
-        ));
+        let reason = if set_aside.is_empty() {
+            "no --test-command was given and neither the merged tree's contracts/protected nor a \
+             --contract holds a requirement to run, so nothing was built or tested"
+                .to_string()
+        } else {
+            format!(
+                "no --test-command was given and no requirement applies: the standing contract(s) \
+                 {} name `paths` the merge does not change, so nothing was built or tested",
+                set_aside.join(", ")
+            )
+        };
+        return Ok(finish(MergeVerify::unchecked(reason)));
     }
 
     // The scratch index already holds the merged tree; this makes the files match it,
@@ -961,12 +1126,12 @@ fn check_merged_tree(
         let output = match run_guarded_shell(&context, &command, limit, None) {
             Ok(output) => output,
             Err(reason) => {
-                return Ok(MergeVerify {
+                return Ok(finish(MergeVerify {
                     status: VerifyStatus::Unchecked,
                     reason: format!("{source}: the command did not run: {reason}"),
                     commands,
-                    checks: Vec::new(),
-                });
+                    ..MergeVerify::unchecked("")
+                }));
             }
         };
         let passed = output.exit_code == Some(expect_exit);
@@ -991,7 +1156,12 @@ fn check_merged_tree(
             last.expect_exit,
             if last.timed_out { " after the time limit" } else { "" }
         );
-        return Ok(MergeVerify { status: VerifyStatus::Failed, reason, commands, checks: vec![] });
+        return Ok(finish(MergeVerify {
+            status: VerifyStatus::Failed,
+            reason,
+            commands,
+            ..MergeVerify::unchecked("")
+        }));
     }
 
     // The other requirements, judged on the merged tree by the code `beast verify` uses. A
@@ -1060,7 +1230,7 @@ fn check_merged_tree(
             ),
         ),
     };
-    Ok(MergeVerify { status, reason, commands, checks })
+    Ok(finish(MergeVerify { status, reason, commands, checks, ..MergeVerify::unchecked("") }))
 }
 
 /// An `intent` requirement on a merged tree. A merge has no task text and no recorded session, so
@@ -1116,18 +1286,19 @@ fn set_entry(index_info: &mut Vec<u8>, mode: &str, sha: &str, path: &str) {
     index_info.push(0);
 }
 
-/// Merge one path that both sides changed, `o` and `t` being their changes
-/// against the base. Sets the entry for the result, adds any conflicts, and says
-/// how it came out (`merged` or `conflict`).
+/// Merge one path that both sides changed, `sides` being their changes (ours,
+/// then theirs) against the base. Sets the entry for the result, adds any
+/// conflicts and same-point insertions, and says how it came out (`merged` or
+/// `conflict`).
 fn merge_changed(
     workspace: &Path,
     scratch: &Path,
     path: &str,
-    o: &Raw,
-    t: &Raw,
+    sides: (&Raw, &Raw),
     index_info: &mut Vec<u8>,
-    conflicts: &mut Vec<Conflict>,
+    (conflicts, insertions): (&mut Vec<Conflict>, &mut Vec<OrderedInsertion>),
 ) -> Result<&'static str> {
+    let (o, t) = sides;
     if ![&o.old_mode, &o.new_mode, &t.new_mode].into_iter().all(|m| is_blob_mode(m)) {
         conflicts.push(conflict(
             path,
@@ -1159,6 +1330,7 @@ fn merge_changed(
     if !merged.conflicts.is_empty() {
         return Ok("conflict");
     }
+    insertions.extend(merged.insertions.iter().cloned());
     match (&merged.content, mode) {
         (Some(bytes), Some(mode)) => {
             let sha =
@@ -1210,6 +1382,7 @@ pub fn merge_refs(
     let their_changes = raw_changes(workspace, &base, &theirs)?;
     let mut files = Vec::new();
     let mut conflicts = Vec::new();
+    let mut insertions = Vec::new();
     // Lines of `git update-index --index-info -z` that turn ours' tree into the result.
     let mut index_info = Vec::new();
 
@@ -1257,7 +1430,14 @@ pub fn merge_refs(
     for (from, to, o, t, by_theirs) in &followed {
         paths.remove(from);
         paths.remove(to);
-        let mut how = merge_changed(workspace, scratch, to, o, t, &mut index_info, &mut conflicts)?;
+        let mut how = merge_changed(
+            workspace,
+            scratch,
+            to,
+            (o, t),
+            &mut index_info,
+            (&mut conflicts, &mut insertions),
+        )?;
         if how == "merged" {
             how = "renamed";
             if *by_theirs {
@@ -1280,7 +1460,14 @@ pub fn merge_refs(
                 if (&o.new_mode, &o.new_sha) == (&t.new_mode, &t.new_sha) {
                     "same"
                 } else {
-                    merge_changed(workspace, scratch, path, o, t, &mut index_info, &mut conflicts)?
+                    merge_changed(
+                        workspace,
+                        scratch,
+                        path,
+                        (o, t),
+                        &mut index_info,
+                        (&mut conflicts, &mut insertions),
+                    )?
                 }
             }
             (None, None) => continue,
@@ -1306,11 +1493,10 @@ pub fn merge_refs(
         ],
     )?;
 
+    insertions.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
     let clean = conflicts.is_empty();
     let verify = match (&options.verify, clean) {
-        (Some(check), true) => {
-            Some(check_merged_tree(workspace, scratch, &base, &merged_tree, check)?)
-        }
+        (Some(check), true) => Some(check_merged_tree(scratch, &base, &merged_tree, check)?),
         (Some(_), false) => Some(MergeVerify::unchecked(
             "the merge has a conflict, so there is no complete merged tree to build or test",
         )),
@@ -1322,6 +1508,7 @@ pub fn merge_refs(
         theirs,
         files,
         conflicts,
+        insertions,
         clean,
         merged_tree,
         diff: String::from_utf8_lossy(&diff).into_owned(),
@@ -1664,6 +1851,51 @@ mod tests {
     }
 
     #[test]
+    fn insertions_at_one_point_are_reported_in_the_order_they_were_written_not_by_side() {
+        let base = "1\n2\n3\n";
+        let (x, y) = ("1\nx\n2\n3\n", "1\ny\n2\n3\n");
+        // "line: side=text side=text", for each place.
+        let shape = |merged: &FileMerge| -> Vec<String> {
+            merged
+                .insertions
+                .iter()
+                .map(|found| {
+                    assert_eq!(found.file, "n.txt");
+                    let order: Vec<String> = found
+                        .order
+                        .iter()
+                        .map(|block| format!("{}={}", block.side, block.added.join("|")))
+                        .collect();
+                    format!("{}: {}", found.line, order.join(" "))
+                })
+                .collect()
+        };
+        assert_eq!(shape(&merge("n.txt", base, x, y)), ["2: ours=x theirs=y"]);
+        // Swapped, the text order is the same and the side labels follow the text.
+        assert_eq!(shape(&merge("n.txt", base, y, x)), ["2: theirs=x ours=y"]);
+        // Appended at the end of the file: one past the last line.
+        let end = merge("n.txt", base, "1\n2\n3\nb\n", "1\n2\n3\na\n");
+        assert_eq!(shape(&end), ["4: theirs=a ours=b"]);
+        assert_eq!(text(&end), "1\n2\n3\na\nb\n");
+        // The same insertion on both sides is one change, not an ordering; an insertion beside
+        // an edit elsewhere, an insertion inside a definition (a conflict) and a one-sided
+        // insertion report nothing.
+        assert!(merge("n.txt", base, x, x).insertions.is_empty());
+        assert!(merge("n.txt", base, x, "1\n2\nTHREE\n").insertions.is_empty());
+        assert!(merge("n.txt", base, x, base).insertions.is_empty());
+        let a = RUST.replace("    2\n", "    let a = 1;\n    2\n");
+        let b = RUST.replace("    2\n", "    let b = 1;\n    2\n");
+        assert!(merge("lib.rs", RUST, &a, &b).insertions.is_empty());
+        // Two functions appended at the end, outside every definition.
+        let ours = format!("{RUST}pub fn beta() {{}}\n");
+        let theirs = format!("{RUST}pub fn alpha() {{}}\n");
+        let appended = merge("lib.rs", RUST, &ours, &theirs);
+        assert_eq!(appended.insertions.len(), 1);
+        assert_eq!(appended.insertions[0].order[0].added, ["pub fn alpha() {}"]);
+        assert_eq!(appended.insertions[0].order[0].side, "theirs");
+    }
+
+    #[test]
     fn two_functions_appended_at_the_end_merge_in_a_fixed_order_but_two_edits_in_one_body_conflict()
     {
         let ours = format!("{RUST}pub fn beta() {{}}\n");
@@ -1737,7 +1969,7 @@ fn three() {}
         );
         let clash = merge_with_defs("x.rs", &defs, text, &two_a, &two_b).unwrap_err();
         assert_eq!((clash.len(), clash[0].symbol.as_deref()), (1, Some("two")));
-        let apart = merge_with_defs("x.rs", &defs, text, &one, &two_b).unwrap();
+        let apart = merge_with_defs("x.rs", &defs, text, &one, &two_b).unwrap().text;
         assert!(apart.contains("    10\n") && apart.contains("        20\n"));
     }
 

@@ -5122,6 +5122,19 @@ fn merge_reports_two_edits_to_one_function_with_the_symbol_and_both_hunks_and_wr
     assert!(!inside.exists());
 }
 
+/// Commit `contracts/protected/<name>` with `text` on both `ours` and `theirs` (so the merged
+/// tree has it), and leave the checkout detached at `base` as `merge_repo` does. A file of that
+/// name already committed this way is replaced.
+fn commit_gate(repo: &std::path::Path, base: &str, name: &str, text: &str) {
+    for branch in ["ours", "theirs"] {
+        git_ok(repo, &["checkout", "-q", branch]);
+        std::fs::create_dir_all(repo.join("contracts/protected")).unwrap();
+        std::fs::write(repo.join("contracts/protected").join(name), text).unwrap();
+        commit_all(repo, &format!("{branch}: {name}"));
+    }
+    git_ok(repo, &["checkout", "-q", base]);
+}
+
 /// What `beast merge --verify` printed as JSON, with the exit code.
 fn merge_verify(
     dir: &std::path::Path,
@@ -5181,16 +5194,16 @@ fn merge_verify_builds_the_merged_tree_and_calls_it_clean_only_when_the_check_pa
     assert!(text.contains("NOT clean: the merged tree is failed"), "{text}");
     assert!(!text.contains("clean and verified"), "{text}");
 
-    // The workspace's standing contract is used when no command is given.
-    std::fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
-    std::fs::write(
-        dir.path().join("contracts/protected/gate.toml"),
-        format!(
+    // The standing contract of the merged tree is used when no command is given.
+    commit_gate(
+        dir.path(),
+        &base,
+        "gate.toml",
+        &format!(
             "id = \"gate\"\n[[requirements]]\ntype = \"command\"\nid = \"both-edits\"\n\
              command = \"{both}\"\nexpect_exit = 0\n"
         ),
-    )
-    .unwrap();
+    );
     let (code, report) = merge_verify(dir.path(), &base, &[]);
     assert_eq!(code, Some(0), "{report}");
     assert_eq!(report["verify"]["commands"][0]["source"], "gate/both-edits", "{report}");
@@ -5308,6 +5321,125 @@ fn merge_follows_a_renamed_file_and_orders_insertions_at_one_point() {
         &["show", &format!("{}:lib.rs", report["merged_tree"].as_str().unwrap())],
     );
     assert!(merged.ends_with("pub fn alpha() {}\npub fn beta() {}"), "{merged}");
+
+    // The ordering is reported: where, which side's lines came first, and that it was by text.
+    let places = report["insertions"].as_array().unwrap();
+    assert_eq!(places.len(), 1, "{report}");
+    assert_eq!(
+        (&places[0]["file"], &places[0]["line"]),
+        (&"lib.rs".into(), &10.into()),
+        "{report}"
+    );
+    let order: Vec<(&str, &str)> = places[0]["order"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| (block["side"].as_str().unwrap(), block["added"][0].as_str().unwrap()))
+        .collect();
+    assert_eq!(order, [("theirs", "pub fn alpha() {}"), ("ours", "pub fn beta() {}")]);
+    let text = beast(dir.path(), &["merge", &base, "ours", "theirs"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("both sides inserted at base line 10 of lib.rs"), "{text}");
+    assert!(text.contains("1. from theirs:") && text.contains("2. from ours:"), "{text}");
+    // A merge with no such point reports an empty list.
+    let (dir, base) = merge_repo(
+        &MERGE_BASE_LIB.replace("    1\n", "    10\n"),
+        &MERGE_BASE_LIB.replace("    3\n", "    30\n"),
+    );
+    let report = json_of(&beast(dir.path(), &["--json", "merge", &base, "ours", "theirs"]));
+    assert_eq!(report["insertions"], serde_json::json!([]), "{report}");
+}
+
+#[test]
+fn merge_verify_reads_standing_contracts_from_the_merged_tree_and_applies_their_paths() {
+    let ours = MERGE_BASE_LIB.replace("    1\n", "    10\n");
+    let theirs = MERGE_BASE_LIB.replace("    3\n", "    30\n");
+    let (dir, base) = merge_repo(&ours, &theirs);
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let command = |id: &str, paths: &str, command: &str| {
+        format!(
+            "id = \"{id}\"\n{paths}[[requirements]]\ntype = \"command\"\nid = \"run\"\n\
+             command = \"{command}\"\nexpect_exit = 0\n"
+        )
+    };
+    let both = "grep -q '    10' lib.rs && grep -q '    30' lib.rs";
+    // A contract about `docs` does not apply to a merge that changes `lib.rs` (and the gates).
+    commit_gate(
+        dir.path(),
+        &base,
+        "docs.toml",
+        &command("docs-gate", "paths = [\"docs\"]\n", "exit 7"),
+    );
+    commit_gate(
+        dir.path(),
+        &base,
+        "lib.toml",
+        &command("lib-gate", "paths = [\"lib.rs\"]\n", both),
+    );
+    // A contract only the checkout has (uncommitted) is not in the merged tree, so it is not run.
+    std::fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
+    std::fs::write(
+        dir.path().join("contracts/protected/stale.toml"),
+        command("stale-gate", "", "exit 9"),
+    )
+    .unwrap();
+
+    let (code, report) = merge_verify(dir.path(), &base, &[]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["verify"]["status"], "verified", "{report}");
+    let sources: Vec<&str> = report["verify"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run["source"].as_str().unwrap())
+        .collect();
+    assert_eq!(sources, ["lib-gate/run"], "{report}");
+    assert_eq!(report["verify"]["set_aside"], serde_json::json!(["docs-gate"]), "{report}");
+    assert_eq!(
+        report["verify"]["contracts_changed"],
+        serde_json::json!(["contracts/protected/docs.toml", "contracts/protected/lib.toml"]),
+        "{report}"
+    );
+    let text = beast(dir.path(), &["merge", &base, "ours", "theirs", "--verify"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("standing contract docs-gate was not run"), "{text}");
+    assert!(text.contains("note: the merge changes contracts/protected/lib.toml"), "{text}");
+
+    // A contract that applies and fails fails the merge.
+    std::fs::remove_file(dir.path().join("contracts/protected/stale.toml")).unwrap();
+    commit_gate(
+        dir.path(),
+        &base,
+        "lib.toml",
+        &command("lib-gate", "paths = [\"lib.rs\"]\n", "exit 5"),
+    );
+    let (code, report) = merge_verify(dir.path(), &base, &["--branch", "never"]);
+    assert_eq!((code, report["verify"]["status"].as_str()), (Some(1), Some("failed")), "{report}");
+    assert_eq!(report["verify"]["commands"][0]["exit_code"], 5, "{report}");
+    assert!(git_stdout(dir.path(), &["branch", "--list", "never"]).is_empty());
+
+    // Nothing applies: unchecked, and the reason names the contract that was set aside.
+    let (dir, base) = merge_repo(&ours, &theirs);
+    assert!(beast(dir.path(), &["init"]).status.success());
+    commit_gate(
+        dir.path(),
+        &base,
+        "docs.toml",
+        &command("docs-gate", "paths = [\"docs\"]\n", "exit 7"),
+    );
+    let (code, report) = merge_verify(dir.path(), &base, &[]);
+    assert_eq!(
+        (code, report["verify"]["status"].as_str()),
+        (Some(1), Some("unchecked")),
+        "{report}"
+    );
+    assert!(report["verify"]["reason"].as_str().unwrap().contains("docs-gate"), "{report}");
+    assert!(report["verify"]["commands"].as_array().unwrap().is_empty(), "{report}");
+
+    // `--test-command` replaces the standing contracts, so none is set aside or listed.
+    let (code, report) = merge_verify(dir.path(), &base, &["--test-command", "true"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert!(report["verify"].get("set_aside").is_none(), "{report}");
 }
 
 #[test]
@@ -5376,13 +5508,8 @@ fn merge_verify_runs_the_standing_contracts_file_and_intent_requirements_on_the_
     let theirs = MERGE_BASE_LIB.replace("    3\n", "    30\n");
     let (dir, base) = merge_repo(&ours, &theirs);
     assert!(beast(dir.path(), &["init"]).status.success());
-    std::fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
     let gate = |requirements: &str| {
-        std::fs::write(
-            dir.path().join("contracts/protected/gate.toml"),
-            format!("id = \"gate\"\n{requirements}"),
-        )
-        .unwrap();
+        commit_gate(dir.path(), &base, "gate.toml", &format!("id = \"gate\"\n{requirements}"));
     };
     let contains = |text: &str| {
         format!("[[requirements]]\ntype = \"file_contains\"\nid = \"has\"\npath = \"lib.rs\"\ntext = \"{text}\"\n")
@@ -5393,7 +5520,9 @@ fn merge_verify_runs_the_standing_contracts_file_and_intent_requirements_on_the_
     // Standing requirements with no command run, on the tree that has both sides' edits. The
     // intent is judged from what the merge changes from the base, and names the definitions
     // the lines sit in: `one` and `three`, which a hunk header would have read as nothing.
-    gate(&format!("{}{}", contains("    30"), intent("scope = [\"lib.rs\"]\n")));
+    // The gate itself is a change from the base (both sides committed it), so it is in scope too.
+    let scope = "scope = [\"lib.rs\", \"contracts/protected\"]\n";
+    gate(&format!("{}{}", contains("    30"), intent(scope)));
     let (code, report) = merge_verify(dir.path(), &base, &[]);
     assert_eq!(code, Some(0), "{report}");
     assert_eq!(report["verify"]["status"], "verified", "{report}");
@@ -5710,6 +5839,16 @@ fn compete_is_blocked_by_a_merge_conflict_only_when_the_setting_is_on_and_the_ca
     assert_eq!(code, Some(0), "{report}");
     assert_eq!(report["merge_check"]["pairs"][0]["clean"], false, "{report}");
     assert!(report["blocked"].is_null(), "{report}");
+    assert_eq!(report["combine"], false, "{report}");
+    let text =
+        beast(dir.path(), &["compete", "--test-command", "true", "first.diff", "third.diff"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("alternatives: they edit the same region, so only one can be applied"),
+        "{text}"
+    );
+    assert!(text.contains("block_on_merge_conflict is on and did not block"), "{text}");
+    assert!(!text.contains("cannot be combined"), "{text}");
 
     // Declared to be combined, they are blocked.
     let (code, report) = compete(["first.diff", "third.diff"], true);
@@ -5725,6 +5864,8 @@ fn compete_is_blocked_by_a_merge_conflict_only_when_the_setting_is_on_and_the_ca
     );
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("blocked by [agents] block_on_merge_conflict:"), "{text}");
+    assert!(text.contains("parts of one change that cannot be combined"), "{text}");
+    assert!(!text.contains("only one can be applied"), "{text}");
 
     // Candidates that merge cleanly are not blocked.
     let (code, report) = compete(["first.diff", "second.diff"], true);

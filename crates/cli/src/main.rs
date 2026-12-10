@@ -2130,6 +2130,13 @@ fn compete_command(
         for item in &check.unchecked {
             println!("merge check: {} was not merged: {}", item.name, item.reason);
         }
+        // A conflict means two things: parts of one change that cannot be combined, or
+        // alternatives for one job, of which only one can be applied.
+        let role = if report.combine {
+            "parts of one change that cannot be combined"
+        } else {
+            "alternatives: they edit the same region, so only one can be applied"
+        };
         for pair in &check.pairs {
             if pair.clean {
                 println!(
@@ -2142,13 +2149,21 @@ fn compete_command(
             for found in &pair.conflicts {
                 let place = found.symbol.as_deref().map_or("the same lines", |name| name);
                 println!(
-                    "merge check: {} and {} conflict in {} ({}, {place})",
+                    "merge check: {} and {} conflict in {} ({}, {place}): {role}",
                     pair.a, pair.b, found.file, found.kind
                 );
             }
         }
         if let Some(why) = &report.blocked {
             println!("blocked by [agents] block_on_merge_conflict: {why}");
+        } else if config.agents.block_on_merge_conflict
+            && !report.combine
+            && check.pairs.iter().any(|pair| !pair.clean)
+        {
+            println!(
+                "block_on_merge_conflict is on and did not block: the candidates are \
+                 alternatives (pass --combine when they are parts of one change)"
+            );
         }
         println!("{}", report.note);
     }

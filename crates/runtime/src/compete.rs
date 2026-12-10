@@ -145,6 +145,10 @@ pub struct CompeteReport {
     /// changed no common file are not listed. A clean pair can be combined as
     /// text; this does not build or test the combination.
     pub merge_check: DiffMergeCheck,
+    /// The candidates were declared parts of one change (`CompeteOptions::combine`).
+    /// A conflicting pair in `merge_check` then cannot be combined; without it the
+    /// pair are alternatives that edit the same region, of which only one can win.
+    pub combine: bool,
     /// Set when `[agents] block_on_merge_conflict` is on, the candidates were
     /// declared to be combined (`CompeteOptions::combine`), and a pair of them
     /// conflicts: they cannot be combined, so the run is not accepted (`beast
@@ -835,6 +839,7 @@ fn compete_core(
         ranking,
         overlaps,
         merge_check,
+        combine: options.combine,
         blocked,
         winner,
         stop_at_first_verified: options.stop_at_first_verified,
@@ -855,7 +860,12 @@ fn blocking_conflicts(check: &DiffMergeCheck) -> Option<String> {
         .filter(|pair| !pair.clean)
         .map(|pair| {
             let files: Vec<&str> = pair.conflicts.iter().map(|c| c.file.as_str()).collect();
-            format!("{} and {} conflict in {}", pair.a, pair.b, files.join(", "))
+            format!(
+                "{} and {} conflict in {}, so they cannot be combined",
+                pair.a,
+                pair.b,
+                files.join(", ")
+            )
         })
         .collect();
     (!found.is_empty()).then(|| found.join("; "))
