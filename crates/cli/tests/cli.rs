@@ -7862,3 +7862,164 @@ fn init_can_write_a_real_provider_and_turn_the_mock_off_in_one_step() {
         }
     );
 }
+
+/// True when `tool --version` runs; a debug test that needs it prints why it
+/// is skipped when it does not.
+fn tool_present(tool: &str) -> bool {
+    let present =
+        Command::new(tool).arg("--version").output().is_ok_and(|output| output.status.success());
+    if !present {
+        println!("skipped: {tool} is not installed");
+    }
+    present
+}
+
+const DEBUG_LOOP_C: &str = "#include <stdio.h>\n\
+int main(void) {\n\
+    int total = 0;\n\
+    for (int i = 0; i < 5; i++) {\n\
+        total += i;\n\
+    }\n\
+    printf(\"total %d\\n\", total);\n\
+    return 0;\n\
+}\n";
+
+#[test]
+fn debug_script_drives_gdb_with_breakpoints_conditions_and_watchpoints() {
+    if !tool_present("gdb") || !tool_present("gcc") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    std::fs::write(dir.path().join("loop.c"), DEBUG_LOOP_C).unwrap();
+    let built = Command::new("gcc")
+        .args(["-g", "-O0", "-o", "loop", "loop.c"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let script = dir.path().join("session.dbg");
+    std::fs::write(
+        &script,
+        "# conditional breakpoint, then a watchpoint, then run to the end\n\
+         launch loop\n\
+         break loop.c:5 if i == 3\n\
+         continue\n\
+         expect #0 main at loop.c:5\n\
+         locals\n\
+         expect total=3\n\
+         print total + i\n\
+         expect total + i = 6\n\
+         watch total\n\
+         continue\n\
+         expect [watchpoint on total]\n\
+         print total\n\
+         expect total = 6\n\
+         stack\n\
+         next\n\
+         expect loop.c:\n\
+         stop\n",
+    )
+    .unwrap();
+    let output = beast(dir.path(), &["--json", "debug-script", script.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["passed"], true, "{report}");
+    let steps = report["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 17, "{report}");
+    assert!(steps.iter().all(|step| step["ran"] == true && step["ok"] == true), "{report}");
+    assert!(
+        steps[1]["output"].as_str().unwrap().contains("if i == 3"),
+        "the condition is reported: {}",
+        steps[1]
+    );
+
+    // A script that expects what did not happen fails, skips the rest, exits 1,
+    // and the text form says which line.
+    std::fs::write(
+        &script,
+        "launch loop\nbreak loop.c:5 if i == 99\ncontinue\nexpect stopped: breakpoint\nstack\n",
+    )
+    .unwrap();
+    let failed = beast(dir.path(), &["debug-script", script.to_str().unwrap()]);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let body = String::from_utf8_lossy(&failed.stdout);
+    assert!(body.contains("[FAILED] line 4: expect stopped: breakpoint"), "{body}");
+    assert!(body.contains("[skipped] line 5: stack"), "{body}");
+    assert!(body.contains("the program exited with code 0"), "{body}");
+    assert!(body.contains("debug script failed"), "{body}");
+
+    // A syntax error is refused before gdb starts; a missing file likewise.
+    std::fs::write(&script, "launch loop\nfly\n").unwrap();
+    let bad = beast(dir.path(), &["debug-script", script.to_str().unwrap()]);
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("line 2: unknown command fly"));
+    let missing = beast(dir.path(), &["debug-script", "nothing.dbg"]);
+    assert!(!missing.status.success());
+}
+
+#[test]
+fn debug_script_refuses_to_run_without_the_exec_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    std::fs::write(dir.path().join("prog"), "\x7fELFx").unwrap();
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("deny = []"), "{text}");
+    std::fs::write(&config, text.replace("deny = []", "deny = [\"exec\"]")).unwrap();
+    let script = dir.path().join("session.dbg");
+    std::fs::write(&script, "launch prog\n").unwrap();
+    let output = beast(dir.path(), &["--json", "debug-script", script.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["passed"], false, "{report}");
+    assert!(report["steps"][0]["output"].as_str().unwrap().contains("Exec is not granted"));
+}
+
+#[test]
+fn http_request_extra_root_comes_only_from_the_configured_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let (port, requests) = counting_server();
+    // A file the config will list. It is not a certificate, so a listed entry
+    // gets past the list check and fails at reading it.
+    let root = certs.path().join("internal-ca.pem");
+    std::fs::write(&root, "not a certificate").unwrap();
+    let script = dir.path().join("script.json");
+    let call = |name: &str| {
+        format!(
+            r#"[{{"type":"tool","name":"http_request","arguments":{{"url":"http://127.0.0.1:{port}/","extra_root":"{name}"}}}}]"#
+        )
+    };
+    let run_with = |name: &str, task: &str| {
+        std::fs::write(&script, call(name)).unwrap();
+        let run = beast(
+            dir.path(),
+            &["run", "--task", task, "--script", script.to_str().unwrap(), "--json"],
+        );
+        let session = json_of(&run)["session_id"].as_str().unwrap().to_string();
+        tool_results(dir.path(), &session)[0]["output"].as_str().unwrap().to_string()
+    };
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("allow = []", "allow = [\"network\"]\nnetwork_hosts = [\"127.0.0.1\"]");
+    std::fs::write(&config, &text).unwrap();
+
+    // Nothing is listed: the model's path is refused as a capability denial.
+    let output = run_with(root.to_str().unwrap(), "unlisted root");
+    assert!(output.contains("denied") && output.contains("network_roots"), "{output}");
+    // The config lists it: the same name now reaches the file, which is not a certificate.
+    let listed = text.replace(
+        "allow = [\"network\"]",
+        &format!("allow = [\"network\"]\nnetwork_roots = [\"{}\"]", root.display()),
+    );
+    std::fs::write(&config, listed).unwrap();
+    let output = run_with(root.to_str().unwrap(), "listed root");
+    assert!(output.contains("no certificate") || output.contains("not a PEM"), "{output}");
+    // A path the config does not list is still refused.
+    let output = run_with("/etc/ssl/certs/ca-certificates.crt", "other root");
+    assert!(output.contains("denied") && output.contains("network_roots"), "{output}");
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

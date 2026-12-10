@@ -20,7 +20,7 @@
 //! sent with the `watch` context, never `repl`, and gdb's `$_shell` function
 //! is refused.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -56,9 +56,10 @@ const MAX_VARIABLES: usize = 40;
 const INSTALL_HINT: &str =
     "gdb 14 or later with Python support is required (Debian and Ubuntu: apt-get install gdb)";
 
-const ACTIONS: [&str; 10] = [
+const ACTIONS: [&str; 11] = [
     "start",
     "set_breakpoint",
+    "watch",
     "continue",
     "step_over",
     "step_into",
@@ -82,10 +83,14 @@ struct Session {
     state: State,
     thread: i64,
     workspace: PathBuf,
-    /// Lines with a breakpoint, by source path. `setBreakpoints` replaces the
-    /// whole list of one source, so the lists are kept here.
-    lines: BTreeMap<String, BTreeSet<i64>>,
-    functions: BTreeSet<String>,
+    /// Lines with a breakpoint (and its condition), by source path.
+    /// `setBreakpoints` replaces the whole list of one source, so the lists are
+    /// kept here.
+    lines: BTreeMap<String, BTreeMap<i64, Option<String>>>,
+    /// Function breakpoints and their conditions, by name.
+    functions: BTreeMap<String, Option<String>>,
+    /// Watchpoint numbers and what each one watches, for the stop report.
+    watches: BTreeMap<i64, String>,
     /// What the program wrote since the last call.
     output: String,
     guard: Guard,
@@ -208,6 +213,7 @@ pub(crate) fn debug(context: &ToolContext, arguments: &Value) -> ToolOutput {
     let mut session = shared.lock().unwrap_or_else(PoisonError::into_inner);
     let result = match action {
         "set_breakpoint" => set_breakpoint(&mut session, arguments),
+        "watch" => watch(&mut session, arguments),
         "continue" => resume(&mut session, "continue", arguments),
         "step_over" => resume(&mut session, "next", arguments),
         "step_into" => resume(&mut session, "stepIn", arguments),
@@ -337,7 +343,8 @@ fn start(context: &ToolContext, arguments: &Value, name: &str) -> ToolOutput {
         thread: 1,
         workspace: workspace.clone(),
         lines: BTreeMap::new(),
-        functions: BTreeSet::new(),
+        functions: BTreeMap::new(),
+        watches: BTreeMap::new(),
         output: String::new(),
         guard,
         dirty,
@@ -457,6 +464,8 @@ enum Outcome {
     Stopped {
         reason: String,
         description: String,
+        /// Numbers of the breakpoints and watchpoints that were hit.
+        hit: Vec<i64>,
     },
     Exited(Option<i64>),
     /// No stop before the deadline. `paused` says whether the program was
@@ -527,7 +536,17 @@ fn on_event(session: &mut Session, event: &Event, exit_code: &mut Option<i64>) -
             let field = |name: &str| {
                 event.body.get(name).and_then(Value::as_str).unwrap_or_default().to_string()
             };
-            Some(Outcome::Stopped { reason: field("reason"), description: field("description") })
+            let hit = event
+                .body
+                .get("hitBreakpointIds")
+                .and_then(Value::as_array)
+                .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
+                .unwrap_or_default();
+            Some(Outcome::Stopped {
+                reason: field("reason"),
+                description: field("description"),
+                hit,
+            })
         }
         "exited" => {
             *exit_code = event.body.get("exitCode").and_then(Value::as_i64);
@@ -575,11 +594,14 @@ fn pause(session: &mut Session) -> Outcome {
 /// printed on the way.
 fn describe(session: &mut Session, outcome: &Outcome) -> String {
     let mut text = match outcome {
-        Outcome::Stopped { reason, description } => {
+        Outcome::Stopped { reason, description, hit } => {
             let mut line =
                 format!("stopped: {}", if reason.is_empty() { "unknown" } else { reason });
             if !description.is_empty() {
                 line.push_str(&format!(" ({description})"));
+            }
+            for expression in hit.iter().filter_map(|id| session.watches.get(id)) {
+                line.push_str(&format!(" [watchpoint on {expression}]"));
             }
             match top_frame(session) {
                 Ok(frame) => format!("{line}\n{frame}"),
@@ -670,6 +692,11 @@ fn set_breakpoint(session: &mut Session, arguments: &Value) -> Result<String, St
     require_stopped(session)?;
     let workspace = session.workspace.clone();
     let line = arguments.get("line").and_then(Value::as_i64);
+    // gdb evaluates the condition at every hit and stops only when it is true.
+    let condition = match text_arg(arguments, "condition") {
+        Some(_) => Some(checked_expression(arguments, "condition")?),
+        None => None,
+    };
     match (text_arg(arguments, "file"), line, text_arg(arguments, "function")) {
         (Some(file), Some(line), None) => {
             if !plain(file) || line < 1 {
@@ -685,47 +712,122 @@ fn set_breakpoint(session: &mut Session, arguments: &Value) -> Result<String, St
                 }
                 _ => file.to_string(),
             };
-            let lines = session.lines.entry(source.clone()).or_default();
-            lines.insert(line);
-            let ordered: Vec<i64> = lines.iter().copied().collect();
+            // The list is only kept when the debugger verified the new entry,
+            // so a refused line or condition is not sent again with the next one.
+            let mut lines = session.lines.get(&source).cloned().unwrap_or_default();
+            lines.insert(line, condition.clone());
             let body = session
                 .client
                 .request(
                     "setBreakpoints",
                     Some(json!({
                         "source": {"path": source},
-                        "breakpoints": ordered.iter().map(|line| json!({"line": line})).collect::<Vec<_>>(),
+                        "breakpoints": lines
+                            .iter()
+                            .map(|(line, condition)| breakpoint_spec("line", json!(line), condition))
+                            .collect::<Vec<_>>(),
                     })),
                     REQUEST_TIMEOUT,
                 )
                 .map_err(|error| error.to_string())?;
-            let position = ordered.iter().position(|held| *held == line).unwrap_or(0);
-            report_breakpoint(&body, position, &format!("{file}:{line}"))
+            let position = lines.keys().position(|held| *held == line).unwrap_or(0);
+            let text = report_breakpoint(&body, position, &format!("{file}:{line}"), &condition)?;
+            session.lines.insert(source, lines);
+            Ok(text)
         }
         (None, None, Some(function)) => {
             if !plain(function) || function.len() > 200 {
                 return Err("function must be plain text of at most 200 characters".into());
             }
-            session.functions.insert(function.to_string());
-            let ordered: Vec<String> = session.functions.iter().cloned().collect();
+            let mut functions = session.functions.clone();
+            functions.insert(function.to_string(), condition.clone());
             let body = session
                 .client
                 .request(
                     "setFunctionBreakpoints",
                     Some(json!({
-                        "breakpoints": ordered.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
+                        "breakpoints": functions
+                            .iter()
+                            .map(|(name, condition)| breakpoint_spec("name", json!(name), condition))
+                            .collect::<Vec<_>>(),
                     })),
                     REQUEST_TIMEOUT,
                 )
                 .map_err(|error| error.to_string())?;
-            let position = ordered.iter().position(|held| held == function).unwrap_or(0);
-            report_breakpoint(&body, position, function)
+            let position = functions.keys().position(|held| held == function).unwrap_or(0);
+            let text = report_breakpoint(&body, position, function, &condition)?;
+            session.functions = functions;
+            Ok(text)
         }
         _ => Err("give either file and line, or function".into()),
     }
 }
 
-fn report_breakpoint(body: &Value, position: usize, asked: &str) -> Result<String, String> {
+/// One entry of a `setBreakpoints` or `setFunctionBreakpoints` list.
+fn breakpoint_spec(key: &str, place: Value, condition: &Option<String>) -> Value {
+    let mut spec = json!({ key: place });
+    if let Some(condition) = condition {
+        spec["condition"] = json!(condition);
+    }
+    spec
+}
+
+/// The expression in `arguments[name]`, checked the way `evaluate` checks one.
+fn checked_expression(arguments: &Value, name: &str) -> Result<String, String> {
+    let Some(expression) = text_arg(arguments, name) else {
+        return Err(format!("{name} is required"));
+    };
+    if !plain(expression) || expression.len() > 2000 {
+        return Err(format!("{name} must be plain text of at most 2000 characters"));
+    }
+    // gdb's `$_shell("...")` runs a host command, outside what `Exec` and the
+    // shell checks were granted for.
+    if expression.contains("$_shell") || expression.contains("$_gdb_") {
+        return Err("that gdb convenience function is not allowed".into());
+    }
+    Ok(expression.to_string())
+}
+
+/// Set a watchpoint: the program stops when the value of an expression
+/// changes (or is read, or either). gdb's DAP adapter has no data-breakpoint
+/// request, so the tool sends gdb its own `watch`, `rwatch` or `awatch` command
+/// with the checked expression as the only argument. The verb is fixed here;
+/// no text of the model's reaches gdb's command line as a command.
+fn watch(session: &mut Session, arguments: &Value) -> Result<String, String> {
+    require_stopped(session)?;
+    let expression = checked_expression(arguments, "expression")?;
+    let (verb, kind) = match text_arg(arguments, "access").unwrap_or("write") {
+        "write" => ("watch", "changes"),
+        "read" => ("rwatch", "is read"),
+        "access" => ("awatch", "is read or changes"),
+        other => return Err(format!("access must be write, read or access, not {other}")),
+    };
+    let frame = frame_id(session, arguments)?;
+    let body = session
+        .client
+        .request(
+            "evaluate",
+            Some(json!({"expression": format!("{verb} {expression}"), "frameId": frame, "context": "repl"})),
+            REQUEST_TIMEOUT,
+        )
+        .map_err(|error| error.to_string())?;
+    let said = body.get("result").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    // gdb answers "Hardware watchpoint 2: expr".
+    let number = said
+        .split_once("atchpoint ")
+        .and_then(|(_, rest)| rest.split(':').next())
+        .and_then(|number| number.trim().parse::<i64>().ok())
+        .ok_or_else(|| format!("gdb did not set a watchpoint: {said}"))?;
+    session.watches.insert(number, expression.clone());
+    Ok(format!("watchpoint {number} set: stops when {expression} {kind} ({said})"))
+}
+
+fn report_breakpoint(
+    body: &Value,
+    position: usize,
+    asked: &str,
+    condition: &Option<String>,
+) -> Result<String, String> {
     let entry = body
         .get("breakpoints")
         .and_then(Value::as_array)
@@ -738,7 +840,8 @@ fn report_breakpoint(body: &Value, position: usize, asked: &str) -> Result<Strin
             .and_then(Value::as_i64)
             .map(|line| format!(" (resolved to line {line})"))
             .unwrap_or_default();
-        Ok(format!("breakpoint{id} set at {asked}{at}"))
+        let when = condition.as_ref().map(|text| format!(" if {text}")).unwrap_or_default();
+        Ok(format!("breakpoint{id} set at {asked}{at}{when}"))
     } else {
         let why = entry.get("message").and_then(Value::as_str).unwrap_or("no reason given");
         Err(format!("breakpoint at {asked} is not verified: {why}"))
@@ -850,23 +953,15 @@ fn variable_lines(
 
 fn evaluate(session: &mut Session, arguments: &Value) -> Result<String, String> {
     require_stopped(session)?;
-    let Some(expression) = text_arg(arguments, "expression") else {
-        return Err("evaluate requires expression".into());
-    };
-    if !plain(expression) || expression.len() > 2000 {
-        return Err("expression must be plain text of at most 2000 characters".into());
-    }
-    // gdb's `$_shell("...")` runs a host command, outside what `Exec` and the
-    // shell checks were granted for.
-    if expression.contains("$_shell") || expression.contains("$_gdb_") {
-        return Err("that gdb convenience function is not allowed".into());
-    }
+    let expression = checked_expression(arguments, "expression")?;
+    let expression = expression.as_str();
     let frame = frame_id(session, arguments)?;
     let body = session
         .client
         .request(
             "evaluate",
-            // `watch`, never `repl`: `repl` is gdb's command line.
+            // `watch`, never `repl`: `repl` is gdb's command line. The only
+            // `repl` use is `watch` above, with a command word fixed in code.
             Some(json!({"expression": expression, "frameId": frame, "context": "watch"})),
             REQUEST_TIMEOUT,
         )
@@ -974,7 +1069,8 @@ int main(void) {\n\
             thread: 1,
             workspace: dir.path().to_path_buf(),
             lines: std::collections::BTreeMap::new(),
-            functions: std::collections::BTreeSet::new(),
+            functions: std::collections::BTreeMap::new(),
+            watches: std::collections::BTreeMap::new(),
             output: String::new(),
             guard: crate::guard::Guard::before(&Policy::workspace_default(
                 dir.path().to_path_buf(),
@@ -1101,6 +1197,159 @@ int main(void) {\n\
         assert!(into.contains("#0 main at prog.c:"), "{into}");
         end_debug_sessions("tools-function");
         assert_eq!(debug_session_count("tools-function"), 0);
+    }
+
+    const LOOP: &str = "#include <stdio.h>\n\
+int main(void) {\n\
+    int total = 0;\n\
+    for (int i = 0; i < 5; i++) {\n\
+        total += i;\n\
+    }\n\
+    printf(\"total %d\\n\", total);\n\
+    return 0;\n\
+}\n";
+
+    fn build_loop(root: &Path) {
+        build(root);
+        std::fs::write(root.join("loop.c"), LOOP).unwrap();
+        let built = std::process::Command::new("gcc")
+            .args(["-g", "-O0", "-o", "loop", "loop.c"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    }
+
+    #[test]
+    fn a_conditional_breakpoint_stops_only_when_its_condition_is_true() {
+        let root = tempfile::tempdir().unwrap();
+        build_loop(root.path());
+        let context = context(root.path(), "tools-condition", false);
+        ok(&context, json!({"action": "start", "program": "loop"}));
+        let set = ok(
+            &context,
+            json!({"action": "set_breakpoint", "file": "loop.c", "line": 5, "condition": "i == 3"}),
+        );
+        assert!(set.contains("loop.c:5") && set.contains("if i == 3"), "{set}");
+        let hit = ok(&context, json!({"action": "continue"}));
+        assert!(hit.contains("#0 main at loop.c:5"), "{hit}");
+        // Iterations 0, 1 and 2 did not stop: total is 0 + 1 + 2.
+        let locals = ok(&context, json!({"action": "locals"}));
+        assert!(locals.contains("i=3") && locals.contains("total=3"), "{locals}");
+        // A condition that never holds lets the program run to its end.
+        ok(
+            &context,
+            json!({"action": "set_breakpoint", "file": "loop.c", "line": 5, "condition": "i == 99"}),
+        );
+        let end = ok(&context, json!({"action": "continue"}));
+        assert!(
+            end.contains("the program exited with code 0") && end.contains("total 10"),
+            "{end}"
+        );
+        end_debug_sessions("tools-condition");
+    }
+
+    #[test]
+    fn a_bad_condition_is_refused_and_not_kept() {
+        let root = tempfile::tempdir().unwrap();
+        build_loop(root.path());
+        let context = context(root.path(), "tools-badcond", false);
+        ok(&context, json!({"action": "start", "program": "loop"}));
+        let bad = call(
+            &context,
+            json!({"action": "set_breakpoint", "file": "loop.c", "line": 5, "condition": "nosuch ==="}),
+        );
+        assert!(bad.is_error, "{}", bad.content);
+        let shell = call(
+            &context,
+            json!({"action": "set_breakpoint", "file": "loop.c", "line": 5, "condition": "$_shell(\"true\")"}),
+        );
+        assert!(shell.is_error && shell.content.contains("not allowed"), "{}", shell.content);
+        // The refused condition was not kept: a good breakpoint works after it.
+        ok(&context, json!({"action": "set_breakpoint", "file": "loop.c", "line": 7}));
+        let hit = ok(&context, json!({"action": "continue"}));
+        assert!(hit.contains("loop.c:7"), "{hit}");
+        end_debug_sessions("tools-badcond");
+    }
+
+    #[test]
+    fn a_watchpoint_stops_where_the_value_changes() {
+        let root = tempfile::tempdir().unwrap();
+        build_loop(root.path());
+        let context = context(root.path(), "tools-watch", false);
+        ok(&context, json!({"action": "start", "program": "loop"}));
+        // Past `total = 0`, so the stack's old contents cannot make a stop.
+        ok(&context, json!({"action": "set_breakpoint", "file": "loop.c", "line": 4}));
+        let at = ok(&context, json!({"action": "continue"}));
+        assert!(at.contains("loop.c:4"), "{at}");
+        let set = ok(&context, json!({"action": "watch", "expression": "total"}));
+        assert!(set.contains("watchpoint") && set.contains("total"), "{set}");
+        // Adding 0 changes nothing, so the first stop is the iteration that adds 1.
+        let first = ok(&context, json!({"action": "continue"}));
+        assert!(first.contains("stopped: data breakpoint"), "{first}");
+        assert!(first.contains("[watchpoint on total]"), "{first}");
+        let value = ok(&context, json!({"action": "evaluate", "expression": "total"}));
+        assert!(value.contains("total = 1"), "{value}");
+        let second = ok(&context, json!({"action": "continue"}));
+        assert!(second.contains("[watchpoint on total]"), "{second}");
+        let value = ok(&context, json!({"action": "evaluate", "expression": "total"}));
+        assert!(value.contains("total = 3"), "{value}");
+        let bad = call(&context, json!({"action": "watch", "expression": "total", "access": "x"}));
+        assert!(bad.is_error && bad.content.contains("access must be"), "{}", bad.content);
+        let shell = call(&context, json!({"action": "watch", "expression": "$_shell(\"true\")"}));
+        assert!(shell.is_error && shell.content.contains("not allowed"), "{}", shell.content);
+        let nosuch = call(&context, json!({"action": "watch", "expression": "nosuch_variable"}));
+        assert!(nosuch.is_error, "{}", nosuch.content);
+        end_debug_sessions("tools-watch");
+    }
+
+    /// A Rust debug build: `rustc -g` is what a `cargo build` without
+    /// `--release` does. Skipped, with the reason printed, where there is no
+    /// `rustc`.
+    #[test]
+    fn a_rust_debug_build_stops_at_a_line_and_shows_its_locals() {
+        let root = tempfile::tempdir().unwrap();
+        build(root.path());
+        std::fs::write(
+            root.path().join("rprog.rs"),
+            "#[inline(never)]\n\
+fn compute(a: i32) -> i32 {\n\
+    let mut result = a * 2;\n\
+    result += 2;\n\
+    result\n\
+}\n\
+fn main() {\n\
+    let x = std::hint::black_box(42);\n\
+    let y = compute(x);\n\
+    println!(\"answer {y}\");\n\
+}\n",
+        )
+        .unwrap();
+        let built = std::process::Command::new("rustc")
+            .args(["-g", "-C", "opt-level=0", "-o", "rprog", "rprog.rs"])
+            .current_dir(root.path())
+            .output();
+        let Ok(built) = built else {
+            println!("skipped: rustc is not on PATH");
+            return;
+        };
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let context = context(root.path(), "tools-rust", false);
+        let started = ok(&context, json!({"action": "start", "program": "rprog"}));
+        assert!(started.contains("stopped"), "{started}");
+        ok(&context, json!({"action": "set_breakpoint", "file": "rprog.rs", "line": 4}));
+        let hit = ok(&context, json!({"action": "continue"}));
+        assert!(hit.contains("compute at rprog.rs:4"), "{hit}");
+        let locals = ok(&context, json!({"action": "locals"}));
+        assert!(locals.contains("a=42") && locals.contains("result=84"), "{locals}");
+        // A conditional breakpoint and a watchpoint work on Rust values too.
+        let watched = ok(&context, json!({"action": "watch", "expression": "result"}));
+        assert!(watched.contains("watchpoint"), "{watched}");
+        let changed = ok(&context, json!({"action": "continue"}));
+        assert!(changed.contains("[watchpoint on result]"), "{changed}");
+        let value = ok(&context, json!({"action": "evaluate", "expression": "result"}));
+        assert!(value.contains("result = 86"), "{value}");
+        end_debug_sessions("tools-rust");
     }
 
     #[test]

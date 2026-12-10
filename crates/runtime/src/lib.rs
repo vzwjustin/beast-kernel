@@ -229,6 +229,17 @@ pub struct ExtensionsConfig {
 /// allow = ["network"]
 /// network_hosts = ["docs.example.com"]
 /// ```
+///
+/// `network_roots` lists absolute paths of PEM files holding root certificates
+/// that one `http_request` call may add to its trust with `extra_root`, for a
+/// host whose certificate a private authority signed. The call must give the
+/// entry exactly as listed; the model cannot name any other file, and a file
+/// inside the workspace is refused because the model could write it.
+///
+/// ```toml
+/// [policy]
+/// network_roots = ["/etc/ssl/internal-ca.pem"]
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
@@ -238,6 +249,8 @@ pub struct PolicyConfig {
     pub deny: Vec<Capability>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_roots: Vec<String>,
 }
 
 /// Sub-agent settings in `.beast/config.toml`:
@@ -364,6 +377,7 @@ impl BeastConfig {
             }
         }
         policy.network_hosts = self.policy.network_hosts.clone();
+        policy.network_roots = self.policy.network_roots.clone();
         // A denial is applied last, so it wins over a grant of the same name.
         for capability in &self.policy.deny {
             policy.allow.retain(|allowed| allowed != capability);
