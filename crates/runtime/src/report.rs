@@ -223,10 +223,31 @@ impl App {
                 json!({"id": check.id, "status": format!("{:?}", check.status), "detail": cut(&check.detail)})
             })
             .collect();
+        // A task-graph run: what it recorded before it started and how each task ended.
+        let task_graph = events
+            .iter()
+            .any(|event| event.kind == "task_graph")
+            .then(|| self.task_graph_status(session_id))
+            .transpose()?
+            .map(|report| {
+                json!({
+                    "tasks": report.tasks.iter().map(|task| json!({
+                        "id": task.id,
+                        "state": task.state,
+                        "status": task.status,
+                        "contract": task.contract,
+                    })).collect::<Vec<_>>(),
+                    "joined": report.joined,
+                    "earlier_sessions_with_the_same_work": report.earlier,
+                    "never_ran": report.stuck,
+                    "complete": report.complete,
+                })
+            });
         Ok(json!({
             "session_id": session_id,
             "status": session.status,
             "model": session.model,
+            "task_graph": task_graph,
             "objective": cut(&task.objective),
             "verdict": certificate.as_ref().map(|item| item.verdict.to_string()),
             "no_certificate": certificate.is_none(),

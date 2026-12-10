@@ -6476,3 +6476,72 @@ async fn a_child_does_not_escalate_unless_its_role_is_on_auto() {
     assert!(events_of(&application, &child, "model_escalated").is_empty());
     assert!(fs::read_to_string(dir.path().join("demo.py")).unwrap().contains("return a - b"));
 }
+
+#[tokio::test]
+async fn a_task_graph_is_recorded_before_it_runs_and_a_task_is_verified_only_by_its_contract() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 4);
+    let graph = crate::TaskGraph::from_file(
+        "g.toml",
+        r#"
+[[task]]
+id = "checked"
+role = "reviewer"
+task = "read a.txt"
+[[task.script]]
+type = "text"
+text = "read it"
+[task.contract]
+id = "holds-one"
+[[task.contract.requirements]]
+type = "file_contains"
+id = "one"
+path = "a.txt"
+text = "one"
+
+[[task]]
+id = "unchecked"
+role = "reviewer"
+task = "read b.txt"
+[[task.script]]
+type = "text"
+text = "read it"
+
+[[task]]
+id = "dependent"
+role = "reviewer"
+task = "summarise what the unchecked task read"
+after = ["unchecked"]
+[[task.script]]
+type = "text"
+text = "never runs"
+"#,
+    )
+    .unwrap();
+    let report = application.run_task_graph(&graph).await.unwrap();
+
+    // The graph is in the session ahead of the first model request and of every agent.
+    let kinds: Vec<String> = application
+        .store
+        .events(&report.session_id)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    let at = |kind: &str| kinds.iter().position(|seen| seen == kind).unwrap();
+    assert!(at("task_graph") < at("model_response") && at("task_graph") < at("agent_spawned"));
+    let recorded = &events_of(&application, &report.session_id, "task_graph")[0];
+    assert_eq!(recorded["tasks"].as_array().unwrap().len(), 3, "{recorded}");
+    assert_eq!(recorded["tasks"][0]["contract"], "holds-one");
+
+    let state = |id: &str| report.tasks.iter().find(|task| task.id == id).unwrap().state.clone();
+    assert_eq!(state("checked"), "verified");
+    assert_eq!(state("unchecked"), "unverified");
+    assert_eq!(state("dependent"), "cancelled");
+    assert!(!report.complete);
+    let why = &report.stuck.iter().find(|stuck| stuck.task == "dependent").unwrap().reason;
+    assert!(why.contains("`unchecked`") && why.contains("was not verified"), "{why}");
+    assert!(why.contains("the task has no contract"), "{why}");
+    let told = &report.tasks.iter().find(|task| task.id == "dependent").unwrap().result;
+    assert!(told.contains("no contract check passed for it"), "{told}");
+}
