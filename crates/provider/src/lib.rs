@@ -52,8 +52,8 @@ pub use route::{
 };
 pub use schema::{check_schema, validate as validate_json, SUPPORTED as SUPPORTED_SCHEMA_KEYWORDS};
 pub use structured::{
-    generate_structured, ResponseSchema, StructuredReply, NEGOTIATION_EVENT_PREFIX,
-    STRUCTURED_EVENT_PREFIX, STRUCTURED_TOOL,
+    check_structured, generate_structured, ResponseSchema, StructuredReply,
+    NEGOTIATION_EVENT_PREFIX, STRUCTURED_EVENT_PREFIX, STRUCTURED_TOOL,
 };
 pub use subscription::{
     parse_subscription_output, probe_subscriptions, subscription_spec, SubscriptionProvider,

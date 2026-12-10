@@ -51,24 +51,7 @@ impl App {
         }
         let workspace = PathBuf::from(&self.config.workspace);
         let policy = self.config.policy_for(&workspace);
-        let mut images = Vec::new();
-        for path in &request.images {
-            // The jail resolves the path; the policy decides whether it may be read.
-            let full =
-                resolve_in_workspace(&workspace, path).map_err(BeastError::PermissionDenied)?;
-            let decision = authorize(
-                &policy,
-                &AuthRequest {
-                    capability: Capability::ReadFile,
-                    path: Some(full),
-                    detail: format!("image {}", path.display()),
-                },
-            );
-            if let Decision::Deny { reason } = decision {
-                return Err(BeastError::PermissionDenied(reason));
-            }
-            images.push(ImagePart::from_workspace_file(&workspace, path)?);
-        }
+        let images = load_images(&workspace, &policy, &request.images)?;
         let schema = match request.schema {
             Some((name, schema)) => {
                 let mut schema = ResponseSchema::new(&name, schema);
@@ -135,6 +118,32 @@ impl App {
         }
         Ok(out)
     }
+}
+
+/// Read image files from inside `workspace`: the jail resolves each path and
+/// the policy decides whether it may be read. Shared by `ask` and the run loop.
+pub(crate) fn load_images(
+    workspace: &std::path::Path,
+    policy: &beast_kernel::Policy,
+    paths: &[PathBuf],
+) -> Result<Vec<ImagePart>> {
+    let mut images = Vec::new();
+    for path in paths {
+        let full = resolve_in_workspace(workspace, path).map_err(BeastError::PermissionDenied)?;
+        let decision = authorize(
+            policy,
+            &AuthRequest {
+                capability: Capability::ReadFile,
+                path: Some(full),
+                detail: format!("image {}", path.display()),
+            },
+        );
+        if let Decision::Deny { reason } = decision {
+            return Err(BeastError::PermissionDenied(reason));
+        }
+        images.push(ImagePart::from_workspace_file(workspace, path)?);
+    }
+    Ok(images)
 }
 
 /// The adaptations the adapter made, from its event list.

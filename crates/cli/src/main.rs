@@ -93,6 +93,18 @@ enum Commands {
         /// current failure sets the contract is verified with.
         #[arg(long)]
         test_command: Option<String>,
+        /// An image file inside the workspace to send with the task. May be
+        /// repeated. Sent only to a model whose card declares vision; a card
+        /// that does not refuses the request.
+        #[arg(long)]
+        image: Vec<PathBuf>,
+        /// A JSON Schema file the final answer must match. It is sent natively
+        /// when the card declares that works, and as system text otherwise.
+        #[arg(long)]
+        schema: Option<PathBuf>,
+        /// The name the provider is told for the schema.
+        #[arg(long, default_value = "response", requires = "schema")]
+        schema_name: String,
     },
     /// Continue a stored session from its recorded events. This calls the model again.
     ///
@@ -985,10 +997,22 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             profile,
             isolated,
             test_command,
+            image,
+            schema,
+            schema_name,
         } => {
             let mut request = scripted_request(task, script, contract)?;
             request.profile = profile.as_deref().map(parse_profile).transpose()?;
             request.test_command = test_command;
+            request.images = image;
+            request.response_schema = schema
+                .map(|path| {
+                    let (name, value) = read_schema_file(&path, schema_name)?;
+                    Ok::<_, beast_kernel::BeastError>(beast_provider::ResponseSchema::new(
+                        &name, value,
+                    ))
+                })
+                .transpose()?;
             let report = if isolated {
                 App::run_isolated(&workspace, request).await?
             } else {
@@ -1024,20 +1048,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Ask { prompt, image, schema, schema_name, strict, provider, model, base_url } => {
             let mut application = App::open(&workspace)?;
             apply_model_flags(&mut application, provider, model, base_url);
-            let schema = match schema {
-                Some(path) => {
-                    let text = std::fs::read_to_string(&path)?;
-                    let value: serde_json::Value =
-                        serde_json::from_str(&text).map_err(|error| {
-                            beast_kernel::BeastError::Invalid(format!(
-                                "{} is not JSON: {error}",
-                                path.display()
-                            ))
-                        })?;
-                    Some((schema_name, value))
-                }
-                None => None,
-            };
+            let schema = schema.map(|path| read_schema_file(&path, schema_name)).transpose()?;
             let answer = application
                 .ask(beast_runtime::AskRequest { prompt, images: image, schema, strict })
                 .await?;
@@ -2912,6 +2923,18 @@ fn apply_model_flags(
     if let Some(base_url) = base_url {
         application.config.base_url = Some(base_url);
     }
+}
+
+/// A JSON Schema file and the name the provider is told for it.
+fn read_schema_file(
+    path: &std::path::Path,
+    name: String,
+) -> beast_kernel::Result<(String, serde_json::Value)> {
+    let text = fs::read_to_string(path)?;
+    let value = serde_json::from_str(&text).map_err(|error| {
+        beast_kernel::BeastError::Invalid(format!("{} is not JSON: {error}", path.display()))
+    })?;
+    Ok((name, value))
 }
 
 fn scripted_request(

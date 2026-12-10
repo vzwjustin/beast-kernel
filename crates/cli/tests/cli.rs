@@ -5737,6 +5737,78 @@ fn ask_uses_the_gemini_adapter_a_card_names_and_maps_usage_metadata() {
     assert_eq!(parts[1], serde_json::json!({"text": "describe"}));
 }
 
+fn beast_run_inputs(
+    dir: &std::path::Path,
+    base: &str,
+    model: &str,
+    args: &[&str],
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_beast"));
+    command
+        .arg("--workspace")
+        .arg(dir)
+        .args(["run", "--task", "what number is in shot.png"])
+        .args(args)
+        .args(["--provider", "openai", "--model", model, "--base-url", base, "--json"])
+        .env("OPENAI_API_KEY", "key-run");
+    command.output().expect("beast binary")
+}
+
+#[test]
+fn run_sends_an_image_and_a_schema_only_to_a_card_that_declares_them() {
+    let dir = ask_workspace();
+    std::fs::write(
+        dir.path().join(".beast/models.toml"),
+        card_toml(
+            "vision-model",
+            "openai",
+            "supports_vision = true\nsupports_structured_output = true",
+        ) + &card_toml("text-only", "openai", ""),
+    )
+    .unwrap();
+    let schema = dir.path().join("schema.json");
+    std::fs::write(
+        &schema,
+        r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#,
+    )
+    .unwrap();
+    let args = ["--image", "shot.png", "--schema", schema.to_str().unwrap()];
+
+    // A card that declares nothing refuses the image before any connection.
+    let (base, seen) = serve_capturing(vec![]);
+    let out = beast_run_inputs(dir.path(), &base, "text-only", &args);
+    let report = json_of(&out);
+    assert_eq!(report["status"], "Failed", "{report}");
+    let error = report["provider_error"].as_str().unwrap();
+    assert!(error.contains("1 image") && error.contains("does not declare vision"), "{error}");
+    assert!(seen.lock().unwrap().is_empty(), "a refused request must open no connection");
+
+    // A card that declares both gets the image and the schema natively.
+    let (base, seen) = serve_capturing(vec![(
+        "application/json",
+        r#"{"choices":[{"message":{"content":"{\"n\":7}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":4}}"#.into(),
+    )]);
+    let out = beast_run_inputs(dir.path(), &base, "vision-model", &args);
+    let report = json_of(&out);
+    assert_eq!(report["status"], "Unverified", "{report}");
+    assert!(report["provider_error"].is_null(), "{report}");
+    assert_eq!(report["assistant"], "{\"n\":7}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let (path, head, body) = &seen[0];
+    assert_eq!(path, "/chat/completions");
+    assert!(head.contains("authorization: bearer key-run"), "{head}");
+    assert_eq!(body["response_format"]["type"], "json_schema");
+    assert_eq!(body["response_format"]["json_schema"]["name"], "response");
+    let user = body["messages"].as_array().unwrap().iter().find(|m| m["role"] == "user").unwrap();
+    assert_eq!(user["content"][1]["type"], "image_url", "{body}");
+
+    // The session records the check of the answer.
+    let replay = beast(dir.path(), &["replay", report["session_id"].as_str().unwrap()]);
+    let text = String::from_utf8_lossy(&replay.stdout);
+    assert!(text.contains("structured_output"), "{text}");
+}
+
 #[test]
 fn ask_names_the_conflict_when_a_card_wants_the_gemini_rest_adapter_under_the_gemini_cli_id() {
     let dir = ask_workspace();

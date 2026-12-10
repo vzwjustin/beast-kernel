@@ -92,6 +92,19 @@ pub struct RunRequest {
     /// The same for each sub-agent, by place in the run: the scripts of its
     /// continuations on stronger models. For tests with the mock provider.
     pub child_escalation_scripts: Vec<Vec<Vec<ScriptStep>>>,
+    /// Image files inside the workspace that go with the task. Each is read
+    /// through the path jail and the read policy before the run starts, and is
+    /// sent with every request only when the model's card declares vision.
+    /// A card that does not refuses the request with the capability error, and
+    /// a failover model that does declare it takes the turn.
+    pub images: Vec<PathBuf>,
+    /// A JSON Schema the final answer must match. It goes with each request
+    /// (natively where the card declares it works, otherwise as an instruction
+    /// in the system text, with a recorded note); a final answer that does not
+    /// match is sent back once for repair, then the run fails.
+    pub response_schema: Option<beast_provider::ResponseSchema>,
+    /// `images`, read. Set by the runtime.
+    pub(crate) image_parts: Vec<beast_provider::ImagePart>,
 }
 
 /// A live view of each model request: `on_delta` gets reply text as it
@@ -238,7 +251,25 @@ impl RunRequest {
             escalation: None,
             escalation_scripts: Vec::new(),
             child_escalation_scripts: Vec::new(),
+            images: Vec::new(),
+            response_schema: None,
+            image_parts: Vec::new(),
         }
+    }
+
+    /// Read the images and check the schema, so a bad path or schema stops the
+    /// run before anything is recorded.
+    pub(crate) fn attach_inputs(
+        &mut self,
+        config: &BeastConfig,
+        workspace: &std::path::Path,
+    ) -> Result<()> {
+        if let Some(schema) = &self.response_schema {
+            schema.check().map_err(BeastError::Invalid)?;
+        }
+        let policy = self.policy_override.clone().unwrap_or_else(|| config.policy_for(workspace));
+        self.image_parts = crate::ask::load_images(workspace, &policy, &self.images)?;
+        Ok(())
     }
 }
 
@@ -479,6 +510,7 @@ pub async fn execute(
     let config = renamed.as_ref().unwrap_or(config);
     let workspace =
         request.workspace_override.clone().unwrap_or_else(|| PathBuf::from(&config.workspace));
+    request.attach_inputs(config, &workspace)?;
     // A run that crashed left its children recorded as running, with their
     // worktrees on disk. This one cleans them up before it starts its own.
     crate::agents::reap_crashed_agents(store, &workspace)?;
@@ -1035,6 +1067,7 @@ async fn resume_leg(
             workspace.display()
         )));
     }
+    request.attach_inputs(config, &workspace)?;
     let lease_owner = Uuid::new_v4().to_string();
     store.acquire_session_lease(session_id, &lease_owner, now_ms(), LEASE_TTL_MS)?;
     let prepared = match prepare_resume(store, config, &session, workspace, &request, &lease_owner)
@@ -1742,7 +1775,10 @@ async fn drive_leased(
         self::transcript_budget(config.transcript_token_budget, card.as_ref());
     let mut output_cap = output_limit(config.max_output_tokens, card.as_ref());
     // The adapter is the card's, when the card names one.
-    let provider = build_provider(config, &workspace, request.script.clone(), card.as_ref());
+    let mut provider = build_provider(config, &workspace, request.script.clone(), card.as_ref());
+    // Notes the adapter made about fitting a request to a card, recorded once each.
+    let mut noted = std::collections::HashSet::new();
+    let mut schema_repaired = false;
     let compiled = compile_context(store, &session_id, &request.task, &request.contract)?;
     let report = redact(&beast_context::budget_report(&compiled, 8_000));
     store.append_event(
@@ -1830,6 +1866,8 @@ async fn drive_leased(
                     .as_ref()
                     .map(|previous| shared_prefix(previous, &digests)),
                 "tools": names,
+                "images": request.image_parts.len(),
+                "response_schema": request.response_schema.as_ref().map(|schema| &schema.name),
             }),
         )?;
         previous_request = Some(digests);
@@ -1855,14 +1893,28 @@ async fn drive_leased(
                 if let Some(next) = next {
                     // The router listed another model. The same turn is asked
                     // again there, with the transcript as it stands.
+                    let moved = BeastConfig { model: next, ..config.clone() };
+                    card = model_card(&moved).ok().flatten();
+                    let adapter = card.as_ref().map_or_else(
+                        || beast_provider::AdapterKind::for_provider(&moved.provider),
+                        ModelCard::adapter_kind,
+                    );
                     store.append_event(
                         &session_id,
                         "provider_failover",
-                        serde_json::json!({"from": config.model, "to": next}),
+                        serde_json::json!({
+                            "from": config.model,
+                            "to": moved.model,
+                            "adapter": adapter.label(),
+                        }),
                     )?;
-                    let moved = BeastConfig { model: next, ..config.clone() };
                     store.update_session(&session_id, "running", &moved.model, &moved.provider)?;
-                    card = model_card(&moved).ok().flatten();
+                    // The new card may name another wire protocol, so the
+                    // adapter is derived again from it. A scripted run has
+                    // no adapter, and rebuilding would restart its script.
+                    if request.script.is_none() {
+                        provider = build_provider(&moved, &workspace, None, card.as_ref());
+                    }
                     transcript_budget =
                         self::transcript_budget(moved.transcript_token_budget, card.as_ref());
                     output_cap = output_limit(moved.max_output_tokens, card.as_ref());
@@ -1893,7 +1945,69 @@ async fn drive_leased(
             }),
         )?;
         let truncated = generated.truncated();
+        // What the adapter changed to fit the request to the card (an image,
+        // the schema as system text): each note is recorded once per run.
+        for note in generated
+            .events
+            .iter()
+            .filter_map(|event| event.strip_prefix(beast_provider::NEGOTIATION_EVENT_PREFIX))
+        {
+            if noted.insert(note.to_string()) {
+                store.append_event(
+                    &session_id,
+                    "capability_note",
+                    serde_json::json!({"model": config.model, "note": note}),
+                )?;
+            }
+        }
+        // A final answer is checked against the schema, when the run has one.
+        let answer_check = request
+            .response_schema
+            .as_ref()
+            .filter(|_| calls.is_empty() && !truncated)
+            .map(|schema| (schema, beast_provider::check_structured(schema, &generated)));
         transcript.push(generated.message);
+        if let Some((schema, checked)) = answer_check {
+            match checked {
+                Ok(_) => {
+                    store.append_event(
+                        &session_id,
+                        "structured_output",
+                        serde_json::json!({"schema": schema.name, "valid": true, "repaired": schema_repaired}),
+                    )?;
+                }
+                Err(problems) if !schema_repaired => {
+                    schema_repaired = true;
+                    store.append_event(
+                        &session_id,
+                        "structured_output",
+                        serde_json::json!({"schema": schema.name, "valid": false, "problems": problems}),
+                    )?;
+                    transcript.push(Message::text(
+                        Role::User,
+                        format!(
+                            "That reply did not match the required JSON schema.\nProblems:\n- {}\nReply again with only the corrected JSON value.",
+                            problems.join("\n- ")
+                        ),
+                    ));
+                    continue;
+                }
+                Err(problems) => {
+                    store.append_event(
+                        &session_id,
+                        "structured_output",
+                        serde_json::json!({"schema": schema.name, "valid": false, "problems": problems, "repaired": true}),
+                    )?;
+                    provider_error = Some(format!(
+                        "structured output did not match the schema {:?} after one repair: {}",
+                        schema.name,
+                        problems.join("; ")
+                    ));
+                    status = TaskStatus::Failed;
+                    break;
+                }
+            }
+        }
         if truncated {
             // A call in a cut reply may be missing part of its arguments, so
             // none of them runs. Each is answered with an error instead.
@@ -2657,7 +2771,10 @@ fn generate_request(
         permission_mode: request.and_then(|request| request.permission_mode.clone()),
         max_output_tokens,
         capabilities,
-        ..GenerateRequest::default()
+        response_schema: request.and_then(|request| request.response_schema.clone()),
+        images: request.map(|request| request.image_parts.clone()).unwrap_or_default(),
+        // The images go with the task: the first user message.
+        image_message: transcript.iter().position(|message| message.role == Role::User),
     }
 }
 

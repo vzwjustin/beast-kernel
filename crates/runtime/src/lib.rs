@@ -1301,6 +1301,8 @@ pub fn fingerprint(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod acceptance;
+#[cfg(test)]
+mod provider_loop_tests;
 
 #[cfg(test)]
 mod agents_config_tests {
