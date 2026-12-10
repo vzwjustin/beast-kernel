@@ -28,8 +28,21 @@
 //! the date or the new key. These two checks are about trust in the key, so they
 //! apply only when a trusted signature is required.
 //!
-//! Not covered: timestamps inside a signature (a key's expiry is judged when the
-//! manifest is loaded, not when it was signed), and a WASM runtime.
+//! A signature made by `beast ext sign` carries the UTC day it was made (`signed_at`
+//! in the signature file, and in the signed bytes, under a different domain
+//! prefix, so the date cannot be added, changed or removed without breaking the
+//! signature). A key's expiry is then judged against that day: a manifest signed
+//! while the key was valid stays trusted after the key expires. A signature with
+//! no date (made before this existed) is judged against the system clock, and a
+//! date in the future is refused. The date is the signer's own claim: whoever
+//! holds a key can write any past date, so a stolen key is stopped by revoking
+//! it, not by its expiry.
+//!
+//! `beast ext revoke-import FILE` merges an offline revocation feed (see
+//! [`import_revocations`]) into the revocation list. The feed is not signed in
+//! this slice: it is a file the user chose to download and to import.
+//!
+//! Not covered: a WASM runtime.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -45,6 +58,8 @@ pub const TRUST_DIR: &str = ".beast/trust";
 pub const MCP_CONFIG: &str = ".beast/mcp.toml";
 
 const DOMAIN: &[u8] = b"beast-ext-v1\0";
+/// The prefix of a signature that also signs the day it was made.
+const DOMAIN_DATED: &[u8] = b"beast-ext-v2\0";
 
 /// What a manifest is. It is part of the signed bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -107,11 +122,17 @@ fn kind_for(path: &Path, kind: Option<ManifestKind>) -> Result<ManifestKind> {
     })
 }
 
-/// The bytes that are signed.
-fn canonical_bytes(kind: ManifestKind, manifest: &[u8]) -> Vec<u8> {
-    let mut bytes = DOMAIN.to_vec();
+/// The bytes that are signed. With `signed_at` they start with the second
+/// domain prefix and carry the date, so a dated signature is a different message
+/// from an undated one over the same manifest.
+fn canonical_bytes(kind: ManifestKind, manifest: &[u8], signed_at: Option<&str>) -> Vec<u8> {
+    let mut bytes = if signed_at.is_some() { DOMAIN_DATED } else { DOMAIN }.to_vec();
     bytes.extend_from_slice(kind.name().as_bytes());
     bytes.push(0);
+    if let Some(date) = signed_at {
+        bytes.extend_from_slice(date.as_bytes());
+        bytes.push(0);
+    }
     let mut previous_cr = false;
     for &byte in manifest {
         if previous_cr && byte != b'\n' {
@@ -139,10 +160,19 @@ pub fn signature_path(manifest: &Path) -> PathBuf {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SignatureFile {
+    /// 1 for a signature with no date, 2 for one that signs `signed_at`.
     version: u32,
     algorithm: String,
     public_key: String,
     signature: String,
+    /// The UTC day (`YYYY-MM-DD`) it was signed; present exactly when `version` is 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signed_at: Option<String>,
+}
+
+/// Today's date in UTC, `YYYY-MM-DD`.
+fn today() -> String {
+    now_rfc3339()[..10].to_string()
 }
 
 /// A short stable name for a public key: the first 16 hex digits of its SHA-256.
@@ -249,20 +279,35 @@ pub fn load_signing_key_env(name: &str) -> Result<SigningKey> {
     })
 }
 
-/// Sign `manifest` and write the signature next to it. Returns the signature path.
+/// Sign `manifest` and write the signature next to it, dated today (UTC).
+/// Returns the signature path.
 pub fn sign_manifest(
     manifest: &Path,
     kind: Option<ManifestKind>,
     key: &SigningKey,
 ) -> Result<PathBuf> {
+    sign_manifest_dated(manifest, kind, key, Some(&today()))
+}
+
+/// [`sign_manifest`] with the date given, or `None` for a signature with no date.
+fn sign_manifest_dated(
+    manifest: &Path,
+    kind: Option<ManifestKind>,
+    key: &SigningKey,
+    signed_at: Option<&str>,
+) -> Result<PathBuf> {
     let kind = kind_for(manifest, kind)?;
+    if let Some(date) = signed_at.filter(|date| !valid_date(date)) {
+        return Err(BeastError::Invalid(format!("signing date {date:?} must be YYYY-MM-DD")));
+    }
     let bytes = std::fs::read(manifest)?;
-    let signature = key.sign(&canonical_bytes(kind, &bytes));
+    let signature = key.sign(&canonical_bytes(kind, &bytes, signed_at));
     let file = SignatureFile {
-        version: 1,
+        version: if signed_at.is_some() { 2 } else { 1 },
         algorithm: "ed25519".into(),
         public_key: hex::encode(key.verifying_key().to_bytes()),
         signature: hex::encode(signature.to_bytes()),
+        signed_at: signed_at.map(str::to_string),
     };
     let path = signature_path(manifest);
     let text = serde_json::to_string_pretty(&file)
@@ -401,7 +446,12 @@ fn write_revoked(workspace: &Path, file: &RevokedFile) -> Result<()> {
     std::fs::create_dir_all(workspace.join(TRUST_DIR))?;
     let text =
         serde_json::to_string_pretty(file).map_err(|error| BeastError::Other(error.to_string()))?;
-    std::fs::write(revoked_path(workspace), format!("{text}\n"))?;
+    // Write beside it and rename, so a crash never leaves half a list (which
+    // would refuse every manifest until it was repaired).
+    let path = revoked_path(workspace);
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, format!("{text}\n"))?;
+    std::fs::rename(&temporary, &path)?;
     Ok(())
 }
 
@@ -417,7 +467,7 @@ pub fn revoked_manifests(workspace: &Path) -> Result<Vec<RevokedManifest>> {
 
 /// The digest [`revoke_manifest`] records for `manifest`.
 fn manifest_digest(manifest: &Path, kind: ManifestKind) -> Result<String> {
-    Ok(sha256_hex(&canonical_bytes(kind, &std::fs::read(manifest)?)))
+    Ok(sha256_hex(&canonical_bytes(kind, &std::fs::read(manifest)?, None)))
 }
 
 /// Revoke one manifest, signed or not: it is refused from now on whatever key
@@ -463,6 +513,99 @@ pub fn revoke_key(workspace: &Path, id_or_key: &str, reason: &str) -> Result<Str
         write_revoked(workspace, &file)?;
     }
     Ok(id)
+}
+
+/// What [`import_revocations`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct RevocationImport {
+    pub keys_added: usize,
+    pub keys_already_revoked: usize,
+    pub manifests_added: usize,
+    pub manifests_already_revoked: usize,
+}
+
+/// The largest feed file read.
+const MAX_FEED_BYTES: u64 = 4 * 1024 * 1024;
+
+fn is_lower_hex(text: &str, length: usize) -> bool {
+    text.len() == length && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Merge an offline revocation feed into `.beast/trust/revoked.json`.
+///
+/// The feed is a JSON file the user downloaded, in the shape of the list itself:
+///
+/// ```json
+/// {"revoked": [{"key_id": "<16 hex>", "reason": "leaked"}],
+///  "manifests": [{"digest": "<64 hex>", "file": "hooks.toml", "reason": "bad"}]}
+/// ```
+///
+/// Both lists are optional and unknown fields are refused. The merge only adds:
+/// an entry already in the list keeps its first reason, nothing is removed or
+/// reordered, and an entry for a key or manifest the workspace never used is kept
+/// (it applies if one shows up later). A feed with any entry that is not a 16-hex
+/// key id (or a 64-hex digest) is refused whole and nothing is written, and so is
+/// a feed when the existing list is damaged. The feed carries no signature in this
+/// slice: whoever can hand the user a file can revoke a key, which can only make
+/// loading stricter, never looser.
+pub fn import_revocations(workspace: &Path, feed: &Path) -> Result<RevocationImport> {
+    let metadata = std::fs::metadata(feed)?;
+    if !metadata.is_file() || metadata.len() > MAX_FEED_BYTES {
+        return Err(BeastError::Invalid(format!(
+            "{} is not a regular file of at most {MAX_FEED_BYTES} bytes",
+            feed.display()
+        )));
+    }
+    let text = std::fs::read_to_string(feed)?;
+    let incoming: RevokedFile = serde_json::from_str(&text).map_err(|error| {
+        BeastError::Invalid(format!("{}: not a revocation feed: {error}", feed.display()))
+    })?;
+    let mut keys: Vec<RevokedKey> = Vec::new();
+    for entry in incoming.revoked {
+        let key_id = entry.key_id.trim().to_ascii_lowercase();
+        if !is_lower_hex(&key_id, 16) {
+            return Err(BeastError::Invalid(format!(
+                "{}: key id {:?} is not 16 hex digits; nothing was imported",
+                feed.display(),
+                entry.key_id
+            )));
+        }
+        keys.push(RevokedKey { key_id, reason: entry.reason });
+    }
+    let mut manifests: Vec<RevokedManifest> = Vec::new();
+    for entry in incoming.manifests {
+        let digest = entry.digest.trim().to_ascii_lowercase();
+        if !is_lower_hex(&digest, 64) {
+            return Err(BeastError::Invalid(format!(
+                "{}: manifest digest {:?} is not 64 hex digits; nothing was imported",
+                feed.display(),
+                entry.digest
+            )));
+        }
+        manifests.push(RevokedManifest { digest, file: entry.file, reason: entry.reason });
+    }
+    let mut list = read_revoked(workspace)?;
+    let mut report = RevocationImport::default();
+    for entry in keys {
+        if list.revoked.iter().any(|old| old.key_id == entry.key_id) {
+            report.keys_already_revoked += 1;
+        } else {
+            list.revoked.push(entry);
+            report.keys_added += 1;
+        }
+    }
+    for entry in manifests {
+        if list.manifests.iter().any(|old| old.digest == entry.digest) {
+            report.manifests_already_revoked += 1;
+        } else {
+            list.manifests.push(entry);
+            report.manifests_added += 1;
+        }
+    }
+    if report.keys_added + report.manifests_added > 0 {
+        write_revoked(workspace, &list)?;
+    }
+    Ok(report)
 }
 
 fn write_trusted(workspace: &Path, entry: &TrustedKey) -> Result<()> {
@@ -610,15 +753,22 @@ impl SignatureState {
     }
 }
 
-/// Check the signature of `manifest` against its bytes. `Ok(key)` is the
-/// public key (hex) of a good signature.
-fn inspect(manifest: &Path, kind: ManifestKind) -> std::result::Result<Option<String>, String> {
+/// A good signature: the public key (hex) and the day it was made, when dated.
+struct Verified {
+    public_key: String,
+    signed_at: Option<String>,
+}
+
+/// Check the signature of `manifest` against its bytes.
+fn inspect(manifest: &Path, kind: ManifestKind) -> std::result::Result<Option<Verified>, String> {
     let Ok(text) = std::fs::read_to_string(signature_path(manifest)) else {
         return Ok(None);
     };
     let file: SignatureFile =
         serde_json::from_str(&text).map_err(|error| format!("signature file: {error}"))?;
-    if file.version != 1 || file.algorithm != "ed25519" {
+    if file.algorithm != "ed25519"
+        || !matches!((file.version, &file.signed_at), (1, None) | (2, Some(_)))
+    {
         return Err("signature file: unsupported version or algorithm".into());
     }
     let key = decode32(&file.public_key, "public key").map_err(|error| error.to_string())?;
@@ -628,10 +778,20 @@ fn inspect(manifest: &Path, kind: ManifestKind) -> std::result::Result<Option<St
         .and_then(|bytes| <[u8; 64]>::try_from(bytes).ok())
         .map(|bytes| Signature::from_bytes(&bytes))
         .ok_or_else(|| "signature must be 128 hex digits".to_string())?;
+    if let Some(date) = file.signed_at.as_deref().filter(|date| !valid_date(date)) {
+        return Err(format!("signature file: signed_at {date:?} is not a date"));
+    }
     let bytes = std::fs::read(manifest).map_err(|error| error.to_string())?;
-    key.verify(&canonical_bytes(kind, &bytes), &signature)
+    key.verify(&canonical_bytes(kind, &bytes, file.signed_at.as_deref()), &signature)
         .map_err(|_| "the signature does not match the manifest (it changed after signing, or another key signed it)".to_string())?;
-    Ok(Some(file.public_key))
+    // Checked after the signature, so a forged date is "does not match", not "future".
+    if let Some(date) = file.signed_at.as_deref().filter(|date| *date > today().as_str()) {
+        return Err(format!(
+            "the signature says it was made on {date}, which is in the future (today is {}); check the system clock",
+            today()
+        ));
+    }
+    Ok(Some(Verified { public_key: file.public_key, signed_at: file.signed_at }))
 }
 
 /// The signature state of `manifest` against the workspace trust list, or
@@ -648,9 +808,9 @@ pub fn signature_state(
     if let Some(entry) = revoked.manifests.into_iter().find(|entry| entry.digest == digest) {
         return Ok(SignatureState::ManifestRevoked { reason: entry.reason });
     }
-    let signed_by = match inspect(manifest, kind) {
+    let Verified { public_key: signed_by, signed_at } = match inspect(manifest, kind) {
         Ok(None) => return Ok(SignatureState::Unsigned),
-        Ok(Some(key)) => key,
+        Ok(Some(verified)) => verified,
         Err(reason) => return Ok(SignatureState::Invalid { reason }),
     };
     let id = key_id(&decode32(&signed_by, "public key")?);
@@ -673,8 +833,11 @@ pub fn signature_state(
         return Ok(SignatureState::RotatedOut { key_id: id, replaced_by });
     }
     // A date that is not a date counts as passed, so a damaged entry is refused.
+    // The key is judged on the day the manifest was signed when the signature
+    // says; with no date it is judged on today.
     if let Some(expires) = key.expires {
-        if !valid_date(&expires) || expires.as_str() < &now_rfc3339()[..10] {
+        let judged_on = signed_at.unwrap_or_else(today);
+        if !valid_date(&expires) || expires.as_str() < judged_on.as_str() {
             return Ok(SignatureState::Expired { key_id: id, expires });
         }
     }
@@ -1208,6 +1371,150 @@ mod tests {
         assert!(trust_key(dir.path(), &public(&old), "", None).is_err());
         assert!(untrust_key(dir.path(), &old_id).unwrap());
         assert!(trust_key(dir.path(), &public(&old), "", None).is_ok());
+    }
+
+    #[test]
+    fn expiry_is_judged_on_the_signing_day_and_an_undated_signature_on_today() {
+        let (dir, path) = workspace_with(".beast/hooks.toml", HOOKS);
+        let signer = key(20);
+        // Signed while the key was valid (2000-06-01 <= 2000-12-31): still trusted now.
+        sign_manifest_dated(&path, None, &signer, Some("2000-06-01")).unwrap();
+        trust_key(dir.path(), &public(&signer), "ci", Some("2000-12-31")).unwrap();
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).is_ok());
+        let text = std::fs::read_to_string(signature_path(&path)).unwrap();
+        assert!(text.contains("\"signed_at\": \"2000-06-01\"") && text.contains("\"version\": 2"));
+        // Signed after the key expired: refused, whatever today is.
+        sign_manifest_dated(&path, None, &signer, Some("2001-01-01")).unwrap();
+        let error = enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).unwrap_err();
+        assert!(error.contains("trust expired on 2000-12-31"), "{error}");
+        // An undated signature is judged on today, so the same key is expired for it.
+        sign_manifest_dated(&path, None, &signer, None).unwrap();
+        assert!(std::fs::read_to_string(signature_path(&path)).unwrap().contains("\"version\": 1"));
+        assert!(matches!(
+            signature_state(dir.path(), &path, None, None).unwrap(),
+            SignatureState::Expired { .. }
+        ));
+        // `sign_manifest` dates it today, so a key valid through today is trusted.
+        trust_key(dir.path(), &public(&signer), "ci", Some(&today())).unwrap();
+        sign_manifest(&path, None, &signer).unwrap();
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).is_ok());
+        assert!(sign_manifest_dated(&path, None, &signer, Some("2000-13-01")).is_err());
+        // A rotated-out or revoked key is not rescued by an early date.
+        sign_manifest_dated(&path, None, &signer, Some("2000-06-01")).unwrap();
+        revoke_key(dir.path(), &public(&signer), "leaked").unwrap();
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, true)
+            .unwrap_err()
+            .contains("revoked (leaked)"));
+    }
+
+    #[test]
+    fn a_future_signing_date_and_an_edited_date_are_refused() {
+        let (dir, path) = workspace_with(".beast/hooks.toml", HOOKS);
+        let signer = key(21);
+        trust_key(dir.path(), &public(&signer), "ci", None).unwrap();
+        sign_manifest_dated(&path, None, &signer, Some("2999-01-01")).unwrap();
+        let error = enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).unwrap_err();
+        assert!(error.contains("2999-01-01") && error.contains("future"), "{error}");
+        assert!(matches!(
+            signature_state(dir.path(), &path, None, Some(&public(&signer))).unwrap(),
+            SignatureState::Invalid { .. }
+        ));
+        // Changing the date in the signature file breaks the signature.
+        sign_manifest_dated(&path, None, &signer, Some("2000-06-01")).unwrap();
+        let sig = signature_path(&path);
+        let edited = std::fs::read_to_string(&sig).unwrap().replace("2000-06-01", "2000-06-02");
+        std::fs::write(&sig, &edited).unwrap();
+        let error = enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).unwrap_err();
+        assert!(error.contains("changed after signing"), "{error}");
+        // Removing the date (and lowering the version) does not turn it into a valid undated one.
+        let stripped = edited.replace("\"signed_at\": \"2000-06-02\",", "").replace("2,", "1,");
+        std::fs::write(&sig, stripped).unwrap();
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).is_err());
+        // A version that does not match its date field is not a signature.
+        sign_manifest_dated(&path, None, &signer, Some("2000-06-01")).unwrap();
+        let mismatch =
+            std::fs::read_to_string(&sig).unwrap().replace("\"version\": 2", "\"version\": 1");
+        std::fs::write(&sig, mismatch).unwrap();
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, true)
+            .unwrap_err()
+            .contains("unsupported version"));
+    }
+
+    fn feed_file(dir: &Path, text: &str) -> PathBuf {
+        let path = dir.join("feed.json");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_revocation_feed_only_adds_and_a_malformed_one_is_refused_whole() {
+        let (dir, path) = workspace_with(".beast/hooks.toml", HOOKS);
+        let signer = key(22);
+        sign_manifest(&path, None, &signer).unwrap();
+        trust_key(dir.path(), &public(&signer), "ci", None).unwrap();
+        let id = key_id(&signer.verifying_key().to_bytes());
+        let digest = manifest_digest(&path, ManifestKind::Hooks).unwrap();
+        revoke_key(dir.path(), &"ab".repeat(8), "first reason").unwrap();
+        let before = std::fs::read_to_string(revoked_path(dir.path())).unwrap();
+        let feed = feed_file(
+            dir.path(),
+            &format!(
+                r#"{{"revoked": [{{"key_id": "{}", "reason": "ignored"}}, {{"key_id": "{id}", "reason": "leaked"}}, {{"key_id": "{}"}}],
+                    "manifests": [{{"digest": "{digest}", "file": "hooks.toml", "reason": "bad"}}]}}"#,
+                "AB".repeat(8),
+                id.to_uppercase()
+            ),
+        );
+        // Both the key and the manifest are refused only after the import.
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).is_ok());
+        let report = import_revocations(dir.path(), &feed).unwrap();
+        assert_eq!(
+            report,
+            RevocationImport {
+                keys_added: 1,
+                keys_already_revoked: 2,
+                manifests_added: 1,
+                manifests_already_revoked: 0
+            }
+        );
+        let keys = revoked_keys(dir.path()).unwrap();
+        assert_eq!(keys[0], RevokedKey { key_id: "ab".repeat(8), reason: "first reason".into() });
+        assert_eq!(keys[1].key_id, id);
+        assert_eq!(keys.len(), 2);
+        // The old text is still all there: only an addition.
+        let after = std::fs::read_to_string(revoked_path(dir.path())).unwrap();
+        assert!(after.contains("first reason") && after.len() > before.len());
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, false)
+            .unwrap_err()
+            .contains("revoked (bad)"));
+        // Importing it again changes nothing.
+        let again = import_revocations(dir.path(), &feed).unwrap();
+        assert_eq!((again.keys_added, again.manifests_added), (0, 0));
+        assert_eq!(std::fs::read_to_string(revoked_path(dir.path())).unwrap(), after);
+        // A feed that removes nothing and an empty one leave the list alone.
+        let empty = feed_file(dir.path(), "{}");
+        assert_eq!(import_revocations(dir.path(), &empty).unwrap(), RevocationImport::default());
+        assert_eq!(std::fs::read_to_string(revoked_path(dir.path())).unwrap(), after);
+
+        // One bad entry refuses the whole feed, including its good entries.
+        for bad in [
+            r#"{"revoked": [{"key_id": "1111111111111111"}, {"key_id": "short"}]}"#,
+            r#"{"revoked": [{"key_id": "1111111111111111"}], "manifests": [{"digest": "xyz"}]}"#,
+            r#"{"revoked": [{"key_id": "1111111111111111", "extra": 1}]}"#,
+            r#"{"revoked": "1111111111111111"}"#,
+            r#"["1111111111111111"]"#,
+            "not json",
+        ] {
+            let feed = feed_file(dir.path(), bad);
+            assert!(import_revocations(dir.path(), &feed).is_err(), "{bad}");
+            assert_eq!(std::fs::read_to_string(revoked_path(dir.path())).unwrap(), after, "{bad}");
+        }
+        assert!(import_revocations(dir.path(), &dir.path().join("missing.json")).is_err());
+        // A damaged existing list is not overwritten by a feed.
+        std::fs::write(revoked_path(dir.path()), "{not json").unwrap();
+        let good = feed_file(dir.path(), r#"{"revoked": [{"key_id": "1111111111111111"}]}"#);
+        assert!(import_revocations(dir.path(), &good).is_err());
+        assert_eq!(std::fs::read_to_string(revoked_path(dir.path())).unwrap(), "{not json");
     }
 
     #[cfg(unix)]
