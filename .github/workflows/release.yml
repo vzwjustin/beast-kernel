@@ -36,10 +36,10 @@ jobs:
           version="$(target/release/beast --version | awk '{print $2}')"
           echo "binary reports $version; tag is $GITHUB_REF_NAME"
           test "v$version" = "$GITHUB_REF_NAME"
-      # `--licenses` runs `cargo metadata --offline`, which needs every package
-      # of the lockfile in Cargo's cache, including other platforms' packages.
-      - name: Fetch every locked package
-        run: cargo fetch --locked
+      # The SBOM lists the packages the binary links. `package --licenses` asks
+      # `cargo tree` and `cargo metadata --filter-platform`, offline, and needs
+      # only this platform's packages, which the build above left in Cargo's
+      # cache. (`--all` would need `cargo fetch --locked` first.)
       - name: Package
         run: target/release/beast package --out dist --licenses
       - name: Verify the checksums
@@ -79,4 +79,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/* \
             --draft --verify-tag \
             --title "$GITHUB_REF_NAME" \
-            --notes "Unsigned Linux x86_64 build. Check the files against SHA256SUMS. sbom.cdx.json lists the locked Cargo packages; it holds no vulnerability data."
+            --notes "Unsigned Linux x86_64 build. Check the files against SHA256SUMS. sbom.cdx.json lists the Cargo packages the beast binary links; it holds no vulnerability data."
