@@ -19,7 +19,8 @@
 //! `workspaces` in `package.json`. Its `packages:` list (a block or one-line
 //! flow list of strings) is read; every `!` entry excludes whatever its position,
 //! and the root package is a member when it has a `name`, as pnpm's documentation
-//! says. A member without a `name` is skipped, as it cannot be depended on. Other
+//! says. A pnpm member without a `name` is skipped, as it cannot be depended on;
+//! an npm member without one is named after its folder, as npm does. Other
 //! keys, a multi-line flow list and anchors are not read. No lock file is read.
 //! Nothing is run.
 
@@ -348,8 +349,8 @@ fn dependency_target<'a>(key: &'a str, spec: &'a serde_json::Value) -> &'a str {
 /// # Errors
 /// When `package.json`, `pnpm-workspace.yaml` or a member's `package.json`
 /// cannot be read or is not valid, `workspaces` has the wrong shape, a pattern
-/// is malformed or leaves the workspace, an npm member has no `name`, or two
-/// members share one.
+/// is malformed or leaves the workspace, or two members share one name (an npm
+/// member with no `name` is named after its folder).
 pub fn npm_workspace_graph(workspace: &Path) -> Result<Option<NpmGraph>, String> {
     let manifest = workspace.join("package.json");
     let pnpm_file = workspace.join("pnpm-workspace.yaml");
@@ -380,7 +381,10 @@ pub fn npm_workspace_graph(workspace: &Path) -> Result<Option<NpmGraph>, String>
             (Some(name), _) => name,
             // pnpm accepts a package without a name; nothing can depend on it.
             (None, true) => continue,
-            (None, false) => return Err(format!("{} has no \"name\"", path.display())),
+            // npm names a member with no `name` after its folder (see `folder_name`).
+            (None, false) => folder_name(&directory).ok_or_else(|| {
+                format!("{} has no \"name\" and its folder has no usable name", path.display())
+            })?,
         };
         if members.iter().any(|(known, _)| *known == name) {
             return Err(format!("two workspace packages are named {name:?}"));
@@ -406,6 +410,18 @@ pub fn npm_workspace_graph(workspace: &Path) -> Result<Option<NpmGraph>, String>
         }
     }
     Ok(Some(NpmGraph { packages, edges }))
+}
+
+/// The name npm gives a workspace package whose `package.json` has none, as
+/// `@npmcli/name-from-folder` does: the folder's name, or `@scope/folder` when the
+/// parent folder's name starts with `@`.
+fn folder_name(directory: &Path) -> Option<String> {
+    let base = directory.file_name()?.to_str()?;
+    let parent = directory.parent().and_then(|parent| parent.file_name()?.to_str());
+    Some(match parent {
+        Some(parent) if parent.starts_with('@') => format!("{parent}/{base}"),
+        _ => base.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -509,13 +525,43 @@ mod tests {
             assert!(error.contains(wanted), "{json}: {error}");
         }
         fs::write(dir.path().join("package.json"), r#"{"workspaces":["p/*"]}"#).unwrap();
+        // A member with no `name` is named after its folder, so it collides with a
+        // member that takes the same name.
         package(dir.path(), "p/a", r#"{"version":"1"}"#);
-        assert!(npm_workspace_graph(dir.path()).unwrap_err().contains("has no \"name\""));
+        package(dir.path(), "p/c", r#"{"name":"a"}"#);
+        assert!(npm_workspace_graph(dir.path()).unwrap_err().contains("\"a\""));
+        fs::remove_dir_all(dir.path().join("p/c")).unwrap();
         package(dir.path(), "p/a", r#"{"name":"same"}"#);
         package(dir.path(), "p/b", r#"{"name":"same"}"#);
         assert!(npm_workspace_graph(dir.path()).unwrap_err().contains("same"));
         package(dir.path(), "p/b", r#"{"name":"b","dependencies":[]}"#);
         assert!(npm_workspace_graph(dir.path()).unwrap_err().contains("must be an object"));
+    }
+
+    #[test]
+    fn an_npm_member_without_a_name_is_named_after_its_folder_and_pnpm_skips_it() {
+        let dir = root(r#"{"name":"root","workspaces":["packages/*","@acme/*"]}"#);
+        package(dir.path(), "packages/plain", r#"{"version":"1.0.0"}"#);
+        package(dir.path(), "@acme/scoped", r#"{"version":"1.0.0"}"#);
+        package(
+            dir.path(),
+            "packages/app",
+            r#"{"name":"app","dependencies":{"plain":"*","@acme/scoped":"*"}}"#,
+        );
+        let graph = npm_workspace_graph(dir.path()).unwrap().unwrap();
+        let names: Vec<&str> = graph.packages.iter().map(String::as_str).collect();
+        assert_eq!(names, ["@acme/scoped", "app", "plain"]);
+        let edges: Vec<(&str, &str)> =
+            graph.edges.iter().map(|edge| (edge.from.as_str(), edge.to.as_str())).collect();
+        assert_eq!(edges, [("app", "@acme/scoped"), ("app", "plain")]);
+        // pnpm leaves a member with no name out, so nothing depends on it there.
+        fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - 'packages/*'\n  - '@acme/*'\n",
+        )
+        .unwrap();
+        let graph = npm_workspace_graph(dir.path()).unwrap().unwrap();
+        assert!(!graph.packages.contains("plain") && graph.edges.is_empty());
     }
 
     /// The names of the members `patterns` select from a tree of packages named

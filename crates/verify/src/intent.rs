@@ -7,14 +7,22 @@
 //! bare `engine.rs` matches that name in any directory) or is a directory it
 //! sits under. When an instruction also names symbols (a backticked identifier
 //! or a word such as `parse()`), the scope narrows to them inside the files the
-//! change touches: a hunk whose header names a definition the instructions never
-//! name is flagged as `file::symbol`. The header's definition is the one git
-//! finds, the nearest unindented line above the hunk's first line (a context
-//! line counts) that starts with a definition keyword, so an edit to a method
-//! is reported as its `impl` or class, and an edit within the context lines of
-//! a definition's first line is reported as the definition above it. Nothing here asks a model, and nothing here understands meaning.
+//! change touches: an edit inside a definition the instructions never name is
+//! flagged as `file::symbol`. The definition is the innermost one in the code
+//! index (`beast_index`) whose line span holds the changed line, read from the
+//! file in the workspace, so an edit in one method of an `impl` is that method
+//! and not the `impl`. A line outside every definition names none. For a file
+//! the index cannot read (an unknown language, a file the line parser handled
+//! because it gives no extent, or a file gone from the workspace) the hunk
+//! header's definition is used instead. That is the one git finds, the nearest
+//! unindented line above the hunk's first line that starts with a definition
+//! keyword, so it reads a method edit as its `impl` or class. A deleted line
+//! sits between two new-file lines; when they fall in different definitions,
+//! the hunk header names it. Nothing here asks a model, and nothing here
+//! understands meaning.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -220,6 +228,161 @@ pub fn hunk_symbols(diff: &str) -> BTreeMap<String, BTreeSet<String>> {
     found
 }
 
+/// A definition the index found in a file: its first and last line and name.
+struct Extent {
+    line: u32,
+    end_line: u32,
+    name: String,
+}
+
+/// A workspace file the index read: its definitions with the lines they span,
+/// and its text, to check the file is the one the diff produces.
+struct IndexedFile {
+    extents: Vec<Extent>,
+    lines: Vec<String>,
+}
+
+/// The index's view of one workspace file, or `None` when it cannot give
+/// extents for it: the file is not readable in the workspace, its language is
+/// unknown, or a definition came from the line parser, which records no end line.
+fn indexed_file(workspace: &Path, path: &str) -> Option<IndexedFile> {
+    let full = beast_kernel::resolve_in_workspace(workspace, Path::new(path)).ok()?;
+    let text = std::fs::read_to_string(full).ok()?;
+    let index = beast_index::index_text(path, &text);
+    if index.files.is_empty() {
+        return None;
+    }
+    let mut extents = Vec::new();
+    for symbol in index.symbols.iter().filter(|symbol| symbol.kind != "call") {
+        if symbol.end_line < symbol.line {
+            return None;
+        }
+        extents.push(Extent {
+            line: symbol.line,
+            end_line: symbol.end_line,
+            name: symbol.name.clone(),
+        });
+    }
+    Some(IndexedFile { extents, lines: text.lines().map(str::to_string).collect() })
+}
+
+/// The innermost definition whose span holds `line`.
+fn innermost(extents: &[Extent], line: u32) -> Option<&str> {
+    extents
+        .iter()
+        .filter(|extent| (extent.line..=extent.end_line).contains(&line))
+        .min_by_key(|extent| (extent.end_line - extent.line, std::cmp::Reverse(extent.line)))
+        .map(|extent| extent.name.as_str())
+}
+
+/// The first new-file line a hunk header (`@@ -a,b +c,d @@`) covers.
+fn hunk_new_start(line: &str) -> Option<u32> {
+    let (_, rest) = line.strip_prefix("@@ -")?.split_once(" +")?;
+    let (range, _) = rest.split_once(" @@")?;
+    range.split(',').next()?.parse().ok()
+}
+
+/// What one hunk has named so far.
+#[derive(Default)]
+struct HunkSymbols {
+    /// The definition git's hunk header names, when it names one.
+    header: Option<String>,
+    /// Definitions the index placed changed lines in.
+    indexed: BTreeSet<String>,
+    /// A changed line the index could not place: the header's definition stands in.
+    needs_header: bool,
+    /// The workspace file differs from the diff's new side at a line of this hunk,
+    /// so its line numbers cannot be trusted.
+    stale: bool,
+}
+
+impl HunkSymbols {
+    fn finish(self, file: &Option<String>, found: &mut BTreeMap<String, BTreeSet<String>>) {
+        let Some(file) = file else { return };
+        let mut names = if self.stale { BTreeSet::new() } else { self.indexed };
+        if self.stale || self.needs_header {
+            names.extend(self.header);
+        }
+        if !names.is_empty() {
+            found.entry(file.clone()).or_default().extend(names);
+        }
+    }
+}
+
+/// For each file a unified diff changes, the definitions its changed lines sit
+/// in: the innermost definition the index finds at each added line, and for a
+/// removed line at the new-file lines either side of it, in the file as it is in
+/// `workspace`. The hunk header's definition (see [`hunk_symbols`]) stands in for
+/// a file the index cannot read, a hunk whose new side is not what the workspace
+/// holds (so a diff that is not of this tree is not read against it), and a
+/// removal whose two sides are in different definitions. Without a `workspace`
+/// every hunk takes its header's.
+pub fn changed_symbols(diff: &str, workspace: Option<&Path>) -> BTreeMap<String, BTreeSet<String>> {
+    let lines: Vec<&str> = diff.lines().collect();
+    let body = crate::hunk_body(&lines);
+    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut file: Option<String> = None;
+    let mut indexed: Option<IndexedFile> = None;
+    let mut hunk = HunkSymbols::default();
+    let mut next = 0u32;
+    for (line, in_body) in lines.iter().zip(&body) {
+        if !in_body {
+            let starts_file = line.starts_with("--- ") || line.starts_with("+++ ");
+            let starts_hunk = line.starts_with("@@ ");
+            if starts_file || starts_hunk {
+                std::mem::take(&mut hunk).finish(&file, &mut found);
+            }
+            if let Some(rest) = line.strip_prefix("--- ") {
+                file = crate::unified_file_path(rest);
+                indexed = None;
+            } else if let Some(rest) = line.strip_prefix("+++ ") {
+                file = crate::unified_file_path(rest).or(file.take());
+                indexed = file
+                    .as_deref()
+                    .zip(workspace)
+                    .and_then(|(path, workspace)| indexed_file(workspace, path));
+            } else if let (true, Some(at)) = (starts_hunk, hunk_new_start(line)) {
+                hunk.header = line
+                    .strip_prefix("@@ ")
+                    .and_then(|rest| rest.split_once(" @@"))
+                    .and_then(|(_, context)| context_symbol(context));
+                next = at;
+            }
+            continue;
+        }
+        if line.starts_with('\\') {
+            continue;
+        }
+        let (added, removed) = (line.starts_with('+'), line.starts_with('-'));
+        let Some(indexed) = &indexed else {
+            hunk.needs_header |= added || removed;
+            next += u32::from(!removed);
+            continue;
+        };
+        if !removed {
+            let text = line.get(1..).unwrap_or("").trim_end_matches('\r');
+            let here =
+                usize::try_from(next).ok().and_then(|at| indexed.lines.get(at.checked_sub(1)?));
+            hunk.stale |= here.is_none_or(|actual| actual.trim_end_matches('\r') != text);
+        }
+        if added {
+            hunk.indexed.extend(innermost(&indexed.extents, next).map(str::to_string));
+        } else if removed {
+            // A removal sits between new lines `next - 1` and `next`.
+            let after = innermost(&indexed.extents, next);
+            let before = next.checked_sub(1).and_then(|at| innermost(&indexed.extents, at));
+            if before == after {
+                hunk.indexed.extend(after.map(str::to_string));
+            } else {
+                hunk.needs_header = true;
+            }
+        }
+        next += u32::from(!removed);
+    }
+    hunk.finish(&file, &mut found);
+    found
+}
+
 fn components(path: &str) -> Vec<&str> {
     path.split('/').filter(|part| !part.is_empty() && *part != ".").collect()
 }
@@ -256,6 +419,7 @@ pub fn assess_scope(
     follow_ups_widen: bool,
     diff_files: &[String],
     diff: Option<&str>,
+    workspace: Option<&Path>,
 ) -> ScopeAssessment {
     let mut scope: BTreeSet<String> = extra_scope.iter().cloned().collect();
     if let Some(first) = record.versions.first() {
@@ -307,7 +471,8 @@ pub fn assess_scope(
         .collect();
     if !named.is_empty() {
         let listed = named.iter().cloned().collect::<Vec<_>>().join(", ");
-        for (file, symbols) in diff.map(hunk_symbols).unwrap_or_default() {
+        for (file, symbols) in diff.map(|diff| changed_symbols(diff, workspace)).unwrap_or_default()
+        {
             let file = file.strip_prefix("./").unwrap_or(&file).to_string();
             if is_state(&file) || outside.iter().any(|out| out.path == file) {
                 continue;
@@ -333,14 +498,16 @@ pub fn assess_scope(
 
 /// The verdict line for an intent requirement: `Err` is an unmet check, `Ok`
 /// a met one.
-pub(crate) fn judge(
+pub fn judge(
     record: &IntentRecord,
     extra_scope: &[String],
     follow_ups_widen: bool,
     diff_files: &[String],
     diff: Option<&str>,
+    workspace: Option<&Path>,
 ) -> Result<String, String> {
-    let assessment = assess_scope(record, extra_scope, follow_ups_widen, diff_files, diff);
+    let assessment =
+        assess_scope(record, extra_scope, follow_ups_widen, diff_files, diff, workspace);
     if assessment.scope.is_empty() {
         return Err("the task names no file or directory and the requirement declares no scope, so no change can be called inside it".into());
     }
@@ -425,7 +592,7 @@ mod tests {
             vec![version(1, true, "edit src/lib.rs and tests/")],
             &["src/lib.rs", "tests/a.rs"],
         );
-        let verdict = judge(&record, &[], true, &[], None).unwrap();
+        let verdict = judge(&record, &[], true, &[], None, None).unwrap();
         assert!(verdict.contains("2 changed file(s)"), "{verdict}");
     }
 
@@ -435,7 +602,7 @@ mod tests {
             vec![version(1, true, "edit src/lib.rs")],
             &["src/lib.rs", "docs/x.md", ".beast/state"],
         );
-        let error = judge(&record, &[], true, &[], None).unwrap_err();
+        let error = judge(&record, &[], true, &[], None, None).unwrap_err();
         assert!(error.contains("docs/x.md"), "{error}");
         assert!(!error.contains("src/lib.rs ("), "{error}");
         assert!(!error.contains(".beast"), "{error}");
@@ -444,7 +611,8 @@ mod tests {
     #[test]
     fn the_diff_counts_as_part_of_the_change_set() {
         let record = record(vec![version(1, true, "edit src/lib.rs")], &["src/lib.rs"]);
-        let error = judge(&record, &[], true, &["secret/key.txt".to_string()], None).unwrap_err();
+        let error =
+            judge(&record, &[], true, &["secret/key.txt".to_string()], None, None).unwrap_err();
         assert!(error.contains("secret/key.txt"), "{error}");
     }
 
@@ -453,9 +621,9 @@ mod tests {
         let versions =
             vec![version(1, true, "edit src/lib.rs"), version(2, true, "also touch docs/x.md")];
         let record = record(versions, &["src/lib.rs", "docs/x.md"]);
-        let verdict = judge(&record, &[], true, &[], None).unwrap();
+        let verdict = judge(&record, &[], true, &[], None, None).unwrap();
         assert!(verdict.contains("docs/x.md by follow-up 2"), "{verdict}");
-        let error = judge(&record, &[], false, &[], None).unwrap_err();
+        let error = judge(&record, &[], false, &[], None, None).unwrap_err();
         assert!(error.contains("docs/x.md") && error.contains("follow-up 2"), "{error}");
     }
 
@@ -464,18 +632,20 @@ mod tests {
         let versions =
             vec![version(1, true, "edit src/lib.rs"), version(2, false, "also touch docs/x.md")];
         let record = record(versions, &["docs/x.md"]);
-        let error = judge(&record, &[], true, &[], None).unwrap_err();
+        let error = judge(&record, &[], true, &[], None, None).unwrap_err();
         assert!(error.contains("not a recorded mandatory"), "{error}");
     }
 
     #[test]
     fn an_empty_scope_or_an_empty_change_set_is_not_a_pass() {
         let vague = record(vec![version(1, true, "make it better")], &["a.txt"]);
-        assert!(judge(&vague, &[], true, &[], None).unwrap_err().contains("names no file"));
+        assert!(judge(&vague, &[], true, &[], None, None).unwrap_err().contains("names no file"));
         // The requirement's own scope makes a vague task assessable.
-        assert!(judge(&vague, &["a.txt".to_string()], true, &[], None).is_ok());
+        assert!(judge(&vague, &["a.txt".to_string()], true, &[], None, None).is_ok());
         let idle = record(vec![version(1, true, "edit src/lib.rs")], &[]);
-        assert!(judge(&idle, &[], true, &[], None).unwrap_err().contains("nothing to compare"));
+        assert!(judge(&idle, &[], true, &[], None, None)
+            .unwrap_err()
+            .contains("nothing to compare"));
     }
     #[test]
     fn symbols_are_the_identifiers_an_instruction_quotes_or_calls_and_not_paths() {
@@ -504,26 +674,104 @@ mod tests {
                     @@ -9 +9 @@ pub fn one() -> i32 {\n-    1\n+    10\n";
         let files = ["src/lib.rs".to_string()];
         let record = record(vec![version(1, true, "fix `one` in src/lib.rs")], &["src/lib.rs"]);
-        let error = judge(&record, &[], true, &files, Some(diff)).unwrap_err();
+        let error = judge(&record, &[], true, &files, Some(diff), None).unwrap_err();
         assert!(error.contains("src/lib.rs::two") && !error.contains("src/lib.rs::one"), "{error}");
         // Without a diff there is no hunk to read, and naming both passes.
-        assert!(judge(&record, &[], true, &files, None).is_ok());
+        assert!(judge(&record, &[], true, &files, None, None).is_ok());
         let both = self::record(
             vec![version(1, true, "fix `one` and `two` in src/lib.rs")],
             &["src/lib.rs"],
         );
-        assert!(judge(&both, &[], true, &files, Some(diff))
+        assert!(judge(&both, &[], true, &files, Some(diff), None)
             .unwrap()
             .contains("symbols named: one, two"));
         // An instruction that names no symbol leaves the whole file in scope.
         let plain = self::record(vec![version(1, true, "fix src/lib.rs")], &["src/lib.rs"]);
-        assert!(judge(&plain, &[], true, &files, Some(diff)).is_ok());
+        assert!(judge(&plain, &[], true, &files, Some(diff), None).is_ok());
         // A symbol only a recorded follow-up names counts when follow-ups widen the scope.
         let later = self::record(
             vec![version(1, true, "fix `one` in src/lib.rs"), version(2, true, "and `two`")],
             &["src/lib.rs"],
         );
-        assert!(judge(&later, &[], true, &files, Some(diff)).is_ok());
-        assert!(judge(&later, &[], false, &files, Some(diff)).is_err());
+        assert!(judge(&later, &[], true, &files, Some(diff), None).is_ok());
+        assert!(judge(&later, &[], false, &files, Some(diff), None).is_err());
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    const SHAPES: &str = "pub struct Shape;\n\nimpl Shape {\n    pub fn area(&self) -> i32 {\n        1\n    }\n\n    pub fn perimeter(&self) -> i32 {\n        2\n    }\n\n    pub fn name(&self) -> &'static str {\n        \"shape\"\n    }\n}\n";
+
+    #[test]
+    fn an_edit_in_one_method_of_an_impl_is_that_method_and_not_the_impl() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), SHAPES).unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "base"]);
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            SHAPES.replace("        2\n", "        20\n"),
+        )
+        .unwrap();
+        let diff = git(dir.path(), &["diff"]);
+
+        // Git's own hunk header reads the edit as the `impl`.
+        assert_eq!(hunk_symbols(&diff)["src/lib.rs"].iter().collect::<Vec<_>>(), ["Shape"]);
+        let found = changed_symbols(&diff, Some(dir.path()));
+        assert_eq!(found["src/lib.rs"].iter().collect::<Vec<_>>(), ["perimeter"], "{diff}");
+
+        // So naming `perimeter` covers the edit and naming a sibling method does not.
+        let files = ["src/lib.rs".to_string()];
+        let named =
+            record(vec![version(1, true, "fix `perimeter` in src/lib.rs")], &["src/lib.rs"]);
+        assert!(judge(&named, &[], true, &files, Some(&diff), Some(dir.path())).is_ok());
+        let other = record(vec![version(1, true, "fix `area` in src/lib.rs")], &["src/lib.rs"]);
+        let error = judge(&other, &[], true, &files, Some(&diff), Some(dir.path())).unwrap_err();
+        assert!(error.contains("src/lib.rs::perimeter"), "{error}");
+        // A workspace that is not the diff's new side (here the base) is not read against it.
+        git(dir.path(), &["stash", "-q"]);
+        let stale = changed_symbols(&diff, Some(dir.path()));
+        assert_eq!(stale["src/lib.rs"].iter().collect::<Vec<_>>(), ["Shape"]);
+        // Without a workspace the header's definition is all there is.
+        let error = judge(&named, &[], true, &files, Some(&diff), None).unwrap_err();
+        assert!(error.contains("src/lib.rs::Shape"), "{error}");
+    }
+
+    #[test]
+    fn a_removed_method_and_an_unreadable_file_fall_back_to_the_hunk_header() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        std::fs::write(dir.path().join("lib.rs"), SHAPES).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "a\nb\n").unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "base"]);
+        // Remove the whole `perimeter` method: its neighbours are different definitions.
+        let without =
+            SHAPES.replace("    pub fn perimeter(&self) -> i32 {\n        2\n    }\n\n", "");
+        std::fs::write(dir.path().join("lib.rs"), without).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "a\nc\n").unwrap();
+        let diff = git(dir.path(), &["diff"]);
+        let found = changed_symbols(&diff, Some(dir.path()));
+        assert!(found["lib.rs"].contains("Shape") || found["lib.rs"].contains("area"), "{found:?}");
+        assert!(!found.contains_key("notes.txt"), "{found:?}");
+        // A language the index does not read takes the header's definition.
+        let ruby = format!("class Thing\n{}  def last\n    1\n  end\nend\n", "  # x\n".repeat(12));
+        std::fs::write(dir.path().join("thing.rb"), &ruby).unwrap();
+        git(dir.path(), &["add", "thing.rb"]);
+        git(dir.path(), &["commit", "-q", "-m", "ruby"]);
+        std::fs::write(dir.path().join("thing.rb"), ruby.replace("    1\n", "    2\n")).unwrap();
+        let diff = git(dir.path(), &["diff", "--", "thing.rb"]);
+        let found = changed_symbols(&diff, Some(dir.path()));
+        assert_eq!(found["thing.rb"].iter().collect::<Vec<_>>(), ["Thing"], "{diff}");
     }
 }

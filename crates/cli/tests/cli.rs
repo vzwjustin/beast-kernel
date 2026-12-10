@@ -4220,12 +4220,26 @@ fn package_writes_a_reproducible_archive_and_verify_catches_a_tampered_file() {
     std::fs::write(root.join("README.md"), "# demo\n").unwrap();
     std::fs::write(root.join("LICENSE"), "terms\n").unwrap();
 
+    // The shared `target/debug/beast` can be rebuilt by another process while
+    // this test runs, so the binary is read once and every check below is made
+    // against that snapshot. The bytes go to a private copy, which is the
+    // executable that runs `package` (its default is the running binary).
+    let snapshot = std::fs::read(env!("CARGO_BIN_EXE_beast")).unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let exe = private.path().join("beast");
+    std::fs::write(&exe, &snapshot).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let package = |args: &[&str]| {
+        Command::new(&exe).arg("--workspace").arg(root).args(args).output().expect("beast copy")
+    };
+
     let out1 = root.join("out1");
     let out2 = root.join("out2");
-    let first = beast(
-        root,
-        &["package", "--out", out1.to_str().unwrap(), "--target", "demo-target", "--json"],
-    );
+    let first =
+        package(&["package", "--out", out1.to_str().unwrap(), "--target", "demo-target", "--json"]);
     assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
     let report = json_of(&first);
     let version = env!("CARGO_PKG_VERSION");
@@ -4235,18 +4249,15 @@ fn package_writes_a_reproducible_archive_and_verify_catches_a_tampered_file() {
     assert!(out1.join("SHA256SUMS").exists(), "{out1:?}");
     // The first run packed this very executable (the default). Naming it
     // explicitly the second time must give the same bytes.
-    let second = beast(
-        root,
-        &[
-            "package",
-            "--out",
-            out2.to_str().unwrap(),
-            "--target",
-            "demo-target",
-            "--binary",
-            env!("CARGO_BIN_EXE_beast"),
-        ],
-    );
+    let second = package(&[
+        "package",
+        "--out",
+        out2.to_str().unwrap(),
+        "--target",
+        "demo-target",
+        "--binary",
+        exe.to_str().unwrap(),
+    ]);
     assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
     for file in [archive_name.as_str(), "sbom.cdx.json", "SHA256SUMS"] {
         assert_eq!(
@@ -4264,7 +4275,7 @@ fn package_writes_a_reproducible_archive_and_verify_catches_a_tampered_file() {
         .output()
     {
         assert!(extracted.status.success());
-        assert_eq!(extracted.stdout, std::fs::read(env!("CARGO_BIN_EXE_beast")).unwrap());
+        assert_eq!(extracted.stdout, snapshot);
     }
     // The checksum file is the format `sha256sum -c` reads.
     if let Ok(checked) =
@@ -4273,21 +4284,21 @@ fn package_writes_a_reproducible_archive_and_verify_catches_a_tampered_file() {
         assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
     }
 
-    let ok = beast(root, &["package", "--verify", out1.to_str().unwrap()]);
+    let ok = package(&["package", "--verify", out1.to_str().unwrap()]);
     assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
     // One changed byte in the SBOM fails the check and names the file.
     let mut bytes = std::fs::read(out1.join("sbom.cdx.json")).unwrap();
     bytes[0] ^= 1;
     std::fs::write(out1.join("sbom.cdx.json"), bytes).unwrap();
-    let bad = beast(root, &["package", "--verify", out1.to_str().unwrap()]);
+    let bad = package(&["package", "--verify", out1.to_str().unwrap()]);
     assert!(!bad.status.success());
     let stderr = String::from_utf8_lossy(&bad.stderr);
     assert!(stderr.contains("sbom.cdx.json") && stderr.contains("failed verification"), "{stderr}");
     // Packaging and verifying in one call is refused.
-    assert!(!beast(root, &["package", "--verify", "x", "--out", "y"]).status.success());
+    assert!(!package(&["package", "--verify", "x", "--out", "y"]).status.success());
     // Without a README the package is not built.
     std::fs::remove_file(root.join("README.md")).unwrap();
-    let no_readme = beast(root, &["package", "--out", out2.to_str().unwrap()]);
+    let no_readme = package(&["package", "--out", out2.to_str().unwrap()]);
     assert!(!no_readme.status.success());
     assert!(String::from_utf8_lossy(&no_readme.stderr).contains("README.md"));
 }
@@ -4697,14 +4708,19 @@ fn compete_can_run_each_test_command_in_bubblewrap_with_its_own_build_directory(
         ],
     );
     assert!(String::from_utf8_lossy(&text.stdout).contains("killed at the time limit"), "{text:?}");
-    // A worker runs the command on its own terms: these flags do not go with `--worker`.
+    // `--sandbox` and `--timeout-secs` go with `--worker` now (the job carries them); a worker
+    // that is not registered is still refused, and says so.
     let refused = beast(
         dir.path(),
         &[
             "compete",
             "--sandbox",
+            "--timeout-secs",
+            "5",
             "--worker",
             "w",
+            "--secret-env",
+            "BEAST_NO_SUCH_SECRET",
             "--test-command",
             "true",
             "right.diff",
@@ -4712,6 +4728,191 @@ fn compete_can_run_each_test_command_in_bubblewrap_with_its_own_build_directory(
         ],
     );
     assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!stderr.contains("cannot be used with"), "{stderr}");
+}
+
+#[test]
+fn compete_repeats_each_get_their_own_worktree_and_build_directory() {
+    let dir = compete_repo();
+    let outside = tempfile::tempdir().unwrap();
+    write_candidate(dir.path(), "right", "42");
+    write_candidate(dir.path(), "wrong", "41");
+    let command = format!(
+        "echo \"$PWD $CARGO_TARGET_DIR\" >> '{}/runs'; [ \"$(cat answer.txt)\" = 42 ]",
+        outside.path().display()
+    );
+    let output = beast(
+        dir.path(),
+        &[
+            "--json",
+            "compete",
+            "--repeat",
+            "3",
+            "--test-command",
+            &command,
+            "right.diff",
+            "wrong.diff",
+        ],
+    );
+    let report = json_of(&output);
+    assert_eq!(report["winner"], "right", "{report}");
+    let right =
+        report["ranking"].as_array().unwrap().iter().find(|r| r["name"] == "right").unwrap();
+    assert_eq!(right["runs"], 3, "{right}");
+    // The base, the right candidate three times, and the wrong one once: each in a worktree of its own.
+    let runs = std::fs::read_to_string(outside.path().join("runs")).unwrap();
+    let places: Vec<&str> = runs.lines().collect();
+    let worktrees: std::collections::BTreeSet<&str> =
+        places.iter().filter_map(|line| line.split(' ').next()).collect();
+    let builds: std::collections::BTreeSet<&str> =
+        places.iter().filter_map(|line| line.split(' ').nth(1)).collect();
+    assert_eq!((places.len(), worktrees.len(), builds.len()), (5, 5, 5), "{runs}");
+    for line in &places {
+        let (tree, build) = line.split_once(' ').unwrap();
+        assert_eq!(build, format!("{tree}/.compete-build"), "{runs}");
+    }
+}
+
+#[test]
+fn compete_in_landlock_refuses_a_write_outside_the_worktree_when_the_configuration_names_it() {
+    let helper = std::path::Path::new(env!("CARGO_BIN_EXE_beast"))
+        .parent()
+        .unwrap()
+        .join("beast-landlock-exec");
+    let usable = Command::new(&helper)
+        .args(["--check", "--write", "/tmp"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !usable {
+        println!(
+            "skipped: {} is missing or this kernel does not enforce Landlock",
+            helper.display()
+        );
+        return;
+    }
+    let dir = compete_repo();
+    let outside = tempfile::tempdir().unwrap();
+    write_candidate(dir.path(), "right", "42");
+    write_candidate(dir.path(), "wrong", "41");
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("sandbox = \"auto\""), "{text}");
+    std::fs::write(&config, text.replace("sandbox = \"auto\"", "sandbox = \"landlock\"")).unwrap();
+    // Reading /etc/passwd works only without bubblewrap's private root, so a
+    // verified candidate shows that this ran under Landlock; the write outside is refused.
+    let command = format!(
+        "[ -r /etc/passwd ] || exit 2; touch '{o}/escaped' 2>/dev/null && exit 3; \
+         echo built > made-here.txt; [ \"$(cat answer.txt)\" = 42 ]",
+        o = outside.path().display()
+    );
+    let output = beast(
+        dir.path(),
+        &[
+            "--json",
+            "compete",
+            "--repeat",
+            "2",
+            "--test-command",
+            &command,
+            "right.diff",
+            "wrong.diff",
+        ],
+    );
+    let report = json_of(&output);
+    assert_eq!(report["sandboxed"], true, "{report}");
+    assert_eq!(report["winner"], "right", "{report}");
+    assert!(!outside.path().join("escaped").exists(), "Landlock let a write escape");
+    // A write inside the worktree went to that worktree, not the primary checkout.
+    assert!(!dir.path().join("made-here.txt").exists());
+}
+
+#[test]
+fn compete_in_the_sandbox_can_run_the_host_cargo_and_node_and_build_a_crate() {
+    if !bubblewrap_works() {
+        return;
+    }
+    let installed = |tool: &str| {
+        Command::new(tool).arg("--version").output().is_ok_and(|output| output.status.success())
+    };
+    let (cargo, node) = (installed("cargo"), installed("node"));
+    if !cargo {
+        println!("skipped the cargo part: cargo is not installed here");
+    }
+    if !node {
+        println!("skipped the node part: node is not installed here");
+    }
+    if !cargo && !node {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"sandboxed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        "pub fn answer() -> i32 {\n    0\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn is_42() {\n        assert_eq!(super::answer(), 42);\n    }\n}\n",
+    )
+    .unwrap();
+    commit_all(dir.path(), "base");
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let patch = |name: &str, value: &str| {
+        std::fs::write(
+            dir.path().join(format!("{name}.diff")),
+            format!("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n pub fn answer() -> i32 {{\n-    0\n+    {value}\n }}\n"),
+        )
+        .unwrap();
+    };
+    patch("right", "42");
+    patch("wrong", "41");
+    let mut steps =
+        vec![format!("touch '{}/escaped' 2>/dev/null && exit 3", outside.path().display())];
+    if node {
+        steps.push("node --version > /dev/null || exit 4".into());
+    }
+    if cargo {
+        // A real build and test run, offline, writing only to the candidate's build directory.
+        steps.push("cargo --version > /dev/null || exit 5".into());
+        steps.push("cargo test --offline".into());
+    }
+    let command = steps.join("; ");
+    let output = beast(
+        dir.path(),
+        &[
+            "--json",
+            "compete",
+            "--sandbox",
+            "--repeat",
+            "2",
+            "--test-command",
+            &command,
+            "right.diff",
+            "wrong.diff",
+        ],
+    );
+    let report = json_of(&output);
+    assert_eq!(report["sandboxed"], true, "{report}");
+    if cargo {
+        assert_eq!(report["winner"], "right", "{report}");
+        let wrong =
+            report["ranking"].as_array().unwrap().iter().find(|r| r["name"] == "wrong").unwrap();
+        assert_eq!(wrong["exit_code"], 101, "the failing test fails the build: {wrong}");
+    } else {
+        // `node --version` is all that runs, so both candidates pass it.
+        assert!(
+            report["ranking"].as_array().unwrap().iter().all(|r| r["verified"] == true),
+            "{report}"
+        );
+    }
+    assert!(!outside.path().join("escaped").exists(), "the sandbox let a write escape");
+    // The primary checkout has no build output: it all went to the candidates' own directories.
+    assert!(!dir.path().join("target").exists());
+    assert!(!dir.path().join(".compete-build").exists());
 }
 
 #[test]
@@ -5167,6 +5368,72 @@ fn merge_verify_with_a_task_contract_checks_its_other_requirements_on_the_merged
     assert!(!beast(dir.path(), &["merge", &base, "ours", "theirs", "--contract", &both])
         .status
         .success());
+}
+
+#[test]
+fn merge_verify_runs_the_standing_contracts_file_and_intent_requirements_on_the_merged_tree() {
+    let ours = MERGE_BASE_LIB.replace("    1\n", "    10\n");
+    let theirs = MERGE_BASE_LIB.replace("    3\n", "    30\n");
+    let (dir, base) = merge_repo(&ours, &theirs);
+    assert!(beast(dir.path(), &["init"]).status.success());
+    std::fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
+    let gate = |requirements: &str| {
+        std::fs::write(
+            dir.path().join("contracts/protected/gate.toml"),
+            format!("id = \"gate\"\n{requirements}"),
+        )
+        .unwrap();
+    };
+    let contains = |text: &str| {
+        format!("[[requirements]]\ntype = \"file_contains\"\nid = \"has\"\npath = \"lib.rs\"\ntext = \"{text}\"\n")
+    };
+    let intent =
+        |scope: &str| format!("[[requirements]]\ntype = \"intent\"\nid = \"scope\"\n{scope}");
+
+    // Standing requirements with no command run, on the tree that has both sides' edits. The
+    // intent is judged from what the merge changes from the base, and names the definitions
+    // the lines sit in: `one` and `three`, which a hunk header would have read as nothing.
+    gate(&format!("{}{}", contains("    30"), intent("scope = [\"lib.rs\"]\n")));
+    let (code, report) = merge_verify(dir.path(), &base, &[]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["verify"]["status"], "verified", "{report}");
+    let checks = report["verify"]["checks"].as_array().unwrap();
+    let ids: Vec<&str> = checks.iter().map(|check| check["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["gate/has", "gate/scope"], "{report}");
+    let detail = checks[1]["detail"].as_str().unwrap();
+    assert!(detail.contains("lib.rs::one") && detail.contains("lib.rs::three"), "{detail}");
+    assert!(!detail.contains("lib.rs::two"), "{detail}");
+    let text = beast(dir.path(), &["merge", &base, "ours", "theirs", "--verify"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("check gate/has: Satisfied"));
+
+    // A standing file requirement the merged tree misses fails the check.
+    gate(&contains("    99"));
+    let (code, report) = merge_verify(dir.path(), &base, &["--branch", "never"]);
+    assert_eq!((code, report["verify"]["status"].as_str()), (Some(1), Some("failed")), "{report}");
+    assert!(report["verify"]["reason"].as_str().unwrap().contains("gate/has:"), "{report}");
+    assert!(git_stdout(dir.path(), &["branch", "--list", "never"]).is_empty());
+
+    // An intent whose scope does not hold a changed file is unmet, and names the file.
+    gate(&intent("scope = [\"other.rs\"]\n"));
+    let (code, report) = merge_verify(dir.path(), &base, &[]);
+    assert_eq!((code, report["verify"]["status"].as_str()), (Some(1), Some("failed")), "{report}");
+    assert!(report["verify"]["reason"].as_str().unwrap().contains("lib.rs"), "{report}");
+
+    // An intent with no scope names no task: unchecked, with the reason stated.
+    gate(&intent(""));
+    let (code, report) = merge_verify(dir.path(), &base, &[]);
+    assert_eq!(
+        (code, report["verify"]["status"].as_str()),
+        (Some(1), Some("unchecked")),
+        "{report}"
+    );
+    assert_eq!(report["verify"]["checks"][0]["status"], "blocked", "{report}");
+    assert!(report["verify"]["reason"].as_str().unwrap().contains("no `scope`"), "{report}");
+
+    // An explicit `--test-command` replaces the standing contracts, as it did for their commands.
+    let (code, report) = merge_verify(dir.path(), &base, &["--test-command", "true"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert!(report["verify"]["checks"].as_array().unwrap().is_empty(), "{report}");
 }
 
 #[test]
@@ -5932,6 +6199,86 @@ fn mutate_with_a_failing_baseline_exits_2_and_runs_no_mutant() {
     assert!(text.contains("exited 3 on the unmodified src.rs"), "{text}");
     assert!(!text.contains("KILLED") && !text.contains("SURVIVED"), "{text}");
     assert_restored(dir.path());
+}
+
+#[test]
+fn mutate_refuses_when_the_policy_denies_exec_and_runs_when_it_allows() {
+    let dir = mutate_repo();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let config = dir.path().join(".beast/config.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, before.replace("deny = []", "deny = [\"exec\"]")).unwrap();
+    // A bare `sh -c` would have run the command; the guarded shell refuses it, and the file
+    // was never mutated.
+    let output = beast(dir.path(), &["mutate", "src.rs", "--test-command", "true"]);
+    let text = text_of(&output);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(text.contains("Exec is not granted") && text.contains("no mutant was run"), "{text}");
+    assert!(!text.contains("KILLED") && !text.contains("SURVIVED"), "{text}");
+    assert_restored(dir.path());
+
+    std::fs::write(&config, before).unwrap();
+    let output = beast(dir.path(), &["mutate", "src.rs", "--test-command", "true"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
+    assert_restored(dir.path());
+}
+
+#[test]
+fn a_run_whose_test_command_the_policy_refuses_is_blocked_and_not_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    std::fs::write(dir.path().join("ok.txt"), "ready\n").unwrap();
+    let script = dir.path().join("script.json");
+    std::fs::write(&script, r#"[{"type":"text","text":"done"}]"#).unwrap();
+    let contract = dir.path().join("contract.toml");
+    std::fs::write(
+        &contract,
+        "id = \"file\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"ok\"\npath = \"ok.txt\"\ntext = \"ready\"\n",
+    )
+    .unwrap();
+    let run = |dir: &std::path::Path| {
+        let output = beast(
+            dir,
+            &[
+                "run",
+                "--task",
+                "check the file",
+                "--script",
+                script.to_str().unwrap(),
+                "--contract",
+                contract.to_str().unwrap(),
+                "--test-command",
+                "true",
+                "--json",
+            ],
+        );
+        (output.status.code(), json_of(&output))
+    };
+    // The same run verifies when the command may run.
+    let (code, report) = run(dir.path());
+    assert_eq!((code, report["verdict"].as_str()), (Some(0), Some("verified")), "{report}");
+
+    let config = dir.path().join(".beast/config.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, before.replace("deny = []", "deny = [\"exec\"]")).unwrap();
+    let (code, report) = run(dir.path());
+    assert_eq!(report["verdict"], "blocked", "{report}");
+    assert_ne!(code, Some(0), "{report}");
+    let limitations = report["limitations"].to_string();
+    assert!(limitations.contains("Exec is not granted"), "{limitations}");
+    let session = report["session_id"].as_str().unwrap();
+    let replay = String::from_utf8(beast(dir.path(), &["replay", session]).stdout).unwrap();
+    assert!(replay.contains("tests_blocked") && !replay.contains("tests_measured"), "{replay}");
+    // `beast test` runs its command the same way.
+    let tested = beast(dir.path(), &["test", "--command", "true"]);
+    assert!(!tested.status.success());
+    assert!(text_of(&tested).contains("Exec is not granted"), "{}", text_of(&tested));
+    // No failure set was measured, so the session cannot be verified against one later.
+    std::fs::write(&config, before).unwrap();
+    assert!(beast(dir.path(), &["test", "--command", "true"]).status.success());
+    let again = beast(dir.path(), &["verify", "--session", session]);
+    assert!(!again.status.success());
+    assert!(text_of(&again).contains("did not run"), "{}", text_of(&again));
 }
 
 #[test]
@@ -7667,6 +8014,90 @@ fn ext_revokes_one_manifest_with_signatures_optional_and_expires_and_rotates_key
     assert!(ext_state(dir.path(), &good, &[]).0);
     let state = json_of(&beast(dir.path(), &["ext", "list", "--json"]));
     assert_eq!(state["trusted_keys"].as_array().unwrap().len(), 2, "{state}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ext_revoke_import_merges_an_offline_feed_and_refuses_a_malformed_one() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let skills = dir.path().join(".beast/skills");
+    std::fs::create_dir_all(&skills).unwrap();
+    let skill = skills.join("s.toml");
+    std::fs::write(&skill, "name = \"s\"\ninstructions = \"x\"\nrequested = [\"read_file\"]\n")
+        .unwrap();
+    let key = dir.path().join("a.key");
+    let public =
+        json_of(&beast(dir.path(), &["ext", "keygen", "--out", key.to_str().unwrap(), "--json"]))
+            ["public_key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let sign = beast(
+        dir.path(),
+        &["ext", "sign", skill.to_str().unwrap(), "--key-file", key.to_str().unwrap()],
+    );
+    assert!(sign.status.success());
+    // The signature carries today's date, so the key's expiry is judged on it.
+    let signature = std::fs::read_to_string(dir.path().join(".beast/skills/s.toml.sig")).unwrap();
+    assert!(signature.contains("\"signed_at\""), "{signature}");
+    assert!(beast(dir.path(), &["ext", "trust", &public]).status.success());
+    assert!(ext_state(dir.path(), &skill, &[]).0);
+    let key_id = json_of(&beast(dir.path(), &["ext", "list", "--json"]))["trusted_keys"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The digest a feed names is what `revoke-manifest` records in another workspace.
+    let other = tempfile::tempdir().unwrap();
+    assert!(beast(other.path(), &["init"]).status.success());
+    assert!(beast(other.path(), &["ext", "revoke-manifest", skill.to_str().unwrap()])
+        .status
+        .success());
+    let digest = json_of(&beast(other.path(), &["ext", "list", "--json"]))["revoked_manifests"][0]
+        ["digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A feed with one bad entry is refused whole: the list is not written.
+    let bad = dir.path().join("bad.json");
+    std::fs::write(
+        &bad,
+        format!(r#"{{"revoked": [{{"key_id": "{key_id}"}}, {{"key_id": "nope"}}]}}"#),
+    )
+    .unwrap();
+    let refused = beast(dir.path(), &["ext", "revoke-import", bad.to_str().unwrap()]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("nothing was imported"));
+    assert!(!dir.path().join(".beast/trust/revoked.json").exists());
+    assert!(ext_state(dir.path(), &skill, &[]).0);
+
+    // A good feed revokes the key, offline, and the skill is refused.
+    let feed = dir.path().join("feed.json");
+    std::fs::write(
+        &feed,
+        format!(
+            r#"{{"revoked": [{{"key_id": "{key_id}", "reason": "leaked upstream"}}],
+                "manifests": [{{"digest": "{digest}", "reason": "bad"}}]}}"#
+        ),
+    )
+    .unwrap();
+    let merged =
+        json_of(&beast(dir.path(), &["ext", "revoke-import", feed.to_str().unwrap(), "--json"]));
+    assert_eq!(merged["keys_added"], 1);
+    assert_eq!(merged["manifests_added"], 1);
+    let (ok, body) = ext_state(dir.path(), &skill, &[]);
+    assert!(!ok && body.contains("revoked"), "{body}");
+    // Importing again adds nothing and removes nothing.
+    let again =
+        json_of(&beast(dir.path(), &["ext", "revoke-import", feed.to_str().unwrap(), "--json"]));
+    assert_eq!(
+        (again["keys_added"].clone(), again["keys_already_revoked"].clone()),
+        (0.into(), 1.into())
+    );
+    let listed = json_of(&beast(dir.path(), &["ext", "list", "--json"]));
+    assert_eq!(listed["revoked_keys"][0]["reason"], "leaked upstream");
+    assert_eq!(listed["revoked_manifests"].as_array().unwrap().len(), 1);
 }
 
 #[cfg(unix)]

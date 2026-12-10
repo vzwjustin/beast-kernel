@@ -185,6 +185,7 @@ mod tests {
             claims: std::collections::HashMap::new(),
             network_isolation: false,
             filesystem_sandbox: false,
+            sandbox: Default::default(),
             shell_limits: crate::ShellLimits::default(),
             stop: None,
         };

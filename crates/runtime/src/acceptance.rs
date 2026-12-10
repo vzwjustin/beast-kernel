@@ -724,6 +724,7 @@ fn concurrent_claims_do_not_overwrite() {
         claims: std::collections::HashMap::new(),
         network_isolation: false,
         filesystem_sandbox: false,
+        sandbox: Default::default(),
         shell_limits: beast_tools::ShellLimits::default(),
         stop: None,
     };

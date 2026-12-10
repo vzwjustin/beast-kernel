@@ -341,8 +341,9 @@ enum Commands {
     },
     /// Run the workspace's tests and name the failures that are not in the baseline.
     Test {
-        /// The test command, run with `sh -c` in the workspace. Without it the
-        /// command is chosen from the manifest found there.
+        /// The test command, run with `sh -c` in the workspace through the guarded
+        /// shell (the policy's Exec check applies). Without it the command is
+        /// chosen from the manifest found there.
         #[arg(long)]
         command: Option<String>,
         /// A file with one known failing test per line.
@@ -570,13 +571,18 @@ enum Commands {
         #[arg(long)]
         combine: bool,
         /// Run each test command inside the bubblewrap filesystem sandbox (the shell tool's
-        /// guarded path): only its worktree is writable and the network is cut. Refused, not run
-        /// unconfined, when bubblewrap cannot start. Not used with `--worker`.
-        #[arg(long, conflicts_with = "worker")]
+        /// guarded path): only its worktree is writable (plus its build directory inside it) and the
+        /// network is cut; the host's Rust and Node toolchains (`$CARGO_HOME` bin, registry and git,
+        /// `$RUSTUP_HOME`, the install prefix of `cargo`, `rustc`, `node`, `npm` on `PATH`) are readable
+        /// but not writable. Bubblewrap is used, or Landlock (through `beast-landlock-exec`) when
+        /// bubblewrap cannot start or `sandbox = "landlock"` is set in `.beast/config.toml`. Refused, not
+        /// run unconfined, when neither can. With `--worker` the worker is asked to sandbox the job.
+        #[arg(long)]
         sandbox: bool,
         /// Seconds one run of the test command may take before its process group is killed; the
-        /// run then counts as a failure. Not used with `--worker`.
-        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..), conflicts_with = "worker")]
+        /// run then counts as a failure. With `--worker` it is the contract command's `max_seconds`, which
+        /// the worker enforces.
+        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_secs: u64,
         /// Run the test command on this registered worker (see `beast workers`) instead of here.
         /// Each candidate is still applied here; its tree is sent to the worker as a job whose
@@ -2068,7 +2074,8 @@ fn compete_command(
                     worker: &worker,
                     secret: &secret,
                     allow_non_loopback,
-                    wait: std::time::Duration::from_secs(600),
+                    wait: std::time::Duration::from_secs(600)
+                        .max(options.timeout + std::time::Duration::from_secs(60)),
                 },
             )?
         }
@@ -2568,8 +2575,9 @@ enum ExtAction {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Write `<manifest>.sig`. The private key comes from a mode-600 file or from
-    /// an environment variable you name, never from the command line.
+    /// Write `<manifest>.sig`, dated today (UTC). The private key comes from a
+    /// mode-600 file or from an environment variable you name, never from the
+    /// command line. A key's expiry is judged on the signing day.
     Sign {
         manifest: PathBuf,
         #[arg(long, conflicts_with = "key_env", required_unless_present = "key_env")]
@@ -2595,7 +2603,9 @@ enum ExtAction {
         key: String,
         #[arg(long, default_value = "")]
         label: String,
-        /// Trust the key through this day (YYYY-MM-DD, UTC); after it a manifest it signed is refused.
+        /// Trust the key through this day (YYYY-MM-DD, UTC). A manifest signed
+        /// on a later day is refused; one signed with `beast ext sign` on or
+        /// before it stays trusted. An undated signature is judged on today.
         #[arg(long)]
         expires: Option<String>,
     },
@@ -2629,6 +2639,10 @@ enum ExtAction {
         #[arg(long, default_value = "")]
         reason: String,
     },
+    /// Merge an offline revocation feed (a JSON file you downloaded, with
+    /// `revoked` key ids and `manifests` digests) into `.beast/trust/revoked.json`.
+    /// Only adds; a malformed feed is refused whole. The feed is not signed.
+    RevokeImport { file: PathBuf },
     /// List trusted keys and the signature state of each manifest.
     List,
     /// Convert a `.mcp.json` file to `.beast/mcp.toml` entries. Shows a preview
@@ -2688,6 +2702,10 @@ fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel:
             let digest =
                 beast_runtime::revoke_manifest(workspace, &manifest, kind_of(kind)?, &reason)?;
             print_value(json, &serde_json::json!({"revoked_manifest": digest}));
+        }
+        ExtAction::RevokeImport { file } => {
+            let report = beast_runtime::import_revocations(workspace, &file)?;
+            print_value(json, &report);
         }
         ExtAction::Untrust { key } => {
             let removed = beast_runtime::untrust_key(workspace, &key)?;
@@ -3026,7 +3044,18 @@ fn run_tests(
             .collect(),
         None => Vec::new(),
     };
-    let run = beast_runtime::run_test_command(workspace, &command)?;
+    // The command runs through the guarded shell under the workspace's policy, as a run's does.
+    let config = if workspace.join(".beast/config.toml").exists() {
+        beast_runtime::BeastConfig::load(workspace)?
+    } else {
+        beast_runtime::BeastConfig::for_workspace(workspace)
+    };
+    let run = beast_runtime::run_test_command(&config, &config.policy_for(workspace), &command)
+        .map_err(|reason| {
+            beast_kernel::BeastError::PermissionDenied(format!(
+                "the test command did not run: {reason}"
+            ))
+        })?;
     let (text, failures, passed) = (run.output, run.failures, run.passed);
     let (preexisting, new_failures) = beast_verify::classify_failures(&known, &failures);
     let fixed: Vec<&String> = known.iter().filter(|name| !failures.contains(name)).collect();

@@ -262,7 +262,7 @@ impl App {
         run: impl FnOnce(&mut Model),
     ) {
         ui.add_space(4.0);
-        let running = self.model.tool_run.as_ref().is_some_and(ToolRun::running);
+        let running = self.model.running_tool().is_some();
         let reason = self.model.tool_block_reason();
         let mut go = false;
         ui.horizontal(|ui| {
@@ -271,7 +271,7 @@ impl App {
                     .on_hover_text("Ask the running command to stop.")
                     .clicked()
                 {
-                    self.model.cancel();
+                    self.model.cancel_tool();
                 }
                 ui.spinner();
             } else {
@@ -480,7 +480,7 @@ fn field_ui(
                 *value = if on { "1".into() } else { String::new() };
             }
         }
-        Kind::Files(_) => {
+        Kind::Files(_) | Kind::Lines(_) => {
             let label = ui.label(RichText::new(field.label).strong());
             let edit = ui.add(
                 egui::TextEdit::multiline(value)
@@ -490,7 +490,9 @@ fn field_ui(
                     .desired_width(f32::INFINITY),
             );
             edit.labelled_by(label.id);
-            if ui.add_enabled(!busy, egui::Button::new("Add a file…")).clicked() {
+            if matches!(field.kind, Kind::Files(_))
+                && ui.add_enabled(!busy, egui::Button::new("Add a file…")).clicked()
+            {
                 *browse = Some(index);
             }
         }
@@ -517,6 +519,7 @@ fn field_ui(
                 let edit = ui.add(
                     egui::TextEdit::singleline(value)
                         .id(id)
+                        .password(kind == Kind::Secret)
                         .margin(Margin::symmetric(8, 6))
                         .desired_width(width),
                 );

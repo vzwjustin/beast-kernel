@@ -677,13 +677,15 @@ pub struct MergeCheck<'a> {
     /// The run's configuration: its policy (the Exec check), shell limits and
     /// sandbox decide how the commands run, as for the `shell` tool.
     pub config: &'a BeastConfig,
-    /// The command to run with `sh -c`. Without one, the command requirements
-    /// of the workspace's standing contracts (`contracts/protected/`) are run.
+    /// The command to run with `sh -c`. Without one, the requirements of the
+    /// workspace's standing contracts (`contracts/protected/`) are run: their
+    /// commands and the rest as for `contract`, whatever their `paths`.
     pub command: Option<&'a str>,
     /// A task contract. Its command requirements run with the others, and its
     /// other requirements are checked on the merged tree: `file_contains`
-    /// against its files, and `intent`, which needs a recorded session this
-    /// merge does not have, so it leaves the check `Unchecked`.
+    /// against its files, and `intent`, which has no recorded session in a merge
+    /// and is judged from the base-to-merged diff against the requirement's own
+    /// `scope`. An `intent` with no `scope` leaves the check `Unchecked`.
     pub contract: Option<&'a beast_verify::Contract>,
     /// The longest one command may run before it is killed. A contract
     /// requirement's own `max_seconds` replaces it.
@@ -890,6 +892,7 @@ fn tail(text: &str) -> String {
 fn check_merged_tree(
     workspace: &Path,
     scratch: &Path,
+    base: &str,
     merged_tree: &str,
     check: &MergeCheck<'_>,
 ) -> Result<MergeVerify> {
@@ -917,12 +920,21 @@ fn check_merged_tree(
             }
         }
     }
-    let others: Vec<beast_verify::Requirement> = check
-        .contract
-        .into_iter()
-        .flat_map(|contract| &contract.requirements)
-        .filter(|requirement| !matches!(requirement, beast_verify::Requirement::Command { .. }))
-        .cloned()
+    // The requirements that need no command: the standing contracts' (under the same rule as
+    // their commands) and the task contract's. A standing contract's carry its id as a prefix.
+    let others: Vec<(Option<&str>, &beast_verify::Requirement)> = standing
+        .iter()
+        .map(|contract| (Some(contract.id.as_str()), contract))
+        .chain(check.contract.map(|contract| (None, contract)))
+        .flat_map(|(prefix, contract)| {
+            contract
+                .requirements
+                .iter()
+                .filter(|requirement| {
+                    !matches!(requirement, beast_verify::Requirement::Command { .. })
+                })
+                .map(move |requirement| (prefix, requirement))
+        })
         .collect();
     if plan.is_empty() && others.is_empty() {
         return Ok(MergeVerify::unchecked(
@@ -939,7 +951,8 @@ fn check_merged_tree(
         session_id: "merge-verify".into(),
         claims: HashMap::new(),
         network_isolation: network_isolation_available(),
-        filesystem_sandbox: check.config.filesystem_sandbox,
+        filesystem_sandbox: check.config.sandbox_enabled(),
+        sandbox: check.config.sandbox_settings(),
         shell_limits: check.config.shell_limits(),
         stop: None,
     };
@@ -981,30 +994,56 @@ fn check_merged_tree(
         return Ok(MergeVerify { status: VerifyStatus::Failed, reason, commands, checks: vec![] });
     }
 
-    // The contract's other requirements, judged by the same code `beast verify` uses. No diff
-    // and no recorded intent are given, so the test-integrity scans do not run.
-    let checks = if others.is_empty() {
-        Vec::new()
-    } else {
-        let contract = beast_verify::Contract {
-            id: check.contract.map_or_else(String::new, |contract| contract.id.clone()),
-            protect_tests: false,
-            requirements: others,
-            paths: Vec::new(),
-            budget: beast_kernel::ContractBudget::default(),
-            standing: Vec::new(),
+    // The other requirements, judged on the merged tree by the code `beast verify` uses. A
+    // `file_contains` reads the merged files. An `intent` has no recorded session here, so it is
+    // judged from the base-to-merged diff (both sides' changes) when it declares a scope.
+    let mut merged_diff: Option<String> = None;
+    let mut checks = Vec::new();
+    for (prefix, requirement) in others {
+        let mut result = if let beast_verify::Requirement::Intent { id, scope, .. } = requirement {
+            if merged_diff.is_none() {
+                merged_diff = Some(git_text(
+                    scratch,
+                    &[
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--no-renames",
+                        base,
+                        merged_tree,
+                        "--",
+                    ],
+                )?);
+            }
+            merged_intent_check(id, scope, merged_diff.as_deref().unwrap_or_default(), scratch)
+        } else {
+            let contract = beast_verify::Contract {
+                id: prefix.unwrap_or_default().to_string(),
+                protect_tests: false,
+                requirements: vec![requirement.clone()],
+                paths: Vec::new(),
+                budget: beast_kernel::ContractBudget::default(),
+                standing: Vec::new(),
+            };
+            // No diff is given, so the test-integrity scans do not run.
+            let outcome = beast_verify::verify(beast_verify::VerifyRequest {
+                commands: None,
+                contract: &contract,
+                workspace: scratch,
+                baseline_failures: &[],
+                current_failures: &[],
+                diff: None,
+                intent: None,
+            });
+            outcome.checks.into_iter().next().ok_or_else(|| {
+                BeastError::Other("verifying one requirement returned no check".into())
+            })?
         };
-        beast_verify::verify(beast_verify::VerifyRequest {
-            commands: None,
-            contract: &contract,
-            workspace: scratch,
-            baseline_failures: &[],
-            current_failures: &[],
-            diff: None,
-            intent: None,
-        })
-        .checks
-    };
+        if let Some(prefix) = prefix {
+            result.id = format!("{prefix}/{}", result.id);
+        }
+        checks.push(result);
+    }
     let unmet = checks.iter().find(|check| check.status == beast_kernel::CheckStatus::Unmet);
     let blocked = checks.iter().find(|check| check.status == beast_kernel::CheckStatus::Blocked);
     let (status, reason) = match (unmet, blocked) {
@@ -1022,6 +1061,53 @@ fn check_merged_tree(
         ),
     };
     Ok(MergeVerify { status, reason, commands, checks })
+}
+
+/// An `intent` requirement on a merged tree. A merge has no task text and no recorded session, so
+/// the requirement's own `scope` is all there is to judge against: the files the merge changes
+/// from the base (the changes of both sides together, `diff`) must lie within it. Without a scope
+/// the requirement is blocked, not met. Satisfied, the detail names the definitions the changed
+/// lines sit in (read from `tree`, the merged tree, by the code index).
+fn merged_intent_check(
+    id: &str,
+    scope: &[String],
+    diff: &str,
+    tree: &Path,
+) -> beast_kernel::CheckResult {
+    use beast_kernel::{CheckResult, CheckStatus};
+    let result = |status, detail: String| CheckResult { id: id.to_string(), status, detail };
+    if scope.is_empty() {
+        return result(
+            CheckStatus::Blocked,
+            "a merge has no task text or recorded session, and this requirement declares no \
+             `scope`, so the changed files cannot be judged against anything"
+                .into(),
+        );
+    }
+    let files = beast_verify::diff_files(diff);
+    if files.is_empty() {
+        return result(
+            CheckStatus::Unmet,
+            "the merge changes no file from the base, so there is nothing to compare with the scope"
+                .into(),
+        );
+    }
+    let record = beast_verify::IntentRecord::default();
+    match beast_verify::judge_intent(&record, scope, true, &files, Some(diff), Some(tree)) {
+        Ok(mut detail) => {
+            let touched: Vec<String> = beast_verify::changed_symbols(diff, Some(tree))
+                .into_iter()
+                .flat_map(|(file, names)| {
+                    names.into_iter().map(move |name| format!("{file}::{name}"))
+                })
+                .collect();
+            if !touched.is_empty() {
+                detail.push_str(&format!("; definitions changed: {}", touched.join(", ")));
+            }
+            result(CheckStatus::Satisfied, detail)
+        }
+        Err(detail) => result(CheckStatus::Unmet, detail),
+    }
 }
 
 /// Add a line to `index_info`: `mode` `0` removes the path.
@@ -1222,7 +1308,9 @@ pub fn merge_refs(
 
     let clean = conflicts.is_empty();
     let verify = match (&options.verify, clean) {
-        (Some(check), true) => Some(check_merged_tree(workspace, scratch, &merged_tree, check)?),
+        (Some(check), true) => {
+            Some(check_merged_tree(workspace, scratch, &base, &merged_tree, check)?)
+        }
         (Some(_), false) => Some(MergeVerify::unchecked(
             "the merge has a conflict, so there is no complete merged tree to build or test",
         )),

@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 mod intent;
 pub use intent::{
-    assess_scope, hunk_symbols, mentioned_paths, mentioned_symbols, path_covers, IntentRecord,
-    IntentVersion, ScopeAssessment,
+    assess_scope, changed_symbols, hunk_symbols, judge as judge_intent, mentioned_paths,
+    mentioned_symbols, path_covers, IntentRecord, IntentVersion, ScopeAssessment,
 };
 mod evalset;
 pub use evalset::{eval_gate, EvalPlan};
@@ -125,7 +125,7 @@ pub fn with_standing(contract: Option<Contract>, standing: Vec<Contract>) -> Opt
 }
 
 /// The files a unified diff names, without the `a/` and `b/` prefixes.
-fn diff_files(diff: &str) -> Vec<String> {
+pub fn diff_files(diff: &str) -> Vec<String> {
     let mut files = diff_paths(diff);
     files.sort();
     files.dedup();
@@ -558,6 +558,7 @@ fn run_requirement(
                 *follow_ups_widen,
                 changed.unwrap_or_default(),
                 request.diff,
+                Some(workspace),
             );
             match judged {
                 Ok(detail) => {

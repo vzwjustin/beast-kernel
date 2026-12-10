@@ -415,6 +415,118 @@ fn workers_lists_the_registry_and_the_jobs() {
     assert_eq!(headline(&jobs), "No jobs were sent to workers", "{}", jobs.text);
 }
 
+/// A real `beast workers serve` on loopback, started the way a person would start it
+/// in a terminal, and stopped when dropped. (The window's single tool slot is for the
+/// register and submit steps; the worker lives in its own process.)
+struct Worker {
+    child: std::process::Child,
+    addr: String,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn serve(dir: &Path, secret: &str) -> Worker {
+    use std::io::{BufRead, BufReader};
+    let mut child = Command::new(beast())
+        .env("BEAST_TEST_GUI_WORKER_SECRET", secret)
+        .arg("--workspace")
+        .arg(dir)
+        .args(["--json", "workers", "serve", "--listen", "127.0.0.1:0"])
+        .args(["--secret-env", "BEAST_TEST_GUI_WORKER_SECRET"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("worker process");
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let announced: serde_json::Value = serde_json::from_str(line.trim())
+        .unwrap_or_else(|error| panic!("the worker printed {line:?}: {error}"));
+    Worker { child, addr: announced["listening"].as_str().unwrap().to_string() }
+}
+
+#[test]
+fn a_worker_is_registered_and_sent_a_job_from_the_forms_without_the_secret_leaking() {
+    const SECRET: &str = "gui-form-secret-0123456789";
+    let worker_dir = tempfile::tempdir().unwrap();
+    init(worker_dir.path());
+    let worker = serve(worker_dir.path(), SECRET);
+
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path());
+    write(dir.path(), "README.txt", "seed\n");
+    write(
+        dir.path(),
+        "script.json",
+        &serde_json::json!([
+            {"type": "tool", "name": "write_file",
+             "arguments": {"path": "out.txt", "content": "from-worker\n"}},
+            {"type": "text", "text": "wrote out.txt"}
+        ])
+        .to_string(),
+    );
+    write(
+        dir.path(),
+        "good.toml",
+        "id = \"c\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"body\"\npath = \"out.txt\"\ntext = \"from-worker\"\n",
+    );
+    let mut model = model_for(dir.path());
+
+    // A wrong secret is refused by the worker, and the card does not quote it.
+    let wrong = "some-other-secret-9876543210";
+    let refused = run_mode(
+        &mut model,
+        "workers-register",
+        &[("addr", worker.addr.as_str()), ("secret", wrong)],
+    );
+    assert_eq!(tone(&refused), Tone::Problem, "{}", refused.text);
+    assert!(!format!("{refused:?}").contains(wrong), "{refused:?}");
+
+    let registered = run_mode(
+        &mut model,
+        "workers-register",
+        &[("addr", worker.addr.as_str()), ("secret", SECRET)],
+    );
+    assert_eq!(headline(&registered), "Worker registered", "{}", registered.text);
+
+    let list = run_mode(&mut model, "workers-list", &[]);
+    assert_eq!(headline(&list), "1 worker registered", "{}", list.text);
+
+    let sent = run_mode(
+        &mut model,
+        "workers-submit",
+        &[
+            ("task", "write out.txt"),
+            ("script", "script.json"),
+            ("contract", "good.toml"),
+            ("secret", SECRET),
+            ("wait", "120"),
+        ],
+    );
+    assert_eq!(headline(&sent), "The worker's verdict is verified", "{}", sent.text);
+    assert_eq!(tone(&sent), Tone::Good);
+    let results = dir.path().join(".beast/dist/results");
+    assert!(results.is_dir(), "the result was brought back under {}", results.display());
+    assert!(
+        !dir.path().join("out.txt").exists(),
+        "the returned diff is not applied to the workspace"
+    );
+
+    // The secret is in no card, preview or output the window kept, and in no argument.
+    for run in [&refused, &registered, &sent] {
+        assert!(!format!("{run:?}").contains(SECRET), "{run:?}");
+        assert!(!run.command.contains(SECRET) && !run.text.contains(SECRET));
+        assert!(run.command.contains("--secret-env BEAST_GUI_SHARED_SECRET"), "{}", run.command);
+    }
+    let mode = tools::mode_by_id("workers-submit").unwrap();
+    let preview = model.tool_command(mode).unwrap_or_default();
+    assert!(!preview.contains(SECRET), "{preview}");
+}
+
 #[test]
 fn bench_runs_the_smoke_suite_and_compares_two_results() {
     let suite = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/smoke.toml");

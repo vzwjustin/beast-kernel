@@ -11,6 +11,10 @@ publish.workspace = true
 name = "beast-landlock-probe"
 path = "src/bin/beast-landlock-probe.rs"
 
+[[bin]]
+name = "beast-landlock-exec"
+path = "src/bin/beast-landlock-exec.rs"
+
 [dependencies]
 beast-kernel.workspace = true
 nix.workspace = true

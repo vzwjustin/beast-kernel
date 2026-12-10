@@ -161,20 +161,30 @@ impl TestRun {
     }
 }
 
-/// Run `command` with `sh -c` in `workspace` and read the failing test names.
-pub fn run_test_command(workspace: &std::path::Path, command: &str) -> Result<TestRun> {
-    let output =
-        std::process::Command::new("sh").arg("-c").arg(command).current_dir(workspace).output()?;
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+/// The longest a measured test command may run before the guarded shell kills it.
+const TEST_COMMAND_LIMIT: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Run `command` through the guarded shell, as the `shell` tool runs one (the Exec
+/// check under `policy`, network isolation, `config`'s limits and filesystem
+/// sandbox, the undo of changes to protected files), in the policy's workspace,
+/// and read the failing test names from its output.
+///
+/// `Err` is a command that did not run: the policy refused it or it could not
+/// start. That is a blocked measurement, not a failing test. The guarded shell
+/// keeps the first 64 KiB of each of stdout and stderr, so failing names printed
+/// after that are not seen; a failing exit code still makes the run a failure.
+pub fn run_test_command(
+    config: &BeastConfig,
+    policy: &Policy,
+    command: &str,
+) -> std::result::Result<TestRun, String> {
+    let context = config.tool_context(policy.clone(), None);
+    let output = beast_tools::run_guarded_shell(&context, command, TEST_COMMAND_LIMIT, None)?;
     Ok(TestRun {
-        exit_code: output.status.code(),
-        passed: output.status.success(),
-        failures: beast_verify::failing_tests(&text),
-        output: text,
+        exit_code: output.exit_code,
+        passed: output.exit_code == Some(0),
+        failures: beast_verify::failing_tests(&output.content),
+        output: output.content,
     })
 }
 
@@ -539,15 +549,27 @@ pub async fn execute(
         beast_verify::load_standing_contracts(&root).map_err(BeastError::Invalid)?,
     );
     // The baseline is measured before anything is recorded, so the stored
-    // verification inputs carry it.
+    // verification inputs carry it. The command runs through the guarded shell under the
+    // run's policy; one it refuses leaves the measurement blocked, and so the run.
+    let policy = request.policy_override.clone().unwrap_or_else(|| config.policy_for(&workspace));
+    let mut baseline_blocked: Option<String> = None;
     let baseline_run = match request.test_command.clone() {
         Some(command) => {
-            let dir = workspace.clone();
-            let run = tokio::task::spawn_blocking(move || run_test_command(&dir, &command))
-                .await
-                .map_err(|error| BeastError::Invalid(format!("test command: {error}")))??;
-            request.baseline_failures = run.failure_set();
-            Some(run)
+            let (config, policy) = (config.clone(), policy.clone());
+            let ran =
+                tokio::task::spawn_blocking(move || run_test_command(&config, &policy, &command))
+                    .await
+                    .map_err(|error| BeastError::Invalid(format!("test command: {error}")))?;
+            match ran {
+                Ok(run) => {
+                    request.baseline_failures = run.failure_set();
+                    Some(run)
+                }
+                Err(reason) => {
+                    baseline_blocked = Some(reason.clone());
+                    None
+                }
+            }
         }
         None => None,
     };
@@ -570,7 +592,6 @@ pub async fn execute(
     budget.max_delegations = delegation_ceiling(&profile, &budget);
     // The contract that binds this run can lower its limits, never raise them.
     let (budget, tightened) = tighten_for_contract(&budget, request.contract.as_ref());
-    let policy = request.policy_override.clone().unwrap_or_else(|| config.policy_for(&workspace));
     let row = crate::new_session_row(&workspace, &config.provider, &config.model);
     let session_id = row.id.clone();
     let task_id = Uuid::new_v4().to_string();
@@ -580,9 +601,12 @@ pub async fn execute(
     store.acquire_session_lease(&session_id, &lease_owner, now_ms(), LEASE_TTL_MS)?;
     let recorded =
         record_new_session(store, &request, &row, &task_id, &profile, &tightened, &budget)
-            .and_then(|()| match (&baseline_run, &request.test_command) {
-                (Some(run), Some(command)) => {
+            .and_then(|()| match (&baseline_run, &baseline_blocked, &request.test_command) {
+                (Some(run), _, Some(command)) => {
                     record_test_run(store, &session_id, "baseline", command, run)
+                }
+                (None, Some(reason), Some(command)) => {
+                    record_blocked_test_run(store, &session_id, "baseline", command, reason)
                 }
                 _ => Ok(()),
             })
@@ -1145,6 +1169,24 @@ fn record_test_run(
             "passed": run.passed,
             "failures": run.failure_set(),
         }),
+    )?;
+    Ok(())
+}
+
+/// A measurement the policy refused or that could not start. It is not a
+/// `tests_measured` event: no failure set was measured, and an empty one must
+/// not be read later as "no failures".
+fn record_blocked_test_run(
+    store: &Store,
+    session_id: &str,
+    phase: &str,
+    command: &str,
+    reason: &str,
+) -> Result<()> {
+    store.append_event(
+        session_id,
+        "tests_blocked",
+        serde_json::json!({"phase": phase, "command": redact(command), "reason": redact(reason)}),
     )?;
     Ok(())
 }
@@ -2340,44 +2382,57 @@ async fn drive_leased(
     debug_assert_eq!(policy.allow, granted_before);
     let mut measured = None;
     if let Some(command) = &request.test_command {
-        let (dir, shell_command) = (workspace.clone(), command.clone());
-        let run = keep_lease(
+        let (measure_config, measure_policy, shell_command) =
+            (config.clone(), policy.clone(), command.clone());
+        let ran = keep_lease(
             store,
             &session_id,
             &lease_owner,
-            tokio::task::spawn_blocking(move || run_test_command(&dir, &shell_command)),
+            tokio::task::spawn_blocking(move || {
+                run_test_command(&measure_config, &measure_policy, &shell_command)
+            }),
         )
         .await?
-        .map_err(|error| BeastError::Invalid(format!("test command: {error}")))??;
-        record_test_run(store, &session_id, "current", command, &run)?;
-        // A failure the run seems to have added is measured a second time. One
-        // that does not fail again is named, and still counts: a test that
-        // fails some of the time after a change can be that change's doing.
-        let added: Vec<String> = run
-            .failure_set()
-            .into_iter()
-            .filter(|name| !request.baseline_failures.contains(name))
-            .collect();
-        if !added.is_empty() {
-            let (dir, shell_command) = (workspace.clone(), command.clone());
-            // The verdict already has its failure set. A second run that
-            // cannot start is recorded and does not end the run.
-            let again = keep_lease(
-                store,
-                &session_id,
-                &lease_owner,
-                tokio::task::spawn_blocking(move || run_test_command(&dir, &shell_command)),
-            )
-            .await?
-            .map_err(|error| error.to_string())
-            .and_then(|run| run.map_err(|error| error.to_string()));
-            store.append_event(
-                &session_id,
-                "tests_measured",
-                recheck_payload(&redact(command), &added, again),
-            )?;
+        .map_err(|error| BeastError::Invalid(format!("test command: {error}")))?;
+        match ran {
+            Ok(run) => {
+                record_test_run(store, &session_id, "current", command, &run)?;
+                // A failure the run seems to have added is measured a second time. One
+                // that does not fail again is named, and still counts: a test that
+                // fails some of the time after a change can be that change's doing.
+                let added: Vec<String> = run
+                    .failure_set()
+                    .into_iter()
+                    .filter(|name| !request.baseline_failures.contains(name))
+                    .collect();
+                if !added.is_empty() {
+                    let (measure_config, measure_policy, shell_command) =
+                        (config.clone(), policy.clone(), command.clone());
+                    // The verdict already has its failure set. A second run that
+                    // cannot start is recorded and does not end the run.
+                    let again = keep_lease(
+                        store,
+                        &session_id,
+                        &lease_owner,
+                        tokio::task::spawn_blocking(move || {
+                            run_test_command(&measure_config, &measure_policy, &shell_command)
+                        }),
+                    )
+                    .await?
+                    .map_err(|error| error.to_string())
+                    .and_then(|run| run);
+                    store.append_event(
+                        &session_id,
+                        "tests_measured",
+                        recheck_payload(&redact(command), &added, again),
+                    )?;
+                }
+                measured = Some((run.failure_set(), None));
+            }
+            Err(reason) => {
+                record_blocked_test_run(store, &session_id, "current", command, &reason)?;
+            }
         }
-        measured = Some((run.failure_set(), None));
     }
     if request.diff_from_git {
         // A session stored before the start revision was recorded has none.
@@ -2623,6 +2678,22 @@ fn finish_run(
             beast_verify::classify_failures(&request.baseline_failures, current_failures);
         (verdict, Vec::new(), fresh, preexisting)
     };
+    // A test measurement the policy refused leaves the failure sets unmeasured, so a
+    // run that would be called verified or incomplete is blocked instead.
+    let measurement_blocked =
+        store.events(&session_id)?.iter().find(|event| event.kind == "tests_blocked").map(
+            |event| {
+                format!(
+                    "the {} test run did not run: {}",
+                    event.payload["phase"].as_str().unwrap_or("measured"),
+                    event.payload["reason"].as_str().unwrap_or("it was refused")
+                )
+            },
+        );
+    let verdict = match (&measurement_blocked, verdict) {
+        (Some(_), Verdict::Verified | Verdict::Incomplete) => Verdict::Blocked,
+        (_, verdict) => verdict,
+    };
     status = match (&status, &verdict) {
         (TaskStatus::Failed, _) => TaskStatus::Failed,
         (TaskStatus::BudgetExhausted, _) => TaskStatus::BudgetExhausted,
@@ -2642,6 +2713,9 @@ fn finish_run(
             "OS network isolation is unavailable; shell is refused while the policy fails closed"
                 .into(),
         );
+    }
+    if let Some(reason) = measurement_blocked {
+        limitations.push(format!("{reason}; no failure set was measured, so the run is blocked"));
     }
     if provider_error.is_some() {
         limitations.push("the provider failed; the session was kept".into());
@@ -3193,7 +3267,8 @@ async fn run_tool_call(
         session_id: session_id.to_string(),
         claims: if private { std::collections::HashMap::new() } else { store.claims()? },
         network_isolation: isolation,
-        filesystem_sandbox: config.filesystem_sandbox,
+        filesystem_sandbox: config.sandbox_enabled(),
+        sandbox: config.sandbox_settings(),
         shell_limits: config.shell_limits(),
         // A stop during a `pty` read ends the read and the program.
         stop: spawn.request.cancel.clone(),

@@ -10,7 +10,10 @@ pub use worktree::{
 };
 
 mod sandbox;
-pub use sandbox::{probe_filesystem_sandbox, run_sandboxed, spawn_sandboxed, SandboxProbe};
+pub use sandbox::{
+    probe_filesystem_sandbox, run_sandboxed, spawn_sandboxed, SandboxBackend, SandboxProbe,
+    SandboxSettings,
+};
 
 pub mod dap_client;
 mod debug;
@@ -28,7 +31,10 @@ mod pty;
 pub use pty::{end_pty_sessions, pty_session_count};
 
 mod landlock;
-pub use landlock::{landlock_probe, optional_tool_available, LandlockProbe, LANDLOCK_MARKER_NAME};
+pub use landlock::{
+    landlock_exec_main, landlock_probe, optional_tool_available, probe_landlock_sandbox,
+    LandlockProbe, EXEC_HELPER_NAME, LANDLOCK_MARKER_NAME,
+};
 
 mod git_status;
 mod guard;
@@ -67,6 +73,9 @@ pub struct ToolContext {
     /// Run shell commands inside the bubblewrap filesystem sandbox. The call
     /// is refused when the sandbox cannot start.
     pub filesystem_sandbox: bool,
+    /// Which sandbox `filesystem_sandbox` uses (bubblewrap, else Landlock by
+    /// default) and whether it exposes host toolchains read-only.
+    pub sandbox: SandboxSettings,
     /// Per-command CPU, memory, and file-size limits for `shell`. The default
     /// sets none.
     pub shell_limits: ShellLimits,
@@ -498,34 +507,11 @@ pub fn run_guarded_shell(
     // set first and `command` is quoted inside the wrapper.
     let limited = context.shell_limits.wrap(command);
     let ran = if context.filesystem_sandbox {
-        // `timeout` runs inside the sandbox, so the limit holds without a
-        // host-side supervisor. The sandbox always unshares the network.
-        let quoted = limited.replace('\'', "'\\''");
-        // `timeout 0` means no limit to GNU timeout, so the least is one second.
-        let wrapped = format!("timeout -k 2 {} sh -c '{quoted}'", timeout.as_secs().max(1));
-        // Files another session holds are mounted read-only, so the command
-        // cannot change them.
-        let held: Vec<String> = context
-            .claims
-            .iter()
-            .filter(|(_, holder)| **holder != context.session_id)
-            .map(|(path, _)| path.clone())
-            .collect();
-        // The host watches the process group too, so a stop request kills a
-        // command inside the sandbox, and a limit that `timeout` fails to
-        // enforce still ends it a few seconds later.
-        sandbox::sandbox_invocation("bwrap", &context.policy.workspace, &held, &wrapped).and_then(
-            |(program, args)| {
-                let mut sandboxed = Command::new(program);
-                sandboxed.args(args);
-                run_command_stoppable(
-                    sandboxed,
-                    &context.policy.workspace,
-                    timeout + Duration::from_secs(5),
-                    stop,
-                )
-            },
-        )
+        match sandbox::choose_backend(context.sandbox.backend) {
+            Ok(sandbox::Chosen::Bwrap) => run_in_bubblewrap(context, &limited, timeout, stop),
+            Ok(sandbox::Chosen::Landlock) => run_in_landlock(context, &limited, timeout, stop),
+            Err(error) => Err(error),
+        }
     } else {
         run_shell_stoppable(
             &limited,
@@ -561,6 +547,73 @@ pub fn run_guarded_shell(
         }),
         Err(error) => Err(format!("{error}{refused}")),
     }
+}
+
+/// `limited` inside bubblewrap: the network is always unshared, the workspace
+/// is the one writable tree, and files another session holds are read-only.
+fn run_in_bubblewrap(
+    context: &ToolContext,
+    limited: &str,
+    timeout: Duration,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(i32, String), String> {
+    // `timeout` runs inside the sandbox, so the limit holds without a
+    // host-side supervisor. The sandbox always unshares the network.
+    let quoted = limited.replace('\'', "'\\''");
+    // `timeout 0` means no limit to GNU timeout, so the least is one second.
+    let wrapped = format!("timeout -k 2 {} sh -c '{quoted}'", timeout.as_secs().max(1));
+    // Files another session holds are mounted read-only, so the command
+    // cannot change them.
+    let held: Vec<String> = context
+        .claims
+        .iter()
+        .filter(|(_, holder)| **holder != context.session_id)
+        .map(|(path, _)| path.clone())
+        .collect();
+    let toolchains =
+        context.sandbox.toolchains.then(|| sandbox::host_toolchains(&context.policy.workspace));
+    // The host watches the process group too, so a stop request kills a
+    // command inside the sandbox, and a limit that `timeout` fails to
+    // enforce still ends it a few seconds later.
+    sandbox::sandbox_invocation_with(
+        "bwrap",
+        &context.policy.workspace,
+        &held,
+        toolchains.as_ref(),
+        &wrapped,
+    )
+    .and_then(|(program, args)| {
+        let mut sandboxed = Command::new(program);
+        sandboxed.args(args);
+        run_command_stoppable(
+            sandboxed,
+            &context.policy.workspace,
+            timeout + Duration::from_secs(5),
+            stop,
+        )
+    })
+}
+
+/// `limited` confined by Landlock (see `landlock::shell_command`): the
+/// network is cut, and writes are allowed only in the workspace and a private
+/// temporary directory that is removed afterwards. Unlike bubblewrap this does
+/// not make `.beast/`, `.git/config`, `.git/hooks` or files another session
+/// holds read-only; the guard that follows the call undoes changes to the
+/// protected configuration and criteria files, and nothing undoes the rest.
+fn run_in_landlock(
+    context: &ToolContext,
+    limited: &str,
+    timeout: Duration,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(i32, String), String> {
+    let workspace = context
+        .policy
+        .workspace
+        .canonicalize()
+        .map_err(|error| format!("filesystem sandbox unavailable: workspace: {error}"))?;
+    let tmp = landlock::PrivateTmp::create()?;
+    let confined = landlock::shell_command(&workspace, tmp.path(), limited)?;
+    run_command_stoppable(confined, &workspace, timeout, stop)
 }
 
 /// More changed paths than this and a shell call reports none of them.
@@ -940,6 +993,7 @@ fn apply_diff_files(
                 claims: claims.clone(),
                 network_isolation: false,
                 filesystem_sandbox: false,
+                sandbox: Default::default(),
                 shell_limits: ShellLimits::default(),
                 stop: None,
             },
@@ -1620,6 +1674,7 @@ mod tests {
             claims: HashMap::new(),
             network_isolation: network_isolation_available(),
             filesystem_sandbox: false,
+            sandbox: Default::default(),
             shell_limits: crate::ShellLimits::default(),
             stop: None,
         }

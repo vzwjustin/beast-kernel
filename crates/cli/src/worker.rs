@@ -275,6 +275,7 @@ pub(crate) async fn worker_command(
                         task,
                         script,
                         contract,
+                        sandbox: false,
                         secret: &secret,
                         allow_non_loopback,
                         ttl_secs,

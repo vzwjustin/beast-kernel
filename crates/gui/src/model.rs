@@ -4,7 +4,8 @@
 //! and Run only spawn `beast`; nothing here opens a credential file.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use beast_store::SessionRow;
@@ -462,7 +463,9 @@ fn tool_done(key: &str, out: &str) -> Human {
             None => unreadable(),
         },
         "workers-list" => match json_len(out, Some("workers")) {
-            Some(0) => good("No workers registered", Some("Register one from More commands.")),
+            Some(0) => {
+                good("No workers registered", Some("Register one on the Register a worker tab."))
+            }
             Some(n) => good(&format!("{} registered", count(n, "worker", "workers")), None),
             None => unreadable(),
         },
@@ -471,6 +474,25 @@ fn tool_done(key: &str, out: &str) -> Human {
             Some(n) => good(&format!("{} sent to workers", count(n, "job was", "jobs were")), None),
             None => unreadable(),
         },
+        "workers-serve" => good("The worker stopped", None),
+        "workers-register" => {
+            let value = json_of(out).unwrap_or_default();
+            let text = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("?");
+            good("Worker registered", Some(&format!("{} at {}", text("id"), text("addr"))))
+        }
+        "workers-submit" => {
+            let value = json_of(out).unwrap_or_default();
+            let place = value.get("result_dir").and_then(|v| v.as_str());
+            good(
+                "The worker's verdict is verified",
+                Some(&place.map_or_else(
+                    || "The result is under .beast/dist/results/.".to_string(),
+                    |dir| {
+                        format!("The result is in {dir}. The diff was not applied to your files.")
+                    },
+                )),
+            )
+        }
         "bench-run" | "bench-compare" => {
             match out.lines().find(|line| line.starts_with("pass rate")) {
                 Some(rate) => {
@@ -685,6 +707,17 @@ fn tool_exit_one(key: &str, out: &str, err: &str) -> Human {
         "bench-run" => {
             caution("A run failed, as you asked to be told", Some("Show details has each task."))
         }
+        "workers-submit" => {
+            let verdict = json_of(out)
+                .and_then(|v| v.get("verdict").and_then(|s| s.as_str().map(String::from)));
+            problem(
+                &format!(
+                    "The worker's verdict is {}",
+                    verdict.as_deref().unwrap_or("not verified")
+                ),
+                Some("Show details has the report. Nothing was applied to your files."),
+            )
+        }
         _ => problem(
             "beast reported a problem",
             Some(&first_error(err).unwrap_or_else(|| "Show details has what it printed.".into())),
@@ -769,8 +802,6 @@ enum Kind {
     Subscriptions,
     Connect,
     Run,
-    /// A page of the sidebar's tools, or a command from More commands.
-    Tool,
 }
 
 /// What one run of a tool shows: the command, its output so far, and, once it
@@ -779,6 +810,8 @@ enum Kind {
 pub struct ToolRun {
     /// The mode id, or `more:<command>`.
     pub key: String,
+    /// What the top bar calls it while it runs: the tool's title, or `beast <command>`.
+    pub label: String,
     /// The command line, for the details.
     pub command: String,
     pub text: String,
@@ -789,6 +822,92 @@ impl ToolRun {
     #[must_use]
     pub fn running(&self) -> bool {
         self.human.is_none()
+    }
+}
+
+/// What the Changes panel asks `git` for. It runs on its own thread.
+enum GitWork {
+    /// The branch, `git status`, and the diff of `wanted` (or of the first changed file).
+    Refresh { edited: Vec<String>, wanted: Option<String> },
+    /// The diff of one file of the list.
+    Diff { path: String, state: ChangeState },
+}
+
+/// A diff as the panel shows it, or why there is none.
+struct Shown {
+    diff: Option<Diff>,
+    raw: String,
+    note: Option<String>,
+}
+
+enum GitBody {
+    Refresh {
+        branch: Option<String>,
+        files: Vec<Changed>,
+        note: Option<String>,
+        picked: Option<(String, Shown)>,
+    },
+    Diff {
+        path: String,
+        shown: Shown,
+    },
+}
+
+/// A thread's answer. It is used only when `generation` and `workspace` are still the model's.
+struct GitReply {
+    generation: u64,
+    workspace: PathBuf,
+    body: GitBody,
+}
+
+/// The diff of `path`, read with `git`.
+fn read_diff(workspace: &Path, path: &str, state: ChangeState) -> Shown {
+    let mut shown = Shown { diff: None, raw: String::new(), note: None };
+    match state {
+        ChangeState::Unknown => {}
+        ChangeState::Unchanged => {
+            shown.note = Some("Git sees no difference from the last commit.".into());
+        }
+        state => match git::diff(workspace, path, state == ChangeState::Untracked) {
+            Ok(text) if !text.trim().is_empty() => {
+                shown.diff = Some(parse_diff(&text));
+                shown.raw = text;
+            }
+            Ok(_) => shown.note = Some("Git printed no difference.".into()),
+            Err(error) => shown.note = Some(format!("git diff failed: {error}")),
+        },
+    }
+    shown
+}
+
+/// Everything the Changes panel needs from `git`. Runs on a thread, never on the window's.
+fn run_git(workspace: &Path, work: GitWork) -> GitBody {
+    match work {
+        GitWork::Diff { path, state } => {
+            let shown = read_diff(workspace, &path, state);
+            GitBody::Diff { path, shown }
+        }
+        GitWork::Refresh { edited, wanted } => {
+            let branch = git::branch(workspace);
+            let status =
+                git::status(workspace).map(|text| parse_status(&text, &git::prefix(workspace)));
+            let files = changed_files(&edited, status.as_deref().ok());
+            let note = status.err().map(|_| {
+                "This folder is not a git repository, so there is no diff to show.".to_string()
+            });
+            let kept = wanted.filter(|path| files.iter().any(|file| &file.path == path));
+            // With nothing picked, show the first file git sees a difference in.
+            let first = files
+                .iter()
+                .find(|file| !matches!(file.state, ChangeState::Unchanged | ChangeState::Unknown))
+                .map(|file| file.path.clone());
+            let picked = kept.or(first).and_then(|path| {
+                let state = files.iter().find(|file| file.path == path)?.state;
+                let shown = read_diff(workspace, &path, state);
+                Some((path, shown))
+            });
+            GitBody::Refresh { branch, files, note, picked }
+        }
     }
 }
 
@@ -837,6 +956,12 @@ pub struct Model {
     pub commands_note: Option<String>,
     /// The latest tool run, shown on the page of the tool that ran it.
     pub tool_run: Option<ToolRun>,
+    /// The tool's own process. A task (`job`) and a tool run side by side, and
+    /// each is stopped on its own.
+    tool_job: Option<Job>,
+    /// The shared secret of the running tool, kept only to cut it out of any
+    /// output that echoes it. Never written anywhere.
+    tool_secret: Option<String>,
     /// False while the folder is only the current directory, which nobody picked.
     folder_chosen: bool,
     /// Whether a task has been run from this window.
@@ -844,6 +969,14 @@ pub struct Model {
     /// How many events the Changes panel last looked at, or `usize::MAX` to look again.
     git_seen: usize,
     git_checked: Option<Instant>,
+    git_tx: Sender<GitReply>,
+    git_rx: Receiver<GitReply>,
+    /// Bumped when what `git` was asked is no longer what is on screen; an older answer is dropped.
+    git_generation: u64,
+    git_inflight: usize,
+    git_refreshing: bool,
+    /// A refresh was asked for while one ran: run it when that one is back.
+    git_pending: bool,
     /// What was typed into each tool form, by mode id.
     forms: HashMap<&'static str, Vec<String>>,
     /// The field a file dialog was opened for: its mode id and index.
@@ -864,6 +997,7 @@ pub struct Model {
 impl Model {
     #[must_use]
     pub fn new(workspace: PathBuf, located: Located) -> Self {
+        let (git_tx, git_rx) = channel();
         Self {
             workspace_text: workspace.display().to_string(),
             workspace,
@@ -890,6 +1024,12 @@ impl Model {
             pending_task: None,
             git_seen: usize::MAX,
             git_checked: None,
+            git_tx,
+            git_rx,
+            git_generation: 0,
+            git_inflight: 0,
+            git_refreshing: false,
+            git_pending: false,
             run_status: None,
             open: None,
             tool_mode: 0,
@@ -899,6 +1039,8 @@ impl Model {
             commands: Vec::new(),
             commands_note: None,
             tool_run: None,
+            tool_job: None,
+            tool_secret: None,
             forms: HashMap::new(),
             field_target: None,
             commands_job: None,
@@ -960,7 +1102,7 @@ impl Model {
         if self.folder_chosen {
             self.remember();
         }
-        self.git_seen = usize::MAX;
+        self.git_stale();
     }
 
     /// Keep the current workspace for the next launch, when it is a directory.
@@ -1009,7 +1151,7 @@ impl Model {
         self.pending_task = None;
         self.tool_run = None;
         self.changes = Changes::default();
-        self.git_seen = usize::MAX;
+        self.git_stale();
         self.refresh_sessions();
         self.remember();
         if self.beast().is_some() {
@@ -1098,7 +1240,9 @@ impl Model {
         if self.beast().is_none() {
             return Some("This needs the beast binary.".into());
         }
-        self.job.is_some().then(|| "BEAST is busy. Wait for it to finish, or press Stop.".into())
+        self.tool_job
+            .is_some()
+            .then(|| "A tool is already running. Wait for it to finish, or press Stop.".into())
     }
 
     /// Run the command a tool form builds. A form that is not filled in is not run.
@@ -1108,7 +1252,15 @@ impl Model {
         }
         let values = self.form(mode).clone();
         match tools::argv(&self.workspace, mode, &values) {
-            Ok(args) => self.start_tool(mode.id.to_string(), &args),
+            Ok(args) => {
+                let label = tools::title_of(mode.id).unwrap_or(mode.label).to_string();
+                self.start_tool(
+                    mode.id.to_string(),
+                    label,
+                    &args,
+                    tools::secret_env(mode, &values),
+                );
+            }
             Err(note) => self.tool_note = Some(note),
         }
     }
@@ -1142,21 +1294,46 @@ impl Model {
                 let mut args = self.global();
                 args.push(name.clone());
                 args.extend(words);
-                self.start_tool(format!("more:{name}"), &args);
+                self.start_tool(format!("more:{name}"), format!("beast {name}"), &args, Vec::new());
             }
             Err(note) => self.tool_note = Some(note),
         }
     }
 
-    fn start_tool(&mut self, key: String, args: &[String]) {
+    /// Start a tool in its own slot, beside a task that may be running. `env` is
+    /// given to the child only: it is not in `args`, so not in the preview or the card.
+    fn start_tool(
+        &mut self,
+        key: String,
+        label: String,
+        args: &[String],
+        env: Vec<(String, String)>,
+    ) {
+        let Some(binary) = self.located.path.clone() else { return };
         self.tool_note = None;
         self.tool_run = Some(ToolRun {
             key,
+            label,
             command: preview(&self.located, args),
             text: "Waiting for beast output…".into(),
             human: None,
         });
-        self.begin(Kind::Tool, args);
+        self.tool_secret = env.first().map(|(_, value)| value.clone());
+        self.tool_job = Some(Job::spawn_with_env(&binary, args, &self.workspace, &env));
+    }
+
+    /// The name of the tool that is running now, for the top bar.
+    #[must_use]
+    pub fn running_tool(&self) -> Option<&str> {
+        let run = self.tool_run.as_ref().filter(|run| run.running())?;
+        self.tool_job.is_some().then_some(run.label.as_str())
+    }
+
+    /// Ask the running tool to stop. A task that is running is left alone.
+    pub fn cancel_tool(&self) {
+        if let Some(job) = &self.tool_job {
+            job.cancel();
+        }
     }
 
     /// Open a dialog for a field of a form. Its answer is written into the field.
@@ -1231,7 +1408,6 @@ impl Model {
             Kind::Subscriptions => "Reading subscriptions…",
             Kind::Connect => "Running beast connect…",
             Kind::Run => "Running beast run…",
-            Kind::Tool => "Running a tool…",
         })
     }
 
@@ -1366,65 +1542,120 @@ impl Model {
         self.ran = false;
         self.auto_selected = true;
         self.changes = Changes::default();
+        self.git_stale();
+    }
+
+    /// What is on screen no longer matches what `git` was asked: drop any answer
+    /// still on its way, and read again at the next tick.
+    fn git_stale(&mut self) {
+        self.git_generation += 1;
         self.git_seen = usize::MAX;
     }
 
-    /// Read the branch, `git status` and the selected diff now.
+    /// Ask for the branch, `git status` and the selected diff. `git` runs on its
+    /// own thread; [`Model::tick`] applies the answer when it arrives. A second
+    /// request while one is running waits for it instead of starting another.
     pub fn refresh_git(&mut self) {
         self.git_checked = Some(Instant::now());
-        self.branch = git::branch(&self.workspace);
+        if self.git_refreshing {
+            self.git_pending = true;
+            return;
+        }
         let edited = self.watch.as_ref().map(|w| edited_paths(&w.events)).unwrap_or_default();
-        let status = git::status(&self.workspace)
-            .map(|text| parse_status(&text, &git::prefix(&self.workspace)));
-        self.changes.files = changed_files(&edited, status.as_deref().ok());
-        self.changes.note = status.err().map(|_| {
-            "This folder is not a git repository, so there is no diff to show.".to_string()
-        });
         let wanted = self.changes.selected.clone();
-        let kept = wanted.filter(|path| self.changes.files.iter().any(|file| &file.path == path));
-        // With nothing picked, show the first file git sees a difference in.
-        let first = self
-            .changes
-            .files
-            .iter()
-            .find(|file| !matches!(file.state, ChangeState::Unchanged | ChangeState::Unknown))
-            .map(|file| file.path.clone());
-        match kept.or(first) {
-            Some(path) => self.select_change(&path),
-            None => {
-                self.changes.selected = None;
-                self.changes.diff = None;
-                self.changes.raw.clear();
+        self.spawn_git(GitWork::Refresh { edited, wanted });
+    }
+
+    fn spawn_git(&mut self, work: GitWork) {
+        if matches!(work, GitWork::Refresh { .. }) {
+            self.git_refreshing = true;
+        }
+        self.git_inflight += 1;
+        let (workspace, generation) = (self.workspace.clone(), self.git_generation);
+        let tx = self.git_tx.clone();
+        std::thread::spawn(move || {
+            let body = run_git(&workspace, work);
+            // The model may be gone by now; then nobody wants the answer.
+            let _ = tx.send(GitReply { generation, workspace, body });
+        });
+    }
+
+    /// Whether `git` is still working for the Changes panel.
+    #[must_use]
+    pub fn git_busy(&self) -> bool {
+        self.git_inflight > 0 || self.git_pending
+    }
+
+    /// Take the answers that arrived. One that was asked before the workspace,
+    /// the session or the selection changed is dropped, and a dropped refresh is asked again.
+    fn poll_git(&mut self) {
+        while let Ok(reply) = self.git_rx.try_recv() {
+            self.git_inflight = self.git_inflight.saturating_sub(1);
+            let refresh = matches!(reply.body, GitBody::Refresh { .. });
+            if refresh {
+                self.git_refreshing = false;
             }
+            if reply.generation != self.git_generation || reply.workspace != self.workspace {
+                self.git_pending |= refresh;
+                continue;
+            }
+            match reply.body {
+                GitBody::Refresh { branch, files, note, picked } => {
+                    self.branch = branch;
+                    self.changes.files = files;
+                    self.changes.note = note;
+                    match picked {
+                        Some((path, shown)) => {
+                            self.changes.selected = Some(path);
+                            self.show(shown);
+                        }
+                        None => {
+                            self.changes.selected = None;
+                            self.changes.diff = None;
+                            self.changes.raw.clear();
+                        }
+                    }
+                }
+                GitBody::Diff { path, shown } => {
+                    if self.changes.selected.as_deref() == Some(path.as_str()) {
+                        self.show(shown);
+                    }
+                }
+            }
+        }
+        if self.git_pending && !self.git_refreshing {
+            self.git_pending = false;
+            self.refresh_git();
         }
     }
 
-    /// Show the diff of `path`, which is one of the changed files.
+    fn show(&mut self, shown: Shown) {
+        self.changes.diff = shown.diff;
+        self.changes.raw = shown.raw;
+        if shown.note.is_some() || self.changes.diff.is_some() {
+            self.changes.note = shown.note;
+        }
+    }
+
+    /// Show the diff of `path`, which is one of the changed files. The diff is
+    /// read on a thread; until it arrives the panel says so.
     pub fn select_change(&mut self, path: &str) {
         self.changes.selected = Some(path.to_string());
         let state = self.changes.files.iter().find(|file| file.path == path).map(|f| f.state);
         self.changes.diff = None;
         self.changes.raw.clear();
+        // An answer for the file shown before is no longer wanted.
+        self.git_generation += 1;
         match state {
-            Some(ChangeState::Unknown) => {}
-            Some(ChangeState::Unchanged) => {
-                self.changes.note = Some("Git sees no difference from the last commit.".into());
-            }
+            Some(ChangeState::Unknown) | None => {}
             Some(state) => {
-                match git::diff(&self.workspace, path, state == ChangeState::Untracked) {
-                    Ok(text) if !text.trim().is_empty() => {
-                        self.changes.diff = Some(parse_diff(&text));
-                        self.changes.raw = text;
-                    }
-                    Ok(_) => self.changes.note = Some("Git printed no difference.".into()),
-                    Err(error) => self.changes.note = Some(format!("git diff failed: {error}")),
-                }
+                self.changes.note = Some("Reading the diff…".into());
+                self.spawn_git(GitWork::Diff { path: path.to_string(), state });
             }
-            None => {}
         }
     }
 
-    /// Ask the running process to stop.
+    /// Ask the running task (or subscriptions read) to stop. A tool is left alone; see [`Model::cancel_tool`].
     pub fn cancel(&self) {
         if let Some((_, job)) = &self.job {
             job.cancel();
@@ -1561,7 +1792,7 @@ impl Model {
         self.selected_session = Some(id.to_string());
         self.watch_note = None;
         self.pending_task = None;
-        self.git_seen = usize::MAX;
+        self.git_stale();
         match Watch::open(&self.workspace, id) {
             Ok(mut watch) => {
                 if let Err(error) = watch.poll() {
@@ -1581,11 +1812,15 @@ impl Model {
     pub fn tick(&mut self) -> bool {
         self.poll_picker();
         self.poll_job();
+        self.poll_tool();
+        self.poll_git();
         if self.last_refresh.is_none_or(|at| at.elapsed() >= SESSION_REFRESH) {
             self.refresh_sessions();
         }
         self.poll_probes();
         let mut live = self.job.is_some()
+            || self.tool_job.is_some()
+            || self.git_busy()
             || self.picker.is_open()
             || self.commands_job.is_some()
             || self.help_job.is_some();
@@ -1633,28 +1868,45 @@ impl Model {
                     self.apply_subscriptions(&output);
                 }
             }
-            Kind::Tool => {
-                if let Some(run) = &mut self.tool_run {
-                    let clean = Output {
-                        stdout: strip_ansi(&output.stdout),
-                        stderr: strip_ansi(&output.stderr),
-                        ..output.clone()
-                    };
-                    if finished {
-                        run.text = final_text(&clean);
-                        run.human = Some(describe_tool(&run.key, &clean));
-                    } else {
-                        run.text = live_text(&clean);
-                    }
-                }
-            }
         }
         if finished {
             self.job = None;
             // Read the list before forgetting the run, so a fast run's session is still found.
             self.refresh_sessions();
             self.before_run = None;
-            self.git_seen = usize::MAX;
+            self.git_stale();
+        }
+    }
+
+    /// Read the tool's output so far, or its end. The secret, if the tool had one,
+    /// is cut out of the text first, so a command that echoes it shows only dots.
+    fn poll_tool(&mut self) {
+        let Some(job) = &self.tool_job else { return };
+        let (output, finished) = (job.snapshot(), job.is_finished());
+        let secret = self.tool_secret.clone();
+        if let Some(run) = &mut self.tool_run {
+            let clean = |text: &str| redact(&strip_ansi(text), secret.as_deref());
+            let clean = Output {
+                stdout: clean(&output.stdout),
+                stderr: clean(&output.stderr),
+                launch_error: output
+                    .launch_error
+                    .as_deref()
+                    .map(|text| redact(text, secret.as_deref())),
+                ..output
+            };
+            if finished {
+                run.text = final_text(&clean);
+                run.human = Some(describe_tool(&run.key, &clean));
+            } else {
+                run.text = live_text(&clean);
+            }
+        }
+        if finished {
+            self.tool_job = None;
+            self.tool_secret = None;
+            self.refresh_sessions();
+            self.git_stale();
         }
     }
 
@@ -2260,6 +2512,14 @@ pub fn shell_quote(value: &str) -> String {
     }
 }
 
+/// `text` with every copy of `secret` replaced by dots.
+fn redact(text: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(secret) if !secret.is_empty() => text.replace(secret, "••••••••"),
+        _ => text.to_string(),
+    }
+}
+
 fn bound(text: &str) -> String {
     if text.chars().count() <= OUTPUT_LIMIT {
         return text.to_string();
@@ -2618,6 +2878,10 @@ mod tests {
             ("workers-list", 0, "{\"workers\": [{}]}", "", ok, "1 worker registered"),
             ("workers-jobs", 0, "{\"jobs\": []}", "", ok, "No jobs"),
             ("workers-jobs", 0, "{\"jobs\": [{}, {}]}", "", ok, "2 jobs were sent"),
+            ("workers-serve", 0, "{\"listening\": \"127.0.0.1:7878\"}\n", "", ok, "The worker stopped"),
+            ("workers-register", 0, "{\"id\": \"w1\", \"addr\": \"127.0.0.1:7878\"}", "", ok, "Worker registered"),
+            ("workers-submit", 0, "{\"verdict\": \"verified\", \"result_dir\": \"/w/.beast/dist/results/j1\"}", "", ok, "verdict is verified"),
+            ("workers-submit", 1, "{\"verdict\": \"rejected\"}", "", bad, "verdict is rejected"),
             ("bench-run", 0, "pass rate 100.0% (3 passed, 0 failed, 0 errored of 3); a pass is the verified verdict only\n", "", ok, "Pass rate 100.0% (3 passed, 0 failed"),
             ("bench-run", 0, "pass rate 66.7% (2 passed, 1 failed, 0 errored of 3); a pass is\n", "", hmm, "Pass rate 66.7%"),
             ("bench-run", 1, "pass rate 66.7%\n", "", hmm, "A run failed"),
@@ -2657,6 +2921,9 @@ mod tests {
             "tasks-list",
             "workers-list",
             "workers-jobs",
+            "workers-serve",
+            "workers-register",
+            "workers-submit",
             "bench-run",
             "bench-compare",
             "debug-script",
@@ -2761,7 +3028,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(model.tool_run.as_ref().unwrap().running());
-        model.cancel();
+        model.cancel_tool();
         while model.tool_run.as_ref().unwrap().running() {
             assert!(start.elapsed() < Duration::from_secs(20), "Stop did not end it");
             model.tick();
@@ -3166,19 +3433,262 @@ mod tests {
         let dir = repo();
         let mut model = Model::new(dir.path().to_path_buf(), Located::default());
         model.refresh_git();
+        settle_git(&mut model);
         assert_eq!(model.branch.as_deref(), Some("main"));
         assert!(model.changes.files.is_empty(), "no session, no session files");
         model.changes.files = vec![Changed { path: "a.txt".into(), state: ChangeState::Modified }];
         model.select_change("a.txt");
+        assert_eq!(model.changes.note.as_deref(), Some("Reading the diff…"));
+        settle_git(&mut model);
         assert_eq!(model.changes.diff.as_ref().map(|d| (d.added, d.removed)), Some((2, 1)));
+        assert_eq!(model.changes.note, None, "the waiting note goes when the diff arrives");
         // With nothing picked, a refresh shows the first changed file.
         model.changes.selected = None;
         model.changes.diff = None;
         model.refresh_git();
+        settle_git(&mut model);
         assert_eq!(model.changes.selected, None, "no session files, so nothing to pick");
         assert!(model.changes.raw.is_empty() && model.changes.diff.is_none());
         model.new_task();
         assert!(model.changes.files.is_empty() && model.changes.diff.is_none());
+    }
+
+    /// Tick until `git` has nothing left to report.
+    fn settle_git(model: &mut Model) {
+        model.tick();
+        let start = Instant::now();
+        while model.git_busy() {
+            assert!(start.elapsed() < Duration::from_secs(20), "git did not answer");
+            model.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        model.tick();
+    }
+
+    #[test]
+    fn git_runs_off_the_window_thread_and_a_stale_answer_is_dropped() {
+        let dir = repo();
+        let mut model = Model::new(dir.path().to_path_buf(), Located::default());
+        model.refresh_git();
+        // The request returned at once, and nothing is applied except by a tick.
+        assert_eq!(model.branch, None);
+        assert!(model.git_busy());
+        settle_git(&mut model);
+        assert_eq!(model.branch.as_deref(), Some("main"));
+
+        let reply = |generation: u64, workspace: PathBuf, branch: &str| GitReply {
+            generation,
+            workspace,
+            body: GitBody::Refresh {
+                branch: Some(branch.into()),
+                files: Vec::new(),
+                note: None,
+                picked: None,
+            },
+        };
+        // An answer asked before the selection or session changed is dropped, and asked again.
+        let old = model.git_generation;
+        model.git_stale();
+        model.git_inflight += 1;
+        model.git_refreshing = true;
+        let stale = reply(old, model.workspace.clone(), "stale");
+        model.git_tx.send(stale).unwrap();
+        model.poll_git();
+        assert_ne!(model.branch.as_deref(), Some("stale"));
+        settle_git(&mut model);
+        assert_eq!(model.branch.as_deref(), Some("main"), "the dropped refresh was run again");
+        // So is an answer for another workspace.
+        model.git_inflight += 1;
+        let elsewhere = reply(model.git_generation, PathBuf::from("/elsewhere"), "other");
+        model.git_tx.send(elsewhere).unwrap();
+        model.poll_git();
+        assert_eq!(model.branch.as_deref(), Some("main"));
+        // A current one is applied.
+        model.git_inflight += 1;
+        let fresh = reply(model.git_generation, model.workspace.clone(), "fresh");
+        model.git_tx.send(fresh).unwrap();
+        model.poll_git();
+        assert_eq!(model.branch.as_deref(), Some("fresh"));
+    }
+
+    #[test]
+    fn a_diff_asked_for_and_then_replaced_by_another_choice_is_not_shown() {
+        let dir = repo();
+        let mut model = Model::new(dir.path().to_path_buf(), Located::default());
+        // The first tick reads git once; let that finish before choosing files by hand.
+        settle_git(&mut model);
+        model.changes.files = vec![
+            Changed { path: "a.txt".into(), state: ChangeState::Modified },
+            Changed { path: "sub/deep.txt".into(), state: ChangeState::Modified },
+        ];
+        model.select_change("a.txt");
+        model.select_change("sub/deep.txt");
+        settle_git(&mut model);
+        assert_eq!(model.changes.selected.as_deref(), Some("sub/deep.txt"));
+        let diff = model.changes.diff.as_ref().expect("the second file's diff");
+        assert_eq!((diff.added, diff.removed), (1, 1), "a.txt would be (2, 1)");
+    }
+
+    /// A stand-in for `beast` that records its pid under the name of the command
+    /// it was given, prints a line, and sleeps. `exec` makes the pid the sleeper's.
+    fn sleeping_beast(dir: &std::path::Path) -> Located {
+        let script = dir.join("beast");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in run|sbom) name=$a;; esac; done\n\
+             echo $$ > \"$(dirname \"$0\")/$name.pid\"\necho \"started $name\"\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        Located { path: Some(script), ..Located::default() }
+    }
+
+    fn alive(pid: i32) -> bool {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+    }
+
+    fn pid_of(model: &mut Model, dir: &std::path::Path, name: &str) -> i32 {
+        let start = Instant::now();
+        let file = dir.join(format!("{name}.pid"));
+        loop {
+            model.tick();
+            if let Some(pid) =
+                std::fs::read_to_string(&file).ok().and_then(|text| text.trim().parse().ok())
+            {
+                return pid;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "{name} never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn tick_until(model: &mut Model, what: &str, done: impl Fn(&Model) -> bool) {
+        let start = Instant::now();
+        while !done(model) {
+            assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+            model.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_task_and_a_tool_run_at_once_and_each_stop_ends_only_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut model = Model::new(dir.path().to_path_buf(), sleeping_beast(dir.path()));
+        let sbom = crate::tools::mode_by_id("sbom").unwrap();
+        model.task_text = "keep going".into();
+        model.run_task();
+        assert!(model.running());
+        // A task does not block a tool, and a tool does not block the composer's reason.
+        assert_eq!(model.tool_block_reason(), None);
+        model.run_tool(sbom);
+        assert_eq!(model.tool_note, None);
+        assert_eq!(model.running_tool(), Some("Bill of materials"));
+        let (task_pid, tool_pid) =
+            (pid_of(&mut model, dir.path(), "run"), pid_of(&mut model, dir.path(), "sbom"));
+        assert_ne!(task_pid, tool_pid);
+        tick_until(&mut model, "no output from the tool", |m| {
+            m.tool_run.as_ref().is_some_and(|run| run.text.contains("started sbom"))
+        });
+        assert!(alive(task_pid) && alive(tool_pid), "both run at the same time");
+        assert!(model.running(), "starting the tool did not stop the task");
+        // A second tool waits for the first: one tool at a time.
+        assert!(model.tool_block_reason().is_some());
+
+        // Stop the tool: the task goes on.
+        model.cancel_tool();
+        tick_until(&mut model, "the tool did not stop", |m| m.running_tool().is_none());
+        assert!(!alive(tool_pid) && alive(task_pid), "Stop on the tool ended the task");
+        assert!(model.running());
+        let human = model.tool_run.as_ref().unwrap().human.clone().unwrap();
+        assert_eq!(human.headline, "Stopped: you cancelled it");
+
+        // Run the tool again, then stop the task: the tool goes on.
+        std::fs::remove_file(dir.path().join("sbom.pid")).unwrap();
+        model.run_tool(sbom);
+        let tool_pid = pid_of(&mut model, dir.path(), "sbom");
+        model.cancel();
+        tick_until(&mut model, "the task did not stop", |m| !m.running());
+        assert!(!alive(task_pid) && alive(tool_pid), "Stop on the task ended the tool");
+        assert_eq!(model.running_tool(), Some("Bill of materials"));
+        assert_eq!(model.run_status.as_ref().unwrap().headline, "Stopped: you cancelled the run");
+        model.cancel_tool();
+        tick_until(&mut model, "the tool did not stop", |m| m.running_tool().is_none());
+        assert!(!alive(tool_pid));
+    }
+
+    #[test]
+    fn a_tool_finishing_does_not_forget_the_task_that_is_still_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut model = Model::new(dir.path().to_path_buf(), sleeping_beast(dir.path()));
+        model.task_text = "keep going".into();
+        model.run_task();
+        assert!(model.before_run.is_some());
+        model.run_tool(crate::tools::mode_by_id("sbom").unwrap());
+        pid_of(&mut model, dir.path(), "sbom");
+        model.cancel_tool();
+        tick_until(&mut model, "the tool did not stop", |m| m.running_tool().is_none());
+        assert!(model.before_run.is_some(), "the task still waits to find its session");
+        model.cancel();
+        tick_until(&mut model, "the task did not stop", |m| !m.running());
+    }
+
+    #[test]
+    fn a_shared_secret_reaches_the_child_but_appears_in_no_preview_card_or_output() {
+        const SECRET: &str = "never-show-0123456789-abcdef";
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("beast");
+        // Echoes its arguments, whether the variable arrived, the secret itself on
+        // both streams (as a careless program might) and then fails.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho \"argv: $*\"\necho \"length: ${#BEAST_GUI_SHARED_SECRET}\"\n\
+             echo \"leak: $BEAST_GUI_SHARED_SECRET\"\necho \"leak: $BEAST_GUI_SHARED_SECRET\" >&2\nexit 2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let located = Located { path: Some(script), ..Located::default() };
+        let mut model = Model::new(dir.path().to_path_buf(), located);
+        let mode = crate::tools::mode_by_id("workers-register").unwrap();
+        let mut values = crate::tools::defaults(mode, None);
+        values[0] = "127.0.0.1:7878".into();
+        values[1] = SECRET.into();
+        *model.form(mode) = values;
+        let will_run = model.tool_command(mode).unwrap();
+        assert!(!will_run.contains(SECRET), "{will_run}");
+        assert!(
+            will_run.ends_with(
+                "workers register --addr 127.0.0.1:7878 --secret-env BEAST_GUI_SHARED_SECRET"
+            ),
+            "{will_run}"
+        );
+        model.run_tool(mode);
+        assert_eq!(model.tool_note, None);
+        tick_until(&mut model, "the tool did not finish", |m| {
+            m.tool_run.as_ref().is_some_and(|run| !run.running())
+        });
+        let run = model.tool_run.clone().unwrap();
+        // The child did get the secret (its length arrived), so the test is not empty.
+        assert!(run.text.contains(&format!("length: {}", SECRET.len())), "{}", run.text);
+        assert!(run.text.contains("argv: --workspace"), "{}", run.text);
+        assert!(run.text.contains("--secret-env BEAST_GUI_SHARED_SECRET"), "{}", run.text);
+        assert!(run.text.contains("leak: ••••••••"), "{}", run.text);
+        // Nothing the window can show or log holds the text.
+        assert!(!format!("{run:?}").contains(SECRET), "{run:?}");
+        assert!(!will_run.contains(SECRET) && !run.command.contains(SECRET));
+        assert!(model.tool_secret.is_none(), "the secret is forgotten when the tool ends");
+        // A form with no secret, or a short one, is refused and says nothing of it.
+        let mut short = crate::tools::defaults(mode, None);
+        short[0] = "127.0.0.1:7878".into();
+        short[1] = "short".into();
+        *model.form(mode) = short;
+        model.run_tool(mode);
+        assert_eq!(
+            model.tool_note.as_deref(),
+            Some("Shared secret must be at least 16 characters long.")
+        );
     }
 
     #[test]
