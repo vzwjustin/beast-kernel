@@ -4134,6 +4134,109 @@ fn merge_reports_two_edits_to_one_function_with_the_symbol_and_both_hunks_and_wr
     assert!(!inside.exists());
 }
 
+/// What `beast merge --verify` printed as JSON, with the exit code.
+fn merge_verify(
+    dir: &std::path::Path,
+    base: &str,
+    extra: &[&str],
+) -> (Option<i32>, serde_json::Value) {
+    let mut args = vec!["--json", "merge", base, "ours", "theirs", "--verify"];
+    args.extend_from_slice(extra);
+    let output = beast(dir, &args);
+    (output.status.code(), json_of(&output))
+}
+
+#[test]
+fn merge_verify_builds_the_merged_tree_and_calls_it_clean_only_when_the_check_passes() {
+    let ours = MERGE_BASE_LIB.replace("    1\n", "    10\n");
+    let theirs = MERGE_BASE_LIB.replace("    3\n", "    30\n");
+    let (dir, base) = merge_repo(&ours, &theirs);
+    assert!(beast(dir.path(), &["init"]).status.success());
+    // Both sides' edits are in the merged tree and neither is in the other side's, so a
+    // command that needs both is a check of the merged tree and not of `ours`.
+    let both = "grep -q '    10' lib.rs && grep -q '    30' lib.rs";
+
+    // No command and no contract: the text merge is clean, and it is not called clean.
+    let (code, report) = merge_verify(dir.path(), &base, &[]);
+    assert_eq!((code, report["clean"].as_bool()), (Some(1), Some(true)), "{report}");
+    assert_eq!(report["verify"]["status"], "unchecked", "{report}");
+    assert!(report["verify"]["reason"].as_str().unwrap().contains("nothing was built"));
+
+    // A passing command: verified, exit 0, and the branch is written.
+    let (code, report) =
+        merge_verify(dir.path(), &base, &["--test-command", both, "--branch", "combined"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["verify"]["status"], "verified", "{report}");
+    assert_eq!(report["verify"]["commands"][0]["exit_code"], 0);
+    assert_eq!(report["branch"], "combined");
+    let text =
+        beast(dir.path(), &["merge", &base, "ours", "theirs", "--verify", "--test-command", both]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("clean and verified;"), "{text}");
+
+    // A command that fails on the merged tree: failed, exit 1, the output is kept, and
+    // nothing is written although the text merge had no conflict.
+    let failing = "echo 'FAILED: type mismatch'; exit 3";
+    let (code, report) =
+        merge_verify(dir.path(), &base, &["--test-command", failing, "--branch", "broken"]);
+    assert_eq!((code, report["clean"].as_bool()), (Some(1), Some(true)), "{report}");
+    assert_eq!(report["verify"]["status"], "failed", "{report}");
+    assert_eq!(report["verify"]["commands"][0]["exit_code"], 3);
+    assert!(report["verify"]["commands"][0]["output_tail"].as_str().unwrap().contains("FAILED"));
+    assert!(report["not_written"].as_str().unwrap().contains("not verified"), "{report}");
+    assert!(git_stdout(dir.path(), &["branch", "--list", "broken"]).is_empty());
+    let text = beast(
+        dir.path(),
+        &["merge", &base, "ours", "theirs", "--verify", "--test-command", failing],
+    );
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("NOT clean: the merged tree is failed"), "{text}");
+    assert!(!text.contains("clean and verified"), "{text}");
+
+    // The workspace's standing contract is used when no command is given.
+    std::fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
+    std::fs::write(
+        dir.path().join("contracts/protected/gate.toml"),
+        format!(
+            "id = \"gate\"\n[[requirements]]\ntype = \"command\"\nid = \"both-edits\"\n\
+             command = \"{both}\"\nexpect_exit = 0\n"
+        ),
+    )
+    .unwrap();
+    let (code, report) = merge_verify(dir.path(), &base, &[]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["verify"]["commands"][0]["source"], "gate/both-edits", "{report}");
+
+    // The check runs under the run's policy: with exec denied nothing is run, and that is
+    // `unchecked`, not a pass.
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("deny = []", "deny = [\"exec\"]")).unwrap();
+    let (code, report) = merge_verify(dir.path(), &base, &["--test-command", "true"]);
+    assert_eq!(code, Some(1), "{report}");
+    assert_eq!(report["verify"]["status"], "unchecked", "{report}");
+    assert!(report["verify"]["reason"].as_str().unwrap().contains("Exec is not granted"));
+    std::fs::write(&config, text).unwrap();
+
+    // A conflict has no merged tree to check.
+    let (dir, base) = merge_repo(
+        &MERGE_BASE_LIB.replace("pub fn two() -> i32 {", "pub fn two() -> i64 {"),
+        &MERGE_BASE_LIB.replace("    2\n", "    20\n"),
+    );
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let (code, report) = merge_verify(dir.path(), &base, &["--test-command", "true"]);
+    assert_eq!((code, report["clean"].as_bool()), (Some(1), Some(false)), "{report}");
+    assert_eq!(report["verify"]["status"], "unchecked");
+    assert!(report["verify"]["commands"].as_array().unwrap().is_empty());
+
+    // `--test-command` alone is refused, and no scratch worktree is left behind.
+    assert!(!beast(dir.path(), &["merge", &base, "ours", "theirs", "--test-command", "true"])
+        .status
+        .success());
+    let left = std::fs::read_dir(dir.path().join(".beast/worktrees")).map_or(0, Iterator::count);
+    assert_eq!(left, 0);
+}
+
 #[test]
 fn compete_says_which_candidates_can_be_merged_and_which_collide_in_a_definition() {
     let dir = tempfile::tempdir().unwrap();
@@ -4180,6 +4283,62 @@ fn compete_says_which_candidates_can_be_merged_and_which_collide_in_a_definition
         text.contains("merge check: first and second both change lib.rs and can be merged"),
         "{text}"
     );
+}
+
+#[test]
+fn compete_is_blocked_by_a_merge_conflict_only_when_the_setting_is_turned_on() {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+    std::fs::write(dir.path().join("lib.rs"), MERGE_BASE_LIB).unwrap();
+    commit_all(dir.path(), "base");
+    assert!(beast(dir.path(), &["init"]).status.success());
+    for (name, line, from, to) in
+        [("first", 2, "1", "10"), ("second", 8, "3", "30"), ("third", 2, "1", "11")]
+    {
+        std::fs::write(
+            dir.path().join(format!("{name}.diff")),
+            format!("--- a/lib.rs\n+++ b/lib.rs\n@@ -{line} +{line} @@\n-    {from}\n+    {to}\n"),
+        )
+        .unwrap();
+    }
+    let compete = |pair: [&str; 2]| {
+        let output =
+            beast(dir.path(), &["--json", "compete", "--test-command", "true", pair[0], pair[1]]);
+        (output.status.code(), json_of(&output))
+    };
+
+    // Default: the conflict is reported and the run is still accepted.
+    let (code, report) = compete(["first.diff", "third.diff"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["merge_check"]["pairs"][0]["clean"], false);
+    assert!(report["blocked"].is_null(), "{report}");
+
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("block_on_merge_conflict = false"), "off unless asked: {text}");
+    std::fs::write(
+        &config,
+        text.replace("block_on_merge_conflict = false", "block_on_merge_conflict = true"),
+    )
+    .unwrap();
+
+    let (code, report) = compete(["first.diff", "third.diff"]);
+    assert_eq!(code, Some(1), "{report}");
+    assert!(
+        report["blocked"].as_str().unwrap().contains("first and third conflict in lib.rs"),
+        "{report}"
+    );
+    assert!(report["winner"].is_string(), "a candidate still verified: {report}");
+    let text =
+        beast(dir.path(), &["compete", "--test-command", "true", "first.diff", "third.diff"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("blocked by [agents] block_on_merge_conflict:"), "{text}");
+
+    // Candidates that merge cleanly are not blocked.
+    let (code, report) = compete(["first.diff", "second.diff"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert!(report["blocked"].is_null(), "{report}");
 }
 
 /// Ten commits `c0` to `c9`. Each rewrites `app.txt` to `state_of(index)` and

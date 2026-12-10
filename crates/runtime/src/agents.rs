@@ -1063,8 +1063,29 @@ async fn settle_all(
                     .iter()
                     .map(|landed| (landed.agent.clone(), landed.paths.clone()))
                     .collect();
-                let change = settle(parent, role, &report, state, diff, &hidden).await?;
-                let mut merge_note = None;
+                // With `block_on_merge_conflict` the check runs before the change is applied,
+                // and a conflict with an earlier change of the batch stops it.
+                let checked_first = parent.config.agents.block_on_merge_conflict
+                    && role.writes()
+                    && state == AgentState::Done
+                    && !matches!(report.status, TaskStatus::Rejected)
+                    && !text.trim().is_empty();
+                let early = if checked_first {
+                    merge_note_for(parent, child, &text, &hidden_changes)
+                } else {
+                    None
+                };
+                let change = match early.as_ref().filter(|note| note.conflict) {
+                    Some(note) => Change::NotApplied {
+                        reason: format!(
+                            "blocked by the merge check ([agents] block_on_merge_conflict): {}",
+                            note.text
+                        ),
+                        diff: text.clone(),
+                    },
+                    None => settle(parent, role, &report, state, diff, &hidden).await?,
+                };
+                let mut merge_note = early.as_ref().map(|note| note.text.clone());
                 let mut outcome = Settled {
                     satisfied: state == AgentState::Done,
                     why_not: format!(
@@ -1079,7 +1100,10 @@ async fn settle_all(
                 match &change {
                     Change::Applied(files) => {
                         outcome.changes = format!("applied to the workspace: {}", file_list(files));
-                        merge_note = merge_note_for(parent, child, &text, &hidden_changes);
+                        if !checked_first {
+                            merge_note = merge_note_for(parent, child, &text, &hidden_changes)
+                                .map(|note| note.text);
+                        }
                         applied.push(Landed {
                             agent: agent.to_string(),
                             paths,
@@ -1371,14 +1395,16 @@ struct Landed {
 ///
 /// A diff is merged against the commit its agent's worktree was made at, so a
 /// change made on top of other agents' changes is not checked, and the note
-/// says so. Both changes were already applied; this only tells the parent that
-/// they edit the same definition (or the same lines) and should be read together.
+/// says so. By default this only tells the parent that the two edit the same
+/// definition (or the same lines) and should be read together; with
+/// `[agents] block_on_merge_conflict` the caller asks first and does not apply
+/// a change whose note has `conflict` set.
 fn merge_note_for(
     parent: &Parent<'_>,
     child: &Child,
     diff: &str,
     earlier: &[&Landed],
-) -> Option<String> {
+) -> Option<MergeNote> {
     let mine = patch_target_paths(diff);
     let sharing: Vec<&&Landed> = earlier
         .iter()
@@ -1392,11 +1418,15 @@ fn merge_note_for(
         sharing.into_iter().partition(|landed| !landed.seeded);
     if child.base.is_some() || checkable.is_empty() {
         let who: Vec<&str> = seeded.iter().map(|landed| landed.agent.as_str()).collect();
-        return Some(format!(
-            "not done for {}: a diff made on top of other sub-agents' changes is not against \
-             one commit, so the two cannot be merged here",
-            if who.is_empty() { "this change".to_string() } else { who.join(", ") }
-        ));
+        // shortcut: a change that could not be checked never blocks; only a found conflict does.
+        return Some(MergeNote {
+            text: format!(
+                "not done for {}: a diff made on top of other sub-agents' changes is not against \
+                 one commit, so the two cannot be merged here",
+                if who.is_empty() { "this change".to_string() } else { who.join(", ") }
+            ),
+            conflict: false,
+        });
     }
     let mut items = vec![CompeteCandidate { name: child.agent.clone(), diff: diff.to_string() }];
     items.extend(
@@ -1407,7 +1437,7 @@ fn merge_note_for(
     );
     let check = check_diffs(parent.workspace, parent.policy, &worktree.revision, &items);
     if let Some(error) = &check.error {
-        return Some(format!("could not run: {error}"));
+        return Some(MergeNote { text: format!("could not run: {error}"), conflict: false });
     }
     let mut lines: Vec<String> = Vec::new();
     for item in &check.unchecked {
@@ -1430,7 +1460,15 @@ fn merge_note_for(
             ));
         }
     }
-    (!lines.is_empty()).then(|| lines.join("; "))
+    let conflict = check.pairs.iter().any(|pair| !pair.clean);
+    (!lines.is_empty()).then(|| MergeNote { text: lines.join("; "), conflict })
+}
+
+/// What the merge check of one change says.
+struct MergeNote {
+    text: String,
+    /// A pair of changes conflicts (not merely could not be checked).
+    conflict: bool,
 }
 
 /// A note naming the agents of the same batch that already changed a file

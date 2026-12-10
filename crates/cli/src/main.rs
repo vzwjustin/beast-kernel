@@ -490,7 +490,7 @@ enum Commands {
     /// ranked by change size, then by measured test duration. Nothing is applied to the workspace.
     /// For each pair of candidates that changed a common file it also runs a three-way merge of
     /// the two diffs and reports whether they conflict in a definition or in the same lines
-    /// (`merge_check`), without running `beast conflicts`. Exits 1 when none is verified. Test commands run directly on this machine, not in a
+    /// (`merge_check`), without running `beast conflicts`. Exits 1 when none is verified, or when `[agents] block_on_merge_conflict = true` is set in `.beast/config.toml` and two candidates conflict. Test commands run directly on this machine, not in a
     /// container or VM.
     Compete {
         /// Shell command run in each worktree, as `beast run --test-command` runs one.
@@ -534,7 +534,7 @@ enum Commands {
     /// to OURS. A file with a conflict is left as OURS has it. `--write-to` and `--branch` write
     /// the merged tree only to a new directory or a new branch you name, and only without
     /// conflicts. Renames are read as a delete and an add; a binary file, symlink or submodule
-    /// both sides changed is a conflict; a clean merge is not proof the code builds. Exits 1
+    /// both sides changed is a conflict; a clean merge is not proof the code builds (`--verify` builds or tests it). Exits 1
     /// when there is a conflict.
     Merge {
         /// The common ancestor (any revision `git` resolves).
@@ -551,6 +551,21 @@ enum Commands {
         /// not move to it.
         #[arg(long, value_name = "NAME")]
         branch: Option<String>,
+        /// After a clean merge, build or test the merged tree in the scratch worktree and
+        /// report verified, failed or unchecked. Without `--test-command` the command
+        /// requirements of `contracts/protected/*.toml` are run; with neither there is
+        /// nothing to run and the merge is reported unchecked, not clean. The commands run
+        /// through the same guarded path as the `shell` tool (Exec check, network isolation,
+        /// resource limits). `--write-to` and `--branch` write only a verified tree. Exits 1
+        /// unless the tree is clean and verified.
+        #[arg(long)]
+        verify: bool,
+        /// With `--verify`: the command to run with `sh -c`; it must exit 0.
+        #[arg(long, requires = "verify")]
+        test_command: Option<String>,
+        /// With `--verify`: seconds one command may run before it is killed (default 600).
+        #[arg(long, requires = "verify")]
+        timeout_secs: Option<u64>,
     },
     /// Find the first commit in `good..bad` where a test command starts failing.
     ///
@@ -1610,8 +1625,28 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             compete_command(&workspace, &test_command, &options, &diffs, cli.json)
         }
         Commands::Conflicts { diffs } => conflicts_command(&workspace, &diffs, cli.json),
-        Commands::Merge { base, ours, theirs, write_to, branch } => {
-            let args = merge::MergeArgs { base, ours, theirs, write_to, branch, json: cli.json };
+        Commands::Merge {
+            base,
+            ours,
+            theirs,
+            write_to,
+            branch,
+            verify,
+            test_command,
+            timeout_secs,
+        } => {
+            let timeout_secs = timeout_secs.unwrap_or(600);
+            let args = merge::MergeArgs {
+                base,
+                ours,
+                theirs,
+                write_to,
+                branch,
+                verify,
+                test_command,
+                timeout_secs,
+                json: cli.json,
+            };
             merge::merge_command(&workspace, &args)
         }
         Commands::Bisect { good, bad, test_command, timeout_secs } => {
@@ -1858,9 +1893,12 @@ fn compete_command(
                 );
             }
         }
+        if let Some(why) = &report.blocked {
+            println!("blocked by [agents] block_on_merge_conflict: {why}");
+        }
         println!("{}", report.note);
     }
-    Ok(u8::from(report.winner.is_none()))
+    Ok(u8::from(report.winner.is_none() || report.blocked.is_some()))
 }
 
 /// `beast fingerprint`: record a reference, compare two commands, or check one against a record.

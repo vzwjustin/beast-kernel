@@ -69,7 +69,8 @@ pub use genome::{
 };
 pub use merge::{
     check_diffs as check_diff_merges, merge_refs, Conflict as MergeConflict, DiffMergeCheck,
-    HunkView, MergeOptions, MergeReport, MergedFile, PairMerge, Unchecked,
+    HunkView, MergeCheck, MergeCommand, MergeOptions, MergeReport, MergeVerify, MergedFile,
+    PairMerge, Unchecked, VerifyStatus,
 };
 pub use package::{
     package, verify as package_verify, Checksum, PackageOptions, PackageReport, BUILD_TARGET,
@@ -251,6 +252,9 @@ pub struct PolicyConfig {
 /// `max_delegations` in `[budget]` caps the sub-agents of the whole run.
 /// `max_parallel` is how many sub-agents started by one model turn run at the
 /// same time; 0 or 1 runs them one at a time.
+/// `block_on_merge_conflict` (default false) makes the merge check of a batch
+/// stop a change instead of only reporting: a sub-agent change that conflicts
+/// with an earlier one of the batch (the same definition or lines) is not applied.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentsConfig {
@@ -258,11 +262,17 @@ pub struct AgentsConfig {
     pub roles: BTreeMap<AgentRole, RoleConfig>,
     #[serde(default = "default_max_parallel")]
     pub max_parallel: u32,
+    #[serde(default)]
+    pub block_on_merge_conflict: bool,
 }
 
 impl Default for AgentsConfig {
     fn default() -> Self {
-        Self { roles: BTreeMap::new(), max_parallel: default_max_parallel() }
+        Self {
+            roles: BTreeMap::new(),
+            max_parallel: default_max_parallel(),
+            block_on_merge_conflict: false,
+        }
     }
 }
 
@@ -1333,6 +1343,13 @@ mod agents_config_tests {
         assert_eq!(parse("[agents]\nmax_parallel = 4\n").unwrap().agents.max_parallel, 4);
         assert_eq!(parse("[agents]\nmax_parallel = 0\n").unwrap().agents.max_parallel, 0);
         assert!(parse("[agents]\nmax_parallel = -1\n").is_err());
+        assert!(!plain.agents.block_on_merge_conflict, "report-only unless asked");
+        assert!(
+            parse("[agents]\nblock_on_merge_conflict = true\n")
+                .unwrap()
+                .agents
+                .block_on_merge_conflict
+        );
 
         assert!(parse("[agents.roles.boss]\nmodel = \"x\"\n").is_err());
         assert!(parse("[agents]\nbogus = 1\n").is_err());
