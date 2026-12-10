@@ -456,7 +456,9 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
     let timeout = Duration::from_secs(
         arguments.get("timeout_secs").and_then(|value| value.as_u64()).unwrap_or(20).min(60),
     );
-    run_guarded_shell(context, command, timeout, None).unwrap_or_else(ToolOutput::error)
+    // A stop (a cancelled job, Ctrl-C) kills the command now, not when its limit ends it.
+    run_guarded_shell(context, command, timeout, context.stop.as_deref())
+        .unwrap_or_else(ToolOutput::error)
 }
 
 /// Run `command` exactly as the `shell` tool does: the same refusals, the same
@@ -2440,6 +2442,35 @@ diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-two\n+TWO\n"
             crate::run_guarded_shell(&context, "echo ok", Duration::from_secs(20), Some(&never))
                 .unwrap();
         assert_eq!((fine.exit_code, fine.content.trim()), (Some(0), "ok"), "{}", fine.content);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shell_tool_is_killed_by_the_contexts_stop_flag_not_by_its_time_limit() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut context = limited_context(&root, 0, 0, 0);
+        context.stop = Some(Arc::clone(&stop));
+        let began = Instant::now();
+        // The tool's own limit is 20 seconds; the stop must end it long before.
+        let output = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                crate::execute_tool(&context, "shell", &serde_json::json!({"command": "sleep 60"}))
+            });
+            std::thread::sleep(Duration::from_millis(500));
+            stop.store(true, Ordering::SeqCst);
+            handle.join().unwrap()
+        });
+        assert!(output.is_error, "{}", output.content);
+        assert!(output.content.contains("interrupted"), "{}", output.content);
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
     }
 
     #[cfg(unix)]

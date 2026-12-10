@@ -460,6 +460,93 @@ fn workers_cancel_stops_a_running_job_kills_its_processes_and_marks_it_cancelled
     }
 }
 
+/// Cancel a job that is running `command` as its contract command or as the shell tool,
+/// and return how long the submit took to end after the cancel.
+fn cancel_a_job_running(
+    contract_command: bool,
+    command: &str,
+    pid_file: &Path,
+) -> std::time::Duration {
+    let worker_dir = tempfile::tempdir().unwrap();
+    assert!(beast(worker_dir.path(), &["init"]).status.success());
+    let worker = serve(worker_dir.path(), &["--id", "stop-worker", "--allow-command", command]);
+    let coordinator = coordinator_with_script();
+    let root = coordinator.path();
+    register(root, &worker);
+
+    let mut args = vec!["--json".to_string(), "workers".into(), "submit".into()];
+    args.extend(["--task".into(), "stop me".into(), "--secret-env".into(), SECRET_VAR.into()]);
+    if contract_command {
+        std::fs::write(
+            root.join("hold.toml"),
+            format!(
+                "id = \"hold\"\n[[requirements]]\ntype = \"command\"\nid = \"hold\"\n\
+                 command = {}\nexpect_exit = 0\n",
+                serde_json::Value::String(command.to_string())
+            ),
+        )
+        .unwrap();
+        args.extend(["--script".into(), root.join("script.json").display().to_string()]);
+        args.extend(["--contract".into(), root.join("hold.toml").display().to_string()]);
+    } else {
+        std::fs::write(
+            root.join("tool.json"),
+            serde_json::json!([
+                {"type": "tool", "name": "shell", "arguments": {"command": command}},
+                {"type": "text", "text": "never reached"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        args.extend(["--script".into(), root.join("tool.json").display().to_string()]);
+    }
+    let mut submitted = Command::new(env!("CARGO_BIN_EXE_beast"))
+        .env(SECRET_VAR, SECRET)
+        .arg("--workspace")
+        .arg(root)
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("submit process");
+    let pid: u32 = wait_for("the command to start", || {
+        std::fs::read_to_string(pid_file).ok()?.trim().parse().ok()
+    });
+    assert!(alive(pid));
+    let jobs = json_of(&beast(root, &["--json", "workers", "jobs"]));
+    let job = jobs["jobs"][0]["id"].as_str().unwrap().to_string();
+    let cancelled =
+        json_of(&beast(root, &["--json", "workers", "cancel", &job, "--secret-env", SECRET_VAR]));
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    let asked = std::time::Instant::now();
+    // Far under the tool's 20 second limit and the command's own 120 seconds.
+    let status = loop {
+        if let Some(status) = submitted.try_wait().unwrap() {
+            break status;
+        }
+        if asked.elapsed() > std::time::Duration::from_secs(8) {
+            let _ = submitted.kill();
+            panic!("the cancelled job kept running its command");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let took = asked.elapsed();
+    assert!(!status.success());
+    wait_for("the command to be killed", || (!alive(pid)).then_some(()));
+    took
+}
+
+#[test]
+fn workers_cancel_stops_a_running_contract_command_and_a_running_shell_tool_at_once() {
+    let scratch = tempfile::tempdir().unwrap();
+    for (contract_command, name) in [(true, "contract"), (false, "tool")] {
+        let pid_file = scratch.path().join(format!("{name}.pid"));
+        let command = format!("echo $$ > {}; exec sleep 120", pid_file.display());
+        let took = cancel_a_job_running(contract_command, &command, &pid_file);
+        println!("{name} command: the submit ended {took:?} after the cancel");
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
         .arg("-C")

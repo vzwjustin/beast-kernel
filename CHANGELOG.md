@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix: a cancelled worker job stops its running command at once. The shell tool, the end-of-run contract command runner and the measured test commands now honour the run's stop flag; before, a cancel waited for the command or the shell tool's 20 second limit.
 - Batch: merge, compete, bisect, extensions, imports, debugging and the Linux app.
   - `beast merge` follows renames git detects, orders same-point insertions, and `--verify --contract FILE` runs a contract's commands and `file_contains` requirements on the merged tree; `beast compete --combine` lets `block_on_merge_conflict` block compete; intent scope is symbol-level from hunk headers; `beast verify` and the end of `beast run` run contract commands through the guarded shell.
   - `beast compete --sandbox/--timeout-secs` (bubblewrap, network cut, own build dir); `beast bisect --descend-merges/--record-session` and stop kills a bwrap command; task graphs take a graph-wide `[contract]`, a per-task `contract_file`, and reuse a verified identical earlier task.
