@@ -2,13 +2,19 @@
 //! and its recorded follow-ups name?
 //!
 //! The signal is text only. An instruction's scope is the path-like words in
-//! it (a word with a `/`, or a stem with an alphabetic extension); a symbol,
-//! a module name or a description is not seen. A changed file is in scope when
-//! a named path is that file, ends the file's path (a bare `engine.rs`
-//! matches that name in any directory) or is a directory it sits under.
-//! Nothing here asks a model, and nothing here understands meaning.
+//! it (a word with a `/`, or a stem with an alphabetic extension). A changed
+//! file is in scope when a named path is that file, ends the file's path (a
+//! bare `engine.rs` matches that name in any directory) or is a directory it
+//! sits under. When an instruction also names symbols (a backticked identifier
+//! or a word such as `parse()`), the scope narrows to them inside the files the
+//! change touches: a hunk whose header names a definition the instructions never
+//! name is flagged as `file::symbol`. The header's definition is the one git
+//! finds, the nearest unindented line above the hunk's first line (a context
+//! line counts) that starts with a definition keyword, so an edit to a method
+//! is reported as its `impl` or class, and an edit within the context lines of
+//! a definition's first line is reported as the definition above it. Nothing here asks a model, and nothing here understands meaning.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +27,9 @@ pub struct IntentVersion {
     /// nothing.
     pub mandatory: bool,
     pub paths: Vec<String>,
+    /// The identifiers the instruction names, from [`mentioned_symbols`].
+    #[serde(default)]
+    pub symbols: Vec<String>,
 }
 
 /// What a run recorded about its intent: the instruction versions and the
@@ -49,6 +58,9 @@ pub struct Widened {
 pub struct ScopeAssessment {
     /// The original scope: what version 1 names, plus the requirement's own.
     pub scope: Vec<String>,
+    /// The symbols the instructions in force name. When there are some, a hunk in
+    /// an in-scope file that edits another definition is in `outside`.
+    pub symbols: Vec<String>,
     pub changed: Vec<String>,
     pub widened: Vec<Widened>,
     pub outside: Vec<OutOfScope>,
@@ -79,6 +91,135 @@ pub fn mentioned_paths(text: &str) -> Vec<String> {
     found.into_iter().collect()
 }
 
+/// Identifiers an instruction names: a backticked identifier path such as
+/// `parse`, `Config::load` or `load()`, or a bare word ending in `()`. Each
+/// `::` or `.` segment counts. A path-like word (`engine.rs`) is not a symbol.
+pub fn mentioned_symbols(text: &str) -> Vec<String> {
+    let identifier = |word: &str| {
+        !word.is_empty()
+            && word.split(['.', ':']).all(|part| {
+                part.is_empty()
+                    || (part.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                        && part.chars().all(|c| c.is_alphanumeric() || c == '_'))
+            })
+            && !word.starts_with(['.', ':'])
+            && !word.ends_with(['.', ':'])
+            && mentioned_paths(word).is_empty()
+    };
+    let quoted = text.split('`').skip(1).step_by(2);
+    let called = text
+        .split(|c: char| c.is_whitespace() || "\"'`,;".contains(c))
+        .filter(|word| word.ends_with("()") || word.ends_with("();"));
+    let mut found = BTreeSet::new();
+    for word in quoted.chain(called) {
+        let word = word.trim().trim_end_matches(';').trim_end_matches("()");
+        if identifier(word) {
+            found
+                .extend(word.split(['.', ':']).filter(|part| !part.is_empty()).map(str::to_string));
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Definition keywords whose next identifier names the hunk's symbol.
+const DEFINITION_WORDS: [&str; 12] = [
+    "fn",
+    "struct",
+    "enum",
+    "trait",
+    "impl",
+    "mod",
+    "def",
+    "class",
+    "func",
+    "function",
+    "interface",
+    "type",
+];
+
+/// The words of `text`: runs of letters, digits and `_`, with where each starts.
+fn words(text: &str) -> Vec<(usize, &str)> {
+    let mut found = Vec::new();
+    let mut start = None;
+    for (at, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        match (start, c.is_alphanumeric() || c == '_') {
+            (None, true) => start = Some(at),
+            (Some(from), false) => {
+                found.push((from, &text[from..at]));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The text after a balanced `open`..`close` that `text` starts with (after
+/// spaces), or `text` when it does not start with `open`.
+fn after_group(text: &str, open: char, close: char) -> &str {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with(open) {
+        return text;
+    }
+    let mut depth = 0usize;
+    for (at, c) in trimmed.char_indices() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return &trimmed[at + 1..];
+            }
+        }
+    }
+    ""
+}
+
+/// The definition a hunk header's context text names: `two` for
+/// `pub fn two() -> i32 {`, `S` for `impl<T> Trait for S<T> {`, `Handle` for
+/// `func (s *Server) Handle(`. `None` when no definition word is there.
+fn context_symbol(context: &str) -> Option<String> {
+    let all = words(context);
+    let (at, word) = all.iter().find(|(_, word)| DEFINITION_WORDS.contains(word))?;
+    let mut rest = &context[at + word.len()..];
+    match *word {
+        "impl" => {
+            rest = after_group(rest, '<', '>');
+            if let Some((for_at, _)) = words(rest).into_iter().find(|(_, word)| *word == "for") {
+                rest = &rest[for_at + 3..];
+            }
+        }
+        "func" => rest = after_group(rest, '(', ')'),
+        _ => {}
+    }
+    words(rest).first().map(|(_, name)| (*name).to_string())
+}
+
+/// For each file a unified diff changes, the definitions its hunk headers name
+/// (the text after the closing `@@`). A hunk with no such text, or none that
+/// names a definition, adds nothing.
+pub fn hunk_symbols(diff: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let lines: Vec<&str> = diff.lines().collect();
+    let body = crate::hunk_body(&lines);
+    let mut file: Option<String> = None;
+    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (line, _) in lines.iter().zip(&body).filter(|(_, body)| !**body) {
+        if let Some(rest) = line.strip_prefix("--- ") {
+            file = crate::unified_file_path(rest);
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            file = crate::unified_file_path(rest).or(file.take());
+        } else if let (Some(file), Some(context)) = (
+            &file,
+            line.strip_prefix("@@ ").and_then(|rest| rest.split_once(" @@")).map(|(_, c)| c),
+        ) {
+            if let Some(symbol) = context_symbol(context) {
+                found.entry(file.clone()).or_default().insert(symbol);
+            }
+        }
+    }
+    found
+}
+
 fn components(path: &str) -> Vec<&str> {
     path.split('/').filter(|part| !part.is_empty() && *part != ".").collect()
 }
@@ -106,12 +247,15 @@ fn is_state(path: &str) -> bool {
 /// of `diff_files`) with the scope the instructions name.
 ///
 /// `extra_scope` is the requirement's own `scope`. With `follow_ups_widen`
-/// false only version 1 and `extra_scope` count.
+/// false only version 1 and `extra_scope` count. With `diff`, and symbols named
+/// by the instructions in force, a hunk in an in-scope file whose header names
+/// another definition is out of scope as `file::symbol`.
 pub fn assess_scope(
     record: &IntentRecord,
     extra_scope: &[String],
     follow_ups_widen: bool,
     diff_files: &[String],
+    diff: Option<&str>,
 ) -> ScopeAssessment {
     let mut scope: BTreeSet<String> = extra_scope.iter().cloned().collect();
     if let Some(first) = record.versions.first() {
@@ -154,7 +298,32 @@ pub fn assess_scope(
         };
         outside.push(OutOfScope { path: file.clone(), why });
     }
+    let named: BTreeSet<String> = record
+        .versions
+        .iter()
+        .enumerate()
+        .filter(|(index, version)| *index == 0 || (follow_ups_widen && version.mandatory))
+        .flat_map(|(_, version)| version.symbols.iter().cloned())
+        .collect();
+    if !named.is_empty() {
+        let listed = named.iter().cloned().collect::<Vec<_>>().join(", ");
+        for (file, symbols) in diff.map(hunk_symbols).unwrap_or_default() {
+            let file = file.strip_prefix("./").unwrap_or(&file).to_string();
+            if is_state(&file) || outside.iter().any(|out| out.path == file) {
+                continue;
+            }
+            for symbol in symbols.iter().filter(|symbol| !named.contains(*symbol)) {
+                outside.push(OutOfScope {
+                    path: format!("{file}::{symbol}"),
+                    why: format!(
+                        "the instructions name [{listed}] and not `{symbol}`, which a hunk of this file edits"
+                    ),
+                });
+            }
+        }
+    }
     ScopeAssessment {
+        symbols: named.into_iter().collect(),
         scope: scope.into_iter().collect(),
         changed: changed.into_iter().collect(),
         widened,
@@ -169,8 +338,9 @@ pub(crate) fn judge(
     extra_scope: &[String],
     follow_ups_widen: bool,
     diff_files: &[String],
+    diff: Option<&str>,
 ) -> Result<String, String> {
-    let assessment = assess_scope(record, extra_scope, follow_ups_widen, diff_files);
+    let assessment = assess_scope(record, extra_scope, follow_ups_widen, diff_files, diff);
     if assessment.scope.is_empty() {
         return Err("the task names no file or directory and the requirement declares no scope, so no change can be called inside it".into());
     }
@@ -196,6 +366,9 @@ pub(crate) fn judge(
         assessment.changed.len(),
         assessment.scope.join(", ")
     );
+    if !assessment.symbols.is_empty() {
+        detail.push_str(&format!("; symbols named: {}", assessment.symbols.join(", ")));
+    }
     if !assessment.widened.is_empty() {
         let widened: Vec<String> = assessment
             .widened
@@ -212,7 +385,12 @@ mod tests {
     use super::*;
 
     fn version(number: usize, mandatory: bool, text: &str) -> IntentVersion {
-        IntentVersion { version: number, mandatory, paths: mentioned_paths(text) }
+        IntentVersion {
+            version: number,
+            mandatory,
+            paths: mentioned_paths(text),
+            symbols: mentioned_symbols(text),
+        }
     }
 
     fn record(versions: Vec<IntentVersion>, changed: &[&str]) -> IntentRecord {
@@ -247,7 +425,7 @@ mod tests {
             vec![version(1, true, "edit src/lib.rs and tests/")],
             &["src/lib.rs", "tests/a.rs"],
         );
-        let verdict = judge(&record, &[], true, &[]).unwrap();
+        let verdict = judge(&record, &[], true, &[], None).unwrap();
         assert!(verdict.contains("2 changed file(s)"), "{verdict}");
     }
 
@@ -257,7 +435,7 @@ mod tests {
             vec![version(1, true, "edit src/lib.rs")],
             &["src/lib.rs", "docs/x.md", ".beast/state"],
         );
-        let error = judge(&record, &[], true, &[]).unwrap_err();
+        let error = judge(&record, &[], true, &[], None).unwrap_err();
         assert!(error.contains("docs/x.md"), "{error}");
         assert!(!error.contains("src/lib.rs ("), "{error}");
         assert!(!error.contains(".beast"), "{error}");
@@ -266,7 +444,7 @@ mod tests {
     #[test]
     fn the_diff_counts_as_part_of_the_change_set() {
         let record = record(vec![version(1, true, "edit src/lib.rs")], &["src/lib.rs"]);
-        let error = judge(&record, &[], true, &["secret/key.txt".to_string()]).unwrap_err();
+        let error = judge(&record, &[], true, &["secret/key.txt".to_string()], None).unwrap_err();
         assert!(error.contains("secret/key.txt"), "{error}");
     }
 
@@ -275,9 +453,9 @@ mod tests {
         let versions =
             vec![version(1, true, "edit src/lib.rs"), version(2, true, "also touch docs/x.md")];
         let record = record(versions, &["src/lib.rs", "docs/x.md"]);
-        let verdict = judge(&record, &[], true, &[]).unwrap();
+        let verdict = judge(&record, &[], true, &[], None).unwrap();
         assert!(verdict.contains("docs/x.md by follow-up 2"), "{verdict}");
-        let error = judge(&record, &[], false, &[]).unwrap_err();
+        let error = judge(&record, &[], false, &[], None).unwrap_err();
         assert!(error.contains("docs/x.md") && error.contains("follow-up 2"), "{error}");
     }
 
@@ -286,17 +464,66 @@ mod tests {
         let versions =
             vec![version(1, true, "edit src/lib.rs"), version(2, false, "also touch docs/x.md")];
         let record = record(versions, &["docs/x.md"]);
-        let error = judge(&record, &[], true, &[]).unwrap_err();
+        let error = judge(&record, &[], true, &[], None).unwrap_err();
         assert!(error.contains("not a recorded mandatory"), "{error}");
     }
 
     #[test]
     fn an_empty_scope_or_an_empty_change_set_is_not_a_pass() {
         let vague = record(vec![version(1, true, "make it better")], &["a.txt"]);
-        assert!(judge(&vague, &[], true, &[]).unwrap_err().contains("names no file"));
+        assert!(judge(&vague, &[], true, &[], None).unwrap_err().contains("names no file"));
         // The requirement's own scope makes a vague task assessable.
-        assert!(judge(&vague, &["a.txt".to_string()], true, &[]).is_ok());
+        assert!(judge(&vague, &["a.txt".to_string()], true, &[], None).is_ok());
         let idle = record(vec![version(1, true, "edit src/lib.rs")], &[]);
-        assert!(judge(&idle, &[], true, &[]).unwrap_err().contains("nothing to compare"));
+        assert!(judge(&idle, &[], true, &[], None).unwrap_err().contains("nothing to compare"));
+    }
+    #[test]
+    fn symbols_are_the_identifiers_an_instruction_quotes_or_calls_and_not_paths() {
+        let text = "Fix `parse` and `Config::load()` in `src/lib.rs`; also call retry() and see engine.rs. Use `cargo test`.";
+        assert_eq!(mentioned_symbols(text), vec!["Config", "load", "parse", "retry"]);
+        assert!(mentioned_symbols("make it faster in src/lib.rs").is_empty());
+    }
+
+    #[test]
+    fn hunk_headers_name_the_definition_each_hunk_sits_in() {
+        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n\
+                    @@ -5 +5 @@ pub fn two() -> i32 {\n-    2\n+    20\n\
+                    @@ -20 +20 @@ impl<T> Shape for Circle<T> {\n-        a\n+        b\n\
+                    @@ -30 +30 @@ func (s *Server) Handle(w int) {\n-x\n+y\n\
+                    @@ -40 +40 @@\n-x\n+y\n\
+                    --- a/b.py\n+++ b/b.py\n@@ -1 +1 @@ class Thing(Base):\n-x\n+y\n";
+        let found = hunk_symbols(diff);
+        let names = |file: &str| found[file].iter().cloned().collect::<Vec<_>>();
+        assert_eq!(names("src/lib.rs"), ["Circle", "Handle", "two"]);
+        assert_eq!(names("b.py"), ["Thing"]);
+    }
+
+    #[test]
+    fn a_hunk_in_a_definition_the_instructions_never_name_is_out_of_scope_at_symbol_level() {
+        let diff = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -5 +5 @@ pub fn two() -> i32 {\n-    2\n+    20\n\
+                    @@ -9 +9 @@ pub fn one() -> i32 {\n-    1\n+    10\n";
+        let files = ["src/lib.rs".to_string()];
+        let record = record(vec![version(1, true, "fix `one` in src/lib.rs")], &["src/lib.rs"]);
+        let error = judge(&record, &[], true, &files, Some(diff)).unwrap_err();
+        assert!(error.contains("src/lib.rs::two") && !error.contains("src/lib.rs::one"), "{error}");
+        // Without a diff there is no hunk to read, and naming both passes.
+        assert!(judge(&record, &[], true, &files, None).is_ok());
+        let both = self::record(
+            vec![version(1, true, "fix `one` and `two` in src/lib.rs")],
+            &["src/lib.rs"],
+        );
+        assert!(judge(&both, &[], true, &files, Some(diff))
+            .unwrap()
+            .contains("symbols named: one, two"));
+        // An instruction that names no symbol leaves the whole file in scope.
+        let plain = self::record(vec![version(1, true, "fix src/lib.rs")], &["src/lib.rs"]);
+        assert!(judge(&plain, &[], true, &files, Some(diff)).is_ok());
+        // A symbol only a recorded follow-up names counts when follow-ups widen the scope.
+        let later = self::record(
+            vec![version(1, true, "fix `one` in src/lib.rs"), version(2, true, "and `two`")],
+            &["src/lib.rs"],
+        );
+        assert!(judge(&later, &[], true, &files, Some(diff)).is_ok());
+        assert!(judge(&later, &[], false, &files, Some(diff)).is_err());
     }
 }

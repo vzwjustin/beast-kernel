@@ -302,7 +302,11 @@ enum Commands {
     /// the session was bound to (or `--contract`), the failure sets and the change it was
     /// verified with, and its intent record, so an `intent` requirement can be judged outside
     /// the run. The change is the workspace against the revision the run started at, read now.
-    /// Nothing is written to the session. Contract commands run directly in the workspace.
+    /// Nothing is written to the session. Contract commands run through the same guarded shell
+    /// as the `shell` tool (the Exec check under `.beast/config.toml`, network isolation, limits,
+    /// sandbox): a policy that denies Exec makes them blocked. With an `intent` requirement and
+    /// an instruction that names a backticked identifier or `name()`, a diff hunk whose header
+    /// names another definition is flagged as `file::symbol`.
     Verify {
         /// The contract file. Required unless `--session` names a session bound to a contract.
         #[arg(long, required_unless_present = "session")]
@@ -523,7 +527,7 @@ enum Commands {
     /// ranked by change size, then by measured test duration. Nothing is applied to the workspace.
     /// For each pair of candidates that changed a common file it also runs a three-way merge of
     /// the two diffs and reports whether they conflict in a definition or in the same lines
-    /// (`merge_check`), without running `beast conflicts`. Exits 1 when none is verified, or when `[agents] block_on_merge_conflict = true` is set in `.beast/config.toml` and two candidates conflict. Test commands run directly on this machine, not in a
+    /// (`merge_check`), without running `beast conflicts`. Exits 1 when none is verified, or when `[agents] block_on_merge_conflict = true` is set in `.beast/config.toml`, `--combine` is given, and two candidates conflict. Test commands run directly on this machine, not in a
     /// container or VM.
     Compete {
         /// Shell command run in each worktree, as `beast run --test-command` runs one.
@@ -543,6 +547,11 @@ enum Commands {
         /// whose runs disagree is `flaky`: it ranks below verified candidates and is not a winner.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         repeat: u32,
+        /// The candidates are parts of one change to be combined, not alternatives. Only with
+        /// this can `[agents] block_on_merge_conflict` block the run for two candidates that
+        /// conflict; without it a conflict is only reported, since alternatives edit the same code.
+        #[arg(long)]
+        combine: bool,
         /// Run the test command on this registered worker (see `beast workers`) instead of here.
         /// Each candidate is still applied here; its tree is sent to the worker as a job whose
         /// contract is the test command, so the worker needs `--allow-command` for exactly that
@@ -579,8 +588,9 @@ enum Commands {
     /// touched. Prints the files, the conflicts (file, symbol, both hunks) and a diff to apply
     /// to OURS. A file with a conflict is left as OURS has it. `--write-to` and `--branch` write
     /// the merged tree only to a new directory or a new branch you name, and only without
-    /// conflicts. Renames are read as a delete and an add; a binary file, symlink or submodule
-    /// both sides changed is a conflict; a clean merge is not proof the code builds (`--verify` builds or tests it). Exits 1
+    /// conflicts. A file one side renamed (as git detects it) and the other edited is merged at
+    /// its new path; two insertions at one point outside any definition are both kept, ordered
+    /// by text; a binary file, symlink or submodule both sides changed is a conflict; a clean merge is not proof the code builds (`--verify` builds or tests it). Exits 1
     /// when there is a conflict.
     Merge {
         /// The common ancestor (any revision `git` resolves).
@@ -612,6 +622,11 @@ enum Commands {
         /// With `--verify`: seconds one command may run before it is killed (default 600).
         #[arg(long, requires = "verify")]
         timeout_secs: Option<u64>,
+        /// With `--verify`: a task contract file. Its command requirements run with the others
+        /// and its `file_contains` requirements are checked against the merged tree's files. Its
+        /// `intent` requirement needs a recorded session, so it leaves the check unchecked.
+        #[arg(long, requires = "verify", value_name = "FILE")]
+        contract: Option<PathBuf>,
     },
     /// Find the first commit in `good..bad` where a test command starts failing.
     ///
@@ -1518,7 +1533,17 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 if baseline_failures.is_empty() { stored_baseline } else { baseline_failures };
             let current_failures =
                 if current_failures.is_empty() { stored_current } else { current_failures };
+            // Command requirements run through the guarded shell path under the
+            // workspace's policy, as `beast run` runs a command.
+            // A workspace that was never initialized has the default policy.
+            let config = if workspace.join(".beast/config.toml").exists() {
+                beast_runtime::BeastConfig::load(&workspace)?
+            } else {
+                beast_runtime::BeastConfig::for_workspace(&workspace)
+            };
+            let runner = config.command_runner(config.policy_for(&workspace));
             let request = beast_verify::VerifyRequest {
+                commands: Some(&runner),
                 contract: &loaded,
                 workspace: &workspace,
                 baseline_failures: &baseline_failures,
@@ -1730,6 +1755,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             jobs,
             stop_at_first_verified,
             repeat,
+            combine,
             worker,
             secret,
             allow_non_loopback,
@@ -1739,6 +1765,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 jobs,
                 stop_at_first_verified,
                 repeat: repeat as usize,
+                combine,
             };
             let remote = match worker {
                 Some(id) => Some((id, secret.load()?, allow_non_loopback)),
@@ -1762,9 +1789,11 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             verify,
             test_command,
             timeout_secs,
+            contract,
         } => {
             let timeout_secs = timeout_secs.unwrap_or(600);
             let args = merge::MergeArgs {
+                contract,
                 base,
                 ours,
                 theirs,
