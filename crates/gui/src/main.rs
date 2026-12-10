@@ -399,8 +399,17 @@ impl App {
         }
         ui.horizontal_wrapped(|ui| {
             if task {
-                let human =
-                    Human { tone: Tone::Working, headline: "Running: task".into(), hint: None };
+                let headline = match self.model.task_elsewhere() {
+                    Some(folder) => format!(
+                        "Running: task in {}",
+                        folder.file_name().map_or_else(
+                            || folder.display().to_string(),
+                            |name| name.to_string_lossy().into_owned()
+                        )
+                    ),
+                    None => "Running: task".into(),
+                };
+                let human = Human { tone: Tone::Working, headline, hint: None };
                 theme::chip(ui, &human);
                 if secondary(ui, true, "Stop task", None)
                     .on_hover_text("Ask the running task to stop. A tool that is running goes on.")
