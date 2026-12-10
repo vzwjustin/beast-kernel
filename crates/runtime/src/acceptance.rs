@@ -5524,8 +5524,27 @@ async fn stopping_the_parent_ends_every_child_of_a_batch_and_one_that_never_bega
             vec![waiting(), waiting()],
         );
         request.cancel = Some(flag.clone());
+        // Stop once the children that can run at once are running. A fixed delay
+        // fails on a slow machine, where a child is still starting at 700 ms and
+        // then ends cancelled without a session.
+        let watcher = beast_store::Store::open(&crate::db_path(dir.path())).unwrap();
         let stopper = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(700));
+            let give_up = std::time::Instant::now() + Duration::from_secs(30);
+            while std::time::Instant::now() < give_up {
+                let begun = watcher
+                    .list_sessions()
+                    .unwrap_or_default()
+                    .iter()
+                    .flat_map(|session| watcher.agents_of(&session.id).unwrap_or_default())
+                    .filter(|agent| agent.state == "running")
+                    .count();
+                if begun >= limit as usize {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            // The children are inside their `sleep 3` by now.
+            std::thread::sleep(Duration::from_millis(300));
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
         });
         let report = application.run(request).await.unwrap();

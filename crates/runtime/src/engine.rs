@@ -177,9 +177,15 @@ pub fn run_test_command(
     config: &BeastConfig,
     policy: &Policy,
     command: &str,
+    stop: Option<Arc<AtomicBool>>,
 ) -> std::result::Result<TestRun, String> {
-    let context = config.tool_context(policy.clone(), None);
-    let output = beast_tools::run_guarded_shell(&context, command, TEST_COMMAND_LIMIT, None)?;
+    let context = config.tool_context(policy.clone(), stop);
+    let output = beast_tools::run_guarded_shell(
+        &context,
+        command,
+        TEST_COMMAND_LIMIT,
+        context.stop.as_deref(),
+    )?;
     Ok(TestRun {
         exit_code: output.exit_code,
         passed: output.exit_code == Some(0),
@@ -555,11 +561,12 @@ pub async fn execute(
     let mut baseline_blocked: Option<String> = None;
     let baseline_run = match request.test_command.clone() {
         Some(command) => {
-            let (config, policy) = (config.clone(), policy.clone());
-            let ran =
-                tokio::task::spawn_blocking(move || run_test_command(&config, &policy, &command))
-                    .await
-                    .map_err(|error| BeastError::Invalid(format!("test command: {error}")))?;
+            let (config, policy, stop) = (config.clone(), policy.clone(), request.cancel.clone());
+            let ran = tokio::task::spawn_blocking(move || {
+                run_test_command(&config, &policy, &command, stop)
+            })
+            .await
+            .map_err(|error| BeastError::Invalid(format!("test command: {error}")))?;
             match ran {
                 Ok(run) => {
                     request.baseline_failures = run.failure_set();
@@ -2382,14 +2389,14 @@ async fn drive_leased(
     debug_assert_eq!(policy.allow, granted_before);
     let mut measured = None;
     if let Some(command) = &request.test_command {
-        let (measure_config, measure_policy, shell_command) =
-            (config.clone(), policy.clone(), command.clone());
+        let (measure_config, measure_policy, shell_command, stop) =
+            (config.clone(), policy.clone(), command.clone(), request.cancel.clone());
         let ran = keep_lease(
             store,
             &session_id,
             &lease_owner,
             tokio::task::spawn_blocking(move || {
-                run_test_command(&measure_config, &measure_policy, &shell_command)
+                run_test_command(&measure_config, &measure_policy, &shell_command, stop)
             }),
         )
         .await?
@@ -2406,8 +2413,8 @@ async fn drive_leased(
                     .filter(|name| !request.baseline_failures.contains(name))
                     .collect();
                 if !added.is_empty() {
-                    let (measure_config, measure_policy, shell_command) =
-                        (config.clone(), policy.clone(), command.clone());
+                    let (measure_config, measure_policy, shell_command, stop) =
+                        (config.clone(), policy.clone(), command.clone(), request.cancel.clone());
                     // The verdict already has its failure set. A second run that
                     // cannot start is recorded and does not end the run.
                     let again = keep_lease(
@@ -2415,7 +2422,7 @@ async fn drive_leased(
                         &session_id,
                         &lease_owner,
                         tokio::task::spawn_blocking(move || {
-                            run_test_command(&measure_config, &measure_policy, &shell_command)
+                            run_test_command(&measure_config, &measure_policy, &shell_command, stop)
                         }),
                     )
                     .await?
@@ -2468,7 +2475,8 @@ async fn drive_leased(
             };
             // Command requirements run as the `shell` tool runs commands: under the run's
             // policy, with network isolation, limits and the sandbox.
-            let runner = config.command_runner(policy.clone());
+            // A stop kills a running contract command now.
+            let runner = config.stoppable_command_runner(policy.clone(), request.cancel.clone());
             let checking = tokio::task::spawn_blocking(move || {
                 let verify_request = VerifyRequest {
                     commands: Some(&runner),
@@ -4050,6 +4058,33 @@ mod tests {
         assert!(!reason.contains('%'));
         assert!(events.iter().any(|event| event.kind == "model_response"));
         assert!(!events.iter().any(|event| event.kind == "tool_result"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_ends_a_measured_test_command_at_once() {
+        use super::run_test_command;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::BeastConfig::for_workspace(dir.path());
+        let policy = config.policy_for(dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let began = Instant::now();
+        let ran = std::thread::scope(|scope| {
+            let handle = scope
+                .spawn(|| run_test_command(&config, &policy, "sleep 60", Some(Arc::clone(&stop))));
+            std::thread::sleep(Duration::from_millis(400));
+            stop.store(true, Ordering::SeqCst);
+            handle.join().unwrap()
+        });
+        assert_eq!(ran.err().as_deref(), Some("interrupted"));
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        // With no stop the command runs as before.
+        let fine = run_test_command(&config, &policy, "exit 0", None).unwrap();
+        assert!(fine.passed);
     }
 
     #[test]

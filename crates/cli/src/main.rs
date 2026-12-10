@@ -3050,12 +3050,13 @@ fn run_tests(
     } else {
         beast_runtime::BeastConfig::for_workspace(workspace)
     };
-    let run = beast_runtime::run_test_command(&config, &config.policy_for(workspace), &command)
-        .map_err(|reason| {
-            beast_kernel::BeastError::PermissionDenied(format!(
-                "the test command did not run: {reason}"
-            ))
-        })?;
+    let run =
+        beast_runtime::run_test_command(&config, &config.policy_for(workspace), &command, None)
+            .map_err(|reason| {
+                beast_kernel::BeastError::PermissionDenied(format!(
+                    "the test command did not run: {reason}"
+                ))
+            })?;
     let (text, failures, passed) = (run.output, run.failures, run.passed);
     let (preexisting, new_failures) = beast_verify::classify_failures(&known, &failures);
     let fixed: Vec<&String> = known.iter().filter(|name| !failures.contains(name)).collect();

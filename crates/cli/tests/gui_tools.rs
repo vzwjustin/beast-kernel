@@ -634,8 +634,8 @@ fn a_worker_is_registered_and_sent_a_job_from_the_forms_without_the_secret_leaki
         if let Some(status) = sender.try_wait().unwrap() {
             break status;
         }
-        // The worker takes about 20 seconds to hand back a cancelled job (see KNOWN_ISSUES).
-        if ended.elapsed() > Duration::from_secs(90) {
+        // A cancel stops the running command, so the send ends within seconds.
+        if ended.elapsed() > Duration::from_secs(30) {
             let _ = sender.kill();
             panic!("the cancelled send did not end");
         }
