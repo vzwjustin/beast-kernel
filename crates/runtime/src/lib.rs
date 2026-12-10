@@ -399,20 +399,43 @@ impl BeastConfig {
         policy: Policy,
     ) -> impl Fn(&str, Option<std::time::Duration>) -> std::result::Result<Option<i32>, String>
     {
-        const NO_LIMIT: std::time::Duration = std::time::Duration::from_secs(3600);
-        let context = beast_tools::ToolContext {
+        self.stoppable_command_runner(policy, None)
+    }
+
+    /// The context the guarded shell runs a command in: `policy`, network
+    /// isolation when the machine has it, and this configuration's limits and
+    /// filesystem sandbox.
+    pub(crate) fn tool_context(
+        &self,
+        policy: Policy,
+        stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> beast_tools::ToolContext {
+        beast_tools::ToolContext {
             policy,
             session_id: "verify".into(),
             claims: std::collections::HashMap::new(),
             network_isolation: beast_tools::network_isolation_available(),
             filesystem_sandbox: self.filesystem_sandbox,
             shell_limits: self.shell_limits(),
-            stop: None,
-        };
+            stop,
+        }
+    }
+
+    /// [`Self::command_runner`] whose command is killed, and the call ends with
+    /// `Err("interrupted")`, when `stop` is set while it runs.
+    pub fn stoppable_command_runner(
+        &self,
+        policy: Policy,
+        stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> impl Fn(&str, Option<std::time::Duration>) -> std::result::Result<Option<i32>, String>
+    {
+        const NO_LIMIT: std::time::Duration = std::time::Duration::from_secs(3600);
+        let context = self.tool_context(policy, stop);
         move |command, limit| {
             let limit = limit.unwrap_or(NO_LIMIT);
             let started = std::time::Instant::now();
-            let output = beast_tools::run_guarded_shell(&context, command, limit, None)?;
+            let output =
+                beast_tools::run_guarded_shell(&context, command, limit, context.stop.as_deref())?;
             // The guarded shell reports a command it killed at the limit as exit 124.
             Ok(match output.exit_code {
                 Some(124) if started.elapsed() >= limit => None,

@@ -116,6 +116,13 @@ impl App {
             resolve_contract(&self.store, session_id, &events, None, &self.config.budget)?;
         let mut inputs = RunRequest::task("");
         restore_verification_inputs(&self.store, session_id, &mut inputs)?;
+        if let Some(blocked) = events.iter().find(|event| event.kind == "tests_blocked") {
+            return Err(BeastError::Invalid(format!(
+                "session {session_id}: its {} test run did not run ({}); no failure set was measured to verify against",
+                blocked.payload["phase"].as_str().unwrap_or("measured"),
+                blocked.payload["reason"].as_str().unwrap_or("refused")
+            )));
+        }
         let measured = events
             .iter()
             .rev()
