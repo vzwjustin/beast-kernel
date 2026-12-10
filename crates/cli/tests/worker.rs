@@ -531,3 +531,83 @@ fn hash_of(bytes: &[u8]) -> String {
     let output = child.wait_with_output().unwrap();
     String::from_utf8(output.stdout).unwrap().split_whitespace().next().unwrap().to_string()
 }
+
+/// A job whose contract is one command, submitted from the command line.
+fn submit_command(
+    coordinator: &Path,
+    command: &str,
+    max_seconds: Option<u64>,
+    extra: &[&str],
+) -> Output {
+    let limit = max_seconds.map(|secs| format!("max_seconds = {secs}\n")).unwrap_or_default();
+    std::fs::write(
+        coordinator.join("cmd.toml"),
+        format!(
+            "id = \"cmd\"\n[[requirements]]\ntype = \"command\"\nid = \"run\"\n\
+             command = {}\nexpect_exit = 0\n{limit}",
+            serde_json::Value::String(command.to_string())
+        ),
+    )
+    .unwrap();
+    let script = coordinator.join("script.json").display().to_string();
+    let contract = coordinator.join("cmd.toml").display().to_string();
+    let mut args = vec![
+        "--json",
+        "workers",
+        "submit",
+        "--task",
+        "run it",
+        "--script",
+        &script,
+        "--contract",
+        &contract,
+        "--secret-env",
+        SECRET_VAR,
+    ];
+    args.extend_from_slice(extra);
+    beast(coordinator, &args)
+}
+
+#[test]
+fn workers_submit_sandbox_confines_the_job_and_a_killed_job_reports_timed_out() {
+    let outside = tempfile::tempdir().unwrap();
+    let escaped = outside.path().join("escaped");
+    let confined = format!("if touch '{}' 2>/dev/null; then exit 1; fi", escaped.display());
+    let worker_dir = tempfile::tempdir().unwrap();
+    assert!(beast(worker_dir.path(), &["init"]).status.success());
+    let worker = serve(
+        worker_dir.path(),
+        &["--id", "opts-worker", "--allow-command", &confined, "--allow-command", "sleep 30"],
+    );
+    let coordinator = coordinator_with_script();
+    register(coordinator.path(), &worker);
+
+    // A command that runs past its limit is killed by the worker and says so.
+    let began = std::time::Instant::now();
+    let slow = submit_command(coordinator.path(), "sleep 30", Some(1), &[]);
+    assert!(!slow.status.success(), "{}", text(&slow));
+    assert!(began.elapsed() < std::time::Duration::from_secs(25), "the limit was not enforced");
+    let slow = serde_json::from_slice::<serde_json::Value>(&slow.stdout).unwrap();
+    assert_eq!(slow["timed_out"], true, "{slow}");
+    let jobs = json_of(&beast(coordinator.path(), &["--json", "workers", "jobs"]));
+    assert!(jobs["jobs"][0]["detail"].as_str().unwrap().starts_with("timed out"), "{jobs}");
+
+    let bubblewrap = Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "true"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !bubblewrap {
+        println!("skipped the sandbox half: bubblewrap cannot start here");
+        return;
+    }
+    // Without the flag the worker's own configuration (no sandbox) decides.
+    let open = submit_command(coordinator.path(), &confined, None, &[]);
+    assert!(!open.status.success(), "{}", text(&open));
+    assert!(escaped.exists(), "the unconfined job should have written outside its directory");
+    std::fs::remove_file(&escaped).unwrap();
+    // With `--sandbox` the same job is confined and verifies.
+    let boxed = json_of(&submit_command(coordinator.path(), &confined, None, &["--sandbox"]));
+    assert_eq!(boxed["verdict"], "verified", "{boxed}");
+    assert_eq!(boxed["timed_out"], false, "{boxed}");
+    assert!(!escaped.exists(), "the sandboxed job wrote outside its directory");
+}

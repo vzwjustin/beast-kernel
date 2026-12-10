@@ -9,7 +9,7 @@ use eframe::egui;
 use egui::{Key, Margin, Modifiers, RichText};
 
 use crate::chat::{column, COLUMN};
-use crate::theme::{code_block, col, palette, primary, secondary, status_card};
+use crate::theme::{code_block, col, palette, primary, secondary, square_checkbox, status_card};
 use crate::{composer_id, App};
 
 /// How many sessions the sidebar lists before "Show all".
@@ -200,7 +200,7 @@ impl App {
         }
         *self.model.form(mode) = values;
         let preview = self.model.tool_command(mode);
-        self.run_row(ui, preview, enter, |model| model.run_tool(mode));
+        self.run_row(ui, preview, enter, mode.long, |model| model.run_tool(mode));
         self.result(ui, mode.id);
     }
 
@@ -236,7 +236,7 @@ impl App {
             .weak(),
         );
         let preview = self.model.more_command();
-        self.run_row(ui, preview, enter, Model::run_more);
+        self.run_row(ui, preview, enter, false, Model::run_more);
         self.result(ui, &format!("more:{name}"));
     }
 
@@ -254,16 +254,22 @@ impl App {
     }
 
     /// Run or Stop, why Run is off, the command that will run, and what is wrong with the form.
+    /// `long` is a page whose command runs until stopped and has its own slot.
     fn run_row(
         &mut self,
         ui: &mut egui::Ui,
         preview: Option<String>,
         enter: bool,
+        long: bool,
         run: impl FnOnce(&mut Model),
     ) {
         ui.add_space(4.0);
-        let running = self.model.running_tool().is_some();
-        let reason = self.model.tool_block_reason();
+        let running = if long {
+            self.model.running_serve().is_some()
+        } else {
+            self.model.running_tool().is_some()
+        };
+        let reason = self.model.slot_block_reason(long);
         let mut go = false;
         ui.horizontal(|ui| {
             if running {
@@ -271,7 +277,11 @@ impl App {
                     .on_hover_text("Ask the running command to stop.")
                     .clicked()
                 {
-                    self.model.cancel_tool();
+                    if long {
+                        self.model.cancel_serve();
+                    } else {
+                        self.model.cancel_tool();
+                    }
                 }
                 ui.spinner();
             } else {
@@ -306,7 +316,7 @@ impl App {
 
     /// The card for the latest run, when it is a run of this page.
     fn result(&self, ui: &mut egui::Ui, key: &str) {
-        let Some(run) = self.model.tool_run.as_ref().filter(|run| run.key == key) else { return };
+        let Some(run) = self.model.run_of(key) else { return };
         result_card(ui, run);
     }
 
@@ -476,7 +486,7 @@ fn field_ui(
     match field.kind {
         Kind::Check => {
             let mut on = !value.is_empty();
-            if ui.checkbox(&mut on, field.label).changed() {
+            if square_checkbox(ui, &mut on, field.label).changed() {
                 *value = if on { "1".into() } else { String::new() };
             }
         }

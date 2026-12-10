@@ -261,6 +261,7 @@ async fn a_registered_worker_runs_a_job_and_its_outputs_come_back_verified_by_ha
 
     assert_eq!(report.worker_id, "w-e2e");
     assert_eq!(report.verdict, "verified", "{report:?}");
+    assert!(!report.timed_out);
     // The record, diff and stdout on disk are the bytes whose hashes were checked.
     let result = fs::read(report.result_dir.join("result.json")).unwrap();
     let diff = fs::read(report.result_dir.join("diff.patch")).unwrap();
@@ -558,6 +559,7 @@ fn serve_tampered(listener: TcpListener, tamper: &'static str) {
             verdict: "verified".into(),
             provider_error: None,
             limitations: Vec::new(),
+            timed_out: false,
             snapshot_sha256: if tamper == "record" {
                 sha256_hex(b"a different snapshot")
             } else {
@@ -636,6 +638,7 @@ fn stored_result(root: &Path, job: &str, diff: &str) {
         verdict: "verified".into(),
         provider_error: None,
         limitations: Vec::new(),
+        timed_out: false,
         snapshot_sha256: "0".repeat(64),
         diff: BlobRef::of(diff.as_bytes()),
         stdout: BlobRef::of(b""),
@@ -781,4 +784,99 @@ fn compete_on_a_worker_applies_the_time_limit_and_the_sandbox_the_coordinator_as
     let limited = run(slow, false, Duration::from_secs(2));
     assert!(began.elapsed() < Duration::from_secs(25), "the worker did not enforce the limit");
     assert_eq!(limited.winner, None, "{limited:?}");
+    // The worker says it killed the command, so compete reports a time-out and
+    // not just a candidate that did not verify.
+    assert!(limited.ranking.iter().all(|candidate| candidate.timed_out), "{limited:?}");
+}
+
+// --- `submit --sandbox` and the time limit, through a real worker thread -----
+
+/// Submit a job whose only content is a contract command, with the options a
+/// test varies.
+fn submit_contract(
+    app: &App,
+    root: &Path,
+    contract: &str,
+    sandbox: bool,
+) -> beast_kernel::Result<SubmitReport> {
+    submit_job(
+        &app.store,
+        &SubmitOptions {
+            workspace: root,
+            worker: Some("w-opts"),
+            task: "run the contract".into(),
+            script: Some(vec![ScriptStep::Text { text: "done".into() }]),
+            contract: Some(contract.to_string()),
+            sandbox,
+            secret: &secret(),
+            allow_non_loopback: false,
+            ttl_secs: DEFAULT_HEARTBEAT_TTL_SECS,
+            wait: Duration::from_secs(120),
+            session: None,
+        },
+    )
+}
+
+fn command_contract(command: &str, max_seconds: Option<u64>) -> String {
+    let limit = max_seconds.map(|secs| format!("max_seconds = {secs}\n")).unwrap_or_default();
+    format!(
+        "id = \"opts\"\n[[requirements]]\ntype = \"command\"\nid = \"run\"\ncommand = {}\nexpect_exit = 0\n{limit}",
+        toml::Value::String(command.to_string())
+    )
+}
+
+#[test]
+fn a_submit_asks_the_worker_to_sandbox_and_the_same_job_unconfined_writes_outside() {
+    let bubblewrap = std::process::Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "true"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !bubblewrap {
+        println!("skipped: bubblewrap cannot start here, so a worker cannot sandbox the job");
+        return;
+    }
+    let outside = tempfile::tempdir().unwrap();
+    let escaped = outside.path().join("escaped");
+    // Exit 0 (verified) only when the write outside the job directory was refused.
+    let confined = format!("if touch '{}' 2>/dev/null; then exit 1; fi", escaped.display());
+    let worker = start_worker("w-opts", &[confined.as_str()], |_| {});
+    let (dir, app) = coordinator_workspace();
+    register_worker(&app.store, &worker.addr.to_string(), &secret(), false).unwrap();
+    let contract = command_contract(&confined, None);
+
+    // Without the flag the worker's own configuration decides: no sandbox here.
+    let open = submit_contract(&app, dir.path(), &contract, false).unwrap();
+    assert_ne!(open.verdict, "verified", "{open:?}");
+    assert!(escaped.exists(), "the unconfined job should have written outside its directory");
+    fs::remove_file(&escaped).unwrap();
+
+    // With the flag the same command is confined and the write is refused.
+    let boxed = submit_contract(&app, dir.path(), &contract, true).unwrap();
+    assert_eq!(boxed.verdict, "verified", "{boxed:?}");
+    assert!(!escaped.exists(), "the sandboxed job wrote outside its directory");
+}
+
+#[test]
+fn a_worker_that_kills_a_job_at_its_time_limit_reports_it_as_timed_out() {
+    let slow = "sleep 30";
+    let worker = start_worker("w-opts", &[slow, "true"], |_| {});
+    let (dir, app) = coordinator_workspace();
+    register_worker(&app.store, &worker.addr.to_string(), &secret(), false).unwrap();
+
+    let began = std::time::Instant::now();
+    let report =
+        submit_contract(&app, dir.path(), &command_contract(slow, Some(1)), false).unwrap();
+    assert!(began.elapsed() < Duration::from_secs(25), "the worker did not enforce the limit");
+    assert!(report.timed_out, "{report:?}");
+    assert_ne!(report.verdict, "verified");
+    let record: ResultRecord =
+        serde_json::from_slice(&fs::read(report.result_dir.join("result.json")).unwrap()).unwrap();
+    assert!(record.timed_out);
+    let jobs = app.store.remote_jobs().unwrap();
+    assert!(jobs[0].detail.starts_with("timed out"), "{:?}", jobs[0]);
+
+    // A command that fails fast is not a time-out, and a limit it meets is not one.
+    let failed =
+        submit_contract(&app, dir.path(), &command_contract("true", Some(30)), false).unwrap();
+    assert!(!failed.timed_out && failed.verdict == "verified", "{failed:?}");
 }

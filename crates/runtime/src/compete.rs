@@ -627,7 +627,7 @@ pub fn compete_on_worker(
         Ok(Measured {
             elapsed: started.elapsed(),
             cancelled: false,
-            timed_out: false,
+            timed_out: report.timed_out,
             run: TestRun {
                 exit_code: Some(i32::from(!passed)),
                 passed,

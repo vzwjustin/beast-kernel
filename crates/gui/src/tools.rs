@@ -94,6 +94,8 @@ pub struct Mode {
     /// The words after `beast --workspace <dir>`.
     pub words: &'static [&'static str],
     pub fields: &'static [Field],
+    /// Runs until stopped, so it has a slot of its own and does not hold the tool slot.
+    pub long: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +119,14 @@ const fn mode(
     words: &'static [&'static str],
     fields: &'static [Field],
 ) -> Mode {
-    Mode { id, label, about, words, fields }
+    Mode { id, label, about, words, fields, long: false }
+}
+
+impl Mode {
+    const fn long(mut self) -> Self {
+        self.long = true;
+        self
+    }
 }
 
 const fn tool(
@@ -457,7 +466,7 @@ pub const GROUPS: &[Group] = &[
             tool(
                 "workers",
                 "Workers",
-                "Workers are other machines (or processes) that run a job for you. List what is registered, start a worker here, register one, or send it a job. Starting, registering and sending use a shared secret; the connection is not encrypted (no TLS), so use loopback or a network you trust.",
+                "Workers are other machines (or processes) that run a job for you. List what is registered, start a worker here, register one, send it a job, cancel a running job, apply a verified job's diff or forget a worker. Starting, registering, sending and cancelling use a shared secret; the connection is not encrypted (no TLS), so use loopback or a network you trust.",
                 &[
                     mode(
                         "workers-list",
@@ -476,7 +485,7 @@ pub const GROUPS: &[Group] = &[
                     mode(
                         "workers-serve",
                         "Start a worker",
-                        "Listens for jobs from a coordinator and runs each under THIS workspace's policy, until you press Stop. A job's contract command runs only if you list it below. While it runs it uses the one tool slot.",
+                        "Listens for jobs from a coordinator and runs each under THIS workspace's policy, until you press Stop. A job's contract command runs only if you list it below. It has a slot of its own, so you can register a worker and send a job from this window while it runs.",
                         &["workers", "serve"],
                         &[
                             field("listen", "Listen on", Kind::Text)
@@ -500,7 +509,8 @@ pub const GROUPS: &[Group] = &[
                                 .flag("--allow-non-loopback")
                                 .hint("Traffic is readable by anyone on the path."),
                         ],
-                    ),
+                    )
+                    .long(),
                     mode(
                         "workers-register",
                         "Register a worker",
@@ -532,6 +542,9 @@ pub const GROUPS: &[Group] = &[
                             field("contract", "Contract file", Kind::File)
                                 .flag("--contract")
                                 .hint("Optional. Its commands must have been allowed on the worker."),
+                            field("sandbox", "Ask the worker to sandbox the contract's commands", Kind::Check)
+                                .flag("--sandbox")
+                                .hint("Only adds confinement: a worker that sandboxes already does so either way. The worker needs bubblewrap."),
                             field("session", "Record on a session", Kind::Text)
                                 .flag("--session")
                                 .hint("Optional. A session id in this workspace to record the job on."),
@@ -544,6 +557,38 @@ pub const GROUPS: &[Group] = &[
                             field("non_loopback", "Allow a non-loopback address", Kind::Check)
                                 .flag("--allow-non-loopback"),
                         ],
+                    ),
+                    mode(
+                        "workers-cancel",
+                        "Cancel a job",
+                        "Stops a running job on its worker, which kills the process group of the command it is running, and marks it cancelled here. Refused when the job is not running. The tool slot is used, so if a Send a job is still running from this window, press Stop on it first.",
+                        &["workers", "cancel"],
+                        &[
+                            field("job", "Job", Kind::Text)
+                                .hint("The job id, from Jobs sent to workers.")
+                                .need(),
+                            field("secret", "Shared secret", Kind::Secret).hint(SECRET_HINT).need(),
+                            field("non_loopback", "Allow a non-loopback address", Kind::Check)
+                                .flag("--allow-non-loopback"),
+                        ],
+                    ),
+                    mode(
+                        "workers-apply",
+                        "Apply a job's diff",
+                        "Puts the diff a verified job returned into THIS workspace, under this workspace's policy and file claims, all files or none. Refused when the job was not verified, the diff was changed after it came back, it writes a protected path, or a file is claimed by a live run.",
+                        &["workers", "apply"],
+                        &[field("job", "Job", Kind::Text)
+                            .hint("The job id, from Jobs sent to workers.")
+                            .need()],
+                    ),
+                    mode(
+                        "workers-remove",
+                        "Forget a worker",
+                        "Removes a worker from this workspace's registry. The worker itself keeps running.",
+                        &["workers", "remove"],
+                        &[field("id", "Worker name", Kind::Text)
+                            .hint("As Registered workers lists it.")
+                            .need()],
                     ),
                 ],
             ),
@@ -1269,8 +1314,10 @@ mod tests {
                 "--allow-non-loopback",
             ],
         );
-        let submit =
-            args("workers-submit", &["fix it", "", "s.json", "c.toml", "", SECRET, "", "30", ""]);
+        let submit = args(
+            "workers-submit",
+            &["fix it", "", "s.json", "c.toml", "1", "", SECRET, "", "30", ""],
+        );
         eq(
             submit.clone(),
             &[
@@ -1284,18 +1331,36 @@ mod tests {
                 "s.json",
                 "--contract",
                 "c.toml",
+                "--sandbox",
                 "--secret-env",
                 SECRET_ENV,
                 "--wait-secs",
                 "30",
             ],
         );
+        // Not ticked: no flag, so the worker's own configuration decides.
+        assert!(!args("workers-submit", &["t", "", "", "", "", "", SECRET, "", "", ""])
+            .contains(&"--sandbox".to_string()));
+        let cancel = args("workers-cancel", &["job-1", SECRET, "1"]);
+        eq(
+            cancel.clone(),
+            &[
+                "--workspace",
+                "/w",
+                "workers",
+                "cancel",
+                "--secret-env",
+                SECRET_ENV,
+                "--allow-non-loopback",
+                "job-1",
+            ],
+        );
         // The secret is in no argument, and the values that go to the child's
         // environment are exactly the secret and nothing else.
-        for argv in [&serve, &register, &submit] {
+        for argv in [&serve, &register, &submit, &cancel] {
             assert!(!argv.iter().any(|arg| arg.contains(SECRET)), "{argv:?}");
         }
-        let values: Vec<String> = ["fix it", "", "", "", "", SECRET, "", "", ""]
+        let values: Vec<String> = ["fix it", "", "", "", "", "", SECRET, "", "", ""]
             .iter()
             .map(ToString::to_string)
             .collect();
@@ -1303,7 +1368,38 @@ mod tests {
             secret_env(mode_of("workers-submit"), &values),
             [(SECRET_ENV.to_string(), SECRET.to_string())]
         );
+        assert_eq!(
+            secret_env(mode_of("workers-cancel"), &["job-1".to_string(), SECRET.to_string()]),
+            [(SECRET_ENV.to_string(), SECRET.to_string())]
+        );
         assert!(secret_env(mode_of("workers-list"), &[]).is_empty());
+        assert!(secret_env(mode_of("workers-apply"), &["job-1".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn apply_and_remove_take_one_name_and_cancel_needs_the_secret() {
+        eq(args("workers-apply", &["job-1"]), &["--workspace", "/w", "workers", "apply", "job-1"]);
+        eq(args("workers-remove", &["w1"]), &["--workspace", "/w", "workers", "remove", "w1"]);
+        assert_eq!(built("workers-apply", &[" "]).unwrap_err(), "Job is needed.");
+        assert_eq!(built("workers-remove", &[""]).unwrap_err(), "Worker name is needed.");
+        assert_eq!(
+            built("workers-cancel", &["job-1", ""]).unwrap_err(),
+            "Shared secret is needed."
+        );
+        assert_eq!(built("workers-cancel", &["", SECRET]).unwrap_err(), "Job is needed.");
+        let error = built("workers-cancel", &["job-1", "short"]).unwrap_err();
+        assert_eq!(error, "Shared secret must be at least 16 characters long.");
+        assert!(!error.contains("short"));
+    }
+
+    #[test]
+    fn only_serve_runs_until_stopped() {
+        let long: Vec<&str> = all_tools()
+            .flat_map(|tool| tool.modes)
+            .filter(|mode| mode.long)
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(long, ["workers-serve"]);
     }
 
     #[test]

@@ -110,6 +110,10 @@ pub(crate) enum WorkerAction {
         /// A contract file. Its commands must have been allowed on the worker.
         #[arg(long)]
         contract: Option<PathBuf>,
+        /// Ask the worker to run the contract's commands in its filesystem sandbox. This can
+        /// only add confinement: a worker that already sandboxes does so whatever this says.
+        #[arg(long)]
+        sandbox: bool,
         /// A session in this workspace to record the job on, as the local form does.
         #[arg(long)]
         session: Option<String>,
@@ -248,6 +252,7 @@ pub(crate) async fn worker_command(
             worker,
             script,
             contract,
+            sandbox,
             session,
             secret,
             ttl_secs,
@@ -275,7 +280,7 @@ pub(crate) async fn worker_command(
                         task,
                         script,
                         contract,
-                        sandbox: false,
+                        sandbox,
                         secret: &secret,
                         allow_non_loopback,
                         ttl_secs,
