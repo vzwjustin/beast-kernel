@@ -46,7 +46,7 @@ pub const DARK: Palette = Palette {
     code_bg: [0x14, 0x17, 0x1B],
     added_bg: [0x1B, 0x3A, 0x2A],
     removed_bg: [0x45, 0x22, 0x2A],
-    border: [0x4A, 0x50, 0x5C],
+    border: [0x6B, 0x72, 0x80],
     text: [0xE8, 0xEA, 0xEE],
     weak: [0xA9, 0xB0, 0xBC],
     accent: [0x7A, 0xA2, 0xF7],
@@ -68,7 +68,7 @@ pub const LIGHT: Palette = Palette {
     code_bg: [0xF1, 0xF3, 0xF6],
     added_bg: [0xD2, 0xEE, 0xDA],
     removed_bg: [0xF8, 0xD4, 0xD7],
-    border: [0x9A, 0xA2, 0xB1],
+    border: [0x78, 0x80, 0x92],
     text: [0x1C, 0x20, 0x28],
     weak: [0x4B, 0x54, 0x65],
     accent: [0x2B, 0x59, 0xC3],
@@ -182,6 +182,22 @@ pub fn primary(
 ) -> egui::Response {
     let p = palette(ui.ctx());
     let shortcut = shortcut.map(|shortcut| ui.ctx().format_shortcut(shortcut));
+    if !enabled {
+        // Off: a grey button with readable words. egui's own fade leaves white on pale blue.
+        let mut button = egui::Button::new(RichText::new(label).strong().color(col(p.weak)))
+            .fill(col(p.surface_hover))
+            .stroke(egui::Stroke::new(1.0_f32, col(p.border)))
+            .min_size(egui::vec2(0.0, 38.0));
+        if let Some(shortcut) = shortcut {
+            button = button.shortcut_text(RichText::new(shortcut).color(col(p.weak)));
+        }
+        return ui
+            .scope(|ui| {
+                ui.visuals_mut().disabled_alpha = 1.0;
+                ui.add_enabled(false, button)
+            })
+            .inner;
+    }
     ui.scope(|ui| {
         let visuals = ui.visuals_mut();
         visuals.weak_text_color = Some(col(p.on_accent));

@@ -25,7 +25,21 @@ pub enum Kind {
     Check,
     /// A session id, filled with the open session.
     Session,
+    /// A shared secret, drawn masked. It is never part of the command line: it
+    /// goes to `beast` in an environment variable ([`SECRET_ENV`]) and the command
+    /// line only names that variable (`--secret-env`). See [`secret_env`].
+    Secret,
+    /// One value per line, each given as its own flag. The number is the fewest lines.
+    Lines(usize),
 }
+
+/// The environment variable that carries a [`Kind::Secret`] to `beast`.
+pub const SECRET_ENV: &str = "BEAST_GUI_SHARED_SECRET";
+
+/// The fewest bytes `beast workers` accepts for a shared secret.
+pub const MIN_SECRET_BYTES: usize = 16;
+
+const SECRET_HINT: &str = "At least 16 characters; the worker must use the same one. It is passed to beast in an environment variable, not on the command line, and this window never saves it.";
 
 /// How a field reaches the command line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,7 +457,7 @@ pub const GROUPS: &[Group] = &[
             tool(
                 "workers",
                 "Workers",
-                "Workers are other machines (or processes) that run a job for you. This page reads the registry. Starting, registering and sending to a worker needs a shared secret and stays in More commands.",
+                "Workers are other machines (or processes) that run a job for you. List what is registered, start a worker here, register one, or send it a job. Starting, registering and sending use a shared secret; the connection is not encrypted (no TLS), so use loopback or a network you trust.",
                 &[
                     mode(
                         "workers-list",
@@ -458,6 +472,78 @@ pub const GROUPS: &[Group] = &[
                         "Jobs this workspace sent, and their state.",
                         &["workers", "jobs"],
                         &[],
+                    ),
+                    mode(
+                        "workers-serve",
+                        "Start a worker",
+                        "Listens for jobs from a coordinator and runs each under THIS workspace's policy, until you press Stop. A job's contract command runs only if you list it below. While it runs it uses the one tool slot.",
+                        &["workers", "serve"],
+                        &[
+                            field("listen", "Listen on", Kind::Text)
+                                .flag("--listen")
+                                .default("127.0.0.1:7878")
+                                .hint("An address and port. Anything but a loopback address needs the box at the bottom."),
+                            field("id", "Worker name", Kind::Text)
+                                .flag("--id")
+                                .hint("Optional. Without one the worker is called worker-<process id>."),
+                            field("secret", "Shared secret", Kind::Secret).hint(SECRET_HINT).need(),
+                            field("max_jobs", "Jobs at once", Kind::Number)
+                                .flag("--max-jobs")
+                                .default("1"),
+                            field("allow_command", "Contract commands to allow", Kind::Lines(0))
+                                .flag("--allow-command")
+                                .hint("One per line, matched exactly. Leave empty to run no contract command from a job."),
+                            field("capability", "Extra capabilities", Kind::Lines(0))
+                                .flag("--capability")
+                                .hint("Optional, one per line."),
+                            field("non_loopback", "Allow a non-loopback address", Kind::Check)
+                                .flag("--allow-non-loopback")
+                                .hint("Traffic is readable by anyone on the path."),
+                        ],
+                    ),
+                    mode(
+                        "workers-register",
+                        "Register a worker",
+                        "Contacts a worker and adds it to this workspace's registry.",
+                        &["workers", "register"],
+                        &[
+                            field("addr", "Worker address", Kind::Text)
+                                .flag("--addr")
+                                .hint("As the worker printed it, such as 127.0.0.1:7878.")
+                                .need(),
+                            field("secret", "Shared secret", Kind::Secret).hint(SECRET_HINT).need(),
+                            field("non_loopback", "Allow a non-loopback address", Kind::Check)
+                                .flag("--allow-non-loopback"),
+                        ],
+                    ),
+                    mode(
+                        "workers-submit",
+                        "Send a job",
+                        "Sends a task and a snapshot of this workspace to a worker and brings the result back under .beast/dist/results/. The diff is not applied to your files. It ends as verified only when the worker's verdict is verified.",
+                        &["workers", "submit"],
+                        &[
+                            field("task", "Task", Kind::Text).flag("--task").need(),
+                            field("worker", "Worker", Kind::Text)
+                                .flag("--worker")
+                                .hint("A registered worker's name. Empty: a live one that offers what the job needs."),
+                            field("script", "Script file", Kind::File)
+                                .flag("--script")
+                                .hint("Optional. A JSON script for the mock provider; the worker must run the mock provider."),
+                            field("contract", "Contract file", Kind::File)
+                                .flag("--contract")
+                                .hint("Optional. Its commands must have been allowed on the worker."),
+                            field("session", "Record on a session", Kind::Text)
+                                .flag("--session")
+                                .hint("Optional. A session id in this workspace to record the job on."),
+                            field("secret", "Shared secret", Kind::Secret).hint(SECRET_HINT).need(),
+                            field("ttl", "Seconds a heartbeat stays fresh", Kind::Number)
+                                .flag("--ttl-secs"),
+                            field("wait", "Seconds to wait for the result", Kind::Number)
+                                .flag("--wait-secs")
+                                .default("600"),
+                            field("non_loopback", "Allow a non-loopback address", Kind::Check)
+                                .flag("--allow-non-loopback"),
+                        ],
                     ),
                 ],
             ),
@@ -659,6 +745,12 @@ pub fn all_tools() -> impl Iterator<Item = &'static Tool> {
     GROUPS.iter().flat_map(|group| group.tools.iter())
 }
 
+/// The title of the tool that has the mode with this id.
+#[must_use]
+pub fn title_of(mode_id: &str) -> Option<&'static str> {
+    all_tools().find(|tool| tool.modes.iter().any(|mode| mode.id == mode_id)).map(|tool| tool.title)
+}
+
 /// The mode with this id.
 #[must_use]
 pub fn mode_by_id(id: &str) -> Option<&'static Mode> {
@@ -758,8 +850,25 @@ pub fn argv(workspace: &Path, mode: &Mode, values: &[String]) -> Result<Vec<Stri
     let mut skipped: Option<&str> = None;
     for (index, field) in mode.fields.iter().enumerate() {
         let raw = values.get(index).map_or("", String::as_str);
+        if field.kind == Kind::Secret {
+            // The value is not in the argument list: only the name of the variable that holds it.
+            if raw.is_empty() {
+                if field.required {
+                    return Err(format!("{} is needed.", field.label));
+                }
+            } else if raw.len() < MIN_SECRET_BYTES {
+                return Err(format!(
+                    "{} must be at least {MIN_SECRET_BYTES} characters long.",
+                    field.label
+                ));
+            } else {
+                args.push("--secret-env".to_string());
+                args.push(SECRET_ENV.to_string());
+            }
+            continue;
+        }
         let items: Vec<String> = match field.kind {
-            Kind::Files(_) => raw
+            Kind::Files(_) | Kind::Lines(_) => raw
                 .lines()
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
@@ -772,7 +881,7 @@ pub fn argv(workspace: &Path, mode: &Mode, values: &[String]) -> Result<Vec<Stri
                 .collect(),
         };
         let fewest = match field.kind {
-            Kind::Files(n) => n,
+            Kind::Files(n) | Kind::Lines(n) => n,
             _ => usize::from(field.required),
         };
         if items.len() < fewest {
@@ -794,7 +903,8 @@ pub fn argv(workspace: &Path, mode: &Mode, values: &[String]) -> Result<Vec<Stri
                 }
             }
             Arg::Flag(flag) => {
-                if let Some(value) = items.into_iter().next() {
+                // A text field has at most one item; a list repeats the flag.
+                for value in items {
                     args.push(flag.to_string());
                     args.push(value);
                 }
@@ -816,6 +926,19 @@ pub fn argv(workspace: &Path, mode: &Mode, values: &[String]) -> Result<Vec<Stri
     }
     args.extend(positional);
     Ok(args)
+}
+
+/// The environment a form's command needs besides its arguments: the shared
+/// secret, when the mode has one and it is filled in. These values go to the child
+/// process only; they are never part of an argument list, a preview or a result.
+#[must_use]
+pub fn secret_env(mode: &Mode, values: &[String]) -> Vec<(String, String)> {
+    mode.fields
+        .iter()
+        .zip(values)
+        .filter(|(field, value)| field.kind == Kind::Secret && !value.is_empty())
+        .map(|(_, value)| (SECRET_ENV.to_string(), value.clone()))
+        .collect()
 }
 
 /// A command `beast --help` lists.
@@ -1097,6 +1220,102 @@ mod tests {
                 "--root-cause",
                 "tight loop",
             ],
+        );
+    }
+
+    const SECRET: &str = "sw0rdfish-0123456789-abc";
+
+    #[test]
+    fn worker_forms_name_the_secret_variable_and_never_carry_the_secret() {
+        let serve = args(
+            "workers-serve",
+            &["127.0.0.1:0", "w1", SECRET, "2", "cargo test\nmake check\n", "gpu", ""],
+        );
+        eq(
+            serve.clone(),
+            &[
+                "--workspace",
+                "/w",
+                "workers",
+                "serve",
+                "--listen",
+                "127.0.0.1:0",
+                "--id",
+                "w1",
+                "--secret-env",
+                SECRET_ENV,
+                "--max-jobs",
+                "2",
+                "--allow-command",
+                "cargo test",
+                "--allow-command",
+                "make check",
+                "--capability",
+                "gpu",
+            ],
+        );
+        let register = args("workers-register", &["127.0.0.1:7878", SECRET, "1"]);
+        eq(
+            register.clone(),
+            &[
+                "--workspace",
+                "/w",
+                "workers",
+                "register",
+                "--addr",
+                "127.0.0.1:7878",
+                "--secret-env",
+                SECRET_ENV,
+                "--allow-non-loopback",
+            ],
+        );
+        let submit =
+            args("workers-submit", &["fix it", "", "s.json", "c.toml", "", SECRET, "", "30", ""]);
+        eq(
+            submit.clone(),
+            &[
+                "--workspace",
+                "/w",
+                "workers",
+                "submit",
+                "--task",
+                "fix it",
+                "--script",
+                "s.json",
+                "--contract",
+                "c.toml",
+                "--secret-env",
+                SECRET_ENV,
+                "--wait-secs",
+                "30",
+            ],
+        );
+        // The secret is in no argument, and the values that go to the child's
+        // environment are exactly the secret and nothing else.
+        for argv in [&serve, &register, &submit] {
+            assert!(!argv.iter().any(|arg| arg.contains(SECRET)), "{argv:?}");
+        }
+        let values: Vec<String> = ["fix it", "", "", "", "", SECRET, "", "", ""]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            secret_env(mode_of("workers-submit"), &values),
+            [(SECRET_ENV.to_string(), SECRET.to_string())]
+        );
+        assert!(secret_env(mode_of("workers-list"), &[]).is_empty());
+    }
+
+    #[test]
+    fn a_missing_or_short_secret_is_refused_without_quoting_it() {
+        let error = built("workers-register", &["127.0.0.1:1", ""]).unwrap_err();
+        assert_eq!(error, "Shared secret is needed.");
+        let error = built("workers-register", &["127.0.0.1:1", "tooshort"]).unwrap_err();
+        assert_eq!(error, "Shared secret must be at least 16 characters long.");
+        assert!(!error.contains("tooshort"));
+        assert_eq!(
+            built("workers-serve", &["127.0.0.1:0", "", "", "1", "", "", ""]).unwrap_err(),
+            "Shared secret is needed."
         );
     }
 
