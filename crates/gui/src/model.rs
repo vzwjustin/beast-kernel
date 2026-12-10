@@ -3,13 +3,18 @@
 //! The window calls [`Model::tick`] each frame and draws the fields. Connect
 //! and Run only spawn `beast`; nothing here opens a credential file.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use beast_store::SessionRow;
+use beast_tui::WatchState;
 
+use crate::git;
 use crate::locate::Located;
+use crate::picker::{Pick, Picker};
 use crate::process::{Job, Output};
+use crate::remember;
 use crate::sessions::{self, Watch};
 use crate::subscriptions::{self, Record, Row, CATALOG, MOCK, UNAVAILABLE_STATUS};
 
@@ -23,6 +28,209 @@ pub enum Tab {
     Run,
     Session,
     Connect,
+}
+
+/// How a status sentence should look. The window maps each to a colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Working,
+    Good,
+    Caution,
+    Problem,
+}
+
+/// A status in plain words: a short sentence and, where there is one, the next step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Human {
+    pub tone: Tone,
+    pub headline: String,
+    pub hint: Option<String>,
+}
+
+impl Human {
+    fn new(tone: Tone, headline: &str, hint: Option<&str>) -> Self {
+        Self { tone, headline: headline.into(), hint: hint.map(Into::into) }
+    }
+}
+
+/// What a session means for the person, from the state folded out of its real
+/// events. The raw status, verdict and stop text stay available in the window
+/// under "Show details".
+#[must_use]
+pub fn describe_session(state: &WatchState) -> Human {
+    if !state.ended {
+        let hint = state.current_tool().map_or_else(
+            || "You can leave this open. It updates by itself.".to_string(),
+            |tool| format!("Now: {tool}"),
+        );
+        return Human::new(Tone::Working, "Working…", Some(&hint));
+    }
+    if state.status == "verified" {
+        return Human::new(Tone::Good, "Finished — all checks passed", None);
+    }
+    let stop = state.stop.as_deref().unwrap_or("");
+    if state.status == "budget_exhausted" || stop.starts_with("budget exhausted") {
+        let cause = if stop.contains("loop turn") {
+            "It took too many steps"
+        } else if stop.contains("request limit") {
+            "It asked the model too many times"
+        } else if stop.contains("tool call limit") {
+            "It used too many tools"
+        } else if stop.contains("cost") {
+            "It reached the cost limit"
+        } else if stop.contains("wall clock") {
+            "It ran out of time"
+        } else if stop.contains("token") {
+            "It used too much text"
+        } else {
+            "It reached a limit"
+        };
+        return Human::new(
+            Tone::Problem,
+            "Stopped: the budget ran out",
+            Some(&format!(
+                "{cause}. Raise the budget in the config, or ask for something smaller."
+            )),
+        );
+    }
+    if stop.starts_with("provider failure") {
+        return Human::new(
+            Tone::Problem,
+            "Stopped: the AI provider failed",
+            Some("Check the subscription in the sidebar, then run it again."),
+        );
+    }
+    if stop.starts_with("stagnation") {
+        return Human::new(
+            Tone::Problem,
+            "Stopped: it kept repeating itself",
+            Some("Reword the task, or split it into smaller steps."),
+        );
+    }
+    if stop.starts_with("delegation denied") {
+        return Human::new(
+            Tone::Problem,
+            "Stopped: it tried to start another agent",
+            Some("That is off by default, so nothing was started. Ask for the work directly."),
+        );
+    }
+    match state.status.as_str() {
+        "unverified" => Human::new(
+            Tone::Caution,
+            "Finished — but nothing was checked",
+            Some("No check proved the result. Add a check to the task, then run it again."),
+        ),
+        "rejected" => Human::new(
+            Tone::Problem,
+            "Finished — a check failed",
+            Some("Show details names the check. Fix it and run again."),
+        ),
+        "blocked" => Human::new(
+            Tone::Problem,
+            "Stopped: a safety rule blocked it",
+            Some("BEAST is not allowed to do that here. Show details says what was refused."),
+        ),
+        "failed" => Human::new(
+            Tone::Problem,
+            "Stopped: something went wrong",
+            Some("Show details has the error."),
+        ),
+        "interrupted" => Human::new(
+            Tone::Caution,
+            "Stopped before it finished",
+            Some("Run the task again to pick it up."),
+        ),
+        other => Human::new(Tone::Caution, &format!("Ended ({other})"), None),
+    }
+}
+
+/// What a finished `beast` process means, or `None` when its exit is ordinary:
+/// 0, or 1 for a run that did not verify, which the session already explains.
+#[must_use]
+pub fn describe_exit(output: &Output) -> Option<Human> {
+    if output.launch_error.is_some() {
+        return Some(Human::new(
+            Tone::Problem,
+            "Couldn't start beast",
+            Some("Show details has the reason. Check that the file still exists and can run."),
+        ));
+    }
+    if output.cancelled() {
+        return Some(Human::new(Tone::Caution, "Stopped: you cancelled the run", None));
+    }
+    match (output.status, output.signal) {
+        (Some(0 | 1), None) => None,
+        _ => Some(Human::new(
+            Tone::Problem,
+            "beast stopped unexpectedly",
+            Some("Show details has what it printed."),
+        )),
+    }
+}
+
+/// The sentence for a machine with no `beast` binary.
+#[must_use]
+pub fn describe_missing_beast() -> Human {
+    Human::new(
+        Tone::Problem,
+        "Couldn't find beast — set BEAST_BIN or install it",
+        Some("Then choose Check again."),
+    )
+}
+
+/// One or two words for a session's stored status, for the list.
+#[must_use]
+pub fn status_word(status: &str) -> &str {
+    match status {
+        "running" | "pending" => "Working",
+        "verified" => "Passed",
+        "unverified" => "Not checked",
+        "rejected" => "Check failed",
+        "blocked" => "Blocked",
+        "failed" => "Failed",
+        "budget_exhausted" => "Out of budget",
+        "interrupted" => "Stopped",
+        other => other,
+    }
+}
+
+/// What the window shows in place of an empty page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Welcome {
+    /// No folder has been chosen yet.
+    ChooseFolder,
+    /// A folder is open, and nothing has run in it.
+    FirstTask,
+}
+
+/// The WCAG contrast ratio of two sRGB colours, from 1 (identical) to 21.
+#[must_use]
+pub fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f64 {
+    fn luminance([r, g, b]: [u8; 3]) -> f64 {
+        let linear = |value: u8| {
+            let c = f64::from(value) / 255.0;
+            if c <= 0.039_28 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The files a session changed, and the diff of the one that is selected.
+#[derive(Clone, Debug, Default)]
+pub struct Changes {
+    pub files: Vec<Changed>,
+    pub selected: Option<String>,
+    pub diff: Option<Diff>,
+    /// The diff as git printed it, for Copy diff.
+    pub raw: String,
+    /// Why there is no diff to show, when there is not.
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,6 +259,27 @@ pub struct Model {
     pub selected_session: Option<String>,
     pub watch: Option<Watch>,
     pub watch_note: Option<String>,
+    /// What the folder picker or the remembered workspace last had to say.
+    pub workspace_message: Option<String>,
+    /// The first line of each session's task, by session id, for the sidebar.
+    pub titles: HashMap<String, String>,
+    /// The git branch of the workspace, when it is a repository.
+    pub branch: Option<String>,
+    pub changes: Changes,
+    /// The task just sent, shown as the user's message until its session exists.
+    pub pending_task: Option<String>,
+    /// What the last finished run's process says in plain words, when its exit was not ordinary.
+    pub run_status: Option<Human>,
+    /// False while the folder is only the current directory, which nobody picked.
+    folder_chosen: bool,
+    /// Whether a task has been run from this window.
+    ran: bool,
+    /// How many events the Changes panel last looked at, or `usize::MAX` to look again.
+    git_seen: usize,
+    git_checked: Option<Instant>,
+    picker: Picker,
+    /// Where the last workspace is kept, or `None` to remember nothing.
+    config_dir: Option<PathBuf>,
     job: Option<(Kind, Job)>,
     /// Session ids that existed when a run started, so the run's own session can be found.
     before_run: Option<Vec<String>>,
@@ -81,12 +310,51 @@ impl Model {
             selected_session: None,
             watch: None,
             watch_note: None,
+            workspace_message: None,
+            titles: HashMap::new(),
+            branch: None,
+            changes: Changes::default(),
+            pending_task: None,
+            git_seen: usize::MAX,
+            git_checked: None,
+            run_status: None,
+            folder_chosen: true,
+            ran: false,
+            picker: Picker::default(),
+            config_dir: None,
             job: None,
             before_run: None,
             auto_selected: false,
             last_refresh: None,
             started: false,
         }
+    }
+
+    /// Mark the starting folder as nobody's choice (the current directory), so
+    /// the window welcomes the person and does not remember it.
+    #[must_use]
+    pub fn folder_unchosen(mut self) -> Self {
+        self.folder_chosen = false;
+        self
+    }
+
+    /// What to show in place of an empty page, if anything.
+    #[must_use]
+    pub fn welcome(&self) -> Option<Welcome> {
+        if !self.folder_chosen {
+            Some(Welcome::ChooseFolder)
+        } else if self.sessions.is_empty() && !self.ran {
+            Some(Welcome::FirstTask)
+        } else {
+            None
+        }
+    }
+
+    /// Remember each workspace that is opened in `dir` (see [`remember`]).
+    #[must_use]
+    pub fn remembering(mut self, dir: Option<PathBuf>) -> Self {
+        self.config_dir = dir;
+        self
     }
 
     #[must_use]
@@ -103,6 +371,22 @@ impl Model {
             self.load_subscriptions();
         }
         self.refresh_sessions();
+        if self.folder_chosen {
+            self.remember();
+        }
+        self.git_seen = usize::MAX;
+    }
+
+    /// Keep the current workspace for the next launch, when it is a directory.
+    fn remember(&mut self) {
+        let Some(dir) = &self.config_dir else { return };
+        let Ok(workspace) = self.workspace.canonicalize() else { return };
+        if !workspace.is_dir() {
+            return;
+        }
+        if let Err(error) = remember::save(dir, &workspace) {
+            self.workspace_message = Some(format!("The workspace was not remembered: {error}"));
+        }
     }
 
     /// Look for `beast` again. Reads the filesystem and `PATH` the app was started with.
@@ -121,7 +405,11 @@ impl Model {
     /// Use the text in `workspace_text` as the workspace.
     pub fn apply_workspace(&mut self) {
         let path = PathBuf::from(self.workspace_text.trim());
+        let was_chosen = std::mem::replace(&mut self.folder_chosen, true);
         if path == self.workspace {
+            if !was_chosen {
+                self.remember();
+            }
             return;
         }
         self.workspace = path;
@@ -130,13 +418,49 @@ impl Model {
         self.watch_note = None;
         self.auto_selected = false;
         self.sessions.clear();
+        self.titles.clear();
+        self.pending_task = None;
+        self.changes = Changes::default();
+        self.git_seen = usize::MAX;
         self.refresh_sessions();
+        self.remember();
         if self.beast().is_some() {
             self.load_subscriptions();
         } else {
             self.subscription_status =
                 "Workspace set. Subscriptions wait until the beast binary is available.".into();
         }
+    }
+
+    /// Open the folder dialog, starting in the current workspace.
+    pub fn browse(&mut self) {
+        self.workspace_message = None;
+        self.picker.open(&self.workspace);
+    }
+
+    #[must_use]
+    pub fn browsing(&self) -> bool {
+        self.picker.is_open()
+    }
+
+    fn poll_picker(&mut self) {
+        match self.picker.poll() {
+            Pick::Waiting => {}
+            Pick::Nothing => {
+                self.workspace_message = Some(
+                    "No folder was chosen. Either the dialog was cancelled, or this desktop has \
+                     no file-chooser portal and no zenity to show it. Type the path instead."
+                        .into(),
+                );
+            }
+            Pick::Folder(path) => self.use_folder(path),
+        }
+    }
+
+    /// Make `path` the workspace, as if it had been typed and applied.
+    pub fn use_folder(&mut self, path: PathBuf) {
+        self.workspace_text = path.display().to_string();
+        self.apply_workspace();
     }
 
     /// The text that says what the process is doing, or `None` when idle.
@@ -207,10 +531,10 @@ impl Model {
             return Some("Run needs the beast binary.".into());
         }
         if self.job.is_some() {
-            return Some("A beast process is still running.".into());
+            return Some("BEAST is busy. Wait for it to finish, or press Cancel.".into());
         }
         if self.task_text.trim().is_empty() {
-            return Some("Enter a task. Run sends it as --task.".into());
+            return Some("Enter a task to send it.".into());
         }
         subscriptions::run_block_reason(
             &self.records,
@@ -245,10 +569,96 @@ impl Model {
             return;
         }
         self.before_run = Some(self.sessions.iter().map(|row| row.id.clone()).collect());
+        self.ran = true;
+        self.run_status = None;
+        let args = self.run_args();
+        self.pending_task = Some(self.task_text.trim().to_string());
+        self.task_text.clear();
+        self.selected_session = None;
+        self.watch = None;
         self.run_output = "Waiting for beast output…".into();
         self.tab = Tab::Run;
-        let args = self.run_args();
         self.begin(Kind::Run, &args);
+    }
+
+    /// Whether a task has been sent from this window.
+    #[must_use]
+    pub fn ran(&self) -> bool {
+        self.ran
+    }
+
+    /// Whether a `beast run` is going, so the composer shows Stop.
+    #[must_use]
+    pub fn running(&self) -> bool {
+        matches!(self.job, Some((Kind::Run, _)))
+    }
+
+    /// Start from an empty conversation. The sessions stay in the list.
+    pub fn new_task(&mut self) {
+        self.selected_session = None;
+        self.watch = None;
+        self.watch_note = None;
+        self.pending_task = None;
+        self.run_status = None;
+        self.ran = false;
+        self.auto_selected = true;
+        self.changes = Changes::default();
+        self.git_seen = usize::MAX;
+    }
+
+    /// Read the branch, `git status` and the selected diff now.
+    pub fn refresh_git(&mut self) {
+        self.git_checked = Some(Instant::now());
+        self.branch = git::branch(&self.workspace);
+        let edited = self.watch.as_ref().map(|w| edited_paths(&w.events)).unwrap_or_default();
+        let status = git::status(&self.workspace)
+            .map(|text| parse_status(&text, &git::prefix(&self.workspace)));
+        self.changes.files = changed_files(&edited, status.as_deref().ok());
+        self.changes.note = status.err().map(|_| {
+            "This folder is not a git repository, so there is no diff to show.".to_string()
+        });
+        let wanted = self.changes.selected.clone();
+        let kept = wanted.filter(|path| self.changes.files.iter().any(|file| &file.path == path));
+        // With nothing picked, show the first file git sees a difference in.
+        let first = self
+            .changes
+            .files
+            .iter()
+            .find(|file| !matches!(file.state, ChangeState::Unchanged | ChangeState::Unknown))
+            .map(|file| file.path.clone());
+        match kept.or(first) {
+            Some(path) => self.select_change(&path),
+            None => {
+                self.changes.selected = None;
+                self.changes.diff = None;
+                self.changes.raw.clear();
+            }
+        }
+    }
+
+    /// Show the diff of `path`, which is one of the changed files.
+    pub fn select_change(&mut self, path: &str) {
+        self.changes.selected = Some(path.to_string());
+        let state = self.changes.files.iter().find(|file| file.path == path).map(|f| f.state);
+        self.changes.diff = None;
+        self.changes.raw.clear();
+        match state {
+            Some(ChangeState::Unknown) => {}
+            Some(ChangeState::Unchanged) => {
+                self.changes.note = Some("Git sees no difference from the last commit.".into());
+            }
+            Some(state) => {
+                match git::diff(&self.workspace, path, state == ChangeState::Untracked) {
+                    Ok(text) if !text.trim().is_empty() => {
+                        self.changes.diff = Some(parse_diff(&text));
+                        self.changes.raw = text;
+                    }
+                    Ok(_) => self.changes.note = Some("Git printed no difference.".into()),
+                    Err(error) => self.changes.note = Some(format!("git diff failed: {error}")),
+                }
+            }
+            None => {}
+        }
     }
 
     /// Ask the running process to stop.
@@ -349,12 +759,25 @@ impl Model {
             }
             Err(error) => self.sessions_note = Some(error),
         }
+        let missing: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|row| !self.titles.contains_key(&row.id))
+            .take(40)
+            .map(|row| row.id.clone())
+            .collect();
+        if !missing.is_empty() {
+            for (id, task) in sessions::instructions(&self.workspace, &missing) {
+                self.titles.insert(id, title_from_task(&task));
+            }
+        }
         // A run started here: follow the session it created.
         if let Some(known) = &self.before_run {
             let created =
                 self.sessions.iter().find(|row| !known.contains(&row.id)).map(|r| r.id.clone());
             if let Some(id) = created {
                 self.before_run = None;
+                self.pending_task = None;
                 self.select_session(&id);
                 self.tab = Tab::Session;
                 self.auto_selected = true;
@@ -373,6 +796,8 @@ impl Model {
     pub fn select_session(&mut self, id: &str) {
         self.selected_session = Some(id.to_string());
         self.watch_note = None;
+        self.pending_task = None;
+        self.git_seen = usize::MAX;
         match Watch::open(&self.workspace, id) {
             Ok(mut watch) => {
                 if let Err(error) = watch.poll() {
@@ -390,11 +815,12 @@ impl Model {
     /// Advance the model: read process output, the session list, and the followed session.
     /// Returns whether anything is still changing, so the window knows to repaint soon.
     pub fn tick(&mut self) -> bool {
+        self.poll_picker();
         self.poll_job();
         if self.last_refresh.is_none_or(|at| at.elapsed() >= SESSION_REFRESH) {
             self.refresh_sessions();
         }
-        let mut live = self.job.is_some();
+        let mut live = self.job.is_some() || self.picker.is_open();
         if let Some(watch) = &mut self.watch {
             if !watch.state.ended {
                 match watch.poll() {
@@ -402,6 +828,12 @@ impl Model {
                     Err(error) => self.watch_note = Some(error),
                 }
             }
+        }
+        let seen = self.watch.as_ref().map_or(0, |watch| watch.events.len());
+        let due = self.git_checked.is_none_or(|at| at.elapsed() >= Duration::from_millis(400));
+        if self.git_seen == usize::MAX || (seen != self.git_seen && due) {
+            self.git_seen = seen;
+            self.refresh_git();
         }
         live
     }
@@ -414,6 +846,9 @@ impl Model {
         match kind {
             Kind::Run => {
                 self.run_output = if finished { final_text(&output) } else { live_text(&output) };
+                if finished {
+                    self.run_status = describe_exit(&output);
+                }
             }
             Kind::Connect => {
                 self.connect_output = if finished {
@@ -436,6 +871,7 @@ impl Model {
             // Read the list before forgetting the run, so a fast run's session is still found.
             self.refresh_sessions();
             self.before_run = None;
+            self.git_seen = usize::MAX;
         }
     }
 
@@ -484,6 +920,541 @@ impl Model {
             }
         }
     }
+}
+
+// ---- Conversation: what the reply shows, from the stored events -------------
+
+/// What a tool call was, for its label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardKind {
+    Shell,
+    Tests,
+    Read,
+    Edit,
+    Other,
+}
+
+impl CardKind {
+    /// The word on the card.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shell => "Shell",
+            Self::Tests => "Tests",
+            Self::Read => "Read",
+            Self::Edit => "Edit",
+            Self::Other => "Tool",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardStatus {
+    Running,
+    Ok,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TestCounts {
+    pub passed: u32,
+    pub failed: u32,
+}
+
+/// One tool call and, once there is one, its result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Card {
+    pub id: String,
+    pub kind: CardKind,
+    /// The command, the path, or the query.
+    pub title: String,
+    pub status: CardStatus,
+    pub exit_code: Option<i32>,
+    pub output: String,
+    /// For an edit: how many lines the file was written with.
+    pub lines_written: Option<usize>,
+    pub tests: Option<TestCounts>,
+}
+
+/// One block of the conversation, in the order it happened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Item {
+    User(String),
+    Assistant(String),
+    Tool(Card),
+}
+
+/// Output kept on a card. A longer one is cut and says so.
+const CARD_OUTPUT_LIMIT: usize = 20_000;
+
+const TEST_COMMANDS: [&str; 12] = [
+    "cargo test",
+    "cargo nextest",
+    "pytest",
+    "npm test",
+    "npm run test",
+    "yarn test",
+    "pnpm test",
+    "go test",
+    "make test",
+    "ctest",
+    "rspec",
+    "mvn test",
+];
+
+fn text_of<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
+    value.get(key).and_then(serde_json::Value::as_str).unwrap_or("")
+}
+
+/// The passed and failed counts a test runner printed, or `None` when it
+/// printed no summary line. Reads `cargo test` ("3 passed; 1 failed") and
+/// `pytest` ("1 failed, 3 passed"), and adds up one line per test binary.
+#[must_use]
+pub fn parse_test_counts(output: &str) -> Option<TestCounts> {
+    let mut counts = TestCounts::default();
+    let mut seen = false;
+    for line in output.lines() {
+        if !(line.starts_with("test result:") || line.starts_with('=') || line.contains(" in ")) {
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        for pair in words.windows(2) {
+            let Ok(number) = pair[0].trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>()
+            else {
+                continue;
+            };
+            match pair[1].trim_matches(|c: char| !c.is_ascii_alphabetic()) {
+                "passed" => {
+                    counts.passed += number;
+                    seen = true;
+                }
+                "failed" => {
+                    counts.failed += number;
+                    seen = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    seen.then_some(counts)
+}
+
+fn card_from_call(id: &str, name: &str, arguments: &serde_json::Value) -> Card {
+    let (kind, title, lines_written) = match name {
+        "shell" => {
+            let command = text_of(arguments, "command").to_string();
+            let kind = if TEST_COMMANDS.iter().any(|runner| command.contains(runner)) {
+                CardKind::Tests
+            } else {
+                CardKind::Shell
+            };
+            (kind, command, None)
+        }
+        "read_file" => (CardKind::Read, text_of(arguments, "path").to_string(), None),
+        "write_file" => (
+            CardKind::Edit,
+            text_of(arguments, "path").to_string(),
+            Some(text_of(arguments, "content").lines().count()),
+        ),
+        "search" => (CardKind::Other, format!("search {}", text_of(arguments, "query")), None),
+        "list_dir" => (CardKind::Other, format!("list {}", text_of(arguments, "path")), None),
+        "git" => (CardKind::Other, format!("git {}", text_of(arguments, "subcommand")), None),
+        other => (CardKind::Other, other.to_string(), None),
+    };
+    Card {
+        id: id.to_string(),
+        kind,
+        title,
+        status: CardStatus::Running,
+        exit_code: None,
+        output: String::new(),
+        lines_written,
+        tests: None,
+    }
+}
+
+/// The conversation the stored events tell: the task, what the assistant said,
+/// and each tool call with its result.
+#[must_use]
+pub fn conversation(events: &[beast_kernel::Event]) -> Vec<Item> {
+    let mut items: Vec<Item> = Vec::new();
+    for event in events {
+        let payload = &event.payload;
+        match event.kind.as_str() {
+            "user_instruction" => items.push(Item::User(text_of(payload, "text").to_string())),
+            "model_response" => {
+                let reply = text_of(payload, "text").trim();
+                if !reply.is_empty() {
+                    items.push(Item::Assistant(reply.to_string()));
+                }
+                let blocks =
+                    payload.pointer("/message/blocks").and_then(serde_json::Value::as_array);
+                for block in blocks.into_iter().flatten() {
+                    if text_of(block, "type") != "tool_call" {
+                        continue;
+                    }
+                    let arguments = block.get("arguments").cloned().unwrap_or_default();
+                    let card =
+                        card_from_call(text_of(block, "id"), text_of(block, "name"), &arguments);
+                    items.push(Item::Tool(card));
+                }
+            }
+            "tool_result" => {
+                let id = text_of(payload, "id");
+                let found = items.iter_mut().rev().find_map(|item| match item {
+                    Item::Tool(card) if card.id == id => Some(card),
+                    _ => None,
+                });
+                let Some(card) = found else { continue };
+                let failed =
+                    payload.get("is_error").and_then(serde_json::Value::as_bool) == Some(true);
+                let code = payload
+                    .get("exit_code")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|code| i32::try_from(code).ok());
+                card.output = text_of(payload, "output").chars().take(CARD_OUTPUT_LIMIT).collect();
+                card.exit_code = matches!(card.kind, CardKind::Shell | CardKind::Tests)
+                    .then_some(code)
+                    .flatten();
+                if card.kind == CardKind::Tests {
+                    card.tests = parse_test_counts(&card.output);
+                }
+                let tests_failed = card.tests.is_some_and(|counts| counts.failed > 0);
+                let bad_exit = card.exit_code.is_some_and(|code| code != 0);
+                card.status = if failed || bad_exit || tests_failed {
+                    CardStatus::Failed
+                } else {
+                    CardStatus::Ok
+                };
+            }
+            _ => {}
+        }
+    }
+    items
+}
+
+/// The contract result as a chip on the reply: the last `verification` event,
+/// or `None` while there is none. The event records the verdict and how many
+/// checks ran, not their names.
+#[must_use]
+pub fn contract_chip(events: &[beast_kernel::Event]) -> Option<Human> {
+    let event = events.iter().rev().find(|event| event.kind == "verification")?;
+    let checks = event.payload.get("checks").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let plural = if checks == 1 { "check" } else { "checks" };
+    let (tone, text) = match text_of(&event.payload, "verdict") {
+        "verified" => (Tone::Good, format!("Verified — {checks} {plural} passed")),
+        "rejected" => (Tone::Problem, "Not verified — a check failed".to_string()),
+        "incomplete" if checks == 0 => (Tone::Caution, "Not verified — no check ran".to_string()),
+        "incomplete" => (Tone::Caution, "Not verified — the checks are incomplete".to_string()),
+        "budget_exhausted" => (Tone::Problem, "Not verified — stopped early".to_string()),
+        "blocked" => (Tone::Problem, "Not verified — blocked".to_string()),
+        other => (Tone::Caution, format!("Not verified ({other})")),
+    };
+    Some(Human { tone, headline: text, hint: None })
+}
+
+/// The usage of a session on one short line, for the top bar.
+#[must_use]
+pub fn meter_summary(state: &WatchState) -> String {
+    // Micro-dollars as dollars, with integer arithmetic.
+    let cost =
+        format!("${}.{:04}", state.cost_micros / 1_000_000, (state.cost_micros % 1_000_000) / 100);
+    format!(
+        "{cost} · {} requests · {} tool calls · {} tokens in, {} out",
+        state.requests, state.tool_calls, state.input_tokens, state.output_tokens
+    )
+}
+
+/// The dot beside a session in the list.
+#[must_use]
+pub fn status_tone(status: &str) -> Tone {
+    match status {
+        "running" | "pending" => Tone::Working,
+        "verified" => Tone::Good,
+        "unverified" | "interrupted" => Tone::Caution,
+        _ => Tone::Problem,
+    }
+}
+
+/// A one-line title for the sidebar: the first line of the task, cut short.
+#[must_use]
+pub fn title_from_task(task: &str) -> String {
+    const MAX: usize = 44;
+    let first = task.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+    if first.chars().count() > MAX {
+        let cut: String = first.chars().take(MAX).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        first.to_string()
+    }
+}
+
+// ---- The session list, grouped by day ---------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Day {
+    Today,
+    Yesterday,
+    Earlier,
+}
+
+impl Day {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Yesterday => "Yesterday",
+            Self::Earlier => "Earlier",
+        }
+    }
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month_index = (month + 9) % 12;
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The day of an RFC 3339 timestamp such as `2026-12-10T08:30:00.000Z`, as
+/// days since the epoch. The date part is read as written (UTC).
+#[must_use]
+pub fn day_number(timestamp: &str) -> Option<i64> {
+    let mut parts = timestamp.get(..10)?.split('-');
+    let year = parts.next()?.parse().ok()?;
+    let month = parts.next()?.parse().ok()?;
+    let day = parts.next()?.parse().ok()?;
+    ((1..=12).contains(&month) && (1..=31).contains(&day))
+        .then(|| days_from_civil(year, month, day))
+}
+
+/// Today as days since the epoch, UTC.
+#[must_use]
+pub fn today_number() -> i64 {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    i64::try_from(seconds / 86_400).unwrap_or(0)
+}
+
+/// Which heading a session sits under. A timestamp that cannot be read is "Earlier".
+#[must_use]
+pub fn day_of(created_at: &str, today: i64) -> Day {
+    match day_number(created_at) {
+        Some(day) if day >= today => Day::Today,
+        Some(day) if day == today - 1 => Day::Yesterday,
+        _ => Day::Earlier,
+    }
+}
+
+/// `rows` (newest first) as groups in the order Today, Yesterday, Earlier,
+/// each holding indexes into `rows`. An empty group is left out.
+#[must_use]
+pub fn group_sessions(rows: &[SessionRow], today: i64) -> Vec<(Day, Vec<usize>)> {
+    [Day::Today, Day::Yesterday, Day::Earlier]
+        .into_iter()
+        .filter_map(|day| {
+            let indexes: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| day_of(&row.created_at, today) == day)
+                .map(|(index, _)| index)
+                .collect();
+            (!indexes.is_empty()).then_some((day, indexes))
+        })
+        .collect()
+}
+
+// ---- Changes: files and diffs from git --------------------------------------
+
+/// What `git status` says about one path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitFile {
+    /// The two status letters, like `" M"`, `"A "` or `"??"`.
+    pub code: String,
+    pub path: String,
+}
+
+/// Read `git status --porcelain -z` output. `prefix` is the workspace's path
+/// inside the repository (`git rev-parse --show-prefix`): paths outside it are
+/// dropped and the rest are made relative to the workspace. A rename keeps its
+/// new path.
+#[must_use]
+pub fn parse_status(porcelain_z: &str, prefix: &str) -> Vec<GitFile> {
+    let mut files = Vec::new();
+    let mut entries = porcelain_z.split('\0').filter(|entry| !entry.is_empty());
+    while let Some(entry) = entries.next() {
+        let (Some(code), Some(path)) = (entry.get(..2), entry.get(3..)) else { continue };
+        if code.contains('R') || code.contains('C') {
+            // The next entry is the old path.
+            entries.next();
+        }
+        if let Some(relative) = path.strip_prefix(prefix) {
+            files.push(GitFile { code: code.to_string(), path: relative.to_string() });
+        }
+    }
+    files
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeState {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Untracked,
+    /// The session wrote the file, and git sees no difference from the last commit.
+    Unchanged,
+    /// The workspace is not a git repository, so nothing can be compared.
+    Unknown,
+}
+
+impl ChangeState {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Modified => "modified",
+            Self::Added => "added",
+            Self::Deleted => "deleted",
+            Self::Renamed => "renamed",
+            Self::Untracked => "new",
+            Self::Unchanged => "same as last commit",
+            Self::Unknown => "not compared",
+        }
+    }
+}
+
+/// A file the session changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changed {
+    pub path: String,
+    pub state: ChangeState,
+}
+
+/// The paths the session wrote, from its edit events: the `files` of each
+/// successful `write_file` result, oldest first, each once.
+#[must_use]
+pub fn edited_paths(events: &[beast_kernel::Event]) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for event in events {
+        let payload = &event.payload;
+        if event.kind != "tool_result"
+            || text_of(payload, "name") != "write_file"
+            || payload.get("is_error").and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let files = payload.get("files").and_then(serde_json::Value::as_array);
+        for file in files.into_iter().flatten().filter_map(serde_json::Value::as_str) {
+            let file = file.strip_prefix("./").unwrap_or(file);
+            if !paths.iter().any(|known| known == file) {
+                paths.push(file.to_string());
+            }
+        }
+    }
+    paths
+}
+
+/// The session's edited files, each checked against `git status` (`None` when
+/// the workspace is not a repository). Files git reports changed come first.
+#[must_use]
+pub fn changed_files(edited: &[String], git: Option<&[GitFile]>) -> Vec<Changed> {
+    let mut files: Vec<Changed> = edited
+        .iter()
+        .map(|path| {
+            let state = match git {
+                None => ChangeState::Unknown,
+                Some(status) => match status.iter().find(|file| &file.path == path) {
+                    None => ChangeState::Unchanged,
+                    Some(file) if file.code == "??" => ChangeState::Untracked,
+                    Some(file) if file.code.contains('D') => ChangeState::Deleted,
+                    Some(file) if file.code.contains('R') => ChangeState::Renamed,
+                    Some(file) if file.code.contains('A') => ChangeState::Added,
+                    Some(_) => ChangeState::Modified,
+                },
+            };
+            Changed { path: path.clone(), state }
+        })
+        .collect();
+    files.sort_by_key(|file| file.state == ChangeState::Unchanged);
+    files
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffKind {
+    /// `diff --git`, `index`, `---`, `+++` and similar lines.
+    Header,
+    Hunk,
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffLine {
+    pub kind: DiffKind,
+    pub old: Option<u32>,
+    pub new: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Diff {
+    pub lines: Vec<DiffLine>,
+    pub added: u32,
+    pub removed: u32,
+}
+
+/// Read a unified diff (`git diff`) into numbered lines.
+#[must_use]
+pub fn parse_diff(text: &str) -> Diff {
+    fn make(kind: DiffKind, old: Option<u32>, new: Option<u32>, text: &str) -> DiffLine {
+        DiffLine { kind, old, new, text: text.to_string() }
+    }
+    let mut diff = Diff::default();
+    let (mut old, mut new) = (0_u32, 0_u32);
+    let mut in_hunk = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("@@ ") {
+            // `-12,3 +14,4 @@ context`
+            let number = |sign: char| -> u32 {
+                rest.split_whitespace()
+                    .find_map(|part| part.strip_prefix(sign))
+                    .and_then(|part| part.split(',').next())
+                    .and_then(|part| part.parse().ok())
+                    .unwrap_or(1)
+            };
+            old = number('-');
+            new = number('+');
+            in_hunk = true;
+            diff.lines.push(make(DiffKind::Hunk, None, None, line));
+        } else if line.starts_with("diff --git") {
+            in_hunk = false;
+            diff.lines.push(make(DiffKind::Header, None, None, line));
+        } else if !in_hunk {
+            diff.lines.push(make(DiffKind::Header, None, None, line));
+        } else if let Some(rest) = line.strip_prefix('+') {
+            diff.lines.push(make(DiffKind::Added, None, Some(new), rest));
+            new += 1;
+            diff.added += 1;
+        } else if let Some(rest) = line.strip_prefix('-') {
+            diff.lines.push(make(DiffKind::Removed, Some(old), None, rest));
+            old += 1;
+            diff.removed += 1;
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            diff.lines.push(make(DiffKind::Context, Some(old), Some(new), rest));
+            old += 1;
+            new += 1;
+        } else {
+            // "\ No newline at end of file", or an empty context line.
+            diff.lines.push(make(DiffKind::Header, None, None, line));
+        }
+    }
+    diff
 }
 
 fn preview(located: &Located, args: &[String]) -> String {
@@ -594,6 +1565,620 @@ mod tests {
         assert_eq!(model.run_block_reason(), None);
         model.provider = "claude".into();
         assert!(model.run_block_reason().unwrap().contains("can_run"));
+    }
+
+    #[test]
+    fn an_opened_workspace_is_remembered_and_a_missing_one_is_not() {
+        let config = tempfile::tempdir().unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let mut model = Model::new(first.path().to_path_buf(), Located::default())
+            .remembering(Some(config.path().to_path_buf()));
+        assert_eq!(remember::load(config.path()), None);
+        model.start();
+        assert_eq!(remember::load(config.path()), first.path().canonicalize().ok());
+        // A folder chosen in the picker is applied and remembered like a typed one.
+        model.use_folder(second.path().to_path_buf());
+        assert_eq!(model.workspace, second.path());
+        assert_eq!(model.workspace_text, second.path().display().to_string());
+        assert_eq!(remember::load(config.path()), second.path().canonicalize().ok());
+        // A path that is not a directory is used (beast reports the error) but not remembered.
+        model.workspace_text = "/no/such/dir".into();
+        model.apply_workspace();
+        assert_eq!(remember::load(config.path()), second.path().canonicalize().ok());
+        assert!(model.workspace_note().is_some());
+    }
+
+    #[test]
+    fn nothing_is_written_without_a_config_dir() {
+        let mut model = Model::new(std::env::temp_dir(), Located::default());
+        model.start();
+        assert!(model.workspace_message.is_none());
+    }
+
+    #[test]
+    fn a_cancelled_picker_says_what_may_be_missing() {
+        let mut model = Model::new(PathBuf::from("/w"), Located::default());
+        model.picker.open_with(|| None);
+        for _ in 0..200 {
+            model.tick();
+            if model.workspace_message.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let message = model.workspace_message.unwrap();
+        assert!(
+            message.contains("No folder was chosen") && message.contains("zenity"),
+            "{message}"
+        );
+    }
+
+    /// A real session in a real store, followed the way the window follows it:
+    /// `events` are `(kind, payload)` rows, and `status` is how the session ended.
+    fn followed(status: &str, events: &[(&str, serde_json::Value)]) -> WatchState {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = beast_store::db_path(workspace.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let store = beast_store::Store::open(&path).unwrap();
+        let row = |status: &str| SessionRow {
+            id: "s1".into(),
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            provider: "mock".into(),
+            model: "m".into(),
+            status: status.into(),
+            workspace: "w".into(),
+            parent_id: None,
+        };
+        store.create_session(&row("running")).unwrap();
+        for (kind, payload) in events {
+            store.append_event("s1", kind, payload.clone()).unwrap();
+        }
+        if status != "running" {
+            store.update_session("s1", status, "m", "mock").unwrap();
+        }
+        let mut watch = sessions::Watch::open(workspace.path(), "s1").unwrap();
+        watch.poll().unwrap();
+        watch.state
+    }
+
+    fn said(status: &str, events: &[(&str, serde_json::Value)]) -> (Tone, String, String) {
+        let human = describe_session(&followed(status, events));
+        (human.tone, human.headline, human.hint.unwrap_or_default())
+    }
+
+    #[test]
+    fn a_running_session_says_it_is_working_and_names_the_open_call() {
+        let (tone, headline, hint) = said("running", &[]);
+        assert_eq!((tone, headline.as_str()), (Tone::Working, "Working…"));
+        assert!(hint.contains("leave this open"), "{hint}");
+        let call = serde_json::json!({"message": {"blocks": [
+            {"type": "tool_call", "id": "c1", "name": "read_file", "arguments": {"path": "a.rs"}}
+        ]}});
+        let (_, _, hint) = said("running", &[("model_response", call)]);
+        assert!(hint.starts_with("Now: read_file"), "{hint}");
+    }
+
+    #[test]
+    fn a_verified_session_says_all_checks_passed() {
+        let verified = serde_json::json!({"verdict": "verified"});
+        let (tone, headline, hint) = said("verified", &[("verification", verified)]);
+        assert_eq!((tone, headline.as_str()), (Tone::Good, "Finished — all checks passed"));
+        assert_eq!(hint, "");
+    }
+
+    #[test]
+    fn a_session_with_no_check_is_not_called_a_success() {
+        let incomplete = serde_json::json!({"verdict": "incomplete"});
+        let (tone, headline, hint) = said("unverified", &[("verification", incomplete)]);
+        assert_eq!(tone, Tone::Caution);
+        assert_eq!(headline, "Finished — but nothing was checked");
+        assert!(hint.contains("Add a check"), "{hint}");
+    }
+
+    #[test]
+    fn a_failed_check_a_block_and_a_failure_each_have_their_own_sentence() {
+        let (tone, headline, _) = said("rejected", &[]);
+        assert_eq!((tone, headline.as_str()), (Tone::Problem, "Finished — a check failed"));
+        let (_, headline, hint) = said("blocked", &[]);
+        assert_eq!(headline, "Stopped: a safety rule blocked it");
+        assert!(hint.contains("not allowed"), "{hint}");
+        let (_, headline, _) = said("failed", &[]);
+        assert_eq!(headline, "Stopped: something went wrong");
+        let (tone, headline, _) = said("interrupted", &[]);
+        assert_eq!((tone, headline.as_str()), (Tone::Caution, "Stopped before it finished"));
+        let (_, headline, _) = said("surprise", &[]);
+        assert_eq!(headline, "Ended (surprise)");
+    }
+
+    #[test]
+    fn each_budget_reason_gets_its_own_hint_under_one_headline() {
+        for (reason, cause) in [
+            ("loop turn limit", "too many steps"),
+            ("request limit 4 reached", "asked the model too many times"),
+            ("tool call limit 3 reached", "too many tools"),
+            ("estimated cost exceeded budget", "cost limit"),
+            ("daily cost limit: this workspace", "cost limit"),
+            ("wall clock budget exceeded", "ran out of time"),
+            ("input token estimate exceeded budget", "too much text"),
+            ("something new", "reached a limit"),
+        ] {
+            let event = serde_json::json!({"reason": reason});
+            let (tone, headline, hint) = said("budget_exhausted", &[("budget_exhausted", event)]);
+            assert_eq!((tone, headline.as_str()), (Tone::Problem, "Stopped: the budget ran out"));
+            assert!(hint.contains(cause), "{reason}: {hint}");
+        }
+        // A session row alone, with no event, still reads as a budget stop.
+        let (_, headline, _) = said("budget_exhausted", &[]);
+        assert_eq!(headline, "Stopped: the budget ran out");
+    }
+
+    #[test]
+    fn a_provider_failure_stagnation_and_a_refused_agent_are_named_plainly() {
+        let failure = serde_json::json!({"error": "exit 1: not signed in"});
+        let (_, headline, hint) = said("failed", &[("provider_failure", failure)]);
+        assert_eq!(headline, "Stopped: the AI provider failed");
+        assert!(hint.contains("subscription"), "{hint}");
+        let (_, headline, _) = said("unverified", &[("stagnation", serde_json::json!({}))]);
+        assert_eq!(headline, "Stopped: it kept repeating itself");
+        let (_, headline, _) = said("blocked", &[("delegation_denied", serde_json::json!({}))]);
+        assert_eq!(headline, "Stopped: it tried to start another agent");
+    }
+
+    #[test]
+    fn a_process_that_did_not_start_was_cancelled_or_crashed_is_described() {
+        let launch = Output { launch_error: Some("No such file".into()), ..Output::default() };
+        assert_eq!(describe_exit(&launch).unwrap().headline, "Couldn't start beast");
+        let cancelled = Output { signal: Some(15), ..Output::default() };
+        let human = describe_exit(&cancelled).unwrap();
+        assert_eq!(
+            (human.tone, human.headline.as_str()),
+            (Tone::Caution, "Stopped: you cancelled the run")
+        );
+        let crashed = Output { signal: Some(11), ..Output::default() };
+        assert_eq!(describe_exit(&crashed).unwrap().headline, "beast stopped unexpectedly");
+        let usage = Output { status: Some(2), ..Output::default() };
+        assert_eq!(describe_exit(&usage).unwrap().headline, "beast stopped unexpectedly");
+        // Exit 0 and exit 1 (unverified) are explained by the session, not here.
+        for code in [0, 1] {
+            assert_eq!(describe_exit(&Output { status: Some(code), ..Output::default() }), None);
+        }
+    }
+
+    #[test]
+    fn the_session_list_uses_words_not_state_names() {
+        for (status, word) in [
+            ("running", "Working"),
+            ("pending", "Working"),
+            ("verified", "Passed"),
+            ("unverified", "Not checked"),
+            ("rejected", "Check failed"),
+            ("blocked", "Blocked"),
+            ("failed", "Failed"),
+            ("budget_exhausted", "Out of budget"),
+            ("interrupted", "Stopped"),
+            ("forked", "forked"),
+        ] {
+            assert_eq!(status_word(status), word);
+        }
+    }
+
+    #[test]
+    fn a_missing_beast_says_how_to_fix_it() {
+        let human = describe_missing_beast();
+        assert_eq!(human.headline, "Couldn't find beast — set BEAST_BIN or install it");
+        assert_eq!(human.tone, Tone::Problem);
+        assert!(human.hint.unwrap().contains("Check again"));
+    }
+
+    #[test]
+    fn a_run_that_ends_oddly_is_described_in_the_model() {
+        let mut model = Model::new(PathBuf::from("/w"), Located::default());
+        model.located.path = Some(PathBuf::from("/no/such/beast"));
+        model.task_text = "do it".into();
+        model.run_task();
+        for _ in 0..400 {
+            model.tick();
+            if model.run_status.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(model.run_status.unwrap().headline, "Couldn't start beast");
+    }
+
+    #[test]
+    fn contrast_ratio_matches_the_wcag_definition() {
+        let (black, white) = ([0, 0, 0], [255, 255, 255]);
+        assert!((contrast_ratio(black, white) - 21.0).abs() < 1e-9);
+        assert!((contrast_ratio(white, white) - 1.0).abs() < 1e-9);
+        // The order does not matter, and the published value for #777 on white is 4.48.
+        let grey = [0x77, 0x77, 0x77];
+        assert!((contrast_ratio(white, grey) - contrast_ratio(grey, white)).abs() < 1e-12);
+        assert!((contrast_ratio(grey, white) - 4.48).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_welcome_follows_the_folder_and_the_sessions() {
+        let config = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let mut model = Model::new(std::env::temp_dir(), Located::default())
+            .folder_unchosen()
+            .remembering(Some(config.path().to_path_buf()));
+        assert_eq!(model.welcome(), Some(Welcome::ChooseFolder));
+        // The current directory nobody picked is not remembered.
+        model.start();
+        assert_eq!(remember::load(config.path()), None);
+        // Choosing a folder moves on to the first task, and remembers it.
+        model.use_folder(folder.path().to_path_buf());
+        assert_eq!(model.welcome(), Some(Welcome::FirstTask));
+        assert_eq!(remember::load(config.path()), folder.path().canonicalize().ok());
+        // Typing the folder that is already open counts as choosing it.
+        let mut same =
+            Model::new(folder.path().to_path_buf(), Located::default()).folder_unchosen();
+        same.apply_workspace();
+        assert_eq!(same.welcome(), Some(Welcome::FirstTask));
+        // Once there is a session, or a task was run, there is nothing to welcome.
+        model.sessions.push(SessionRow {
+            id: "s1".into(),
+            created_at: "t".into(),
+            updated_at: "t".into(),
+            provider: "mock".into(),
+            model: "m".into(),
+            status: "verified".into(),
+            workspace: "w".into(),
+            parent_id: None,
+        });
+        assert_eq!(model.welcome(), None);
+        same.located.path = Some(PathBuf::from("/bin/true"));
+        same.task_text = "x".into();
+        same.run_task();
+        assert_eq!(same.welcome(), None);
+    }
+
+    /// Events as the store returns them, so the pure functions see real rows.
+    fn stored(events: &[(&str, serde_json::Value)]) -> Vec<beast_kernel::Event> {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = beast_store::db_path(workspace.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let store = beast_store::Store::open(&path).unwrap();
+        store
+            .create_session(&SessionRow {
+                id: "s1".into(),
+                created_at: "t".into(),
+                updated_at: "t".into(),
+                provider: "mock".into(),
+                model: "m".into(),
+                status: "running".into(),
+                workspace: "w".into(),
+                parent_id: None,
+            })
+            .unwrap();
+        for (kind, payload) in events {
+            store.append_event("s1", kind, payload.clone()).unwrap();
+        }
+        store.events("s1").unwrap()
+    }
+
+    fn call(
+        id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> (&'static str, serde_json::Value) {
+        (
+            "model_response",
+            serde_json::json!({"text": "", "message": {"blocks": [
+                {"type": "tool_call", "id": id, "name": name, "arguments": arguments}
+            ]}}),
+        )
+    }
+
+    fn result(
+        id: &str,
+        name: &str,
+        output: &str,
+        exit_code: i32,
+        files: &[&str],
+    ) -> (&'static str, serde_json::Value) {
+        (
+            "tool_result",
+            serde_json::json!({"id": id, "name": name, "output": output, "exit_code": exit_code,
+                "is_error": exit_code != 0, "files": files}),
+        )
+    }
+
+    #[test]
+    fn test_counts_are_read_from_cargo_and_pytest_summaries() {
+        let cargo = "running 2 tests\ntest a ... ok\ntest b ... FAILED\n\n\
+                     test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured\n\n\
+                     test result: ok. 4 passed; 0 failed; 0 ignored\n";
+        assert_eq!(parse_test_counts(cargo), Some(TestCounts { passed: 5, failed: 1 }));
+        let pytest = "collected 5 items\n\n=== 2 failed, 3 passed in 0.12s ===\n";
+        assert_eq!(parse_test_counts(pytest), Some(TestCounts { passed: 3, failed: 2 }));
+        assert_eq!(
+            parse_test_counts("3 passed in 0.1s"),
+            Some(TestCounts { passed: 3, failed: 0 })
+        );
+        assert_eq!(parse_test_counts("ok  \tpkg\t0.01s\n"), None);
+    }
+
+    #[test]
+    fn the_conversation_turns_stored_events_into_a_task_a_reply_and_tool_cards() {
+        let events = stored(&[
+            ("user_instruction", serde_json::json!({"text": "fix the test"})),
+            call("c1", "read_file", serde_json::json!({"path": "src/lib.rs"})),
+            result("c1", "read_file", "fn a() {}", 0, &[]),
+            call(
+                "c2",
+                "write_file",
+                serde_json::json!({"path": "src/lib.rs", "content": "a\nb\nc\n"}),
+            ),
+            result("c2", "write_file", "wrote src/lib.rs", 0, &["src/lib.rs"]),
+            call("c3", "shell", serde_json::json!({"command": "cargo test"})),
+            result("c3", "shell", "test result: FAILED. 2 passed; 1 failed; 0 ignored", 101, &[]),
+            call("c4", "shell", serde_json::json!({"command": "ls -la"})),
+            result("c4", "shell", "total 0", 0, &[]),
+            call("c5", "shell", serde_json::json!({"command": "sleep 9"})),
+            ("model_response", serde_json::json!({"text": "I changed it, but one test fails."})),
+        ]);
+        let items = conversation(&events);
+        assert_eq!(items[0], Item::User("fix the test".into()));
+        let cards: Vec<&Card> = items
+            .iter()
+            .filter_map(|item| if let Item::Tool(card) = item { Some(card) } else { None })
+            .collect();
+        assert_eq!(cards.len(), 5);
+        assert_eq!((cards[0].kind, cards[0].status), (CardKind::Read, CardStatus::Ok));
+        assert_eq!(cards[0].title, "src/lib.rs");
+        assert_eq!((cards[1].kind, cards[1].lines_written), (CardKind::Edit, Some(3)));
+        assert_eq!(cards[2].kind, CardKind::Tests);
+        assert_eq!(cards[2].status, CardStatus::Failed);
+        assert_eq!(cards[2].exit_code, Some(101));
+        assert_eq!(cards[2].tests, Some(TestCounts { passed: 2, failed: 1 }));
+        assert_eq!(
+            (cards[3].kind, cards[3].status, cards[3].exit_code),
+            (CardKind::Shell, CardStatus::Ok, Some(0))
+        );
+        assert_eq!(cards[3].output, "total 0");
+        assert_eq!(cards[4].status, CardStatus::Running, "no result yet");
+        assert_eq!(
+            items.last(),
+            Some(&Item::Assistant("I changed it, but one test fails.".into()))
+        );
+    }
+
+    #[test]
+    fn the_contract_chip_says_which_way_the_check_went() {
+        let chip = |verdict: &str, checks: u32| {
+            let events = stored(&[(
+                "verification",
+                serde_json::json!({"verdict": verdict, "checks": checks}),
+            )]);
+            let chip = contract_chip(&events).unwrap();
+            (chip.tone, chip.headline)
+        };
+        assert_eq!(chip("verified", 2), (Tone::Good, "Verified — 2 checks passed".into()));
+        assert_eq!(chip("verified", 1).1, "Verified — 1 check passed");
+        assert_eq!(chip("rejected", 3), (Tone::Problem, "Not verified — a check failed".into()));
+        assert_eq!(chip("incomplete", 0), (Tone::Caution, "Not verified — no check ran".into()));
+        assert_eq!(chip("incomplete", 1).1, "Not verified — the checks are incomplete");
+        assert_eq!(chip("budget_exhausted", 0).1, "Not verified — stopped early");
+        assert_eq!(chip("blocked", 0).1, "Not verified — blocked");
+        assert_eq!(contract_chip(&stored(&[])), None);
+    }
+
+    #[test]
+    fn the_meters_fit_on_one_line() {
+        let state = WatchState {
+            cost_micros: 1_234_567,
+            requests: 4,
+            tool_calls: 3,
+            input_tokens: 10,
+            output_tokens: 2,
+            ..WatchState::default()
+        };
+        assert_eq!(
+            meter_summary(&state),
+            "$1.2345 · 4 requests · 3 tool calls · 10 tokens in, 2 out"
+        );
+    }
+
+    #[test]
+    fn titles_and_dots_for_the_session_list() {
+        assert_eq!(title_from_task("\n  fix the parser\nand more"), "fix the parser");
+        let long = "x".repeat(60);
+        let title = title_from_task(&long);
+        assert_eq!(title.chars().count(), 45);
+        assert!(title.ends_with('…'));
+        assert_eq!(title_from_task(""), "");
+        assert_eq!(status_tone("running"), Tone::Working);
+        assert_eq!(status_tone("verified"), Tone::Good);
+        assert_eq!(status_tone("unverified"), Tone::Caution);
+        assert_eq!(status_tone("blocked"), Tone::Problem);
+    }
+
+    #[test]
+    fn sessions_are_grouped_into_today_yesterday_and_earlier() {
+        let today = day_number("2026-12-10T00:00:00Z").unwrap();
+        assert_eq!(day_number("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            day_number("2000-03-01T00:00:00Z").unwrap()
+                - day_number("2000-02-28T23:00:00Z").unwrap(),
+            2
+        );
+        assert_eq!(day_number("garbage"), None);
+        assert_eq!(day_of("2026-12-10T23:59:59.999Z", today), Day::Today);
+        assert_eq!(day_of("2026-12-09T00:00:00.000Z", today), Day::Yesterday);
+        assert_eq!(day_of("2026-12-08T12:00:00.000Z", today), Day::Earlier);
+        assert_eq!(day_of("t", today), Day::Earlier);
+        let row = |created: &str| SessionRow {
+            id: created.into(),
+            created_at: created.into(),
+            updated_at: created.into(),
+            provider: "mock".into(),
+            model: "m".into(),
+            status: "verified".into(),
+            workspace: "w".into(),
+            parent_id: None,
+        };
+        let rows =
+            [row("2026-12-10T09:00:00Z"), row("2026-12-10T08:00:00Z"), row("2026-12-01T08:00:00Z")];
+        assert_eq!(
+            group_sessions(&rows, today),
+            vec![(Day::Today, vec![0, 1]), (Day::Earlier, vec![2])]
+        );
+        assert!(today_number() > 20_000, "today is after 2024");
+    }
+
+    /// A repository in a temp dir, made with the real `git`.
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        std::fs::write(dir.path().join("sub/deep.txt"), "deep\n").unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "keep\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "first"]);
+        std::fs::write(dir.path().join("a.txt"), "one\nTWO\nthree\nfour\nfive\n").unwrap();
+        std::fs::write(dir.path().join("sub/deep.txt"), "deeper\n").unwrap();
+        std::fs::write(dir.path().join("new.txt"), "x\ny\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn git_status_and_a_diff_are_parsed_from_real_git_output() {
+        let dir = repo();
+        let root = dir.path();
+        assert_eq!(crate::git::branch(root), Some("main".to_string()));
+        assert_eq!(crate::git::prefix(root), "");
+        let status = parse_status(&crate::git::status(root).unwrap(), "");
+        let code = |path: &str| status.iter().find(|f| f.path == path).map(|f| f.code.as_str());
+        assert_eq!(code("a.txt"), Some(" M"));
+        assert_eq!(code("new.txt"), Some("??"));
+        assert_eq!(code("sub/deep.txt"), Some(" M"));
+        assert_eq!(code("keep.txt"), None);
+
+        // The session wrote a.txt, new.txt and keep.txt (which ended up as it was).
+        let edited = vec!["a.txt".to_string(), "keep.txt".to_string(), "new.txt".to_string()];
+        let files = changed_files(&edited, Some(&status));
+        let seen: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.state)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("a.txt", ChangeState::Modified),
+                ("new.txt", ChangeState::Untracked),
+                ("keep.txt", ChangeState::Unchanged),
+            ]
+        );
+        assert!(changed_files(&edited, None).iter().all(|f| f.state == ChangeState::Unknown));
+
+        let text = crate::git::diff(root, "a.txt", false).unwrap();
+        let diff = parse_diff(&text);
+        assert_eq!((diff.added, diff.removed), (2, 1));
+        assert_eq!(diff.lines[0].kind, DiffKind::Header);
+        assert!(diff
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffKind::Hunk && l.text.starts_with("@@ -1,4 +1,5 @@")));
+        let find = |kind: DiffKind, text: &str| {
+            diff.lines.iter().find(|l| l.kind == kind && l.text == text).unwrap().clone()
+        };
+        let removed = find(DiffKind::Removed, "two");
+        assert_eq!((removed.old, removed.new), (Some(2), None));
+        let added = find(DiffKind::Added, "TWO");
+        assert_eq!((added.old, added.new), (None, Some(2)));
+        let context = find(DiffKind::Context, "three");
+        assert_eq!((context.old, context.new), (Some(3), Some(3)));
+        let last = find(DiffKind::Added, "five");
+        assert_eq!(last.new, Some(5));
+
+        // A file git does not track yet is all new.
+        let untracked = parse_diff(&crate::git::diff(root, "new.txt", true).unwrap());
+        assert_eq!((untracked.added, untracked.removed), (2, 0));
+        assert!(untracked
+            .lines
+            .iter()
+            .filter(|l| l.kind == DiffKind::Added)
+            .all(|l| l.old.is_none()));
+    }
+
+    #[test]
+    fn a_workspace_inside_a_repository_sees_paths_relative_to_itself() {
+        let dir = repo();
+        let sub = dir.path().join("sub");
+        assert_eq!(crate::git::prefix(&sub), "sub/");
+        let status = parse_status(&crate::git::status(&sub).unwrap(), "sub/");
+        assert_eq!(status, vec![GitFile { code: " M".into(), path: "deep.txt".into() }]);
+        let text = crate::git::diff(&sub, "deep.txt", false).unwrap();
+        assert_eq!(parse_diff(&text).added, 1);
+    }
+
+    #[test]
+    fn a_folder_that_is_not_a_repository_has_no_status_and_no_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(crate::git::status(dir.path()).is_err());
+        assert_eq!(crate::git::branch(dir.path()), None);
+    }
+
+    #[test]
+    fn the_edited_files_come_from_successful_writes_only() {
+        let events = stored(&[
+            call("c1", "write_file", serde_json::json!({"path": "./a.rs", "content": "x"})),
+            result("c1", "write_file", "ok", 0, &["./a.rs"]),
+            call("c2", "write_file", serde_json::json!({"path": "b.rs", "content": "x"})),
+            result("c2", "write_file", "refused", 1, &["b.rs"]),
+            call("c3", "shell", serde_json::json!({"command": "touch c.rs"})),
+            result("c3", "shell", "", 0, &["c.rs"]),
+            call("c4", "write_file", serde_json::json!({"path": "a.rs", "content": "y"})),
+            result("c4", "write_file", "ok", 0, &["a.rs"]),
+        ]);
+        assert_eq!(edited_paths(&events), vec!["a.rs".to_string()]);
+    }
+
+    #[test]
+    fn the_model_lists_a_sessions_changes_and_selects_a_diff() {
+        let dir = repo();
+        let mut model = Model::new(dir.path().to_path_buf(), Located::default());
+        model.refresh_git();
+        assert_eq!(model.branch.as_deref(), Some("main"));
+        assert!(model.changes.files.is_empty(), "no session, no session files");
+        model.changes.files = vec![Changed { path: "a.txt".into(), state: ChangeState::Modified }];
+        model.select_change("a.txt");
+        assert_eq!(model.changes.diff.as_ref().map(|d| (d.added, d.removed)), Some((2, 1)));
+        // With nothing picked, a refresh shows the first changed file.
+        model.changes.selected = None;
+        model.changes.diff = None;
+        model.refresh_git();
+        assert_eq!(model.changes.selected, None, "no session files, so nothing to pick");
+        assert!(model.changes.raw.is_empty() && model.changes.diff.is_none());
+        model.new_task();
+        assert!(model.changes.files.is_empty() && model.changes.diff.is_none());
+    }
+
+    #[test]
+    fn a_new_task_clears_the_conversation_and_a_sent_task_shows_until_its_session_exists() {
+        let mut model = Model::new(PathBuf::from("/w"), Located::default());
+        model.located.path = Some(PathBuf::from("/no/such/beast"));
+        model.selected_session = Some("old".into());
+        model.task_text = "  add tests  ".into();
+        model.run_task();
+        assert_eq!(model.pending_task.as_deref(), Some("add tests"));
+        assert!(model.task_text.is_empty() && model.selected_session.is_none());
+        model.new_task();
+        assert_eq!(model.pending_task, None);
+        assert_eq!(model.welcome(), Some(Welcome::FirstTask));
     }
 
     #[test]

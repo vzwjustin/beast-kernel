@@ -12,10 +12,12 @@ name = "beast-gui"
 path = "src/main.rs"
 
 [dependencies]
+beast-kernel.workspace = true
 beast-store.workspace = true
 beast-tui.workspace = true
 eframe.workspace = true
 nix.workspace = true
+rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
