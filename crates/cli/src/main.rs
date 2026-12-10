@@ -25,6 +25,7 @@ fn emit(line: std::fmt::Arguments<'_>) {
     }
 }
 
+mod app_launch;
 mod bisect;
 mod chat_tui;
 mod debug_script;
@@ -245,6 +246,8 @@ enum Commands {
     },
     /// Show two sessions side by side and name the fields that differ.
     Compare { left: String, right: String },
+    /// Open the desktop app (`beast-gui`) on the workspace. It drives this same `beast` binary.
+    App,
     /// List skills in .beast/skills and the capabilities the policy grants each one.
     Skills,
     /// List manifests in .beast/plugins and the capabilities each would be granted. No plugin is run.
@@ -1296,6 +1299,13 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &application.plugins(&workspace)?);
             Ok(0)
         }
+        Commands::App => match app_launch::launch(&workspace) {
+            Ok(()) => Ok(0),
+            Err(message) => {
+                eprintln!("beast app: {message}");
+                Ok(1)
+            }
+        },
         Commands::Skills => {
             let application = App::open(&workspace)?;
             print_value(cli.json, &application.skills(&workspace)?);
