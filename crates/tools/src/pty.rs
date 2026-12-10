@@ -1137,9 +1137,12 @@ mod tests {
 
     #[test]
     fn in_the_bubblewrap_sandbox_the_program_has_a_terminal_and_only_the_workspace_is_writable() {
-        if !crate::sandbox::probe_filesystem_sandbox("bwrap").available {
+        let probe = crate::sandbox::probe_filesystem_sandbox("bwrap");
+        if !probe.available {
+            println!("skipped: the bubblewrap sandbox is not available here: {probe:?}");
             return;
         }
+        println!("bubblewrap sandbox available: running the pty test inside it");
         let root = tempfile::tempdir().unwrap();
         let mut ctx = context(root.path(), "pty-bwrap");
         ctx.filesystem_sandbox = true;

@@ -27,6 +27,7 @@ fn emit(line: std::fmt::Arguments<'_>) {
 
 mod bisect;
 mod chat_tui;
+mod debug_script;
 mod mcp_serve;
 mod merge;
 mod mission;
@@ -224,6 +225,17 @@ enum Commands {
     Inspect { session: String },
     /// Explain how a session ended: the events that stopped or redirected it, the unmet checks, the last tool errors.
     Debug { session: String },
+    /// Run a debug script under gdb with no model: launch, break (with `if COND`), watch,
+    /// continue, next, step, finish, stack, locals, print, expect, stop; one command per line.
+    ///
+    /// Each line is one call of the `debug` tool, under the workspace policy (it needs the
+    /// exec capability) and the same confinement as `shell`. The program must be a compiled
+    /// build with debug info. The first failing line, or an `expect TEXT` that the last
+    /// output does not contain, ends the run with exit 1; the debugger is always ended.
+    DebugScript {
+        /// Script file, one command per line; `#` starts a comment.
+        file: PathBuf,
+    },
     /// List a session's requirement versions (the task and each follow-up) and the files changed that no instruction points at. Advisory; text only.
     #[command(args_conflicts_with_subcommands = true)]
     Intent {
@@ -1199,6 +1211,13 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             let application = App::open(&workspace)?;
             print_value(cli.json, &application.debug_report(&session)?);
             Ok(0)
+        }
+        Commands::DebugScript { file } => {
+            debug_script::debug_script_command(
+                &workspace,
+                debug_script::DebugScriptArgs { file, json: cli.json },
+            )
+            .await
         }
         Commands::Intent { action: Some(IntentAction::Diff { session, from, to }), .. } => {
             let application = App::open(&workspace)?;

@@ -14,7 +14,9 @@ pub use sandbox::{probe_filesystem_sandbox, run_sandboxed, spawn_sandboxed, Sand
 
 pub mod dap_client;
 mod debug;
+mod debug_script;
 pub use debug::{debug_session_count, end_debug_sessions};
+pub use debug_script::{run_debug_script, ScriptStep};
 
 mod hooks;
 pub use hooks::{load_hooks, run_hook, Hook};
@@ -1210,19 +1212,21 @@ pub fn tool_specs(include_extended: bool) -> Vec<serde_json::Value> {
             "Run a program under a real debugger (gdb) and inspect it: start it stopped at main, \
              set breakpoints by file and line or by function, continue or step, then read the \
              stack, local variables, and expressions. The program must be built with debug info \
-             (gcc -g, or a cargo debug build). Needs the exec capability and runs under the same \
-             confinement as shell. evaluate runs an expression in the program and may call its \
-             functions.",
+             (gcc -g, or a cargo debug build). A breakpoint may carry a condition, and watch \
+             stops the program when an expression changes. Needs the exec capability and runs \
+             under the same confinement as shell. evaluate runs an expression in the program and \
+             may call its functions.",
             object_schema(
                 json!({
                     "action": {
                         "type": "string",
                         "enum": [
-                            "start", "set_breakpoint", "continue", "step_over", "step_into",
-                            "step_out", "stack", "locals", "evaluate", "stop",
+                            "start", "set_breakpoint", "watch", "continue", "step_over",
+                            "step_into", "step_out", "stack", "locals", "evaluate", "stop",
                         ],
                         "description": "What to do. start needs program; set_breakpoint needs \
-                                        file and line, or function; evaluate needs expression.",
+                                        file and line, or function; watch and evaluate need \
+                                        expression.",
                     },
                     "session": {
                         "type": "string",
@@ -1253,13 +1257,23 @@ pub fn tool_specs(include_extended: bool) -> Vec<serde_json::Value> {
                         "type": "string",
                         "description": "set_breakpoint: function name",
                     },
+                    "condition": {
+                        "type": "string",
+                        "description": "set_breakpoint: stop only when this expression is true",
+                    },
                     "frame": {
                         "type": "integer",
-                        "description": "locals, evaluate: frame number from stack, default 0",
+                        "description": "locals, evaluate, watch: frame number from stack, default 0",
                     },
                     "expression": {
                         "type": "string",
-                        "description": "evaluate: expression in the program's language",
+                        "description": "evaluate, watch: expression in the program's language",
+                    },
+                    "access": {
+                        "type": "string",
+                        "enum": ["write", "read", "access"],
+                        "description": "watch: stop when the value changes (write, default), is \
+                                        read, or either",
                     },
                     "max_frames": {
                         "type": "integer",
@@ -1301,6 +1315,12 @@ pub fn tool_specs(include_extended: bool) -> Vec<serde_json::Value> {
                     "max_redirects": {
                         "type": "integer",
                         "description": "Redirects to follow. Default 3, at most 5",
+                    },
+                    "extra_root": {
+                        "type": "string",
+                        "description": "A root certificate file to trust for this call, exactly \
+                                        as listed in the policy's network_roots; any other \
+                                        value is refused",
                     },
                 }),
                 &["url"],
