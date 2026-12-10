@@ -238,6 +238,287 @@ fn a_worker_refuses_a_non_loopback_address_without_the_flag() {
     assert!(text(&output).contains("--allow-non-loopback"), "{}", text(&output));
 }
 
+/// A coordinator workspace with a seed file and a script that writes `out.txt`.
+fn coordinator_with_script() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    std::fs::write(dir.path().join("README.txt"), "seed\n").unwrap();
+    std::fs::write(
+        dir.path().join("script.json"),
+        serde_json::json!([
+            {"type": "tool", "name": "write_file",
+             "arguments": {"path": "out.txt", "content": "from-worker\n"}},
+            {"type": "text", "text": "wrote out.txt"}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    // The contract holds when out.txt says so; `bad.toml` asks for text it never has.
+    for (name, text) in [("good.toml", "from-worker"), ("bad.toml", "never-written")] {
+        std::fs::write(
+            dir.path().join(name),
+            format!(
+                "id = \"c\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"body\"\n\
+                 path = \"out.txt\"\ntext = \"{text}\"\n"
+            ),
+        )
+        .unwrap();
+    }
+    dir
+}
+
+fn register(coordinator: &Path, worker: &Served) {
+    let output = beast(
+        coordinator,
+        &["--json", "workers", "register", "--addr", &worker.addr, "--secret-env", SECRET_VAR],
+    );
+    json_of(&output);
+}
+
+fn submit(coordinator: &Path, contract: &str) -> Output {
+    let path = |name: &str| coordinator.join(name).display().to_string();
+    beast(
+        coordinator,
+        &[
+            "--json",
+            "workers",
+            "submit",
+            "--task",
+            "write out.txt",
+            "--script",
+            &path("script.json"),
+            "--contract",
+            &path(contract),
+            "--secret-env",
+            SECRET_VAR,
+        ],
+    )
+}
+
+#[test]
+fn workers_apply_puts_a_returned_diff_in_under_the_coordinators_own_checks() {
+    let worker_dir = tempfile::tempdir().unwrap();
+    assert!(beast(worker_dir.path(), &["init"]).status.success());
+    let worker = serve(worker_dir.path(), &["--id", "apply-worker"]);
+    let coordinator = coordinator_with_script();
+    let root = coordinator.path();
+    register(root, &worker);
+
+    let report = json_of(&submit(root, "good.toml"));
+    assert_eq!(report["verdict"], "verified", "{report}");
+    let job = report["job_id"].as_str().unwrap().to_string();
+    let result_dir = root.join(".beast/dist/results").join(&job);
+    assert!(!root.join("out.txt").exists(), "submit does not apply the diff");
+
+    // A diff changed on disk after it came back no longer matches its record.
+    let diff_path = result_dir.join("diff.patch");
+    let original = std::fs::read(&diff_path).unwrap();
+    std::fs::write(&diff_path, [original.as_slice(), b"+extra\n"].concat()).unwrap();
+    let tampered = beast(root, &["workers", "apply", &job]);
+    assert!(!tampered.status.success(), "{}", text(&tampered));
+    assert!(text(&tampered).contains("hash mismatch") || text(&tampered).contains("bytes"));
+    assert!(!root.join("out.txt").exists());
+    std::fs::write(&diff_path, &original).unwrap();
+
+    let applied = json_of(&beast(root, &["--json", "workers", "apply", &job]));
+    assert_eq!(applied["files"][0], "out.txt", "{applied}");
+    assert_eq!(std::fs::read_to_string(root.join("out.txt")).unwrap(), "from-worker\n");
+    // The same diff does not apply twice: the file it creates now exists.
+    let again = beast(root, &["workers", "apply", &job]);
+    assert!(!again.status.success(), "{}", text(&again));
+
+    // A worker that returned a diff for a protected path gets nothing applied. The record
+    // and diff of a forged job agree with each other, as they would when a worker sent them.
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(result_dir.join("result.json")).unwrap()).unwrap();
+    for (name, path) in [
+        ("forged-security", "security/policy.toml"),
+        ("forged-criteria", "contracts/protected/x.toml"),
+        ("forged-holdout", "eval/holdout/case.txt"),
+        ("forged-git", ".git/config"),
+    ] {
+        let dir = root.join(".beast/dist/results").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let diff = format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+planted\n");
+        let mut forged = record.clone();
+        forged["job_id"] = name.into();
+        forged["diff"] =
+            serde_json::json!({"sha256": hash_of(diff.as_bytes()), "bytes": diff.len()});
+        std::fs::write(dir.join("result.json"), forged.to_string()).unwrap();
+        std::fs::write(dir.join("diff.patch"), &diff).unwrap();
+        let refused = beast(root, &["workers", "apply", name]);
+        assert!(!refused.status.success(), "{path}: {}", text(&refused));
+        assert!(!root.join(path).exists(), "{path} was written");
+    }
+    let refused = beast(root, &["workers", "apply", "forged-security"]);
+    assert_eq!(refused.status.code(), Some(3), "{}", text(&refused));
+    assert!(text(&refused).contains("security/"), "{}", text(&refused));
+
+    // A job the worker did not verify is not applied, whatever its diff holds.
+    let failed = submit(root, "bad.toml");
+    assert!(!failed.status.success());
+    let failed = serde_json::from_slice::<serde_json::Value>(&failed.stdout).unwrap();
+    assert_ne!(failed["verdict"], "verified", "{failed}");
+    std::fs::remove_file(root.join("out.txt")).unwrap();
+    let refused = beast(root, &["workers", "apply", failed["job_id"].as_str().unwrap()]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(text(&refused).contains("verdict"), "{}", text(&refused));
+    assert!(!root.join("out.txt").exists());
+
+    // The coordinator's own policy decides: with writes denied here, the worker's diff is refused.
+    let config = root.join(".beast/config.toml");
+    let policy = std::fs::read_to_string(&config).unwrap().replace(
+        "[policy]\nallow = []\ndeny = []",
+        "[policy]\nallow = []\ndeny = [\"write_file\"]",
+    );
+    assert!(policy.contains("write_file"), "the config layout changed");
+    std::fs::write(&config, policy).unwrap();
+    let denied = beast(root, &["workers", "apply", &job]);
+    assert!(!denied.status.success(), "{}", text(&denied));
+    assert!(!root.join("out.txt").exists());
+}
+
+/// Whether a process exists and is not a zombie waiting to be reaped.
+fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| !stat.rsplit(") ").next().unwrap_or("").starts_with('Z'))
+}
+
+fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..600 {
+        if let Some(found) = probe() {
+            return found;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[test]
+fn workers_cancel_stops_a_running_job_kills_its_processes_and_marks_it_cancelled() {
+    let worker_dir = tempfile::tempdir().unwrap();
+    assert!(beast(worker_dir.path(), &["init"]).status.success());
+    let worker = serve(worker_dir.path(), &["--id", "cancel-worker"]);
+    let coordinator = tempfile::tempdir().unwrap();
+    let root = coordinator.path();
+    assert!(beast(root, &["init"]).status.success());
+    register(root, &worker);
+
+    // The job starts a long-running grandchild and records its pid outside the workspace.
+    let scratch = tempfile::tempdir().unwrap();
+    let pid_file = scratch.path().join("pid");
+    std::fs::write(
+        root.join("slow.json"),
+        serde_json::json!([
+            {"type": "tool", "name": "shell",
+             "arguments": {"command": format!("sleep 120 & echo $! > {}; wait", pid_file.display())}},
+            {"type": "text", "text": "never reached"}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let mut submitted = Command::new(env!("CARGO_BIN_EXE_beast"))
+        .env(SECRET_VAR, SECRET)
+        .arg("--workspace")
+        .arg(root)
+        .args(["--json", "workers", "submit", "--task", "sleep", "--script"])
+        .arg(root.join("slow.json"))
+        .args(["--secret-env", SECRET_VAR])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("submit process");
+
+    let pid: u32 = wait_for("the job's process", || {
+        std::fs::read_to_string(&pid_file).ok()?.trim().parse().ok()
+    });
+    assert!(alive(pid));
+    let jobs = json_of(&beast(root, &["--json", "workers", "jobs"]));
+    assert_eq!(jobs["jobs"][0]["state"], "running", "{jobs}");
+    let job = jobs["jobs"][0]["id"].as_str().unwrap().to_string();
+
+    let cancelled =
+        json_of(&beast(root, &["--json", "workers", "cancel", &job, "--secret-env", SECRET_VAR]));
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+
+    // The submit that was waiting ends, not as a success, and its slot on the worker is free.
+    let status = wait_for("the submit to end", || submitted.try_wait().unwrap());
+    assert!(!status.success());
+    wait_for("the job's process to be killed", || (!alive(pid)).then_some(()));
+    let jobs = json_of(&beast(root, &["--json", "workers", "jobs"]));
+    assert_eq!(jobs["jobs"][0]["state"], "cancelled", "{jobs}");
+    let listed = json_of(&beast(
+        root,
+        &["--json", "workers", "list", "--refresh", "--secret-env", SECRET_VAR],
+    ));
+    assert_eq!(listed["workers"][0]["live"], true, "{listed}");
+
+    // A job that is no longer running, or that does not exist, cannot be cancelled.
+    for id in [job.as_str(), "no-such-job"] {
+        let again = beast(root, &["workers", "cancel", id, "--secret-env", SECRET_VAR]);
+        assert!(!again.status.success(), "{}", text(&again));
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .expect("git");
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn compete_runs_each_candidates_test_command_on_a_registered_worker() {
+    let test_command = "grep -qx 42 answer.txt";
+    let worker_dir = tempfile::tempdir().unwrap();
+    assert!(beast(worker_dir.path(), &["init"]).status.success());
+    let worker =
+        serve(worker_dir.path(), &["--id", "compete-worker", "--allow-command", test_command]);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    std::fs::write(root.join("answer.txt"), "0\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "base"]);
+    assert!(beast(root, &["init"]).status.success());
+    for (name, value) in [("wrong", "41"), ("right", "42")] {
+        std::fs::write(
+            root.join(format!("{name}.diff")),
+            format!("--- a/answer.txt\n+++ b/answer.txt\n@@ -1 +1 @@\n-0\n+{value}\n"),
+        )
+        .unwrap();
+    }
+    register(root, &worker);
+
+    let run = |extra: &[&str]| {
+        let mut args = vec!["--json", "compete", "--test-command", test_command];
+        args.extend_from_slice(extra);
+        args.extend(["wrong.diff", "right.diff"]);
+        beast(root, &args)
+    };
+    let output = run(&["--worker", "compete-worker", "--secret-env", SECRET_VAR]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let report = json_of(&output);
+    assert_eq!(report["winner"], "right", "{report}");
+    assert_eq!(report["ranking"][1]["name"], "wrong", "{report}");
+    assert_eq!(report["ranking"][1]["verified"], false, "{report}");
+    assert_eq!(std::fs::read_to_string(root.join("answer.txt")).unwrap(), "0\n");
+    // The base and both candidates each ran as a job on the worker.
+    let jobs = json_of(&beast(root, &["--json", "workers", "jobs"]));
+    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 3, "{jobs}");
+
+    // A worker that was not told to allow the command, or an unknown one, runs nothing.
+    let other = run(&["--worker", "no-such-worker", "--secret-env", SECRET_VAR]);
+    assert!(!other.status.success(), "{}", text(&other));
+    // A secret without a worker is a mistake, not a silent local run.
+    let stray = run(&["--secret-env", SECRET_VAR]);
+    assert!(!stray.status.success(), "{}", text(&stray));
+}
+
 /// SHA-256 as `sha256sum` prints it, so the test does not share code with what it checks.
 fn hash_of(bytes: &[u8]) -> String {
     use std::io::Write;

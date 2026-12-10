@@ -24,6 +24,8 @@
 //! does and does not protect), the worker's tools are not sandboxed any more
 //! than a local run's are, and this is a pull-and-push between a few machines
 //! you trust, not a scheduler: nothing queues, retries or reassigns a job.
+//! `cancel` stops a running job; `apply` puts a returned diff into the
+//! coordinator's workspace under the coordinator's own policy and claims.
 
 pub mod coordinator;
 pub mod snapshot;
@@ -36,8 +38,8 @@ use beast_verify::{Contract, Requirement};
 use serde::{Deserialize, Serialize};
 
 pub use coordinator::{
-    list_workers, pick_worker, ping_worker, refresh_workers, register_worker, submit_job,
-    SubmitOptions, SubmitReport, WorkerStatus,
+    apply_job, cancel_job, list_workers, pick_worker, ping_worker, refresh_workers,
+    register_worker, submit_job, ApplyReport, SubmitOptions, SubmitReport, WorkerStatus,
 };
 pub use snapshot::{pack_snapshot, safe_relative_name, unpack_snapshot, PackStats};
 pub use wire::Secret;
@@ -147,6 +149,10 @@ pub struct NamedBlob {
 pub(crate) enum Request {
     Ping,
     Job(JobSpec),
+    /// Stop a running job and kill its processes.
+    Cancel {
+        job_id: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -160,6 +166,11 @@ pub(crate) enum Response {
     },
     Refused {
         message: String,
+    },
+    /// The job was stopped: the answer to a cancel, and what the connection
+    /// that sent the job gets in place of outputs.
+    Cancelled {
+        job_id: String,
     },
 }
 

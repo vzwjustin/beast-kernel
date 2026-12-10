@@ -261,8 +261,8 @@ enum Commands {
     /// Run a local worker command and record the outcome, or work with workers over TCP.
     ///
     /// `beast workers <session> --command <cmd>` runs one shell command and records it on the
-    /// session. `beast workers serve|register|list|remove|submit` starts a worker, keeps a
-    /// registry of them, and sends a job to one. Remote workers use a shared secret and no
+    /// session. `beast workers serve|register|list|remove|submit|jobs|cancel|apply` starts a
+    /// worker, keeps a registry of them, sends a job to one, stops it, and applies its diff. Remote workers use a shared secret and no
     /// TLS: loopback or a trusted network only.
     #[command(visible_alias = "worker", args_conflicts_with_subcommands = true)]
     Workers {
@@ -510,6 +510,19 @@ enum Commands {
         /// whose runs disagree is `flaky`: it ranks below verified candidates and is not a winner.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         repeat: u32,
+        /// Run the test command on this registered worker (see `beast workers`) instead of here.
+        /// Each candidate is still applied here; its tree is sent to the worker as a job whose
+        /// contract is the test command, so the worker needs `--allow-command` for exactly that
+        /// command and the mock provider. Only the worker's verdict comes back: no failing test
+        /// names, no comparison with the base's failures. A busy worker refuses, so keep
+        /// `--jobs` within its `--max-jobs`. Not encrypted: see `beast workers serve`.
+        #[arg(long)]
+        worker: Option<String>,
+        #[command(flatten)]
+        secret: worker::SecretArgs,
+        /// With --worker, allow a worker that is not on a loopback address.
+        #[arg(long)]
+        allow_non_loopback: bool,
         /// Unified diff files, at least two. Each is named by its file stem.
         #[arg(required = true, num_args = 2..)]
         diffs: Vec<PathBuf>,
@@ -1374,7 +1387,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Workers { session, command, action: None } => {
             let (Some(session), Some(command)) = (session, command) else {
                 return Err(beast_kernel::BeastError::Invalid(
-                    "give a session and --command, or one of serve, register, list, remove, submit"
+                    "give a session and --command, or one of serve, register, list, remove, submit, jobs, cancel, apply"
                         .into(),
                 ));
             };
@@ -1601,13 +1614,32 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Fingerprint { spec, record, against, suggest, overwrite } => {
             fingerprint_command(&workspace, &spec, record, against, suggest, overwrite, cli.json)
         }
-        Commands::Compete { test_command, jobs, stop_at_first_verified, repeat, diffs } => {
+        Commands::Compete {
+            test_command,
+            jobs,
+            stop_at_first_verified,
+            repeat,
+            worker,
+            secret,
+            allow_non_loopback,
+            diffs,
+        } => {
             let options = beast_runtime::CompeteOptions {
                 jobs,
                 stop_at_first_verified,
                 repeat: repeat as usize,
             };
-            compete_command(&workspace, &test_command, &options, &diffs, cli.json)
+            let remote = match worker {
+                Some(id) => Some((id, secret.load()?, allow_non_loopback)),
+                None if secret.given() || allow_non_loopback => {
+                    return Err(beast_kernel::BeastError::Invalid(
+                        "--secret-file, --secret-env and --allow-non-loopback go with --worker"
+                            .into(),
+                    ))
+                }
+                None => None,
+            };
+            compete_command(&workspace, &test_command, &options, remote, &diffs, cli.json)
         }
         Commands::Conflicts { diffs } => conflicts_command(&workspace, &diffs, cli.json),
         Commands::Merge { base, ours, theirs, write_to, branch } => {
@@ -1774,6 +1806,7 @@ fn compete_command(
     workspace: &Path,
     test_command: &str,
     options: &beast_runtime::CompeteOptions,
+    remote: Option<(String, beast_runtime::dist::Secret, bool)>,
     diffs: &[PathBuf],
     json: bool,
 ) -> beast_kernel::Result<u8> {
@@ -1787,13 +1820,32 @@ fn compete_command(
         candidates.push(beast_runtime::CompeteCandidate { name: name.to_string(), diff });
     }
     let config = beast_runtime::BeastConfig::load(workspace)?;
-    let report = beast_runtime::compete_with_options(
-        workspace,
-        &config,
-        &candidates,
-        test_command,
-        options,
-    )?;
+    let report = match remote {
+        None => beast_runtime::compete_with_options(
+            workspace,
+            &config,
+            &candidates,
+            test_command,
+            options,
+        )?,
+        Some((worker, secret, allow_non_loopback)) => {
+            let application = beast_runtime::App::open(workspace)?;
+            beast_runtime::compete_on_worker(
+                workspace,
+                &config,
+                &candidates,
+                test_command,
+                options,
+                &beast_runtime::RemoteTests {
+                    store: &application.store,
+                    worker: &worker,
+                    secret: &secret,
+                    allow_non_loopback,
+                    wait: std::time::Duration::from_secs(600),
+                },
+            )?
+        }
+    };
     if json {
         print_value(true, &report);
     } else {

@@ -619,3 +619,62 @@ fn a_blob_changed_in_transit_or_a_record_that_names_another_snapshot_is_rejected
         );
     }
 }
+
+// --- apply ----------------------------------------------------------------
+
+/// A result directory as `submit` leaves it, for a job that was verified.
+fn stored_result(root: &Path, job: &str, diff: &str) {
+    let dir = root.join(".beast/dist/results").join(job);
+    fs::create_dir_all(&dir).unwrap();
+    let record = ResultRecord {
+        job_id: job.into(),
+        worker_id: "w".into(),
+        session_id: "s".into(),
+        status: "Done".into(),
+        verdict: "verified".into(),
+        provider_error: None,
+        limitations: Vec::new(),
+        snapshot_sha256: "0".repeat(64),
+        diff: BlobRef::of(diff.as_bytes()),
+        stdout: BlobRef::of(b""),
+    };
+    fs::write(dir.join("result.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+    fs::write(dir.join("diff.patch"), diff).unwrap();
+}
+
+#[test]
+fn applying_a_job_respects_a_file_another_live_run_holds() {
+    let (dir, app) = coordinator_workspace();
+    let config = crate::BeastConfig::load(dir.path()).unwrap();
+    stored_result(
+        dir.path(),
+        "job-1",
+        "--- a/README.txt\n+++ b/README.txt\n@@ -1 +1 @@\n-seed\n+grown\n",
+    );
+    // Another run holds README.txt under a live lease.
+    let live = u64::try_from(beast_kernel::now_ms()).unwrap() + 60_000;
+    app.store.acquire_session_lease("other", "owner", beast_kernel::now_ms(), live).unwrap();
+    app.store.claim_file("other", "README.txt", "").unwrap();
+    let refused = apply_job(&app.store, dir.path(), &config, "job-1").unwrap_err();
+    assert!(matches!(refused, BeastError::Conflict(_)), "{refused}");
+    assert!(refused.to_string().contains("claimed by other"), "{refused}");
+    assert_eq!(fs::read_to_string(dir.path().join("README.txt")).unwrap(), "seed\n");
+
+    // Once it lets go the diff applies, and the apply leaves no claim behind.
+    app.store.release_claim("other", "README.txt").unwrap();
+    let report = apply_job(&app.store, dir.path(), &config, "job-1").unwrap();
+    assert_eq!(report.files, ["README.txt"]);
+    assert_eq!(fs::read_to_string(dir.path().join("README.txt")).unwrap(), "grown\n");
+    assert!(app.store.claims().unwrap().is_empty());
+}
+
+#[test]
+fn a_remote_job_ends_once_and_a_second_ending_does_not_overwrite_it() {
+    let (_dir, app) = coordinator_workspace();
+    app.store.start_remote_job("j", "w", 5).unwrap();
+    assert_eq!(app.store.remote_jobs().unwrap()[0].state, "running");
+    assert!(app.store.finish_remote_job("j", "cancelled", "by the user").unwrap());
+    assert!(!app.store.finish_remote_job("j", "failed", "late").unwrap());
+    let jobs = app.store.remote_jobs().unwrap();
+    assert_eq!((jobs[0].state.as_str(), jobs[0].detail.as_str()), ("cancelled", "by the user"));
+}

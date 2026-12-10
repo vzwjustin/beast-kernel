@@ -1531,7 +1531,7 @@ async fn apply_to_parent(parent: &Parent<'_>, diff: &str) -> Result<Change> {
 /// deletes, changes a mode, or holds binary data would be applied in part or
 /// not at all, so it is refused whole. A file the diff creates must not exist
 /// in the parent already: the applier would add the lines to it.
-fn unsupported_shape(diff: &str, workspace: &Path) -> Option<String> {
+pub(crate) fn unsupported_shape(diff: &str, workspace: &Path) -> Option<String> {
     const UNSUPPORTED: [&str; 9] = [
         "Binary files ",
         "GIT binary patch",

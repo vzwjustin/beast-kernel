@@ -1,4 +1,4 @@
-//! `beast workers serve|register|list|remove|submit`: workers on other
+//! `beast workers serve|register|list|remove|submit|jobs|cancel|apply`: workers on other
 //! processes or machines, over TCP, with a shared secret and no TLS.
 //!
 //! `beast workers <session> --command <cmd>` is the older local form and is
@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use beast_kernel::{now_ms, BeastError};
 use beast_runtime::dist::{
-    list_workers, refresh_workers, register_worker, submit_job, Secret, SubmitOptions, Worker,
-    WorkerOptions, DEFAULT_HEARTBEAT_TTL_SECS,
+    apply_job, cancel_job, list_workers, refresh_workers, register_worker, submit_job, Secret,
+    SubmitOptions, Worker, WorkerOptions, DEFAULT_HEARTBEAT_TTL_SECS,
 };
-use beast_runtime::App;
+use beast_runtime::{App, BeastConfig};
 use clap::{Args, Subcommand};
 
 /// Where the shared secret comes from. It is never a value on the command line.
@@ -28,11 +28,11 @@ pub(crate) struct SecretArgs {
 }
 
 impl SecretArgs {
-    fn load(&self) -> beast_kernel::Result<Secret> {
+    pub(crate) fn load(&self) -> beast_kernel::Result<Secret> {
         Secret::from_source(self.secret_file.as_deref(), self.secret_env.as_deref())
     }
 
-    fn given(&self) -> bool {
+    pub(crate) fn given(&self) -> bool {
         self.secret_file.is_some() || self.secret_env.is_some()
     }
 }
@@ -123,6 +123,34 @@ pub(crate) enum WorkerAction {
         #[arg(long)]
         allow_non_loopback: bool,
     },
+    /// List the jobs this workspace sent to workers and their state
+    /// (`running`, `succeeded`, `failed`, `cancelled`).
+    Jobs,
+    /// Stop a running job on its worker and mark it cancelled here.
+    ///
+    /// The worker stops the run and kills the process group of the command it is running.
+    /// `beast workers submit` for that job then ends as interrupted. A descendant that left
+    /// the process group survives. Refused when the job is not running or the worker has no
+    /// such job yet or any more.
+    Cancel {
+        /// The job id, from `beast workers jobs`.
+        job: String,
+        #[command(flatten)]
+        secret: SecretArgs,
+        #[arg(long)]
+        allow_non_loopback: bool,
+    },
+    /// Apply the diff a verified job returned to THIS workspace.
+    ///
+    /// It is applied as an `apply_patch` call of a local run would be: under this workspace's
+    /// policy and file claims, never the worker's, and all files or none. Refused when the
+    /// diff was changed after it came back, the job was not verified, the diff writes
+    /// `security/`, `eval/holdout`, `contracts/protected`, `.git`, `.beast` or a secret, a
+    /// file is claimed by a live run, or a hunk does not match. Hooks are not run.
+    Apply {
+        /// The job id, from `beast workers submit` or `beast workers jobs`.
+        job: String,
+    },
 }
 
 pub(crate) async fn worker_command(
@@ -191,6 +219,28 @@ pub(crate) async fn worker_command(
                 return Err(BeastError::NotFound(format!("worker {id}")));
             }
             super::print_value(json, &serde_json::json!({"removed": id}));
+            Ok(0)
+        }
+        WorkerAction::Jobs => {
+            let application = App::open(workspace)?;
+            super::print_value(
+                json,
+                &serde_json::json!({"jobs": application.store.remote_jobs()?}),
+            );
+            Ok(0)
+        }
+        WorkerAction::Cancel { job, secret, allow_non_loopback } => {
+            let secret = secret.load()?;
+            let application = App::open(workspace)?;
+            let row = cancel_job(&application.store, &job, &secret, allow_non_loopback)?;
+            super::print_value(json, &row);
+            Ok(0)
+        }
+        WorkerAction::Apply { job } => {
+            let application = App::open(workspace)?;
+            let config = BeastConfig::load(workspace)?;
+            let report = apply_job(&application.store, workspace, &config, &job)?;
+            super::print_value(json, &report);
             Ok(0)
         }
         WorkerAction::Submit {
