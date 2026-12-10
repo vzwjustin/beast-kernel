@@ -2798,16 +2798,27 @@ fn read_task_graph(file: &Path) -> beast_kernel::Result<beast_runtime::TaskGraph
 }
 
 fn print_task_plan_text(plan: &beast_runtime::TaskPlan) {
-    println!("{} tasks in {} waves", plan.tasks, plan.waves.len());
+    println!(
+        "{} tasks on {} levels (a task starts when the tasks it waits for have ended, not when its level starts)",
+        plan.tasks,
+        plan.waves.len()
+    );
     for (number, wave) in plan.waves.iter().enumerate() {
-        println!("wave {number}:");
+        println!("level {number}:");
         for task in wave {
             let waits = if task.after.is_empty() {
                 String::new()
             } else {
                 format!(" after {}", task.after.join(", "))
             };
-            println!("  {:<16} {:<13} priority {}{waits}", task.id, task.role, task.priority);
+            let contract = task.contract.as_deref().map_or_else(
+                || " no contract: it ends unverified and blocks what waits for it".to_string(),
+                |id| format!(" contract {id}"),
+            );
+            println!(
+                "  {:<16} {:<13} priority {}{waits};{contract}",
+                task.id, task.role, task.priority
+            );
         }
     }
     for joined in &plan.joined {
@@ -2841,13 +2852,19 @@ fn print_task_report_text(report: &beast_runtime::TaskReport) {
     for joined in &report.joined {
         println!("joined: {} repeats {}", joined.id, joined.into);
     }
+    for same in &report.earlier {
+        println!(
+            "same work as before: {} repeats {} of session {} (it is run again)",
+            same.task, same.earlier_task, same.session
+        );
+    }
     for stuck in &report.stuck {
         println!("never ran: {} ({}): {}", stuck.task, stuck.kind, stuck.reason);
     }
     println!(
         "{}",
         if report.complete {
-            "every task ended done (done is the sub-agent's own end state, not a contract check)"
+            "every task ended verified (its contract check passed)"
         } else {
             "the graph is not complete"
         }

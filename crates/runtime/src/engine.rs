@@ -92,6 +92,20 @@ pub struct RunRequest {
     /// The same for each sub-agent, by place in the run: the scripts of its
     /// continuations on stronger models. For tests with the mock provider.
     pub child_escalation_scripts: Vec<Vec<Vec<ScriptStep>>>,
+    /// Set by `beast tasks run`: the run hands its sub-agents to the task-graph
+    /// scheduler instead of the wave runner.
+    pub task_graph: Option<TaskGraphRun>,
+}
+
+/// What a task-graph run adds to its parent run.
+#[derive(Clone, Debug)]
+pub struct TaskGraphRun {
+    /// The payload of the `task_graph` event, written before the first request.
+    pub record: serde_json::Value,
+    /// The contract of each sub-agent, by place in the run (the Nth child takes
+    /// the Nth entry). A child ends verified only when its contract check
+    /// passes, and a task waiting for one that did not is not started.
+    pub contracts: Vec<Option<beast_verify::Contract>>,
 }
 
 /// A live view of each model request: `on_delta` gets reply text as it
@@ -238,6 +252,7 @@ impl RunRequest {
             escalation: None,
             escalation_scripts: Vec::new(),
             child_escalation_scripts: Vec::new(),
+            task_graph: None,
         }
     }
 }
@@ -949,6 +964,9 @@ fn record_new_session(
         true,
         now,
     ))?;
+    if let Some(run) = &request.task_graph {
+        store.append_event(session_id, "task_graph", run.record.clone())?;
+    }
     if let Some(contract) = &request.contract {
         bind_contract(store, session_id, contract, now, tightened)?;
     }

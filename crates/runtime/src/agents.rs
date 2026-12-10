@@ -22,6 +22,7 @@ use beast_tools::{
     apply_unified_diff, create_experiment_worktree, patch_target_paths, remove_experiment_worktree,
     schema_error, worktree_base, Guard, ToolOutput, Worktree,
 };
+use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use serde_json::{json, Value};
 
@@ -287,6 +288,7 @@ pub(crate) struct Unrun<'a> {
 }
 
 /// A planned child once its row exists, and its worktree if one could be made.
+#[derive(Clone)]
 struct Child {
     call: usize,
     role: AgentRole,
@@ -312,6 +314,8 @@ struct Child {
     context: String,
     /// Why the dependencies' changes could not be put in the worktree.
     seed_error: Option<String>,
+    /// The contract that decides whether a task-graph child is verified.
+    contract: Option<beast_verify::Contract>,
 }
 
 /// How a child ended before the parent settles it.
@@ -430,6 +434,14 @@ pub(crate) async fn run_batch(
             base: None,
             context: String::new(),
             seed_error: None,
+            contract: parent
+                .env
+                .request
+                .task_graph
+                .as_ref()
+                .and_then(|run| run.contracts.get(ordinal))
+                .cloned()
+                .flatten(),
         });
     }
     let max_parallel = usize::try_from(parent.config.agents.max_parallel.max(1)).unwrap_or(1);
@@ -442,7 +454,11 @@ pub(crate) async fn run_batch(
                 .collect();
             store.append_event(session_id, "agent_graph", json!({"waves": ids}))?;
         }
-        run_waves(parent, usage, &mut children, &waves, max_parallel, &mut results).await
+        if parent.env.request.task_graph.is_some() {
+            run_ready(parent, usage, &mut children, max_parallel, &mut results).await
+        } else {
+            run_waves(parent, usage, &mut children, &waves, max_parallel, &mut results).await
+        }
     }
     .await;
     if let Err(error) = ran {
@@ -568,26 +584,7 @@ async fn run_waves(
             children[c].worktree = create_experiment_worktree(parent.workspace, &children[c].agent);
         }
         for &c in &active {
-            children[c].context = dependency_context(children, c, &settled);
-            let Ok(worktree) = &children[c].worktree else { continue };
-            let diffs: Vec<String> = applied_diffs
-                .iter()
-                .filter(|(who, _)| children[c].closure.contains(who))
-                .map(|(_, diff)| diff.clone())
-                .collect();
-            if diffs.is_empty() {
-                continue;
-            }
-            let mut policy = parent.policy.clone();
-            policy.workspace.clone_from(&worktree.path);
-            let (session, dir) = (session_id.to_string(), worktree.path.clone());
-            let seeding =
-                tokio::task::spawn_blocking(move || seed_worktree(&policy, &session, &dir, &diffs));
-            match keep_lease(store, session_id, parent.lease_owner, seeding).await? {
-                Ok(Ok(base)) => children[c].base = Some(base),
-                Ok(Err(reason)) => children[c].seed_error = Some(reason),
-                Err(error) => children[c].seed_error = Some(error.to_string()),
-            }
+            prepare(parent, children, c, &settled, &applied_diffs).await?;
         }
 
         // The worktrees sit inside the parent checkout, and a shell command is
@@ -643,9 +640,18 @@ async fn run_waves(
                 None => return Err(BeastError::Invalid("a sub-agent was never run".into())),
             }
         }
-        let done =
-            settle_all(&parent, usage, children, &active, ends, &removed, &breach, &mut applied)
-                .await?;
+        let done = settle_all(
+            &parent,
+            usage,
+            children,
+            &active,
+            ends,
+            &removed,
+            &breach,
+            false,
+            &mut applied,
+        )
+        .await?;
         for (&c, (output, outcome)) in active.iter().zip(done) {
             if let Some(diff) = &outcome.applied {
                 applied_diffs.push((c, diff.clone()));
@@ -658,6 +664,152 @@ async fn run_waves(
         }
     }
     Ok(())
+}
+
+/// Give child `c`, whose worktree exists, the report of what its dependencies
+/// did and their applied changes (`applied_diffs`, by the child each came from).
+async fn prepare(
+    parent: Parent<'_>,
+    children: &mut [Child],
+    c: usize,
+    settled: &[Option<Settled>],
+    applied_diffs: &[(usize, String)],
+) -> Result<()> {
+    children[c].context = dependency_context(children, c, settled);
+    let Ok(worktree) = &children[c].worktree else { return Ok(()) };
+    let diffs: Vec<String> = applied_diffs
+        .iter()
+        .filter(|(who, _)| children[c].closure.contains(who))
+        .map(|(_, diff)| diff.clone())
+        .collect();
+    if diffs.is_empty() {
+        return Ok(());
+    }
+    let mut policy = parent.policy.clone();
+    policy.workspace.clone_from(&worktree.path);
+    let (session, dir) = (parent.session_id.to_string(), worktree.path.clone());
+    let seeding =
+        tokio::task::spawn_blocking(move || seed_worktree(&policy, &session, &dir, &diffs));
+    match keep_lease(parent.store, parent.session_id, parent.lease_owner, seeding).await? {
+        Ok(Ok(base)) => children[c].base = Some(base),
+        Ok(Err(reason)) => children[c].seed_error = Some(reason),
+        Err(error) => children[c].seed_error = Some(error.to_string()),
+    }
+    Ok(())
+}
+
+/// Run the children of a task graph. A child starts when every child it waits
+/// for has been settled (ended, and its change applied or not), not when the
+/// whole earlier set has ended. The lowest call number goes first, which is the
+/// highest priority the graph gave, and at most `max_parallel` run at once.
+///
+/// Settling happens as each child ends, in the order they end: a change is
+/// applied to the parent at that moment. The parent's files are compared with
+/// what the last settling left, so a change outside the worktrees is seen at
+/// the next end, but it cannot be told which running child made it: that child
+/// and every one that ends after it are failed and nothing starts again. A
+/// breach made while a change is being applied is not seen.
+async fn run_ready(
+    parent: Parent<'_>,
+    usage: &mut Usage,
+    children: &mut [Child],
+    max_parallel: usize,
+    results: &mut [Option<ToolOutput>],
+) -> Result<()> {
+    let outside = |root: &Path| (worktree_base(root).ok(), workspace_diff_with(root, "HEAD", &[]));
+    let mut settled: Vec<Option<Settled>> = children.iter().map(|_| None).collect();
+    let mut applied: Vec<Landed> = Vec::new();
+    let mut applied_diffs: Vec<(usize, String)> = Vec::new();
+    let mut halted: Option<String> = None;
+    let mut waiting: Vec<usize> = (0..children.len()).collect();
+    let mut running = FuturesUnordered::new();
+    let Some(first) = children.first() else { return Ok(()) };
+    let guard = Guard::before(&first.role.child_policy(parent.policy));
+    let git_guard = Guard::for_git(parent.workspace);
+    let mut baseline = outside(parent.workspace);
+
+    loop {
+        // Start the first waiting child whose dependencies are all settled. One
+        // that may not start is cancelled, which can make others ready.
+        while let Some(at) =
+            waiting.iter().position(|&c| children[c].deps.iter().all(|&dep| settled[dep].is_some()))
+        {
+            let c = waiting[at];
+            let why = if let Some(breach) = &halted {
+                Some(format!(
+                    "it was not started: no further task runs after a sub-agent changed files \
+                     outside its worktree ({breach})"
+                ))
+            } else if cancelled(&parent) {
+                Some("the parent was stopped before it started".to_string())
+            } else {
+                blocked_by(children, c, &settled)
+            };
+            if why.is_none() && running.len() >= max_parallel {
+                break;
+            }
+            waiting.remove(at);
+            let Some(detail) = why else {
+                children[c].worktree =
+                    create_experiment_worktree(parent.workspace, &children[c].agent);
+                prepare(parent, children, c, &settled, &applied_diffs).await?;
+                let child = children[c].clone();
+                running.push(async move { (c, run_one(parent, &child).await) });
+                continue;
+            };
+            let child = &children[c];
+            results[c] = Some(finish_unrun(
+                parent,
+                child.role,
+                &child.agent,
+                &detail,
+                AgentState::Cancelled,
+            )?);
+            settled[c] = Some(Settled {
+                why_not: format!("was cancelled ({})", cap(&detail, DEP_WHY_CHARS)),
+                state: AgentState::Cancelled.to_string(),
+                changes: "none".into(),
+                ..Settled::default()
+            });
+        }
+        let Some((c, ended)) = running.next().await else { return Ok(()) };
+        let ended = ended?;
+        let removed = match &children[c].worktree {
+            Ok(worktree) => remove_experiment_worktree(parent.workspace, &worktree.path),
+            Err(_) => Ok(()),
+        };
+        let mut breach = guard.after();
+        breach.extend(git_guard.after());
+        if outside(parent.workspace) != baseline {
+            breach.push("files of the parent workspace changed while the sub-agents ran".into());
+        }
+        if breach.is_empty() {
+            breach.extend(halted.clone());
+        }
+        let others = !running.is_empty();
+        let mut done = settle_all(
+            &parent,
+            usage,
+            children,
+            &[c],
+            vec![ended],
+            &[removed],
+            &breach,
+            others,
+            &mut applied,
+        )
+        .await?;
+        let Some((output, outcome)) = done.pop() else { return Ok(()) };
+        if let Some(diff) = &outcome.applied {
+            applied_diffs.push((c, diff.clone()));
+        }
+        results[c] = Some(output);
+        settled[c] = Some(outcome);
+        baseline = outside(parent.workspace);
+        if !breach.is_empty() {
+            halted = Some(breach.join(", "));
+        }
+    }
 }
 
 /// Why child `c` may not start, from what the children it waits for left:
@@ -949,6 +1101,7 @@ async fn run_one(parent: Parent<'_>, child: &Child) -> Result<Ended> {
     request.script = parent.env.request.child_scripts.get(child.ordinal).cloned();
     request.escalation_scripts =
         parent.env.request.child_escalation_scripts.get(child.ordinal).cloned().unwrap_or_default();
+    request.contract.clone_from(&child.contract);
     request.profile = Some(parent.env.profile.clone());
     request.budget = Some(budget);
     request.policy_override = Some(child_policy);
@@ -1008,10 +1161,12 @@ async fn settle_all(
     ended: Vec<Ended>,
     removed: &[std::result::Result<(), String>],
     breach: &[String],
+    // Whether other children were running while these ended.
+    concurrent: bool,
     applied: &mut Vec<Landed>,
 ) -> Result<Vec<(ToolOutput, Settled)>> {
     let store = parent.store;
-    let batch = active.len() > 1;
+    let batch = concurrent || active.len() > 1;
     let mut outputs = Vec::with_capacity(active.len());
     for ((&c, ended), removed) in active.iter().zip(ended).zip(removed) {
         let child = &children[c];
@@ -1065,17 +1220,29 @@ async fn settle_all(
                     .collect();
                 let change = settle(parent, role, &report, state, diff, &hidden).await?;
                 let mut merge_note = None;
-                let mut outcome = Settled {
-                    satisfied: state == AgentState::Done,
-                    why_not: format!(
-                        "ended {state} (status {})",
-                        crate::status_name(&report.status)
-                    ),
-                    state: state.to_string(),
-                    changes: "none".into(),
-                    summary: cap(&redact(&report.assistant_text), DEP_SUMMARY_CHARS),
-                    applied: None,
-                };
+                // In a task graph a task is done only when a contract check passed.
+                let unverified = state == AgentState::Done
+                    && parent.env.request.task_graph.is_some()
+                    && report.status != TaskStatus::Verified;
+                let mut outcome =
+                    Settled {
+                        satisfied: state == AgentState::Done && !unverified,
+                        why_not: if unverified {
+                            format!(
+                            "ended done but no contract check passed for it (status {}, verdict \
+                             {}{})",
+                            crate::status_name(&report.status),
+                            report.verdict,
+                            if child.contract.is_none() { "; the task has no contract" } else { "" }
+                        )
+                        } else {
+                            format!("ended {state} (status {})", crate::status_name(&report.status))
+                        },
+                        state: state.to_string(),
+                        changes: "none".into(),
+                        summary: cap(&redact(&report.assistant_text), DEP_SUMMARY_CHARS),
+                        applied: None,
+                    };
                 match &change {
                     Change::Applied(files) => {
                         outcome.changes = format!("applied to the workspace: {}", file_list(files));
@@ -1452,8 +1619,8 @@ fn overlap_note(diff: &str, earlier: &[(String, Vec<String>)]) -> Option<String>
     }
     (!agents.is_empty()).then(|| {
         format!(
-            "this diff changes {}, which agent {} of the same batch changed first in call order \
-             and had applied: the two sub-agents could not see each other's change",
+            "this diff changes {}, which agent {} of the same batch had applied before this \
+             one: the two sub-agents could not see each other's change",
             files.join(", "),
             agents.join(", ")
         )

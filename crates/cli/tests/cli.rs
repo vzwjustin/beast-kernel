@@ -3165,9 +3165,23 @@ fn task_graph_workspace(delegations: u32) -> tempfile::TempDir {
     dir
 }
 
+/// A task's contract: `path` must hold `text`.
+fn file_contract(path: &str, text: &str) -> String {
+    format!(
+        "[task.contract]\nid = \"has-{text}\"\n[[task.contract.requirements]]\ntype = \
+         \"file_contains\"\nid = \"holds-{text}\"\npath = \"{path}\"\ntext = \"{text}\"\n"
+    )
+}
+
 fn three_task_graph() -> String {
     // `lint` comes first in the file, `build` has the higher priority, and `report`
     // waits for both. `lint-again` is `lint` in other case, spacing and file order.
+    // Each task has a contract: a task ends verified only when its check passes.
+    let (lint, build, report) = (
+        file_contract("a.txt", "one"),
+        file_contract("out.txt", "built"),
+        file_contract("out.txt", "built"),
+    );
     r#"
 [[task]]
 id = "lint"
@@ -3182,7 +3196,7 @@ arguments = { path = "a.txt" }
 [[task.script]]
 type = "text"
 text = "lint: a.txt read"
-
+@LINT@
 [[task]]
 id = "build"
 role = "implementer"
@@ -3195,13 +3209,13 @@ arguments = { path = "out.txt", content = "built by build\n" }
 [[task.script]]
 type = "text"
 text = "build: wrote out.txt"
-
+@BUILD@
 [[task]]
 id = "lint-again"
 role = "reviewer"
 task = "  READ a.txt   and report what it HOLDS "
 files = ["a.txt"]
-
+@LINT@
 [[task]]
 id = "report"
 role = "reviewer"
@@ -3214,8 +3228,10 @@ arguments = { path = "out.txt" }
 [[task.script]]
 type = "text"
 text = "report: saw the build output"
-"#
-    .to_string()
+@REPORT@"#
+        .replace("@LINT@", &lint)
+        .replace("@BUILD@", &build)
+        .replace("@REPORT@", &report)
 }
 
 #[test]
@@ -3251,15 +3267,19 @@ fn a_task_graph_runs_in_dependency_and_priority_order_and_its_results_are_stored
     let ids = |key: &str| -> Vec<String> {
         report[key].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
     };
-    // Handed over by wave and priority; ended in the same order, report last.
+    // Handed over by priority. `build` and `lint` start together, so which ends
+    // first is not fixed; `report` waits for both and ends last.
     let handed: Vec<&str> =
         report["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
     assert_eq!(handed, ["build", "lint", "report"]);
-    assert_eq!(ids("finished_order"), ["build", "lint", "report"]);
+    let ended = ids("finished_order");
+    assert_eq!(ended.len(), 3, "{ended:?}");
+    assert_eq!(ended[2], "report");
     assert_eq!(report["joined"][0]["into"], "lint");
     for task in report["tasks"].as_array().unwrap() {
-        assert_eq!(task["state"], "done", "{task}");
-        assert_eq!(task["status"], "unverified", "done is not verified: {task}");
+        assert_eq!(task["state"], "verified", "{task}");
+        assert_eq!(task["status"], "verified", "{task}");
+        assert!(task["contract"].is_string(), "{task}");
     }
     let build = &report["tasks"][0];
     assert_eq!(build["applied"], true);
@@ -3288,9 +3308,17 @@ fn a_task_graph_runs_in_dependency_and_priority_order_and_its_results_are_stored
     let status = json_of(&status);
     assert_eq!(status["finished_order"], report["finished_order"]);
     assert_eq!(status["tasks"][1]["agent"], report["tasks"][1]["agent"]);
+    // The joined duplicate was written to the session before the run, so a read
+    // of the session, not only the run that made it, shows it.
+    assert_eq!(status["joined"], report["joined"]);
     let text = beast(dir.path(), &["tasks", "status", session]);
     let text = String::from_utf8(text.stdout).unwrap();
-    assert!(text.contains("ended in this order: build, lint, report"), "{text}");
+    assert!(text.contains("ended in this order: ") && text.contains(", report\n"), "{text}");
+    assert!(text.contains("joined: lint-again repeats lint"), "{text}");
+    let debug = json_of(&beast(dir.path(), &["debug", session, "--json"]));
+    assert_eq!(debug["task_graph"]["joined"][0]["id"], "lint-again", "{debug}");
+    assert_eq!(debug["task_graph"]["complete"], true);
+    assert_eq!(debug["task_graph"]["tasks"].as_array().unwrap().len(), 3);
     assert!(beast(dir.path(), &["inspect", session]).status.success());
     // The bare command still lists the workspace's recorded tasks.
     assert!(beast(dir.path(), &["tasks", "--json"]).status.success());
@@ -3445,6 +3473,219 @@ text = "tried"
     )
     .unwrap();
     assert!(replay.contains("WriteFile"), "{replay}");
+}
+
+/// One reviewer task of a graph file whose script is one shell command, with
+/// a passing contract (`a.txt` holds `one`).
+fn shell_task(id: &str, priority: i64, after: &[&str], command: &str) -> String {
+    let after: Vec<String> = after.iter().map(|name| format!("\"{name}\"")).collect();
+    format!(
+        "[[task]]\nid = \"{id}\"\nrole = \"reviewer\"\ntask = \"run the {id} step\"\n\
+         priority = {priority}\nafter = [{}]\n[[task.script]]\ntype = \"tool\"\nname = \"shell\"\n\
+         arguments = {{ command = '{command}' }}\n[[task.script]]\ntype = \"text\"\n\
+         text = \"{id} done\"\n{}\n",
+        after.join(", "),
+        file_contract("a.txt", "one")
+    )
+}
+
+#[test]
+fn a_task_starts_when_its_own_dependencies_end_and_ready_tasks_start_by_priority() {
+    let dir = task_graph_workspace(5);
+    let sync = tempfile::tempdir().unwrap();
+    let (log, mark) = (sync.path().join("log"), sync.path().join("late-started"));
+    let log_line = |name: &str| format!("echo {name} >> {}", log.display());
+    // `slow` holds one of the two places until `late` has started. `late` is the
+    // lowest priority and `hi` waits for `quick`. Run in waves, `hi` could not
+    // start before `slow` ended, `late` would then start first and `slow` would
+    // never see its marker; here `hi` starts the moment `quick` ends.
+    let slow = format!(
+        "{}; n=0; while [ ! -e {} ]; do n=$((n+1)); [ $n -gt 150 ] && exit 7; sleep 0.1; done",
+        log_line("slow"),
+        mark.display()
+    );
+    let graph = [
+        shell_task("slow", 9, &[], &slow),
+        shell_task("quick", 5, &[], &log_line("quick")),
+        shell_task("hi", 100, &["quick"], &log_line("hi")),
+        shell_task("late", 1, &[], &format!("{}; touch {}", log_line("late"), mark.display())),
+    ]
+    .concat();
+    let file = dir.path().join("graph.toml");
+    std::fs::write(&file, graph).unwrap();
+    let run = beast(dir.path(), &["tasks", "run", file.to_str().unwrap(), "--json"]);
+    assert!(
+        run.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let report = json_of(&run);
+    assert_eq!(report["complete"], true, "{report}");
+    let log = std::fs::read_to_string(&log).unwrap();
+    let started: Vec<&str> = log.lines().collect();
+    // `slow` and `quick` fill the two places, in either order; then the higher
+    // priority `hi` goes ahead of `late`, though it was made ready later.
+    assert_eq!(started.len(), 4, "{log}");
+    assert!(started[..2].contains(&"slow") && started[..2].contains(&"quick"), "{log}");
+    assert_eq!(started[2..], ["hi", "late"], "{log}");
+    // The calls are handed to the scheduler in priority order.
+    let handed: Vec<&str> =
+        report["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert_eq!(handed, ["hi", "slow", "quick", "late"]);
+}
+
+#[test]
+fn a_task_without_a_passing_contract_ends_unverified_and_blocks_what_waits_for_it() {
+    let dir = task_graph_workspace(8);
+    let task = |id: &str, after: &str, contract: &str| {
+        format!(
+            "[[task]]\nid = \"{id}\"\nrole = \"reviewer\"\ntask = \"look at {id}\"\n\
+             after = [{after}]\n[[task.script]]\ntype = \"text\"\ntext = \"{id} done\"\n{contract}\n"
+        )
+    };
+    let graph = [
+        task("ok", "", &file_contract("a.txt", "one")),
+        task("nocontract", "", ""),
+        task("badcheck", "", &file_contract("a.txt", "zzz")),
+        task("after-ok", "\"ok\"", &file_contract("a.txt", "one")),
+        task("after-none", "\"nocontract\"", &file_contract("a.txt", "one")),
+        task("after-bad", "\"badcheck\"", &file_contract("a.txt", "one")),
+        task("deep", "\"after-none\"", &file_contract("a.txt", "one")),
+    ]
+    .concat();
+    let file = dir.path().join("graph.toml");
+    std::fs::write(&file, graph).unwrap();
+    let plan = json_of(&beast(dir.path(), &["tasks", "plan", file.to_str().unwrap(), "--json"]));
+    let planned = |id: &str| -> serde_json::Value {
+        plan["waves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|wave| wave.as_array().unwrap())
+            .find(|task| task["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(planned("nocontract")["contract"], serde_json::Value::Null);
+    assert_eq!(planned("ok")["contract"], "has-one");
+
+    let run = beast(dir.path(), &["tasks", "run", file.to_str().unwrap(), "--json"]);
+    assert_eq!(run.status.code(), Some(1), "{}", String::from_utf8_lossy(&run.stderr));
+    let report = json_of(&run);
+    assert_eq!(report["complete"], false);
+    let line = |id: &str| -> serde_json::Value {
+        report["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap().clone()
+    };
+    // The sub-agent ended done in each of these; only a passing check verifies.
+    assert_eq!(
+        (line("ok")["state"].as_str(), line("ok")["status"].as_str()),
+        (Some("verified"), Some("verified"))
+    );
+    assert_eq!(line("after-ok")["state"], "verified");
+    assert_eq!(line("nocontract")["state"], "unverified");
+    assert_eq!(line("nocontract")["status"], "unverified");
+    assert_eq!(line("badcheck")["state"], "unverified");
+    assert_eq!(line("badcheck")["status"], "rejected");
+    for blocked in ["after-none", "after-bad", "deep"] {
+        assert_eq!(line(blocked)["state"], "cancelled", "{blocked}");
+        assert!(line(blocked)["agent"].is_string() && line(blocked)["session"].is_null());
+    }
+    let told = line("after-none")["result"].as_str().unwrap().to_string();
+    assert!(
+        told.contains("dependency `nocontract`") && told.contains("no contract check passed"),
+        "{told}"
+    );
+    let why = |id: &str| -> String {
+        let stuck = report["stuck"].as_array().unwrap();
+        let entry = stuck.iter().find(|s| s["task"] == id).unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(entry["kind"], "blocked");
+        entry["reason"].as_str().unwrap().to_string()
+    };
+    assert!(why("after-none").contains("was not verified"), "{}", why("after-none"));
+    assert!(why("after-none").contains("the task has no contract"), "{}", why("after-none"));
+    assert!(why("after-bad").contains("status rejected"), "{}", why("after-bad"));
+    assert!(why("deep").contains("`after-none` -> `nocontract`"), "{}", why("deep"));
+    // Reading the stored session says the same, and the text names the reason.
+    let session = report["session_id"].as_str().unwrap();
+    let stored = json_of(&beast(dir.path(), &["tasks", "status", session, "--json"]));
+    assert_eq!(stored["stuck"], report["stuck"]);
+    assert_eq!(stored["complete"], false);
+    let text = String::from_utf8(beast(dir.path(), &["tasks", "status", session]).stdout).unwrap();
+    assert!(
+        text.contains("never ran: deep (blocked)") && text.contains("the graph is not complete"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_task_graph_run_finds_the_same_work_in_an_earlier_sessions_graph() {
+    let dir = task_graph_workspace(4);
+    let task = |id: &str, text: &str| {
+        format!(
+            "[[task]]\nid = \"{id}\"\nrole = \"reviewer\"\ntask = \"{text}\"\n[[task.script]]\n\
+             type = \"text\"\ntext = \"{id} done\"\n{}\n",
+            file_contract("a.txt", "one")
+        )
+    };
+    let run = |name: &str, graph: String| -> serde_json::Value {
+        let file = dir.path().join(name);
+        std::fs::write(&file, graph).unwrap();
+        let out = beast(dir.path(), &["tasks", "run", file.to_str().unwrap(), "--json"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        json_of(&out)
+    };
+    let first = run(
+        "one.toml",
+        [task("look", "Read a.txt and say what it holds"), task("other", "Count the lines")]
+            .concat(),
+    );
+    assert_eq!(first["earlier"], serde_json::json!([]));
+    let first_session = first["session_id"].as_str().unwrap();
+
+    // The same work under another id, in other case and spacing, and a new task.
+    let second = run(
+        "two.toml",
+        [task("copy", "  read A.TXT and say   what it holds"), task("fresh", "List the files")]
+            .concat(),
+    );
+    assert_eq!(
+        second["earlier"],
+        serde_json::json!([{"task": "copy", "session": first_session, "earlier_task": "look"}]),
+        "{second}"
+    );
+    // A third graph repeats work of two earlier sessions: the most recent names it.
+    let second_session = second["session_id"].as_str().unwrap();
+    let third = run(
+        "three.toml",
+        [task("again", "read a.txt and say what it holds"), task("fresh", "List the files")]
+            .concat(),
+    );
+    assert_eq!(
+        third["earlier"],
+        serde_json::json!([
+            {"task": "again", "session": second_session, "earlier_task": "copy"},
+            {"task": "fresh", "session": second_session, "earlier_task": "fresh"},
+        ]),
+        "{third}"
+    );
+    // The tasks still ran: the duplicate is reported, not skipped.
+    assert_eq!(third["complete"], true, "{third}");
+    assert_eq!(third["tasks"].as_array().unwrap().len(), 2);
+
+    // It is in the session, so reading the session later shows it, and so does `debug`.
+    let session = third["session_id"].as_str().unwrap();
+    let status = json_of(&beast(dir.path(), &["tasks", "status", session, "--json"]));
+    assert_eq!(status["earlier"], third["earlier"]);
+    let text = String::from_utf8(beast(dir.path(), &["tasks", "status", session]).stdout).unwrap();
+    assert!(
+        text.contains(&format!(
+            "same work as before: again repeats copy of session {second_session}"
+        )),
+        "{text}"
+    );
+    let debug = json_of(&beast(dir.path(), &["debug", session, "--json"]));
+    assert_eq!(debug["task_graph"]["earlier_sessions_with_the_same_work"], third["earlier"]);
 }
 
 #[test]
