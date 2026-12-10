@@ -1807,7 +1807,19 @@ async fn drive_leased(
     // Notes the adapter made about fitting a request to a card, recorded once each.
     let mut noted = std::collections::HashSet::new();
     let mut schema_repaired = false;
-    let compiled = compile_context(store, &session_id, &request.task, &request.contract)?;
+    let (skill_context, skill_notes) = skill_components(config, &workspace);
+    if !skill_context.is_empty() || !skill_notes.is_empty() {
+        store.append_event(
+            &session_id,
+            "skills_in_context",
+            serde_json::json!({
+                "loaded": skill_context.iter().map(|item| &item.id).collect::<Vec<_>>(),
+                "left_out": skill_notes,
+            }),
+        )?;
+    }
+    let compiled =
+        compile_context(store, &session_id, &request.task, &request.contract, &skill_context)?;
     let report = redact(&beast_context::budget_report(&compiled, 8_000));
     store.append_event(
         &session_id,
@@ -1841,7 +1853,8 @@ async fn drive_leased(
             )?;
             break;
         }
-        let compiled = compile_context(store, &session_id, &request.task, &request.contract)?;
+        let compiled =
+            compile_context(store, &session_id, &request.task, &request.contract, &skill_context)?;
         store.append_event(
             &session_id,
             "context_compiled",
@@ -3449,8 +3462,61 @@ fn compile_context(
     session_id: &str,
     task: &str,
     contract: &Option<beast_verify::Contract>,
+    extra: &[beast_context::Component],
 ) -> Result<beast_context::CompiledContext> {
-    Ok(compile(&context_components(store, session_id, task, contract)?, 8_000))
+    let mut components = context_components(store, session_id, task, contract)?;
+    components.extend_from_slice(extra);
+    Ok(compile(&components, 8_000))
+}
+
+/// Characters of one skill's instructions that go into a run's context.
+const SKILL_CONTEXT_CHARS: usize = 2_000;
+
+/// The skills under `.beast/skills` as context components, and a note for each
+/// file left out. A skill is repository text: it is optional context at repository
+/// trust, never mandatory, and it grants nothing, since a capability comes only
+/// from the policy. With `require_signature` on, a skill that is unsigned,
+/// untrusted or revoked is left out and named in the note.
+fn skill_components(
+    config: &BeastConfig,
+    workspace: &std::path::Path,
+) -> (Vec<beast_context::Component>, Vec<serde_json::Value>) {
+    let dir = workspace.join(".beast/skills");
+    if !dir.is_dir() {
+        return (Vec::new(), Vec::new());
+    }
+    let require = config.extensions.require_signature;
+    let loaded = beast_context::load_skills_where(&dir, &|path| {
+        crate::ext::enforce_signature(workspace, path, crate::ext::ManifestKind::Skills, require)
+    });
+    let (skills, refused) = match loaded {
+        Ok(loaded) => loaded,
+        Err(error) => return (Vec::new(), vec![serde_json::json!({"error": error})]),
+    };
+    let components = skills
+        .iter()
+        .map(|skill| {
+            let body: String = skill.instructions.chars().take(SKILL_CONTEXT_CHARS).collect();
+            let id = format!("skill:{}", skill.name);
+            let mut component = component_from_text(
+                &id,
+                &id,
+                Trust::Repository,
+                false,
+                &redact(&format!("Skill {}: {body}", skill.name)),
+            );
+            component.kind = "Skill".into();
+            component
+        })
+        .collect();
+    let notes = refused
+        .iter()
+        .map(|(path, reason)| {
+            let file = path.file_name().map(|name| name.to_string_lossy().to_string());
+            serde_json::json!({"file": file, "refused": reason})
+        })
+        .collect();
+    (components, notes)
 }
 
 /// The components a request for `session_id` is compiled from, before selection.
@@ -3610,7 +3676,7 @@ fn build_certificate(draft: CertificateDraft) -> EvidenceCertificate {
 }
 
 pub fn explain_session(store: &Store, session_id: &str) -> Result<String> {
-    let compiled = compile_context(store, session_id, "continue", &None)?;
+    let compiled = compile_context(store, session_id, "continue", &None, &[])?;
     Ok(compiled.system)
 }
 
@@ -3794,7 +3860,7 @@ mod tests {
             })
             .unwrap();
 
-        let matched = compile_context(&store, "session", "fix the overflow", &None).unwrap();
+        let matched = compile_context(&store, "session", "fix the overflow", &None, &[]).unwrap();
         assert!(contains_text(&matched, "check the overflow bound"));
         let lessons = matched
             .selected
@@ -3805,7 +3871,7 @@ mod tests {
         assert_eq!(lessons.len(), 1);
         assert!(!lessons[0].mandatory);
 
-        let absent = compile_context(&store, "session", "rename a comment", &None).unwrap();
+        let absent = compile_context(&store, "session", "rename a comment", &None, &[]).unwrap();
         assert!(!contains_text(&absent, "check the overflow bound"));
     }
 

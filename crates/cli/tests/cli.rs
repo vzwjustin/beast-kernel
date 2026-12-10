@@ -6958,3 +6958,37 @@ fn a_real_provider_still_answers_with_the_mock_provider_turned_off() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(json_of(&out)["text"], "Real answer.");
 }
+
+#[test]
+fn init_can_write_a_real_provider_and_turn_the_mock_off_in_one_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = beast(
+        dir.path(),
+        &["init", "--provider", "openai", "--model", "real-model", "--disable-mock", "--json"],
+    );
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let shown = json_of(&init);
+    assert_eq!(shown["provider"], "openai");
+    assert_eq!(shown["model"], "real-model");
+    assert_eq!(shown["allow_mock"], false);
+    let saved = std::fs::read_to_string(dir.path().join(".beast/config.toml")).unwrap();
+    assert!(saved.contains("allow_mock = false") && saved.contains("provider = \"openai\""));
+    // A scripted run is refused afterwards, so nothing falls back to the mock.
+    let script = dir.path().join("script.json");
+    std::fs::write(&script, r#"[{"type":"text","text":"done"}]"#).unwrap();
+    let run = beast(
+        dir.path(),
+        &["run", "--task", "say done", "--script", script.to_str().unwrap(), "--json"],
+    );
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("allow_mock"), "{run:?}");
+
+    // The mock cannot be disabled while it is the chosen provider, and a provider needs a model.
+    let other = tempfile::tempdir().unwrap();
+    let bad = beast(
+        other.path(),
+        &["init", "--provider", "mock", "--model", "mock-fast", "--disable-mock"],
+    );
+    assert!(!bad.status.success());
+    assert!(!beast(other.path(), &["init", "--provider", "openai"]).status.success());
+}

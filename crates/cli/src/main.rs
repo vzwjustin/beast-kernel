@@ -68,6 +68,17 @@ enum Commands {
         /// Also write `.beast/contracts/<name>.toml` from a built-in example: `library` or `service`.
         #[arg(long)]
         contract: Option<String>,
+        /// Provider to write into the config instead of the default `mock`, such as
+        /// `openai`, `anthropic` or `ollama`. Needs `--model`.
+        #[arg(long, requires = "model")]
+        provider: Option<String>,
+        /// Model id to write into the config. Needs `--provider`.
+        #[arg(long, requires = "provider")]
+        model: Option<String>,
+        /// Turn the mock provider off for this workspace (`allow_mock = false`).
+        /// Needs a real `--provider` and `--model`, since nothing else would run.
+        #[arg(long, requires = "provider")]
+        disable_mock: bool,
     },
     /// Run one non-interactive task.
     Run {
@@ -1011,15 +1022,28 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> beast_kernel::Result<u8> {
     let workspace = cli.workspace.canonicalize().unwrap_or(cli.workspace.clone());
     match cli.command {
-        Commands::Init { contract } => {
-            let application = App::init(&workspace)?;
+        Commands::Init { contract, provider, model, disable_mock } => {
+            let mut application = App::init(&workspace)?;
+            if let (Some(provider), Some(model)) = (provider, model) {
+                if disable_mock && provider == "mock" {
+                    return Err(beast_kernel::BeastError::Invalid(
+                        "--disable-mock needs a real provider, not `mock`".into(),
+                    ));
+                }
+                application.config.provider = provider;
+                application.config.model = model;
+                application.config.allow_mock = !disable_mock;
+                application.config.save(&workspace)?;
+            }
             let template =
                 contract.map(|kind| App::write_contract_template(&workspace, &kind)).transpose()?;
             print_value(
                 cli.json,
                 &serde_json::json!({
                     "workspace": workspace,
+                    "provider": application.config.provider,
                     "model": application.config.model,
+                    "allow_mock": application.config.allow_mock,
                     "contract": template,
                 }),
             );

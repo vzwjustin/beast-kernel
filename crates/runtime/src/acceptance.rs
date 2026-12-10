@@ -459,6 +459,43 @@ async fn an_intent_requirement_rejects_an_out_of_scope_edit_and_verifies_an_in_s
 }
 
 #[tokio::test]
+async fn skills_enter_a_run_as_optional_context_and_an_unsigned_one_is_left_out_when_signatures_are_required(
+) {
+    let dir = workspace();
+    let application = app(dir.path());
+    let skills = dir.path().join(".beast/skills");
+    fs::create_dir_all(&skills).unwrap();
+    fs::write(
+        skills.join("alpha.toml"),
+        "name = \"alpha\"\ninstructions = \"Prefer small commits.\"\nrequested = []\n",
+    )
+    .unwrap();
+    let mut request = RunRequest::task("say done");
+    request.script = Some(vec![done()]);
+    let report = application.run(request).await.unwrap();
+    let loaded = events_of(&application, &report.session_id, "skills_in_context");
+    assert_eq!(loaded[0]["loaded"], serde_json::json!(["skill:alpha"]), "{loaded:?}");
+    let compiled = events_of(&application, &report.session_id, "context_compiled");
+    assert!(compiled[0]["selected"].as_array().unwrap().iter().any(|id| id == "skill:alpha"));
+
+    // With signatures required, the same unsigned skill is named and left out.
+    let config = dir.path().join(".beast/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains("require_signature = false"), "{text}");
+    fs::write(&config, text.replace("require_signature = false", "require_signature = true"))
+        .unwrap();
+    let strict = app(dir.path());
+    let mut request = RunRequest::task("say done");
+    request.script = Some(vec![done()]);
+    let report = strict.run(request).await.unwrap();
+    let left_out = events_of(&strict, &report.session_id, "skills_in_context");
+    assert_eq!(left_out[0]["loaded"], serde_json::json!([]), "{left_out:?}");
+    assert_eq!(left_out[0]["left_out"][0]["file"], "alpha.toml", "{left_out:?}");
+    let compiled = events_of(&strict, &report.session_id, "context_compiled");
+    assert!(!compiled[0]["selected"].as_array().unwrap().iter().any(|id| id == "skill:alpha"));
+}
+
+#[tokio::test]
 async fn tokens_reports_that_a_new_file_observation_changes_the_system_message() {
     let dir = workspace();
     fs::write(dir.path().join("a.txt"), "one\n").unwrap();
