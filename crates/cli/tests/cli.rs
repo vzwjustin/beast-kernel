@@ -4194,8 +4194,105 @@ fn sbom_licenses_come_from_cargo_metadata_and_cargo_does_not_touch_the_lockfile(
     let bom = json_of(&printed);
     assert_eq!(bom["components"][0]["name"], "licdemo");
     assert_eq!(bom["components"][0]["licenses"][0]["expression"], "MIT OR Apache-2.0");
-    assert_eq!(bom["metadata"]["properties"][0]["value"], "1 of 1 components");
+    let note = |name: &str| {
+        bom["metadata"]["properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .map(|p| p["value"].clone())
+    };
+    assert_eq!(note("beast:licenses").unwrap(), "1 of 1 components");
+    // This project has no `beast-cli` package, so there is no binary to narrow
+    // to: the bill lists the whole lockfile and says so.
+    let scope = note("beast:scope").unwrap();
+    assert!(scope.as_str().unwrap().contains("no package named beast-cli"), "{scope}");
     assert_eq!(std::fs::read(dir.path().join("Cargo.lock")).unwrap(), lock);
+}
+
+/// A workspace with a `beast-cli` package that links `linked` and a second
+/// member that links `drawing`. Path packages only, so no registry is needed.
+fn workspace_with_a_gui(root: &std::path::Path) {
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let package = |dir: &str, name: &str, deps: &str| {
+        write(
+            &format!("{dir}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 license = \"MIT\"\n[dependencies]\n{deps}"
+            ),
+        );
+        write(&format!("{dir}/src/lib.rs"), "");
+    };
+    write("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"cli\", \"gui\"]\n");
+    package("cli", "beast-cli", "linked = { path = \"../linked\" }\n");
+    package("gui", "gui", "drawing = { path = \"../drawing\" }\n");
+    package("linked", "linked", "");
+    package("drawing", "drawing", "");
+    let generated = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(root)
+        .output()
+        .expect("cargo");
+    assert!(generated.status.success(), "{}", String::from_utf8_lossy(&generated.stderr));
+}
+
+fn component_names(bom: &serde_json::Value) -> Vec<String> {
+    bom["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn sbom_and_package_list_only_what_the_binary_links_unless_all_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    workspace_with_a_gui(root);
+    std::fs::write(root.join("README.md"), "# demo\n").unwrap();
+    std::fs::write(root.join("target-binary"), b"not a program\n").unwrap();
+
+    let shipped = json_of(&beast(root, &["sbom"]));
+    assert_eq!(component_names(&shipped), ["beast-cli", "linked"]);
+    let everything = beast(root, &["sbom", "--all"]);
+    assert!(everything.status.success(), "{}", String::from_utf8_lossy(&everything.stderr));
+    assert_eq!(component_names(&json_of(&everything)), ["beast-cli", "drawing", "gui", "linked"]);
+    // `--licenses` covers the same packages, and works with `--all`.
+    let licensed = beast(root, &["sbom", "--licenses"]);
+    assert!(licensed.status.success(), "{}", String::from_utf8_lossy(&licensed.stderr));
+    let licensed = json_of(&licensed);
+    assert_eq!(component_names(&licensed), ["beast-cli", "linked"]);
+    assert_eq!(licensed["components"][1]["licenses"][0]["expression"], "MIT");
+    let licensed_all = json_of(&beast(root, &["sbom", "--licenses", "--all"]));
+    assert_eq!(component_names(&licensed_all).len(), 4);
+
+    // The package command writes the same narrowed bill, or the whole one.
+    let binary = root.join("target-binary");
+    let pack = |out: &str, extra: &[&str]| {
+        let out = root.join(out);
+        let mut args = vec!["package", "--out", out.to_str().unwrap(), "--target", "t"];
+        args.extend_from_slice(&["--binary", binary.to_str().unwrap()]);
+        args.extend_from_slice(extra);
+        let run = beast(root, &args);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let text = std::fs::read(out.join("sbom.cdx.json")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&text).unwrap()
+    };
+    assert_eq!(component_names(&pack("dist1", &[])), ["beast-cli", "linked"]);
+    assert_eq!(component_names(&pack("dist2", &["--all"])).len(), 4);
+    assert_eq!(component_names(&pack("dist3", &["--licenses"])), ["beast-cli", "linked"]);
+    // `--all` has no meaning when only checking a release.
+    let dist1 = root.join("dist1");
+    let dist1 = dist1.to_str().unwrap();
+    assert!(!beast(root, &["package", "--verify", dist1, "--all"]).status.success());
+    let verified = beast(root, &["package", "--verify", dist1]);
+    assert!(verified.status.success(), "{}", String::from_utf8_lossy(&verified.stderr));
 }
 
 #[test]
@@ -4206,6 +4303,62 @@ fn version_flag_prints_the_package_version() {
         String::from_utf8_lossy(&output.stdout).trim(),
         format!("beast {}", env!("CARGO_PKG_VERSION"))
     );
+}
+
+/// A copy of the `beast` binary in `dir` that no other process can change.
+///
+/// `CARGO_BIN_EXE_beast` is a path every process that shares the target
+/// directory writes to, and two checkouts of this repository get the same
+/// artifact names there, so it can hold another checkout's build, or be
+/// replaced while it is read. Cargo links the binary before it links this test
+/// executable, so a binary newer than this executable was replaced after this
+/// executable was built. The shared binary is copied only when it is not newer
+/// and did not change (inode, size, modified time) during the copy. Otherwise,
+/// or when `BEAST_TEST_PRIVATE_BUILD` is set, `beast` is built into a target
+/// directory of its own, under `CARGO_TARGET_TMPDIR` and keyed by this
+/// checkout's path, and copied from there: a full compile the first time and
+/// an incremental one after. Not covered: a replacement in the instant between
+/// the last check and the end of the copy, which the second check catches only
+/// if the replacement changed the file's stamp.
+fn private_beast(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let shared = std::path::Path::new(env!("CARGO_BIN_EXE_beast"));
+    let stamp = |path: &std::path::Path| {
+        std::fs::metadata(path).ok().map(|m| (m.ino(), m.len(), (m.mtime(), m.mtime_nsec())))
+    };
+    let private = dir.join("beast");
+    if std::env::var_os("BEAST_TEST_PRIVATE_BUILD").is_none() {
+        let ours = std::env::current_exe().ok().and_then(|path| stamp(&path));
+        if let (Some(before), Some(ours)) = (stamp(shared), ours) {
+            let copied = before.2 <= ours.2 && std::fs::copy(shared, &private).is_ok();
+            if copied && stamp(shared) == Some(before) {
+                return private;
+            }
+        }
+    }
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let release = shared.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "release");
+    let target = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        manifest.hash(&mut hasher);
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("beast-own-{:016x}", hasher.finish()))
+    };
+    let mut build = Command::new(env!("CARGO"));
+    build
+        .args(["build", "--quiet", "--locked", "--offline", "--package", "beast-cli"])
+        .args(["--bin", "beast", "--target-dir"])
+        .arg(&target)
+        .current_dir(manifest);
+    if release {
+        build.arg("--release");
+    }
+    let built = build.output().expect("cargo build");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let profile = if release { "release" } else { "debug" };
+    std::fs::copy(target.join(profile).join("beast"), &private).unwrap();
+    private
 }
 
 #[test]
@@ -4220,20 +4373,26 @@ fn package_writes_a_reproducible_archive_and_verify_catches_a_tampered_file() {
     std::fs::write(root.join("README.md"), "# demo\n").unwrap();
     std::fs::write(root.join("LICENSE"), "terms\n").unwrap();
 
-    // The shared `target/debug/beast` can be rebuilt by another process while
-    // this test runs, so the binary is read once and every check below is made
-    // against that snapshot. The bytes go to a private copy, which is the
-    // executable that runs `package` (its default is the running binary).
-    let snapshot = std::fs::read(env!("CARGO_BIN_EXE_beast")).unwrap();
+    // The shared `target/debug/beast` is rebuilt by any other process that
+    // shares the target directory, and a worktree of this repository hashes to
+    // the same artifact names, so it may hold another tree's binary. This
+    // test packs the executable and compares bytes, so it runs a private copy
+    // that was built from this tree just before the copy (see `private_beast`).
     let private = tempfile::tempdir().unwrap();
-    let exe = private.path().join("beast");
-    std::fs::write(&exe, &snapshot).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let exe = private_beast(private.path());
+    let snapshot = std::fs::read(&exe).unwrap();
     let package = |args: &[&str]| {
-        Command::new(&exe).arg("--workspace").arg(root).args(args).output().expect("beast copy")
+        // A copy that was just written can answer "text file busy" while a
+        // sibling test's `fork` still holds the write end; that is brief.
+        for _ in 0..50 {
+            match Command::new(&exe).arg("--workspace").arg(root).args(args).output() {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                other => return other.expect("beast copy"),
+            }
+        }
+        panic!("the private beast copy stayed busy");
     };
 
     let out1 = root.join("out1");

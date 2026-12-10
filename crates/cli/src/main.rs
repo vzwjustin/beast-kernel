@@ -455,11 +455,14 @@ enum Commands {
         #[arg(long)]
         definitions: Option<String>,
     },
-    /// Print a CycloneDX bill of materials for the workspace's Cargo.lock.
+    /// Print a CycloneDX bill of materials: the packages the beast binary links, from Cargo.lock and `cargo tree`.
     Sbom {
         /// Add each package's declared license, read with `cargo metadata --locked --offline`.
         #[arg(long)]
         licenses: bool,
+        /// List every package in Cargo.lock, not only the ones the beast binary links.
+        #[arg(long)]
+        all: bool,
     },
     /// Write a reproducible release archive, its SBOM and a SHA256SUMS file; or check them with --verify.
     Package {
@@ -475,8 +478,11 @@ enum Commands {
         /// Add each package's declared license to the SBOM, as `beast sbom --licenses` does.
         #[arg(long)]
         licenses: bool,
-        /// Instead of packaging, check every file listed in DIR/SHA256SUMS. Exits non-zero on a mismatch.
-        #[arg(long, value_name = "DIR", conflicts_with_all = ["out", "binary", "target", "licenses"])]
+        /// List every package in Cargo.lock in the SBOM, not only the ones the beast binary links.
+        #[arg(long)]
+        all: bool,
+        /// Instead of packaging, check every file listed in DIR/SHA256SUMS, and that the archive holds beast, README.md and the SBOM beside it. Exits non-zero on a mismatch.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["out", "binary", "target", "licenses", "all"])]
         verify: Option<PathBuf>,
     },
     /// Print source lines that contain a literal query.
@@ -1757,16 +1763,17 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             }
             Ok(0)
         }
-        Commands::Sbom { licenses } => {
+        Commands::Sbom { licenses, all } => {
+            let scope = sbom_scope(all);
             let bom = if licenses {
-                beast_runtime::sbom_with_licenses(&workspace)?
+                beast_runtime::sbom_with_licenses(&workspace, scope)?
             } else {
-                beast_runtime::sbom(&workspace)?
+                beast_runtime::sbom(&workspace, scope)?
             };
             println!("{}", serde_json::to_string_pretty(&bom).unwrap_or_default());
             Ok(0)
         }
-        Commands::Package { out, binary, target, licenses, verify } => {
+        Commands::Package { out, binary, target, licenses, all, verify } => {
             if let Some(dir) = verify {
                 let files = beast_runtime::package_verify(&dir)?;
                 print_value(cli.json, &serde_json::json!({"verified": files}));
@@ -1791,6 +1798,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 out_dir: &out,
                 target: &target,
                 licenses,
+                scope: sbom_scope(all),
             })?;
             print_value(cli.json, &report);
             Ok(0)
@@ -1977,6 +1985,15 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
 ///
 /// An empty query is rejected before any file is read.
 /// A query that matches nothing prints `(none)`.
+/// `--all` lists the whole lockfile; the default lists what the binary links.
+fn sbom_scope(all: bool) -> beast_runtime::SbomScope {
+    if all {
+        beast_runtime::SbomScope::All
+    } else {
+        beast_runtime::SbomScope::Shipped
+    }
+}
+
 fn search_workspace(workspace: &Path, query: &str) -> beast_kernel::Result<u8> {
     if query.is_empty() {
         return Err(beast_kernel::BeastError::Invalid("search query must not be empty".into()));

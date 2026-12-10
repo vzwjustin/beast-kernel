@@ -79,7 +79,7 @@ pub use package::{
     package, verify as package_verify, Checksum, PackageOptions, PackageReport, BUILD_TARGET,
 };
 pub use report::agents_report;
-pub use sbom::{add_licenses, sbom, sbom_from_lock, sbom_with_licenses};
+pub use sbom::{add_licenses, sbom, sbom_from_lock, sbom_with_licenses, SbomScope};
 pub use taskgraph::{TaskGraph, TaskPlan, TaskReport};
 mod lsp;
 pub use lsp::handle_lsp_request;
@@ -1092,7 +1092,12 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "sbom",
         true,
-        "beast sbom prints a CycloneDX 1.5 bill of materials from Cargo.lock: components, SHA-256 checksums the lockfile holds, package URLs, dependency edges. Licenses only with --licenses, which asks cargo metadata --locked --offline (every package must be in Cargo's cache, so run cargo fetch --locked first; a package with only a license-file gets none). No suppliers, vulnerability data, or signature. Cargo workspaces only",
+        "beast sbom prints a CycloneDX 1.5 bill of materials from Cargo.lock: components, SHA-256 checksums the lockfile holds, package URLs, dependency edges. In a workspace with a beast-cli package it lists only what that binary links: cargo tree --locked --offline --package beast-cli for this build's target with default features, normal dependencies only (proc macros, build-only and dev-only packages and the Linux app's crates are left out); --all lists the whole lockfile, and a workspace without beast-cli gets the whole lockfile too. metadata.properties beast:scope says which. Edges come from the lockfile, so one between two listed packages may be a build-only edge. Licenses only with --licenses, which asks cargo metadata --locked --offline --filter-platform (the packages for this target must be in Cargo's cache, which a build leaves there; with --all every package must be, so run cargo fetch --locked first; a package with only a license-file gets none). Features other than the defaults and other targets are not covered. No suppliers, vulnerability data, or signature. Cargo workspaces only",
+    ));
+    reports.push(report(
+        "package_verify",
+        true,
+        "beast package --verify DIR re-hashes every file in SHA256SUMS, then checks that the sums list one .tar.gz and sbom.cdx.json and that the archive is a gzip tar holding an executable beast, README.md and an sbom.cdx.json identical to the one beside it (tested with damaged, truncated, mismatched and missing parts; unpacking is capped at 2 GiB). It finds a damaged or inconsistent release. It cannot tell a release someone rebuilt with new sums from the original: nothing is signed, and release.yml has never run",
     ));
     reports.push(report(
         "workspace_hooks",

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `beast sbom` and `beast package` list only the packages `beast-cli` links (`cargo tree --package beast-cli --edges normal,no-proc-macro`, offline, for the build's target, default features; 222 of 639 here), with `beast:scope` in the metadata and `--all` for the whole lockfile; a workspace with no `beast-cli` still gets everything. `--licenses` uses `cargo metadata --filter-platform`, so `cargo fetch --locked` is no longer needed first (and `release.yml` drops that step). `beast package --verify` also checks that the sums list one archive and the SBOM and that the archive holds an executable `beast`, `README.md` and the SBOM beside it. The package test builds its own `beast` when the shared one is newer than the test executable. Not done: signing, features other than the defaults in the SBOM, a run of `release.yml`, and a fix for the shared target directory beyond that one test.
 - Linux app: the subscriptions read has its own slot, so changing the workspace while a task runs no longer stops the task. The task keeps running in its old folder and its chip names that folder; a workspace change drops the old folder's session snapshot so the task's session is not looked for in the new one.
 - Fix: a cancelled worker job stops its running command at once. The shell tool, the end-of-run contract command runner and the measured test commands now honour the run's stop flag; before, a cancel waited for the command or the shell tool's 20 second limit.
 - Batch: merge, compete, bisect, extensions, imports, debugging and the Linux app.

@@ -16,15 +16,20 @@
 //! version does; the checksum file covers what was built, not how.
 //!
 //! Nothing here signs anything or reaches the network. [`verify`] re-reads
-//! `SHA256SUMS` and checks each file listed.
+//! `SHA256SUMS`, checks each file listed, and checks that the archive holds an
+//! executable `beast`, a `README.md` and the same SBOM that sits beside it.
+//! The SBOM lists the packages the binary links; see [`SbomScope`].
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use beast_kernel::{sha256_hex, BeastError, Result};
+use flate2::read::GzDecoder;
 use flate2::{Compression, GzBuilder};
 use serde::Serialize;
+
+use crate::sbom::SbomScope;
 
 /// The target triple this build of `beast` was compiled for.
 pub const BUILD_TARGET: &str = env!("BEAST_TARGET");
@@ -66,6 +71,8 @@ pub struct PackageOptions<'a> {
     pub target: &'a str,
     /// Add declared licenses to the SBOM (needs the packages in Cargo's cache).
     pub licenses: bool,
+    /// Which locked packages the SBOM lists.
+    pub scope: SbomScope,
 }
 
 struct Entry {
@@ -99,9 +106,9 @@ pub fn package(options: &PackageOptions<'_>) -> Result<PackageReport> {
         ))
     })?;
     let bom = if options.licenses {
-        crate::sbom::sbom_with_licenses(options.workspace)?
+        crate::sbom::sbom_with_licenses(options.workspace, options.scope)?
     } else {
-        crate::sbom::sbom(options.workspace)?
+        crate::sbom::sbom(options.workspace, options.scope)?
     };
     let mut sbom_text = serde_json::to_string_pretty(&bom)
         .map_err(|error| BeastError::Invalid(format!("cannot write the SBOM: {error}")))?;
@@ -123,18 +130,7 @@ pub fn package(options: &PackageOptions<'_>) -> Result<PackageReport> {
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let tar = tar_bytes(&top, &entries)?;
-    let mut archive = Vec::new();
-    {
-        // No file name, no time (0), and a fixed "unknown" OS byte: nothing in
-        // the header depends on the machine or the moment.
-        let mut gz = GzBuilder::new()
-            .mtime(0)
-            .operating_system(255)
-            .write(&mut archive, Compression::default());
-        gz.write_all(&tar)?;
-        gz.finish()?;
-    }
+    let archive = gzip(&tar_bytes(&top, &entries)?)?;
 
     fs::create_dir_all(options.out_dir)?;
     let archive_name = format!("{top}.tar.gz");
@@ -166,6 +162,17 @@ pub fn package(options: &PackageOptions<'_>) -> Result<PackageReport> {
         files,
         archive_entries,
     })
+}
+
+fn gzip(tar: &[u8]) -> Result<Vec<u8>> {
+    let mut archive = Vec::new();
+    // No file name, no time (0), and a fixed "unknown" OS byte: nothing in the
+    // header depends on the machine or the moment.
+    let mut gz =
+        GzBuilder::new().mtime(0).operating_system(255).write(&mut archive, Compression::default());
+    gz.write_all(tar)?;
+    gz.finish()?;
+    Ok(archive)
 }
 
 /// Write one output file. An existing link or other non-regular file at the
@@ -250,12 +257,25 @@ fn tar_header(name: &str, mode: u32, size: u64, kind: u8) -> Result<[u8; 512]> {
     Ok(header)
 }
 
-/// Check every file `SHA256SUMS` lists, in `dir`.
+/// The most decompressed bytes [`verify`] reads from an archive. A real one is
+/// a few tens of megabytes; the cap stops a compression bomb.
+const MAX_ARCHIVE_BYTES: u64 = 2 << 30;
+
+/// Check every file `SHA256SUMS` lists, in `dir`, then check that what the sums
+/// cover is a whole release: the sums list the archive and the SBOM, and the
+/// archive holds an executable `beast`, a `README.md` and an `sbom.cdx.json`
+/// that is byte for byte the SBOM beside it.
+///
+/// This tells a damaged or inconsistent release from a good one. It does not
+/// tell a release someone rebuilt, with new sums, from the original: nothing is
+/// signed.
 ///
 /// # Errors
 /// When `SHA256SUMS` is missing, empty or malformed, names a path outside
-/// `dir`, or any listed file is missing or does not match its hash. The error
-/// names every file that failed.
+/// `dir`, or any listed file is missing or does not match its hash (the error
+/// names every file that failed); or, with the hashes right, when the sums do
+/// not list one archive and the SBOM, or the archive is not a gzip tar with the
+/// entries above.
 pub fn verify(dir: &Path) -> Result<Vec<Checksum>> {
     let sums_path = dir.join(SUMS_FILE);
     let text = fs::read_to_string(&sums_path).map_err(|error| {
@@ -263,6 +283,9 @@ pub fn verify(dir: &Path) -> Result<Vec<Checksum>> {
     })?;
     let mut checked = Vec::new();
     let mut failures = Vec::new();
+    // The bytes that were hashed, kept for the archive check, so a file cannot
+    // change between the hash and the read.
+    let mut kept: Vec<(String, Vec<u8>)> = Vec::new();
     for (number, line) in text.lines().enumerate().filter(|(_, line)| !line.trim().is_empty()) {
         let bad = |why: &str| {
             BeastError::Invalid(format!("{SUMS_FILE} line {}: {why}: {line:?}", number + 1))
@@ -300,6 +323,9 @@ pub fn verify(dir: &Path) -> Result<Vec<Checksum>> {
                         sha256: actual,
                         bytes: bytes.len() as u64,
                     });
+                    if name == SBOM_FILE || name.ends_with(".tar.gz") {
+                        kept.push((name.to_string(), bytes));
+                    }
                 } else {
                     failures.push(format!("{name}: expected {hash}, got {actual}"));
                 }
@@ -310,6 +336,7 @@ pub fn verify(dir: &Path) -> Result<Vec<Checksum>> {
         return Err(BeastError::Invalid(format!("{SUMS_FILE} lists no files")));
     }
     if failures.is_empty() {
+        check_release(&kept)?;
         Ok(checked)
     } else {
         Err(BeastError::Invalid(format!(
@@ -318,6 +345,102 @@ pub fn verify(dir: &Path) -> Result<Vec<Checksum>> {
             failures.len() + checked.len(),
             failures.join("\n")
         )))
+    }
+}
+
+/// The release checks of [`verify`], on the archive and SBOM bytes it hashed.
+fn check_release(kept: &[(String, Vec<u8>)]) -> Result<()> {
+    let archives: Vec<&(String, Vec<u8>)> =
+        kept.iter().filter(|(name, _)| name.ends_with(".tar.gz")).collect();
+    let [(archive_name, archive)] = archives.as_slice() else {
+        return Err(BeastError::Invalid(format!(
+            "{SUMS_FILE} must list exactly one .tar.gz archive; it lists {}",
+            archives.len()
+        )));
+    };
+    let Some((_, beside)) = kept.iter().find(|(name, _)| name == SBOM_FILE) else {
+        return Err(BeastError::Invalid(format!("{SUMS_FILE} does not list {SBOM_FILE}")));
+    };
+    let bad = |why: &str| BeastError::Invalid(format!("{archive_name}: {why}"));
+    let top = archive_name.strip_suffix(".tar.gz").unwrap_or(archive_name);
+
+    let mut tar = Vec::new();
+    GzDecoder::new(archive.as_slice())
+        .take(MAX_ARCHIVE_BYTES + 1)
+        .read_to_end(&mut tar)
+        .map_err(|error| bad(&format!("is not a gzip file: {error}")))?;
+    if tar.len() as u64 > MAX_ARCHIVE_BYTES {
+        return Err(bad("holds more than 2 GiB once unpacked"));
+    }
+    let files = tar_files(&tar).map_err(|why| bad(&why))?;
+    let find = |name: &str| {
+        let wanted = format!("{top}/{name}");
+        files
+            .iter()
+            .find(|file| file.name == wanted)
+            .ok_or_else(|| bad(&format!("has no {wanted}")))
+    };
+    if let Some(stray) = files.iter().find(|file| !file.name.starts_with(&format!("{top}/"))) {
+        return Err(bad(&format!("holds {} outside {top}/", stray.name)));
+    }
+    let binary = find("beast")?;
+    if binary.mode & 0o111 == 0 || binary.data.is_empty() {
+        return Err(bad("its beast is empty or not executable"));
+    }
+    find("README.md")?;
+    if find(SBOM_FILE)?.data != beside.as_slice() {
+        return Err(bad(&format!("its {SBOM_FILE} is not the {SBOM_FILE} beside it")));
+    }
+    Ok(())
+}
+
+/// One regular file read from a tar.
+struct TarFile<'a> {
+    name: String,
+    mode: u32,
+    data: &'a [u8],
+}
+
+/// The regular files of a POSIX tar, up to its zero blocks. Each header's
+/// checksum is checked, and a size that runs past the end is an error, not a
+/// panic. Directories and other entry kinds are skipped.
+fn tar_files(tar: &[u8]) -> std::result::Result<Vec<TarFile<'_>>, String> {
+    let octal = |field: &[u8]| -> std::result::Result<u64, String> {
+        let text = std::str::from_utf8(field).map_err(|_| "a header field is not text")?;
+        u64::from_str_radix(text.trim_matches(['\0', ' ']), 8)
+            .map_err(|_| format!("a header number is not octal: {text:?}"))
+    };
+    let mut files = Vec::new();
+    let mut at = 0usize;
+    loop {
+        let Some(header) = tar.get(at..at + 512) else {
+            return Err("ends before its closing zero blocks".into());
+        };
+        if header.iter().all(|&b| b == 0) {
+            return Ok(files);
+        }
+        let mut blank = header.to_vec();
+        blank[148..156].fill(b' ');
+        let sum: u64 = blank.iter().map(|&b| u64::from(b)).sum();
+        if octal(&header[148..156])? != sum {
+            return Err(format!("the header at byte {at} fails its checksum"));
+        }
+        let name_end = header[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name = String::from_utf8(header[..name_end].to_vec())
+            .map_err(|_| format!("the name of the entry at byte {at} is not UTF-8"))?;
+        let size = usize::try_from(octal(&header[124..136])?)
+            .map_err(|_| format!("{name} is too large"))?;
+        let start = at + 512;
+        let data = size
+            .checked_add(start)
+            .and_then(|end| tar.get(start..end))
+            .ok_or_else(|| format!("{name} runs past the end of the archive"))?;
+        if matches!(header[156], b'0' | 0) {
+            let mode = u32::try_from(octal(&header[100..108])?)
+                .map_err(|_| format!("{name} has an impossible mode"))?;
+            files.push(TarFile { name, mode, data });
+        }
+        at = start + size.div_ceil(512) * 512;
     }
 }
 
@@ -348,6 +471,7 @@ mod tests {
             out_dir: &dir.join(out),
             target: "x86_64-unknown-linux-gnu",
             licenses: false,
+            scope: SbomScope::Shipped,
         })
         .unwrap()
     }
@@ -380,6 +504,7 @@ mod tests {
             out_dir: &again,
             target: "x86_64-unknown-linux-gnu",
             licenses: false,
+            scope: SbomScope::Shipped,
         })
         .unwrap_err()
         .to_string();
@@ -578,6 +703,107 @@ mod tests {
         assert!(verify(&out).is_ok());
     }
 
+    /// Replace the archive in `out` with one made from `entries`, and write sums
+    /// that match it, so only the release checks beyond the hashes can object.
+    fn swap_archive(out: &Path, entries: &[Entry], sums: impl Fn(&str, &str) -> String) {
+        let top = format!("beast-{VERSION}-x86_64-unknown-linux-gnu");
+        let name = format!("{top}.tar.gz");
+        let archive = gzip(&tar_bytes(&top, entries).unwrap()).unwrap();
+        fs::write(out.join(&name), &archive).unwrap();
+        let sbom = fs::read(out.join(SBOM_FILE)).unwrap();
+        let archive_line = format!("{}  {name}\n", sha256_hex(&archive));
+        let sbom_line = format!("{}  {SBOM_FILE}\n", sha256_hex(&sbom));
+        fs::write(out.join(SUMS_FILE), sums(&archive_line, &sbom_line)).unwrap();
+    }
+
+    #[test]
+    fn verify_also_checks_the_archive_holds_a_binary_a_readme_and_the_sbom_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = workspace(dir.path());
+        run(dir.path(), &root, "out");
+        let out = dir.path().join("out");
+        let top = format!("beast-{VERSION}-x86_64-unknown-linux-gnu");
+        let sbom = fs::read(out.join(SBOM_FILE)).unwrap();
+        let entry = |name: &str, mode: u32, data: &[u8]| Entry {
+            name: format!("{top}/{name}"),
+            mode,
+            data: data.to_vec(),
+        };
+        let good = || {
+            vec![
+                entry("README.md", 0o644, b"# readme\n"),
+                entry("beast", 0o755, b"binary"),
+                entry(SBOM_FILE, 0o644, &sbom),
+            ]
+        };
+        let both = |archive: &str, sbom: &str| format!("{archive}{sbom}");
+        // The same files in the same order the real package writes pass.
+        swap_archive(&out, &good(), both);
+        assert_eq!(verify(&out).unwrap().len(), 2);
+
+        let without = |name: &str| {
+            let mut entries = good();
+            entries.retain(|e| !e.name.ends_with(name));
+            entries
+        };
+        let refused = |entries: Vec<Entry>, expect: &str| {
+            swap_archive(&out, &entries, both);
+            let error = verify(&out).unwrap_err().to_string();
+            assert!(error.contains(expect), "wanted {expect:?}: {error}");
+        };
+        for missing in ["README.md", "beast", SBOM_FILE] {
+            refused(without(&format!("/{missing}")), &format!("has no {top}/{missing}"));
+        }
+        let mut plain = good();
+        plain[1].mode = 0o644;
+        refused(plain, "empty or not executable");
+        let mut empty = good();
+        empty[1].data.clear();
+        refused(empty, "empty or not executable");
+        let mut other_sbom = good();
+        other_sbom[2].data = b"{}".to_vec();
+        refused(other_sbom, "is not the sbom.cdx.json beside it");
+        let mut stray = good();
+        stray.push(Entry { name: "elsewhere/file".into(), mode: 0o644, data: vec![] });
+        refused(stray, "outside");
+
+        // The sums must list one archive and the SBOM.
+        swap_archive(&out, &good(), |_, sbom| sbom.to_string());
+        let error = verify(&out).unwrap_err().to_string();
+        assert!(error.contains("exactly one .tar.gz archive; it lists 0"), "{error}");
+        swap_archive(&out, &good(), |archive, _| archive.to_string());
+        let error = verify(&out).unwrap_err().to_string();
+        assert!(error.contains("does not list sbom.cdx.json"), "{error}");
+        swap_archive(&out, &good(), |archive, sbom| format!("{archive}{archive}{sbom}"));
+        let error = verify(&out).unwrap_err().to_string();
+        assert!(error.contains("exactly one .tar.gz archive; it lists 2"), "{error}");
+
+        // An archive that is not gzip, or whose tar is cut short or damaged,
+        // is an error that names the archive and does not panic.
+        let name = format!("{top}.tar.gz");
+        let sums_for = |bytes: &[u8]| {
+            fs::write(out.join(&name), bytes).unwrap();
+            fs::write(
+                out.join(SUMS_FILE),
+                format!("{}  {name}\n{}  {SBOM_FILE}\n", sha256_hex(bytes), sha256_hex(&sbom)),
+            )
+            .unwrap();
+            verify(&out).unwrap_err().to_string()
+        };
+        let error = sums_for(b"this is not gzip");
+        assert!(error.contains(&name) && error.contains("not a gzip file"), "{error}");
+        let tar = tar_bytes(&top, &good()).unwrap();
+        let error = sums_for(&gzip(&tar[..tar.len() - 1024]).unwrap());
+        assert!(error.contains("ends before its closing zero blocks"), "{error}");
+        // Cut inside the 9 bytes of the first file's data.
+        let error = sums_for(&gzip(&tar[..1030]).unwrap());
+        assert!(error.contains("runs past the end"), "{error}");
+        let mut damaged = tar.clone();
+        damaged[10] ^= 0xff;
+        let error = sums_for(&gzip(&damaged).unwrap());
+        assert!(error.contains("fails its checksum"), "{error}");
+    }
+
     #[test]
     fn missing_inputs_and_a_bad_target_are_errors_that_name_the_problem() {
         let dir = tempfile::tempdir().unwrap();
@@ -592,6 +818,7 @@ mod tests {
                 out_dir: &out,
                 target,
                 licenses: false,
+                scope: SbomScope::Shipped,
             })
             .unwrap_err()
             .to_string()
