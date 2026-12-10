@@ -1152,7 +1152,7 @@ fn record_verification_inputs(store: &Store, session_id: &str, request: &RunRequ
 }
 
 /// Fill `request` from the last `verification_inputs` event of the session.
-fn restore_verification_inputs(
+pub(crate) fn restore_verification_inputs(
     store: &Store,
     session_id: &str,
     request: &mut RunRequest,
@@ -1228,7 +1228,7 @@ fn bind_contract(
 /// have the same content hash, so a resume cannot swap in a weaker one. A
 /// session with no bound contract is bound to the supplied one, and the
 /// limits it lowers in `budget`, the budget of this resume, are recorded.
-fn resolve_contract(
+pub(crate) fn resolve_contract(
     store: &Store,
     session_id: &str,
     events: &[beast_kernel::Event],

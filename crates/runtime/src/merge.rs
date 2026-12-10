@@ -27,21 +27,27 @@
 //!
 //! Not handled: renames (a rename is a delete plus an add), binary files (a
 //! file both sides changed is a conflict), symlinks and submodules (changed by
-//! both sides is a conflict), and whether the merged code builds. A clean merge
-//! is a text and extent check only.
+//! both sides is a conflict). A clean merge is a text and extent check only,
+//! unless [`MergeOptions::verify`] asks for a build or test of the merged tree:
+//! then [`MergeReport::accepted`] is true only when that check passed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use beast_kernel::{BeastError, Policy, Result};
-use beast_tools::{apply_unified_diff, git_in, patch_target_paths};
+use beast_tools::{
+    apply_unified_diff, git_in, network_isolation_available, patch_target_paths, run_guarded_shell,
+    ToolContext,
+};
 use serde::Serialize;
 
 use crate::bisect::{git_text, resolve};
 use crate::compete::{scratch_at, Candidate};
+use crate::BeastConfig;
 
 /// Lines of one side of a hunk that are kept in a report; the rest are counted
 /// in `elided`.
@@ -577,7 +583,78 @@ pub struct MergeOptions<'a> {
     /// Commit the merged tree (parents `ours`, then `theirs`) on this new
     /// branch. The branch must not exist, and the checkout is not moved to it.
     pub branch: Option<&'a str>,
+    /// Build or test the merged tree before the merge is called clean. See
+    /// [`MergeCheck`].
+    pub verify: Option<MergeCheck<'a>>,
 }
+
+/// What `beast merge --verify` runs on the merged tree.
+#[derive(Clone, Copy, Debug)]
+pub struct MergeCheck<'a> {
+    /// The run's configuration: its policy (the Exec check), shell limits and
+    /// sandbox decide how the commands run, as for the `shell` tool.
+    pub config: &'a BeastConfig,
+    /// The command to run with `sh -c`. Without one, the command requirements
+    /// of the workspace's standing contracts (`contracts/protected/`) are run.
+    pub command: Option<&'a str>,
+    /// The longest one command may run before it is killed. A contract
+    /// requirement's own `max_seconds` replaces it.
+    pub timeout: Duration,
+}
+
+/// How the check of a merged tree ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyStatus {
+    /// Every command gave the exit code it was expected to.
+    Verified,
+    /// A command gave another exit code or ran out of time.
+    Failed,
+    /// No check ran to an end: there was nothing to run, the merge has a
+    /// conflict, or the policy refused the command.
+    Unchecked,
+}
+
+impl std::fmt::Display for VerifyStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Verified => "verified",
+            Self::Failed => "failed",
+            Self::Unchecked => "unchecked",
+        })
+    }
+}
+
+/// One command run on the merged tree.
+#[derive(Clone, Debug, Serialize)]
+pub struct MergeCommand {
+    /// `--test-command`, or `<contract id>/<requirement id>`.
+    pub source: String,
+    pub command: String,
+    pub expect_exit: i32,
+    pub exit_code: Option<i32>,
+    pub passed: bool,
+    pub timed_out: bool,
+    /// The end of what the command printed, when it did not pass.
+    pub output_tail: Option<String>,
+}
+
+/// The result of building or testing a merged tree.
+#[derive(Clone, Debug, Serialize)]
+pub struct MergeVerify {
+    pub status: VerifyStatus,
+    pub reason: String,
+    pub commands: Vec<MergeCommand>,
+}
+
+impl MergeVerify {
+    fn unchecked(reason: impl Into<String>) -> Self {
+        Self { status: VerifyStatus::Unchecked, reason: reason.into(), commands: Vec::new() }
+    }
+}
+
+/// Characters of a failed command's output a report keeps.
+const OUTPUT_TAIL: usize = 1500;
 
 /// How one changed file came out.
 #[derive(Clone, Debug, Serialize)]
@@ -608,7 +685,18 @@ pub struct MergeReport {
     pub commit: Option<String>,
     /// Why `write_to` or `branch` was not done, when it was asked for.
     pub not_written: Option<String>,
+    /// The check of the merged tree, when `options.verify` asked for one.
+    pub verify: Option<MergeVerify>,
     pub note: &'static str,
+}
+
+impl MergeReport {
+    /// The merge may be called clean: no conflict and, when a check was asked
+    /// for, a passing one. `clean` alone is the text merge only.
+    #[must_use]
+    pub fn accepted(&self) -> bool {
+        self.clean && self.verify.as_ref().is_none_or(|v| v.status == VerifyStatus::Verified)
+    }
 }
 
 const MERGE_NOTE: &str = "a scratch worktree of `ours` was used and the checkout, its index and \
@@ -683,6 +771,121 @@ fn checked_branch(repo: &Path, name: &str) -> Result<()> {
 
 fn is_blob_mode(mode: &str) -> bool {
     matches!(mode, "000000" | "100644" | "100755")
+}
+
+/// The last [`OUTPUT_TAIL`] characters of `text`.
+fn tail(text: &str) -> String {
+    let skip = text.chars().count().saturating_sub(OUTPUT_TAIL);
+    text.chars().skip(skip).collect()
+}
+
+/// Build or test the tree `merged_tree` in the scratch worktree `scratch`.
+///
+/// The worktree is put at the merged tree, then the commands run through the
+/// same guarded path as the `shell` tool (the Exec check, network isolation,
+/// the configured limits and sandbox). A command the policy refuses leaves the
+/// merge `Unchecked`; it is not a failure of the merged code. The commands run
+/// in order and the first one that does not pass ends the check.
+fn check_merged_tree(
+    workspace: &Path,
+    scratch: &Path,
+    merged_tree: &str,
+    check: &MergeCheck<'_>,
+) -> Result<MergeVerify> {
+    // (source, command, expected exit, time limit)
+    let mut plan: Vec<(String, String, i32, Duration)> = Vec::new();
+    if let Some(command) = check.command {
+        if command.trim().is_empty() {
+            return Err(BeastError::Invalid("the merge check needs a non-empty command".into()));
+        }
+        plan.push(("--test-command".into(), command.to_string(), 0, check.timeout));
+    } else {
+        // shortcut: only the standing contracts count as "the workspace's contract"; a task
+        // contract lives in a file the user names, which `merge` is not given.
+        let standing =
+            beast_verify::load_standing_contracts(workspace).map_err(BeastError::Invalid)?;
+        for contract in &standing {
+            for requirement in &contract.requirements {
+                if let beast_verify::Requirement::Command {
+                    id,
+                    command,
+                    expect_exit,
+                    max_seconds,
+                } = requirement
+                {
+                    let limit = max_seconds.map_or(check.timeout, Duration::from_secs);
+                    plan.push((
+                        format!("{}/{id}", contract.id),
+                        command.clone(),
+                        *expect_exit,
+                        limit,
+                    ));
+                }
+            }
+        }
+    }
+    if plan.is_empty() {
+        return Ok(MergeVerify::unchecked(
+            "no --test-command was given and contracts/protected holds no command requirement, \
+             so nothing was built or tested",
+        ));
+    }
+
+    // The scratch index already holds the merged tree; this makes the files match it,
+    // removing what the merge deleted.
+    git_text(scratch, &["read-tree", "-u", "--reset", merged_tree])?;
+    let context = ToolContext {
+        policy: check.config.policy_for(scratch),
+        session_id: "merge-verify".into(),
+        claims: HashMap::new(),
+        network_isolation: network_isolation_available(),
+        filesystem_sandbox: check.config.filesystem_sandbox,
+        shell_limits: check.config.shell_limits(),
+        stop: None,
+    };
+    let mut commands = Vec::new();
+    for (source, command, expect_exit, limit) in plan {
+        let output = match run_guarded_shell(&context, &command, limit, None) {
+            Ok(output) => output,
+            Err(reason) => {
+                return Ok(MergeVerify {
+                    status: VerifyStatus::Unchecked,
+                    reason: format!("{source}: the command did not run: {reason}"),
+                    commands,
+                });
+            }
+        };
+        let passed = output.exit_code == Some(expect_exit);
+        commands.push(MergeCommand {
+            source,
+            command,
+            expect_exit,
+            exit_code: output.exit_code,
+            passed,
+            timed_out: output.exit_code == Some(124),
+            output_tail: (!passed).then(|| tail(&output.content)),
+        });
+        if !passed {
+            break;
+        }
+    }
+    let (status, reason) = match commands.last() {
+        Some(last) if !last.passed => (
+            VerifyStatus::Failed,
+            format!(
+                "{} exited {} (expected {}){}",
+                last.source,
+                last.exit_code.map_or("by a signal".into(), |code| code.to_string()),
+                last.expect_exit,
+                if last.timed_out { " after the time limit" } else { "" }
+            ),
+        ),
+        _ => (
+            VerifyStatus::Verified,
+            format!("{} command(s) gave the expected exit code on the merged tree", commands.len()),
+        ),
+    };
+    Ok(MergeVerify { status, reason, commands })
 }
 
 /// Merge `ours` and `theirs`, two revisions in `workspace`, against `base`.
@@ -822,6 +1025,13 @@ pub fn merge_refs(
     )?;
 
     let clean = conflicts.is_empty();
+    let verify = match (&options.verify, clean) {
+        (Some(check), true) => Some(check_merged_tree(workspace, scratch, &merged_tree, check)?),
+        (Some(_), false) => Some(MergeVerify::unchecked(
+            "the merge has a conflict, so there is no complete merged tree to build or test",
+        )),
+        (None, _) => None,
+    };
     let mut report = MergeReport {
         base,
         ours,
@@ -835,13 +1045,20 @@ pub fn merge_refs(
         branch: None,
         commit: None,
         not_written: None,
+        verify,
         note: MERGE_NOTE,
     };
-    if !clean && (destination.is_some() || options.branch.is_some()) {
-        report.not_written = Some(format!(
-            "{} conflict(s): nothing was written; the merged tree would be missing those files",
-            report.conflicts.len()
-        ));
+    if !report.accepted() && (destination.is_some() || options.branch.is_some()) {
+        report.not_written = Some(match &report.verify {
+            Some(verify) if report.clean => format!(
+                "the merged tree was not verified ({}): {}; nothing was written",
+                verify.status, verify.reason
+            ),
+            _ => format!(
+                "{} conflict(s): nothing was written; the merged tree would be missing those files",
+                report.conflicts.len()
+            ),
+        });
         return Ok(report);
     }
     if let Some(dir) = destination {
@@ -1342,7 +1559,7 @@ mod tests {
             "main",
             "ours",
             "theirs",
-            &MergeOptions { write_to: Some(&target), branch: Some("merged") },
+            &MergeOptions { write_to: Some(&target), branch: Some("merged"), ..Default::default() },
         )
         .unwrap();
         assert!(!report.clean);
@@ -1372,7 +1589,11 @@ mod tests {
             "main",
             "ours",
             "theirs",
-            &MergeOptions { write_to: Some(&target), branch: Some("combined") },
+            &MergeOptions {
+                write_to: Some(&target),
+                branch: Some("combined"),
+                ..Default::default()
+            },
         )
         .unwrap();
         assert!(report.clean && report.not_written.is_none());

@@ -5224,6 +5224,66 @@ async fn two_children_that_edit_one_function_are_flagged_and_two_that_edit_diffe
 }
 
 #[tokio::test]
+async fn with_block_on_merge_conflict_the_second_child_that_edits_one_function_is_not_applied() {
+    let base = lib_source("1", "26", "3");
+    let batch = |first: String, second: String| {
+        parent_request(
+            vec![spawns(&[("implementer", "first"), ("implementer", "second")]), done()],
+            vec![
+                vec![write_step("lib.rs", &first), done()],
+                vec![write_step("lib.rs", &second), done()],
+            ],
+        )
+    };
+    let repo = || {
+        let dir = git_workspace();
+        fs::write(dir.path().join("lib.rs"), &base).unwrap();
+        git_in(dir.path(), &["add", "lib.rs"]);
+        git_in(dir.path(), &["commit", "-qm", "lib"]);
+        dir
+    };
+
+    // Different lines of `one`, which git alone would merge: with the setting on, the
+    // second change is held back and its diff is handed to the parent.
+    let dir = repo();
+    let mut application = parallel_app(dir.path(), 2, 2);
+    application.config.agents.block_on_merge_conflict = true;
+    let report = application
+        .run(batch(lib_source("10", "26", "3"), lib_source("1", "260", "3")))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
+        lib_source("10", "26", "3"),
+        "only the first change was applied"
+    );
+    let results = events_of(&application, &report.session_id, "tool_result");
+    let second = results[1]["output"].as_str().unwrap();
+    assert!(
+        second.contains("NOT applied") && second.contains("block_on_merge_conflict"),
+        "{second}"
+    );
+    assert!(second.contains("`one` in lib.rs"), "{second}");
+    let finished = events_of(&application, &report.session_id, "agent_finished");
+    assert_eq!(
+        (finished[0]["applied"].as_bool(), finished[1]["applied"].as_bool()),
+        (Some(true), Some(false))
+    );
+    assert!(finished[1]["merge_check"].as_str().unwrap().contains("same_definition"));
+    assert_eq!(worktrees_listed(dir.path()), 1);
+
+    // Different functions: the check finds nothing and both are applied.
+    let dir = repo();
+    let mut application = parallel_app(dir.path(), 2, 2);
+    application.config.agents.block_on_merge_conflict = true;
+    application.run(batch(lib_source("10", "26", "3"), lib_source("1", "26", "30"))).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
+        lib_source("10", "26", "30")
+    );
+}
+
+#[tokio::test]
 async fn a_batch_splits_the_remaining_budget_evenly_and_the_parent_is_charged_for_all() {
     let dir = git_workspace();
     let application = parallel_app(dir.path(), 2, 2);

@@ -656,6 +656,7 @@ pub fn agents_report(store: &Store, workspace: &Path, config: &BeastConfig) -> R
     let mut report = json!({
         "enabled": enabled,
         "max_parallel": config.agents.max_parallel,
+        "block_on_merge_conflict": config.agents.block_on_merge_conflict,
         "roles": roles,
         "agents": agents,
     });

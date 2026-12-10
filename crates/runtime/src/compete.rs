@@ -135,6 +135,12 @@ pub struct CompeteReport {
     /// changed no common file are not listed. A clean pair can be combined as
     /// text; this does not build or test the combination.
     pub merge_check: DiffMergeCheck,
+    /// Set when `[agents] block_on_merge_conflict` is on and a pair of
+    /// candidates conflicts: the candidates were meant to be combined and
+    /// cannot be, so the run is not accepted (`beast compete` exits 1). The
+    /// `winner` is still the first verified candidate; this says why that is
+    /// not enough. Unset when the setting is off, which is the default.
+    pub blocked: Option<String>,
     /// The first verified candidate in the ranking, if there is one.
     pub winner: Option<String>,
     pub stop_at_first_verified: bool,
@@ -671,6 +677,8 @@ fn compete_core(
     // change with the measured durations that reorder the ranking.
     let overlaps = overlaps(&results);
     let merge_check = check_diffs(workspace, &config.policy_for(workspace), &revision, candidates);
+    let blocked =
+        config.agents.block_on_merge_conflict.then(|| blocking_conflicts(&merge_check)).flatten();
     let ranking = rank(results, options.stop_at_first_verified);
     let named = |status: CandidateStatus| -> Vec<String> {
         ranking.iter().filter(|r| r.status == status).map(|r| r.name.clone()).collect()
@@ -687,6 +695,7 @@ fn compete_core(
         ranking,
         overlaps,
         merge_check,
+        blocked,
         winner,
         stop_at_first_verified: options.stop_at_first_verified,
         repeat,
@@ -694,6 +703,21 @@ fn compete_core(
         skipped,
         note: NOTE,
     })
+}
+
+/// The conflicts of `check` as one sentence, or `None` when no pair conflicts.
+/// A diff that was not checked is not a conflict and does not count.
+fn blocking_conflicts(check: &DiffMergeCheck) -> Option<String> {
+    let found: Vec<String> = check
+        .pairs
+        .iter()
+        .filter(|pair| !pair.clean)
+        .map(|pair| {
+            let files: Vec<&str> = pair.conflicts.iter().map(|c| c.file.as_str()).collect();
+            format!("{} and {} conflict in {}", pair.a, pair.b, files.join(", "))
+        })
+        .collect();
+    (!found.is_empty()).then(|| found.join("; "))
 }
 
 /// Evaluate candidates `0..count` on up to `jobs` threads, each worker taking
