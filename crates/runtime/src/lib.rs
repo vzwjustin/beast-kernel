@@ -79,10 +79,10 @@ pub use package::{
     package, verify as package_verify, Checksum, PackageOptions, PackageReport, BUILD_TARGET,
 };
 pub use report::agents_report;
-pub use sbom::{add_licenses, sbom, sbom_from_lock, sbom_with_licenses};
+pub use sbom::{add_licenses, sbom, sbom_from_lock, sbom_with_licenses, SbomScope};
 pub use taskgraph::{TaskGraph, TaskPlan, TaskReport};
 mod lsp;
-pub use lsp::handle_lsp_request;
+pub use lsp::serve_lsp;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -91,7 +91,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use beast_filters::{apply, FilterMode};
-use beast_index::{check_workspace_boundaries, index_path, unmatched_boundaries, Boundary};
+use beast_index::{check_workspace_boundaries, unmatched_boundaries, Boundary};
 use beast_kernel::{
     authorize, now_rfc3339, redact, resolve_in_workspace, self_improvement_block_reason,
     sha256_hex, AgentRole, AuthRequest, BeastError, Capability, Decision, ExecutionProfile, Policy,
@@ -109,11 +109,11 @@ pub use engine::{
     StagnationDetector, TestRun, Watch,
 };
 pub use ext::{
-    enforce_signature, generate_key, import_mcp_json, import_revocations, list_manifests,
-    load_mcp_servers, load_signing_key_env, load_signing_key_file, mcp_server_for, revoke_key,
-    revoke_manifest, revoked_keys, revoked_manifests, rotate_key, sign_manifest, signature_state,
-    trust_key, trusted_keys, untrust_key, write_imported, ManifestKind, McpServerEntry,
-    RevocationImport,
+    enforce_signature, export_revocations, generate_key, import_mcp_json, import_revocations,
+    list_manifests, load_mcp_servers, load_signing_key_env, load_signing_key_file, mcp_server_for,
+    revoke_key, revoke_manifest, revoked_keys, revoked_manifests, rotate_key, sign_manifest,
+    signature_state, trust_key, trusted_keys, untrust_key, write_imported, ManifestKind,
+    McpServerEntry, RevocationExport, RevocationImport,
 };
 pub use mcp::{
     mcp_call_tool, mcp_call_tool_with_env, mcp_list_tools, mcp_list_tools_with_env, McpCall,
@@ -192,6 +192,9 @@ pub struct BeastConfig {
     /// Signed-manifest rules for `.beast/` extensions.
     #[serde(default)]
     pub extensions: ExtensionsConfig,
+    /// How the code index reads the repository.
+    #[serde(default)]
+    pub index: IndexConfig,
     /// Whether the scripted `mock` provider may be used: as the configured
     /// provider, for a scripted run, or when the router picks a model. Turn it
     /// off in production so a run can only talk to a real provider.
@@ -217,6 +220,28 @@ pub struct BeastConfig {
 pub struct ExtensionsConfig {
     #[serde(default)]
     pub require_signature: bool,
+}
+
+/// Code-index settings in `.beast/config.toml`:
+///
+/// ```toml
+/// [index]
+/// go_tags = ["integration", "e2e"]
+/// ```
+///
+/// `go_tags` are the Go build tags (`go build -tags`) the index reads
+/// `//go:build` and `// +build` lines with: a file whose constraint needs one of
+/// them stays in its package. With none, a constraint on a tag no default build
+/// sets leaves the file out. A name may hold several tags separated by commas or
+/// spaces. They apply to `callers`, `graph`, the test-selection command,
+/// `code-search` and the `code_index` tool (everything that calls
+/// `index_workspace`); the language-server answers, `compete` and `merge` still
+/// read the default build.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexConfig {
+    #[serde(default)]
+    pub go_tags: Vec<String>,
 }
 
 /// Capabilities the user grants or takes away in `.beast/config.toml`:
@@ -366,6 +391,7 @@ impl BeastConfig {
             agents: AgentsConfig::default(),
             max_escalations: 0,
             extensions: ExtensionsConfig::default(),
+            index: IndexConfig::default(),
             allow_mock: true,
         }
     }
@@ -986,7 +1012,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "semantic_merge",
         true,
-        "`beast merge` and the compete and sub-agent merge check do a line-level three-way merge with Tree-sitter definition extents: edits to different definitions merge, edits to the same one conflict. `beast merge --verify` runs your command (or the standing contracts' commands) on the merged tree through the guarded shell path and reports verified, failed or unchecked; only a verified tree is called clean or written. `[agents] block_on_merge_conflict` is off by default and, when on, blocks a found conflict in sub-agent batches and in `compete --combine`. Limits: without `--verify` the merged tree is not compiled or tested, a rename git detects is followed when the other side edited the file (not in compete or sub-agent diffs), two insertions at one point outside a shared definition are kept in a fixed order, binary, symlink and submodule changes on both sides conflict, a line-fallback definition extent runs to the next definition (no CLI path reaches it), `--verify` runs command, `file_contains` and scoped `intent` requirements from a `--contract` file and from the standing contracts (an `intent` with no scope stays unchecked; merge intent has no task text, so it reports the definitions touched and cannot narrow to them; standing contracts are read from the checkout, not the merged tree), intent scope names the innermost definition containing each changed line from the code index and falls back to git's hunk-header context (which reads a method edit as its `impl` or class) when the file or language cannot be read, and an unchecked sub-agent change is noted, not blocked",
+        "`beast merge` and the compete and sub-agent merge check do a line-level three-way merge with Tree-sitter definition extents: edits to different definitions merge, edits to the same one conflict. `beast merge --verify` runs your command (or the standing contracts' commands) on the merged tree through the guarded shell path and reports verified, failed or unchecked; only a verified tree is called clean or written. `[agents] block_on_merge_conflict` is off by default and, when on, blocks a found conflict in sub-agent batches and in `compete --combine`; the `compete` report calls a conflict between alternatives (only one can be applied) or parts of one change (cannot be combined) by whether `--combine` was given, which is the caller's word, not something the diffs show. Limits: without `--verify` the merged tree is not compiled or tested, a rename git detects is followed when the other side edited the file (not in compete or sub-agent diffs), two insertions at one point outside a shared definition are both kept in the order of their text and listed in the report (the order is a guess, not the author's intent), binary, symlink and submodule changes on both sides conflict, a line-fallback definition extent runs to the next definition (no CLI path reaches it), `--verify` runs command, `file_contains` and scoped `intent` requirements from a `--contract` file and from the standing contracts of the merged tree (a standing contract with `paths` runs only when the merge changes a file under them, and the report lists the ones set aside and the `contracts/protected` files the merge changes, since a side can loosen the gate it is checked against; an `intent` with no scope stays unchecked; merge intent has no task text, so it reports the definitions touched and cannot narrow to them), intent scope names the innermost definition containing each changed line from the code index and falls back to git's hunk-header context (which reads a method edit as its `impl` or class) when the file or language cannot be read, and an unchecked sub-agent change is noted, not blocked",
     ));
     reports.push(report(
         "signed_extensions",
@@ -1001,7 +1027,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "linux_app",
         true,
-        "crates/gui builds `beast-gui`, a native egui window for the local `beast` CLI (no web view), laid out like a chat app for code: a session sidebar grouped by day, a centred conversation with the task as a bubble and BEAST's reply as plain sentences with tool-call cards (shell, read, edit, test) and a folded details view, a rounded composer, and a git-backed Changes panel with a coloured diff. It shows human status sentences from the session events, has dark and light palettes with a WCAG AA contrast test, a Browse folder dialog (rfd xdg-portal, zenity fallback; run only through zenity), a remembered last workspace under XDG config, and an accesskit tree checked by tests. It finds `beast` through BEAST_BIN, its own directory, /usr/local/bin, then PATH, spawns it for subscriptions, connect and run, and reads sessions from .beast/beast.db read-only. It reads no tokens and uses no network, and runs read-only `git` in the workspace for the Changes panel on a background thread, dropping answers that went stale. Verified under Xvfb with software GL and screenshots only. Not verified: Wayland, a real window manager or desktop, a real HiDPI output, a screen reader, the portal path, other distros. No syntax colouring. It needs libxkbcommon-x11 on X11 and an OpenGL driver. The macOS app has no session or watch view, so the two are not equal",
+        "crates/gui builds `beast-gui`, a native egui window for the local `beast` CLI (no web view), laid out like a chat app for code: a session sidebar grouped by day, a centred conversation with the task as a bubble and BEAST's reply as plain sentences with tool-call cards (shell, read, edit, test) and a folded details view, a rounded composer, and a git-backed Changes panel with a coloured diff. It shows human status sentences from the session events, has dark and light palettes with a WCAG AA contrast test, a Browse folder dialog (rfd xdg-portal, zenity fallback; run only through zenity), a remembered last workspace under XDG config, and an accesskit tree checked by tests. It finds `beast` through BEAST_BIN, its own directory, /usr/local/bin, then PATH, spawns it for subscriptions, connect and run, and reads sessions from .beast/beast.db read-only. It reads no tokens and uses no network, and runs read-only `git` in the workspace for the Changes panel on a background thread with a 20 second deadline, dropping answers that went stale and killing the call. Verified under Xvfb with software GL and screenshots only. Not verified: Wayland, a real window manager or desktop, a real HiDPI output, a screen reader, the portal path, other distros. No syntax colouring. It needs libxkbcommon-x11 on X11 and an OpenGL driver. The macOS app has no session or watch view, so the two are not equal",
     ));
     reports.push(report(
         "desktop_launch_and_install",
@@ -1011,17 +1037,17 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "linux_app_tools",
         true,
-        "The Linux window can run 20 beast commands from forms in its sidebar (code search, impact, tests-for, callers, genome, merge, conflicts, intent, review, compete, bisect, task graphs, workers, bench, debug script, debug, sbom, package, extensions, lessons) and any other subcommand, read from `beast --help`, from a free-text arguments line under More commands. Each page builds the exact argv, runs the real `beast` process with streamed output and a Stop button, and shows a summary card with the raw output folded; a `/` palette in the composer and Ctrl+Shift+P open any of them. Tested by 22 tests that run the real binary on temp git workspaces, argv and summary unit tests, and a test that every command in `beast --help` has a page or is listed under More. Limits: one tool at a time (a task and a tool run side by side, see `linux_app_job_slots_and_worker_forms`); summary sentences are written for known output shapes and fall back to a generic line; commands needing a model or key show the CLI's own refusal; workers cancel, apply and remove have no page; Browse, Wayland, the light theme and a screen reader were not checked; Stop was tested through the model, not clicked",
+        "The Linux window can run 20 beast commands from forms in its sidebar (code search, impact, tests-for, callers, genome, merge, conflicts, intent, review, compete, bisect, task graphs, workers, bench, debug script, debug, sbom, package, extensions, lessons) and any other subcommand, read from `beast --help`, from a free-text arguments line under More commands. Each page builds the exact argv, runs the real `beast` process with streamed output and a Stop button, and shows a summary card with the raw output folded; a `/` palette in the composer and Ctrl+Shift+P open any of them. Tested by 22 tests that run the real binary on temp git workspaces, argv and summary unit tests, and a test that every command in `beast --help` has a page or is listed under More. Limits: one tool at a time (a task and a tool run side by side, see `linux_app_job_slots_and_worker_forms`); summary sentences are written for known output shapes and fall back to a generic line; commands needing a model or key show the CLI's own refusal; workers cancel, apply and remove have no page; Browse, Wayland, the light theme and a screen reader were not checked; the Stop buttons of the task and of Connect are clicked in tests (egui pointer events in the unit tests, and one real X11 click on Stop task in the real window under Xvfb, driven by `xdotool`, which is skipped where Xvfb, `xdotool` or ImageMagick `import` is missing), while Stop on a tool and on a worker was tested through the model only",
     ));
     reports.push(report(
         "linux_app_job_slots_and_worker_forms",
         true,
-        "The Linux app (`beast-gui`) runs a task, one tool and one `workers serve` at once, each in its own process slot with its own Stop and a Running chip, and the forms for `workers serve`, `register`, `submit` (with a sandbox tick box), `cancel`, `apply` and `remove` pass a masked shared secret to `beast` through the `BEAST_GUI_SHARED_SECRET` environment variable (the CLI's `--secret-env`), so it is not in the argument list, preview or result text, and any echo of it in output is cut. Tick boxes are square. The theme choice is saved, the workspace bar wraps and the light theme was screenshotted under Xvfb. Limits: the variable is readable by the same user through /proc/<pid>/environ and a transformed copy of the secret is not redacted; the subscriptions read has its own slot, so a workspace change does not stop a running task (which goes on in its old folder), while Connect shares the task slot and waits for a task; one worker per window, and Cancel a job needs the tool slot, so a Send started from the same window must be stopped first; only small repositories were tried for the off-thread git; Wayland, a real desktop and a screen reader were not run",
+        "The Linux app (`beast-gui`) runs a task, one tool, one `workers serve` and one `beast connect` at once, each in its own process slot with its own Stop and a Running chip, and the forms for `workers serve`, `register`, `submit` (with a sandbox tick box), `cancel`, `apply` and `remove` pass a masked shared secret to `beast` through the `BEAST_GUI_SHARED_SECRET` environment variable (the CLI's `--secret-env`), so it is not in the argument list, preview or result text, and any echo of it in output is cut. Tick boxes are square. The theme choice is saved, the workspace bar wraps and the light theme was screenshotted under Xvfb. Limits: the variable is readable by the same user through /proc/<pid>/environ and a transformed copy of the secret is not redacted; the subscriptions read has its own slot, so a workspace change does not stop a running task (which goes on in its old folder), and neither does a Connect, which runs beside the task and is stopped only by its own Stop connect (tested with a stand-in `beast`; a Connect against an installed, signed-in CLI was never run); one connect at a time, one worker per window, and Cancel a job needs the tool slot, so a Send started from the same window must be stopped first; the Changes panel's `git` calls share a 20 second deadline, are killed (with their process group) when the view changes under them, and a `git` that passes the deadline shows a note, tested with a real repository and a stand-in `git` that sleeps, but a huge repository was not tried and one refresh asked while another is running still waits for it (up to the deadline); Wayland, a real desktop and a screen reader were not run",
     ));
     reports.push(report(
         "guarded_measurements",
         true,
-        "`beast mutate`, `beast test` and a run's test-command measurements run through the guarded shell (Exec check, network isolation, limits, sandbox); a refusal blocks them: `mutate` leaves the file untouched, and a run ends blocked and not verified. Limits: output past 64 KiB per stream is not parsed for failing test names (the exit code still fails the run), a measured command has a one-hour limit, and the sandbox and network-isolation paths of `mutate` and `run` were not exercised",
+        "`beast mutate`, `beast test` and a run's test-command measurements run through the guarded shell (Exec check, network isolation, limits, sandbox); a refusal blocks them: `mutate` leaves the file untouched, and a run ends blocked and not verified. Limits: output past 1 MiB per stream is cut with a notice and is not parsed for failing test names (the exit code still fails the run), a measured command has a one-hour limit, and the sandbox and network-isolation paths of `mutate` and `run` were not exercised",
     ));
     let landlock = beast_tools::probe_landlock_sandbox();
     reports.push(report(
@@ -1032,12 +1058,12 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "signature_dates_and_revocation_feed",
         true,
-        "Extension signatures made by `beast ext sign` carry a signed UTC day and a key's expiry is judged on it; undated older signatures use the clock and a future date is refused. `beast ext revoke-import FILE` merges an offline feed of key ids and manifest digests into the revocation list, adding only and refusing a malformed file whole. The feed has no signature, so it proves nothing about its source; the date is the signer's own claim, so a stolen key must be revoked, and a clock a day behind refuses a fresh signature",
+        "Extension signatures made by `beast ext sign` carry a signed UTC day and a key's expiry is judged on it; undated older signatures use the clock and a future date is refused. `beast ext revoke-import FILE` merges an offline feed of key ids and manifest digests into the revocation list, adding only and refusing a malformed file whole. `beast ext revoke-export FILE --key-file K` writes this workspace's list as a feed and signs it (`FILE.sig`, kind `revocations`, Ed25519, the same trust list as manifests); with `require_signature` on, `revoke-import` refuses an unsigned feed, a tampered one and one signed by an untrusted, expired, rotated-out or revoked key, and with it off an unsigned feed is still merged (it can only add revocations) but a bad signature or a revoked signer is refused. The signature proves which trusted key vouched for the bytes, not that the list is complete: a feed cannot un-revoke anything, there is no feed freshness or version check (an old signed feed can be replayed, which only re-adds revocations), and nothing fetches a feed. The date is the signer's own claim, so a stolen key must be revoked, and a clock a day behind refuses a fresh signature",
     ));
     reports.push(report(
         "index_build_vendor_edges",
         true,
-        "Go `// +build` and `vendor/modules.txt` are read; target tags and `_GOOS`/`_GOARCH` suffixes are unknown so those files are kept; `-tags` is not read. Cargo implicit members and a dependent's `default-features = false` are honoured, TS side-effect imports are module edges, and a nameless npm member takes its folder name. None was run on a large real repository",
+        "Go `// +build` and `vendor/modules.txt` are read, and so is a `go 1.22` `go.work` with a `go work vendor` directory (its `## workspace` line decides; workspace modules resolve in place, other imports only to listed vendored packages). `[index] go_tags = [\"integration\"]` in `.beast/config.toml` is `go build -tags` for the index: a constraint that names a set tag is on, any other non-target tag is off; it reaches `callers`, `graph`, `tests-for`, `code-search` and the `code_index` tool, not the language-server answers, `compete` or `merge`. Target tags and `_GOOS`/`_GOARCH` suffixes are unknown so those files are kept; `-mod` flags are not read. A TS or JS dynamic `import(\"./x\")` with a string literal is a module edge (`const m = await import(...)` binds `m`, a destructured await names its members); a computed or template specifier, an assigned or returned promise that is later awaited elsewhere, and a `.then` callback's parameter are not followed to a definition. Cargo implicit members and a dependent's `default-features = false` are honoured, TS side-effect imports are module edges, and a nameless npm member takes its folder name. None was run on a large real repository",
     ));
     reports.push(report(
         "mutation_testing",
@@ -1092,7 +1118,12 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "sbom",
         true,
-        "beast sbom prints a CycloneDX 1.5 bill of materials from Cargo.lock: components, SHA-256 checksums the lockfile holds, package URLs, dependency edges. Licenses only with --licenses, which asks cargo metadata --locked --offline (every package must be in Cargo's cache, so run cargo fetch --locked first; a package with only a license-file gets none). No suppliers, vulnerability data, or signature. Cargo workspaces only",
+        "beast sbom prints a CycloneDX 1.5 bill of materials from Cargo.lock: components, SHA-256 checksums the lockfile holds, package URLs, dependency edges. In a workspace with a beast-cli package it lists only what that binary links: cargo tree --locked --offline --package beast-cli for this build's target with default features, normal dependencies only (proc macros, build-only and dev-only packages and the Linux app's crates are left out); --all lists the whole lockfile, and a workspace without beast-cli gets the whole lockfile too. metadata.properties beast:scope says which. Edges come from the lockfile, so one between two listed packages may be a build-only edge. Licenses only with --licenses, which asks cargo metadata --locked --offline --filter-platform (the packages for this target must be in Cargo's cache, which a build leaves there; with --all every package must be, so run cargo fetch --locked first; a package with only a license-file gets none). Features other than the defaults and other targets are not covered. No suppliers, vulnerability data, or signature. Cargo workspaces only",
+    ));
+    reports.push(report(
+        "package_verify",
+        true,
+        "beast package --verify DIR re-hashes every file in SHA256SUMS, then checks that the sums list one .tar.gz and sbom.cdx.json and that the archive is a gzip tar holding an executable beast, README.md and an sbom.cdx.json identical to the one beside it (tested with damaged, truncated, mismatched and missing parts; unpacking is capped at 2 GiB). It finds a damaged or inconsistent release. It cannot tell a release someone rebuilt with new sums from the original: nothing is signed, and release.yml has never run",
     ));
     reports.push(report(
         "workspace_hooks",
@@ -1157,7 +1188,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "raw_output_retention",
         true,
-        "a shell result a filter shortened by more than 200 bytes is stored in full, redacted, as a session event. The model reads it with the tool_output tool and a person with beast output. One session keeps at most raw_output_bytes of it, 2 MiB by default; past that a result says its full text was not kept. Nothing deletes what was stored, and output past the shell tool's 64 KiB capture limit was never kept",
+        "a shell result a filter shortened by more than 200 bytes is stored in full, redacted, as a session event. The model reads it with the tool_output tool and a person with beast output. One session keeps at most raw_output_bytes of it, 2 MiB by default; past that a result says its full text was not kept. Nothing deletes what was stored, and output past the shell tool's capture limit (1 MiB per stream; a cut says how many bytes) was never kept",
     ));
     reports.push(report(
         "claim_before_write",
@@ -1235,7 +1266,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         ),
         (
             "language_server",
-            "stdio documentSymbol subset. Hover, completion, and diagnostics are refused. No editor was attached",
+            "`beast lsp` speaks LSP over stdio (Content-Length framing) and answers documentSymbol, workspace/symbol, definition, references and hover from the code index, read-only and jailed to the workspace, with UTF-16 columns. Tested against the real binary with Rust, Python and TypeScript files; no editor was attached. References are call sites matched by name, not type-aware. Each request re-reads the workspace. Open buffers are not tracked, so answers follow the saved file. There are no diagnostics, completion, rename, or other requests (they return -32601)",
         ),
         ("tantivy", "full-text index is not bundled"),
         (
@@ -1408,7 +1439,19 @@ pub fn unmatched_architecture_rules(workspace: &Path) -> Result<Vec<String>> {
 }
 
 pub fn index_workspace(workspace: &Path) -> Result<beast_index::CodeIndex> {
-    index_path(workspace).map_err(BeastError::Invalid)
+    beast_index::index_path_with(workspace, &index_options(workspace)?).map_err(BeastError::Invalid)
+}
+
+/// What `[index]` in `.beast/config.toml` sets. No config file is the default
+/// (no tags); one that exists but cannot be read, or names a tag that is not a Go
+/// build tag, is an error rather than a silent default.
+pub(crate) fn index_options(workspace: &Path) -> Result<beast_index::IndexOptions> {
+    if !workspace.join(".beast/config.toml").exists() {
+        return Ok(beast_index::IndexOptions::default());
+    }
+    let config = BeastConfig::load(workspace)?;
+    beast_index::IndexOptions::with_go_tags(config.index.go_tags.iter().map(String::as_str))
+        .map_err(|error| BeastError::Invalid(format!("[index] go_tags: {error}")))
 }
 
 pub fn new_session_row(workspace: &Path, provider: &str, model: &str) -> SessionRow {

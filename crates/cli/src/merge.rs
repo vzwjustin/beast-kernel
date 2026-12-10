@@ -63,7 +63,30 @@ fn render(report: &MergeReport) -> Vec<String> {
     for found in &report.conflicts {
         lines.extend(render_conflict(found));
     }
+    for insertion in &report.insertions {
+        lines.push(format!(
+            "both sides inserted at base line {} of {}; both are kept, ordered by their text (not by side):",
+            insertion.line, insertion.file
+        ));
+        for (number, block) in insertion.order.iter().enumerate() {
+            lines.push(format!("  {}. from {}:", number + 1, block.side));
+            lines.extend(block.added.iter().map(|line| format!("    + {line}")));
+            if block.elided > 0 {
+                lines.push(format!("    ({} more line(s) not shown)", block.elided));
+            }
+        }
+    }
     if let Some(verify) = &report.verify {
+        for path in &verify.contracts_changed {
+            lines.push(format!(
+                "note: the merge changes {path}; the check used the merged tree's standing contracts"
+            ));
+        }
+        for id in &verify.set_aside {
+            lines.push(format!(
+                "standing contract {id} was not run: its `paths` name no file the merge changes"
+            ));
+        }
         for run in &verify.commands {
             let state = if run.passed { "passed" } else { "did not pass" };
             lines.push(format!(

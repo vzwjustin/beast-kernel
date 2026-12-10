@@ -1279,6 +1279,103 @@ fn go_replace_go_work_and_build_tags_decide_which_files_an_import_reaches() {
 }
 
 #[test]
+fn go_tags_from_the_index_config_bring_a_constrained_file_into_its_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let impact = impact_of(
+        dir.path(),
+        &[
+            ("go.mod", "module example.com/app\n"),
+            ("util/util.go", "package util\n\nfunc F() {}\n"),
+            (
+                "util/slow.go",
+                "//go:build integration && !short\n\npackage util\n\nfunc Slow() {}\n",
+            ),
+            ("util/old.go", "// +build e2e\n\npackage util\n"),
+            (
+                "main.go",
+                "package main\n\nimport \"example.com/app/util\"\n\nfunc main() { util.Slow() }\n",
+            ),
+        ],
+    );
+    assert!(beast(dir.path(), &["init"]).status.success());
+    // No tags: the constrained files are out of the package, with a note each.
+    assert_eq!(impact("util/slow.go"), Vec::<String>::new());
+    let notes = stderr_of(&beast(dir.path(), &["graph", "--impact", "util/slow.go", "--json"]));
+    assert!(notes.contains("util/slow.go: left out of its Go package"), "{notes}");
+    assert!(notes.contains("is off with no build tags set"), "{notes}");
+    let before = stdout_lines(&beast(dir.path(), &["callers", "Slow"]));
+    assert!(before.iter().all(|line| !line.contains("util/slow.go")), "{before:?}");
+
+    // `[index] go_tags` turns them on: the importer now depends on the files.
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("[index]\ngo_tags = []"), "{text}");
+    std::fs::write(&config, text.replace("go_tags = []", "go_tags = [\"integration\", \"e2e\"]"))
+        .unwrap();
+    assert_eq!(impact("util/slow.go"), vec!["main.go"]);
+    assert_eq!(impact("util/old.go"), vec!["main.go"]);
+    let callers = stdout_lines(&beast(dir.path(), &["callers", "Slow"]));
+    assert!(
+        callers.iter().any(
+            |line| line.starts_with("main.go:5 Slow (path util.Slow, resolved to util/slow.go")
+        ),
+        "{callers:?}"
+    );
+    let notes = stderr_of(&beast(dir.path(), &["graph", "--impact", "util/slow.go", "--json"]));
+    assert!(!notes.contains("util/slow.go: left out"), "{notes}");
+
+    // A name that is not a build tag is refused, not read as a tag that never matches.
+    std::fs::write(&config, text.replace("go_tags = []", "go_tags = [\"a;b\"]")).unwrap();
+    let refused = beast(dir.path(), &["callers", "Slow"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("go_tags"), "{refused:?}");
+}
+
+#[test]
+fn a_go_work_vendor_directory_and_dynamic_imports_decide_what_impact_and_callers_reach() {
+    let dir = tempfile::tempdir().unwrap();
+    let impact = impact_of(
+        dir.path(),
+        &[
+            ("go.work", "go 1.22\nuse (\n\t./app\n\t./lib\n)\n"),
+            ("app/go.mod", "module example.com/app\n\ngo 1.22\n"),
+            (
+                "app/main.go",
+                "package main\n\nimport (\n\t\"example.com/lib/util\"\n\t\"example.com/ext/pkg\"\n\t\"example.com/ext/unlisted\"\n)\n",
+            ),
+            ("lib/go.mod", "module example.com/lib\n"),
+            ("lib/util/util.go", "package util\n\nfunc F() {}\n"),
+            (
+                "vendor/modules.txt",
+                "## workspace\n# example.com/ext v1.0.0\n## explicit; go 1.21\nexample.com/ext/pkg\n",
+            ),
+            ("vendor/example.com/ext/pkg/pkg.go", "package pkg\n"),
+            ("vendor/example.com/ext/unlisted/u.go", "package unlisted\n"),
+            ("web/util.ts", "export function f() {}\n"),
+            ("web/other.ts", "export function f() {}\n"),
+            (
+                "web/app.ts",
+                "export async function run() {\n  const m = await import(\"./util\");\n  m.f();\n}\n",
+            ),
+            ("web/lazy.ts", "export const load = () => import(\"./util\");\n"),
+        ],
+    );
+    // A workspace module resolves in place, a listed vendored package resolves into
+    // vendor/, and a package modules.txt does not list reaches nothing.
+    assert_eq!(impact("lib/util/util.go"), vec!["app/main.go"]);
+    assert_eq!(impact("vendor/example.com/ext/pkg/pkg.go"), vec!["app/main.go"]);
+    assert_eq!(impact("vendor/example.com/ext/unlisted/u.go"), Vec::<String>::new());
+    // A dynamic import of a string literal is a module edge, and the awaited
+    // namespace binds `m`, so `m.f()` reaches `web/util.ts` and not `web/other.ts`.
+    assert_eq!(impact("web/util.ts"), vec!["web/app.ts", "web/lazy.ts"]);
+    assert_eq!(impact("web/other.ts"), Vec::<String>::new());
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "f"])),
+        vec!["web/app.ts:3 f (path m.f, resolved to web/util.ts)"]
+    );
+}
+
+#[test]
 fn graph_impact_ignores_a_python_import_that_only_contains_the_stem_in_its_text() {
     let dir = tempfile::tempdir().unwrap();
     for (path, text) in [
@@ -1870,39 +1967,6 @@ fn reduce_rejects_an_empty_needle_without_reading_stdin() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("needle"), "{stderr}");
     assert!(String::from_utf8_lossy(&output.stdout).is_empty(), "stdout should stay empty");
-}
-
-#[test]
-fn lsp_initialize_names_beast_and_advertises_document_symbols() {
-    use std::io::Write;
-    use std::process::Stdio;
-
-    let dir = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_beast"))
-        .arg("--workspace")
-        .arg(dir.path())
-        .arg("lsp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("beast binary");
-    let mut stdin = child.stdin.take().expect("stdin");
-    writeln!(
-        stdin,
-        "{}",
-        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-    )
-    .unwrap();
-    drop(stdin);
-
-    let output = stop_at_eof(child);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 1, "{stdout}");
-    assert!(stdout.contains("beast"), "{stdout}");
-    assert!(stdout.contains("documentSymbolProvider"), "{stdout}");
 }
 
 #[test]
@@ -4194,8 +4258,105 @@ fn sbom_licenses_come_from_cargo_metadata_and_cargo_does_not_touch_the_lockfile(
     let bom = json_of(&printed);
     assert_eq!(bom["components"][0]["name"], "licdemo");
     assert_eq!(bom["components"][0]["licenses"][0]["expression"], "MIT OR Apache-2.0");
-    assert_eq!(bom["metadata"]["properties"][0]["value"], "1 of 1 components");
+    let note = |name: &str| {
+        bom["metadata"]["properties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .map(|p| p["value"].clone())
+    };
+    assert_eq!(note("beast:licenses").unwrap(), "1 of 1 components");
+    // This project has no `beast-cli` package, so there is no binary to narrow
+    // to: the bill lists the whole lockfile and says so.
+    let scope = note("beast:scope").unwrap();
+    assert!(scope.as_str().unwrap().contains("no package named beast-cli"), "{scope}");
     assert_eq!(std::fs::read(dir.path().join("Cargo.lock")).unwrap(), lock);
+}
+
+/// A workspace with a `beast-cli` package that links `linked` and a second
+/// member that links `drawing`. Path packages only, so no registry is needed.
+fn workspace_with_a_gui(root: &std::path::Path) {
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let package = |dir: &str, name: &str, deps: &str| {
+        write(
+            &format!("{dir}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 license = \"MIT\"\n[dependencies]\n{deps}"
+            ),
+        );
+        write(&format!("{dir}/src/lib.rs"), "");
+    };
+    write("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"cli\", \"gui\"]\n");
+    package("cli", "beast-cli", "linked = { path = \"../linked\" }\n");
+    package("gui", "gui", "drawing = { path = \"../drawing\" }\n");
+    package("linked", "linked", "");
+    package("drawing", "drawing", "");
+    let generated = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(root)
+        .output()
+        .expect("cargo");
+    assert!(generated.status.success(), "{}", String::from_utf8_lossy(&generated.stderr));
+}
+
+fn component_names(bom: &serde_json::Value) -> Vec<String> {
+    bom["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn sbom_and_package_list_only_what_the_binary_links_unless_all_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    workspace_with_a_gui(root);
+    std::fs::write(root.join("README.md"), "# demo\n").unwrap();
+    std::fs::write(root.join("target-binary"), b"not a program\n").unwrap();
+
+    let shipped = json_of(&beast(root, &["sbom"]));
+    assert_eq!(component_names(&shipped), ["beast-cli", "linked"]);
+    let everything = beast(root, &["sbom", "--all"]);
+    assert!(everything.status.success(), "{}", String::from_utf8_lossy(&everything.stderr));
+    assert_eq!(component_names(&json_of(&everything)), ["beast-cli", "drawing", "gui", "linked"]);
+    // `--licenses` covers the same packages, and works with `--all`.
+    let licensed = beast(root, &["sbom", "--licenses"]);
+    assert!(licensed.status.success(), "{}", String::from_utf8_lossy(&licensed.stderr));
+    let licensed = json_of(&licensed);
+    assert_eq!(component_names(&licensed), ["beast-cli", "linked"]);
+    assert_eq!(licensed["components"][1]["licenses"][0]["expression"], "MIT");
+    let licensed_all = json_of(&beast(root, &["sbom", "--licenses", "--all"]));
+    assert_eq!(component_names(&licensed_all).len(), 4);
+
+    // The package command writes the same narrowed bill, or the whole one.
+    let binary = root.join("target-binary");
+    let pack = |out: &str, extra: &[&str]| {
+        let out = root.join(out);
+        let mut args = vec!["package", "--out", out.to_str().unwrap(), "--target", "t"];
+        args.extend_from_slice(&["--binary", binary.to_str().unwrap()]);
+        args.extend_from_slice(extra);
+        let run = beast(root, &args);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let text = std::fs::read(out.join("sbom.cdx.json")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&text).unwrap()
+    };
+    assert_eq!(component_names(&pack("dist1", &[])), ["beast-cli", "linked"]);
+    assert_eq!(component_names(&pack("dist2", &["--all"])).len(), 4);
+    assert_eq!(component_names(&pack("dist3", &["--licenses"])), ["beast-cli", "linked"]);
+    // `--all` has no meaning when only checking a release.
+    let dist1 = root.join("dist1");
+    let dist1 = dist1.to_str().unwrap();
+    assert!(!beast(root, &["package", "--verify", dist1, "--all"]).status.success());
+    let verified = beast(root, &["package", "--verify", dist1]);
+    assert!(verified.status.success(), "{}", String::from_utf8_lossy(&verified.stderr));
 }
 
 #[test]
@@ -4206,6 +4367,62 @@ fn version_flag_prints_the_package_version() {
         String::from_utf8_lossy(&output.stdout).trim(),
         format!("beast {}", env!("CARGO_PKG_VERSION"))
     );
+}
+
+/// A copy of the `beast` binary in `dir` that no other process can change.
+///
+/// `CARGO_BIN_EXE_beast` is a path every process that shares the target
+/// directory writes to, and two checkouts of this repository get the same
+/// artifact names there, so it can hold another checkout's build, or be
+/// replaced while it is read. Cargo links the binary before it links this test
+/// executable, so a binary newer than this executable was replaced after this
+/// executable was built. The shared binary is copied only when it is not newer
+/// and did not change (inode, size, modified time) during the copy. Otherwise,
+/// or when `BEAST_TEST_PRIVATE_BUILD` is set, `beast` is built into a target
+/// directory of its own, under `CARGO_TARGET_TMPDIR` and keyed by this
+/// checkout's path, and copied from there: a full compile the first time and
+/// an incremental one after. Not covered: a replacement in the instant between
+/// the last check and the end of the copy, which the second check catches only
+/// if the replacement changed the file's stamp.
+fn private_beast(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let shared = std::path::Path::new(env!("CARGO_BIN_EXE_beast"));
+    let stamp = |path: &std::path::Path| {
+        std::fs::metadata(path).ok().map(|m| (m.ino(), m.len(), (m.mtime(), m.mtime_nsec())))
+    };
+    let private = dir.join("beast");
+    if std::env::var_os("BEAST_TEST_PRIVATE_BUILD").is_none() {
+        let ours = std::env::current_exe().ok().and_then(|path| stamp(&path));
+        if let (Some(before), Some(ours)) = (stamp(shared), ours) {
+            let copied = before.2 <= ours.2 && std::fs::copy(shared, &private).is_ok();
+            if copied && stamp(shared) == Some(before) {
+                return private;
+            }
+        }
+    }
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let release = shared.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "release");
+    let target = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        manifest.hash(&mut hasher);
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("beast-own-{:016x}", hasher.finish()))
+    };
+    let mut build = Command::new(env!("CARGO"));
+    build
+        .args(["build", "--quiet", "--locked", "--offline", "--package", "beast-cli"])
+        .args(["--bin", "beast", "--target-dir"])
+        .arg(&target)
+        .current_dir(manifest);
+    if release {
+        build.arg("--release");
+    }
+    let built = build.output().expect("cargo build");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let profile = if release { "release" } else { "debug" };
+    std::fs::copy(target.join(profile).join("beast"), &private).unwrap();
+    private
 }
 
 #[test]
@@ -4220,20 +4437,26 @@ fn package_writes_a_reproducible_archive_and_verify_catches_a_tampered_file() {
     std::fs::write(root.join("README.md"), "# demo\n").unwrap();
     std::fs::write(root.join("LICENSE"), "terms\n").unwrap();
 
-    // The shared `target/debug/beast` can be rebuilt by another process while
-    // this test runs, so the binary is read once and every check below is made
-    // against that snapshot. The bytes go to a private copy, which is the
-    // executable that runs `package` (its default is the running binary).
-    let snapshot = std::fs::read(env!("CARGO_BIN_EXE_beast")).unwrap();
+    // The shared `target/debug/beast` is rebuilt by any other process that
+    // shares the target directory, and a worktree of this repository hashes to
+    // the same artifact names, so it may hold another tree's binary. This
+    // test packs the executable and compares bytes, so it runs a private copy
+    // that was built from this tree just before the copy (see `private_beast`).
     let private = tempfile::tempdir().unwrap();
-    let exe = private.path().join("beast");
-    std::fs::write(&exe, &snapshot).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let exe = private_beast(private.path());
+    let snapshot = std::fs::read(&exe).unwrap();
     let package = |args: &[&str]| {
-        Command::new(&exe).arg("--workspace").arg(root).args(args).output().expect("beast copy")
+        // A copy that was just written can answer "text file busy" while a
+        // sibling test's `fork` still holds the write end; that is brief.
+        for _ in 0..50 {
+            match Command::new(&exe).arg("--workspace").arg(root).args(args).output() {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                other => return other.expect("beast copy"),
+            }
+        }
+        panic!("the private beast copy stayed busy");
     };
 
     let out1 = root.join("out1");
@@ -5122,6 +5345,19 @@ fn merge_reports_two_edits_to_one_function_with_the_symbol_and_both_hunks_and_wr
     assert!(!inside.exists());
 }
 
+/// Commit `contracts/protected/<name>` with `text` on both `ours` and `theirs` (so the merged
+/// tree has it), and leave the checkout detached at `base` as `merge_repo` does. A file of that
+/// name already committed this way is replaced.
+fn commit_gate(repo: &std::path::Path, base: &str, name: &str, text: &str) {
+    for branch in ["ours", "theirs"] {
+        git_ok(repo, &["checkout", "-q", branch]);
+        std::fs::create_dir_all(repo.join("contracts/protected")).unwrap();
+        std::fs::write(repo.join("contracts/protected").join(name), text).unwrap();
+        commit_all(repo, &format!("{branch}: {name}"));
+    }
+    git_ok(repo, &["checkout", "-q", base]);
+}
+
 /// What `beast merge --verify` printed as JSON, with the exit code.
 fn merge_verify(
     dir: &std::path::Path,
@@ -5181,16 +5417,16 @@ fn merge_verify_builds_the_merged_tree_and_calls_it_clean_only_when_the_check_pa
     assert!(text.contains("NOT clean: the merged tree is failed"), "{text}");
     assert!(!text.contains("clean and verified"), "{text}");
 
-    // The workspace's standing contract is used when no command is given.
-    std::fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
-    std::fs::write(
-        dir.path().join("contracts/protected/gate.toml"),
-        format!(
+    // The standing contract of the merged tree is used when no command is given.
+    commit_gate(
+        dir.path(),
+        &base,
+        "gate.toml",
+        &format!(
             "id = \"gate\"\n[[requirements]]\ntype = \"command\"\nid = \"both-edits\"\n\
              command = \"{both}\"\nexpect_exit = 0\n"
         ),
-    )
-    .unwrap();
+    );
     let (code, report) = merge_verify(dir.path(), &base, &[]);
     assert_eq!(code, Some(0), "{report}");
     assert_eq!(report["verify"]["commands"][0]["source"], "gate/both-edits", "{report}");
@@ -5308,6 +5544,125 @@ fn merge_follows_a_renamed_file_and_orders_insertions_at_one_point() {
         &["show", &format!("{}:lib.rs", report["merged_tree"].as_str().unwrap())],
     );
     assert!(merged.ends_with("pub fn alpha() {}\npub fn beta() {}"), "{merged}");
+
+    // The ordering is reported: where, which side's lines came first, and that it was by text.
+    let places = report["insertions"].as_array().unwrap();
+    assert_eq!(places.len(), 1, "{report}");
+    assert_eq!(
+        (&places[0]["file"], &places[0]["line"]),
+        (&"lib.rs".into(), &10.into()),
+        "{report}"
+    );
+    let order: Vec<(&str, &str)> = places[0]["order"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| (block["side"].as_str().unwrap(), block["added"][0].as_str().unwrap()))
+        .collect();
+    assert_eq!(order, [("theirs", "pub fn alpha() {}"), ("ours", "pub fn beta() {}")]);
+    let text = beast(dir.path(), &["merge", &base, "ours", "theirs"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("both sides inserted at base line 10 of lib.rs"), "{text}");
+    assert!(text.contains("1. from theirs:") && text.contains("2. from ours:"), "{text}");
+    // A merge with no such point reports an empty list.
+    let (dir, base) = merge_repo(
+        &MERGE_BASE_LIB.replace("    1\n", "    10\n"),
+        &MERGE_BASE_LIB.replace("    3\n", "    30\n"),
+    );
+    let report = json_of(&beast(dir.path(), &["--json", "merge", &base, "ours", "theirs"]));
+    assert_eq!(report["insertions"], serde_json::json!([]), "{report}");
+}
+
+#[test]
+fn merge_verify_reads_standing_contracts_from_the_merged_tree_and_applies_their_paths() {
+    let ours = MERGE_BASE_LIB.replace("    1\n", "    10\n");
+    let theirs = MERGE_BASE_LIB.replace("    3\n", "    30\n");
+    let (dir, base) = merge_repo(&ours, &theirs);
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let command = |id: &str, paths: &str, command: &str| {
+        format!(
+            "id = \"{id}\"\n{paths}[[requirements]]\ntype = \"command\"\nid = \"run\"\n\
+             command = \"{command}\"\nexpect_exit = 0\n"
+        )
+    };
+    let both = "grep -q '    10' lib.rs && grep -q '    30' lib.rs";
+    // A contract about `docs` does not apply to a merge that changes `lib.rs` (and the gates).
+    commit_gate(
+        dir.path(),
+        &base,
+        "docs.toml",
+        &command("docs-gate", "paths = [\"docs\"]\n", "exit 7"),
+    );
+    commit_gate(
+        dir.path(),
+        &base,
+        "lib.toml",
+        &command("lib-gate", "paths = [\"lib.rs\"]\n", both),
+    );
+    // A contract only the checkout has (uncommitted) is not in the merged tree, so it is not run.
+    std::fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
+    std::fs::write(
+        dir.path().join("contracts/protected/stale.toml"),
+        command("stale-gate", "", "exit 9"),
+    )
+    .unwrap();
+
+    let (code, report) = merge_verify(dir.path(), &base, &[]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["verify"]["status"], "verified", "{report}");
+    let sources: Vec<&str> = report["verify"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run["source"].as_str().unwrap())
+        .collect();
+    assert_eq!(sources, ["lib-gate/run"], "{report}");
+    assert_eq!(report["verify"]["set_aside"], serde_json::json!(["docs-gate"]), "{report}");
+    assert_eq!(
+        report["verify"]["contracts_changed"],
+        serde_json::json!(["contracts/protected/docs.toml", "contracts/protected/lib.toml"]),
+        "{report}"
+    );
+    let text = beast(dir.path(), &["merge", &base, "ours", "theirs", "--verify"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("standing contract docs-gate was not run"), "{text}");
+    assert!(text.contains("note: the merge changes contracts/protected/lib.toml"), "{text}");
+
+    // A contract that applies and fails fails the merge.
+    std::fs::remove_file(dir.path().join("contracts/protected/stale.toml")).unwrap();
+    commit_gate(
+        dir.path(),
+        &base,
+        "lib.toml",
+        &command("lib-gate", "paths = [\"lib.rs\"]\n", "exit 5"),
+    );
+    let (code, report) = merge_verify(dir.path(), &base, &["--branch", "never"]);
+    assert_eq!((code, report["verify"]["status"].as_str()), (Some(1), Some("failed")), "{report}");
+    assert_eq!(report["verify"]["commands"][0]["exit_code"], 5, "{report}");
+    assert!(git_stdout(dir.path(), &["branch", "--list", "never"]).is_empty());
+
+    // Nothing applies: unchecked, and the reason names the contract that was set aside.
+    let (dir, base) = merge_repo(&ours, &theirs);
+    assert!(beast(dir.path(), &["init"]).status.success());
+    commit_gate(
+        dir.path(),
+        &base,
+        "docs.toml",
+        &command("docs-gate", "paths = [\"docs\"]\n", "exit 7"),
+    );
+    let (code, report) = merge_verify(dir.path(), &base, &[]);
+    assert_eq!(
+        (code, report["verify"]["status"].as_str()),
+        (Some(1), Some("unchecked")),
+        "{report}"
+    );
+    assert!(report["verify"]["reason"].as_str().unwrap().contains("docs-gate"), "{report}");
+    assert!(report["verify"]["commands"].as_array().unwrap().is_empty(), "{report}");
+
+    // `--test-command` replaces the standing contracts, so none is set aside or listed.
+    let (code, report) = merge_verify(dir.path(), &base, &["--test-command", "true"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert!(report["verify"].get("set_aside").is_none(), "{report}");
 }
 
 #[test]
@@ -5376,13 +5731,8 @@ fn merge_verify_runs_the_standing_contracts_file_and_intent_requirements_on_the_
     let theirs = MERGE_BASE_LIB.replace("    3\n", "    30\n");
     let (dir, base) = merge_repo(&ours, &theirs);
     assert!(beast(dir.path(), &["init"]).status.success());
-    std::fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
     let gate = |requirements: &str| {
-        std::fs::write(
-            dir.path().join("contracts/protected/gate.toml"),
-            format!("id = \"gate\"\n{requirements}"),
-        )
-        .unwrap();
+        commit_gate(dir.path(), &base, "gate.toml", &format!("id = \"gate\"\n{requirements}"));
     };
     let contains = |text: &str| {
         format!("[[requirements]]\ntype = \"file_contains\"\nid = \"has\"\npath = \"lib.rs\"\ntext = \"{text}\"\n")
@@ -5393,7 +5743,9 @@ fn merge_verify_runs_the_standing_contracts_file_and_intent_requirements_on_the_
     // Standing requirements with no command run, on the tree that has both sides' edits. The
     // intent is judged from what the merge changes from the base, and names the definitions
     // the lines sit in: `one` and `three`, which a hunk header would have read as nothing.
-    gate(&format!("{}{}", contains("    30"), intent("scope = [\"lib.rs\"]\n")));
+    // The gate itself is a change from the base (both sides committed it), so it is in scope too.
+    let scope = "scope = [\"lib.rs\", \"contracts/protected\"]\n";
+    gate(&format!("{}{}", contains("    30"), intent(scope)));
     let (code, report) = merge_verify(dir.path(), &base, &[]);
     assert_eq!(code, Some(0), "{report}");
     assert_eq!(report["verify"]["status"], "verified", "{report}");
@@ -5710,6 +6062,16 @@ fn compete_is_blocked_by_a_merge_conflict_only_when_the_setting_is_on_and_the_ca
     assert_eq!(code, Some(0), "{report}");
     assert_eq!(report["merge_check"]["pairs"][0]["clean"], false, "{report}");
     assert!(report["blocked"].is_null(), "{report}");
+    assert_eq!(report["combine"], false, "{report}");
+    let text =
+        beast(dir.path(), &["compete", "--test-command", "true", "first.diff", "third.diff"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("alternatives: they edit the same region, so only one can be applied"),
+        "{text}"
+    );
+    assert!(text.contains("block_on_merge_conflict is on and did not block"), "{text}");
+    assert!(!text.contains("cannot be combined"), "{text}");
 
     // Declared to be combined, they are blocked.
     let (code, report) = compete(["first.diff", "third.diff"], true);
@@ -5725,6 +6087,8 @@ fn compete_is_blocked_by_a_merge_conflict_only_when_the_setting_is_on_and_the_ca
     );
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("blocked by [agents] block_on_merge_conflict:"), "{text}");
+    assert!(text.contains("parts of one change that cannot be combined"), "{text}");
+    assert!(!text.contains("only one can be applied"), "{text}");
 
     // Candidates that merge cleanly are not blocked.
     let (code, report) = compete(["first.diff", "second.diff"], true);
@@ -8098,6 +8462,116 @@ fn ext_revoke_import_merges_an_offline_feed_and_refuses_a_malformed_one() {
     let listed = json_of(&beast(dir.path(), &["ext", "list", "--json"]));
     assert_eq!(listed["revoked_keys"][0]["reason"], "leaked upstream");
     assert_eq!(listed["revoked_manifests"].as_array().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn ext_revoke_export_signs_a_feed_and_import_checks_it_when_signatures_are_required() {
+    let keygen = |dir: &std::path::Path, name: &str| {
+        let key = dir.join(name);
+        let output = beast(dir, &["ext", "keygen", "--out", key.to_str().unwrap(), "--json"]);
+        (key, json_of(&output)["public_key"].as_str().unwrap().to_string())
+    };
+    // The publisher revokes a key it does not use, then publishes a signed feed.
+    let publisher = tempfile::tempdir().unwrap();
+    assert!(beast(publisher.path(), &["init"]).status.success());
+    let (publisher_key, publisher_public) = keygen(publisher.path(), "p.key");
+    let (_leaked_key, leaked_public) = keygen(publisher.path(), "leaked.key");
+    let leaked_id = json_of(&beast(
+        publisher.path(),
+        &["ext", "revoke", &leaked_public, "--reason", "leaked", "--json"],
+    ))["revoked"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let feed = publisher.path().join("feed.json");
+    let exported = json_of(&beast(
+        publisher.path(),
+        &[
+            "ext",
+            "revoke-export",
+            feed.to_str().unwrap(),
+            "--key-file",
+            publisher_key.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!((exported["keys"].clone(), exported["manifests"].clone()), (1.into(), 0.into()));
+    assert!(publisher.path().join("feed.json.sig").is_file());
+    // The key can also come from a named environment variable.
+    let seed = std::fs::read_to_string(&publisher_key).unwrap();
+    let from_env = std::process::Command::new(env!("CARGO_BIN_EXE_beast"))
+        .arg("--workspace")
+        .arg(publisher.path())
+        .args(["ext", "revoke-export", publisher.path().join("env.json").to_str().unwrap()])
+        .args(["--key-env", "BEAST_TEST_FEED_KEY"])
+        .env("BEAST_TEST_FEED_KEY", seed.trim())
+        .output()
+        .unwrap();
+    assert!(from_env.status.success(), "{}", String::from_utf8_lossy(&from_env.stderr));
+    assert!(publisher.path().join("env.json.sig").is_file());
+
+    // The consumer requires signatures and has a skill signed by the leaked key.
+    let consumer = tempfile::tempdir().unwrap();
+    assert!(beast(consumer.path(), &["init"]).status.success());
+    let config = consumer.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("require_signature = false", "require_signature = true"))
+        .unwrap();
+    let copy = |name: &str| {
+        let path = consumer.path().join(name);
+        std::fs::copy(&feed, &path).unwrap();
+        path
+    };
+    let unsigned = copy("unsigned.json");
+    let refused = beast(consumer.path(), &["ext", "revoke-import", unsigned.to_str().unwrap()]);
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && message.contains("unsigned"), "{message}");
+
+    // Signed by a key the consumer does not trust yet: refused.
+    let signed = copy("signed.json");
+    std::fs::copy(feed.with_extension("json.sig"), consumer.path().join("signed.json.sig"))
+        .unwrap();
+    let refused = beast(consumer.path(), &["ext", "revoke-import", signed.to_str().unwrap()]);
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && message.contains("not in"), "{message}");
+    assert!(!consumer.path().join(".beast/trust/revoked.json").exists());
+
+    // Trusted, but edited after signing: refused. Unedited: imported.
+    assert!(beast(consumer.path(), &["ext", "trust", &publisher_public]).status.success());
+    let tampered = copy("tampered.json");
+    std::fs::copy(feed.with_extension("json.sig"), consumer.path().join("tampered.json.sig"))
+        .unwrap();
+    let body = std::fs::read_to_string(&tampered).unwrap();
+    std::fs::write(&tampered, body.replace("leaked", "innocent")).unwrap();
+    let refused = beast(consumer.path(), &["ext", "revoke-import", tampered.to_str().unwrap()]);
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && message.contains("does not match"), "{message}");
+    assert!(!consumer.path().join(".beast/trust/revoked.json").exists());
+
+    let merged = json_of(&beast(
+        consumer.path(),
+        &["ext", "revoke-import", signed.to_str().unwrap(), "--json"],
+    ));
+    assert_eq!(merged["keys_added"], 1, "{merged}");
+    assert_eq!(merged["signature"]["state"], "trusted", "{merged}");
+    let listed = json_of(&beast(consumer.path(), &["ext", "list", "--json"]));
+    assert_eq!(listed["revoked_keys"][0]["reason"], "leaked");
+    assert_eq!(listed["revoked_keys"][0]["key_id"], leaked_id.as_str());
+
+    // With the requirement off an unsigned feed is merged again, a tampered one is not.
+    let required = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        required.replace("require_signature = true", "require_signature = false"),
+    )
+    .unwrap();
+    assert!(beast(consumer.path(), &["ext", "revoke-import", unsigned.to_str().unwrap()])
+        .status
+        .success());
+    assert!(!beast(consumer.path(), &["ext", "revoke-import", tampered.to_str().unwrap()])
+        .status
+        .success());
 }
 
 #[cfg(unix)]

@@ -6,17 +6,23 @@
 //! `go.work` that lists a module in `use` puts it in a workspace: an importer in
 //! the workspace resolves through the workspace's modules and replacements only.
 //! A `//go:build` line, or the older `// +build` lines (used only when there is
-//! no `//go:build`), leaves a file out of its package when the constraint is off
-//! with no build tags set.
+//! no `//go:build`), leaves a file out of its package when the constraint is off.
+//! The tags a build sets are [`CodeIndex::go_tags`] (`go build -tags`; none by
+//! default): a constraint that names one of them is on.
 //!
 //! A module with a `vendor/modules.txt` (and a `go` line of 1.14 or later, or
 //! none) that is not in a `go.work` workspace resolves an import outside the
 //! module through `vendor/` and only to a package that `modules.txt` lists;
 //! `replace` is not consulted then, because `go mod vendor` already applied it.
+//! A `go.work` with a `go 1.22` or later line and a `vendor/modules.txt` that
+//! `go work vendor` wrote (it has a `## workspace` line) does the same for the
+//! whole workspace: an import of a module the `go.work` uses resolves to that
+//! module's directory, any other import through `vendor/` to a listed package.
 //!
 //! Not read: a replacement that is a version of an external module, a `replace`
-//! that names a version (it is applied to every version), `-tags`, a vendor
-//! directory of a `go.work`, and `-mod` flags. A constraint that depends on the
+//! that names a version (it is applied to every version), and `-mod` flags
+//! (`-mod=mod` is not honoured). A workspace root that is also a module and holds a `vendor/` without the
+//! `## workspace` line is read as that module's. A constraint that depends on the
 //! target (`linux`, `amd64`, `cgo`, `unix`, `go1.N`) is unknown, so the file is
 //! kept. A `_GOOS` or `_GOARCH` file name suffix is such a constraint too, so
 //! `util_windows.go` and `util_linux.go` both stay in the package: reading the
@@ -55,15 +61,20 @@ pub struct GoModule {
 pub struct GoVendor {
     pub dir: String,
     pub packages: Vec<String>,
+    /// True when `modules.txt` starts a `## workspace` line: it was written by
+    /// `go work vendor` for a `go.work` in `dir`, not by `go mod vendor` for a module.
+    pub workspace: bool,
 }
 
 /// A `go.work` found while indexing: its directory, the module directories its
-/// `use` lines list (relative to the root), and its `replace` directives.
+/// `use` lines list (relative to the root), its `replace` directives, and the
+/// minor version of its `go 1.N` line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GoWork {
     pub dir: String,
     pub uses: Vec<String>,
     pub replaces: Vec<GoReplace>,
+    pub go_minor: Option<u32>,
 }
 
 /// The build constraint of a `.go` file that has one, as a `//go:build`
@@ -132,31 +143,33 @@ pub(crate) fn go_module(file: &str, text: &str) -> Option<GoModule> {
         .find(|(verb, words)| verb == "module" && !words.is_empty())
         .map(|(_, words)| words[0].clone())?;
     let dir = directory_of(file);
-    // `go 1.21` or `go 1.21.3`; a major version other than 1 is not a Go we know.
-    let go_minor = directives
-        .iter()
-        .find(|(verb, words)| verb == "go" && !words.is_empty())
-        .and_then(|(_, words)| {
-            let mut parts = words[0].split('.');
-            (parts.next()? == "1").then_some(())?;
-            parts.next()?.parse().ok()
-        });
+    let go_minor = go_minor(&directives);
     Some(GoModule { dir: dir.to_string(), path, replaces: replaces(dir, &directives), go_minor })
 }
 
+/// The minor version of a `go 1.21` or `go 1.21.3` line; a major version other
+/// than 1 is not a Go we know.
+fn go_minor(directives: &[(String, Vec<String>)]) -> Option<u32> {
+    let (_, words) = directives.iter().find(|(verb, words)| verb == "go" && !words.is_empty())?;
+    let mut parts = words[0].split('.');
+    (parts.next()? == "1").then_some(())?;
+    parts.next()?.parse().ok()
+}
+
 /// A `vendor/modules.txt` at `file`: package lines are the ones that do not start
-/// with `#` (those are module lines and `## explicit` marks).
+/// with `#` (those are module lines and `## explicit` marks). A `## workspace`
+/// line says `go work vendor` wrote it.
 pub(crate) fn go_vendor(file: &str, text: &str) -> Option<GoVendor> {
     let vendor = directory_of(file);
     let dir =
         vendor.strip_suffix("vendor").filter(|rest| rest.is_empty() || rest.ends_with('/'))?;
-    let packages = text
-        .lines()
-        .map(str::trim)
+    let lines = || text.lines().map(str::trim);
+    let packages = lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(str::to_string)
         .collect();
-    Some(GoVendor { dir: dir.trim_end_matches('/').to_string(), packages })
+    let workspace = lines().any(|line| line == "## workspace");
+    Some(GoVendor { dir: dir.trim_end_matches('/').to_string(), packages, workspace })
 }
 
 /// A `go.work` in the directory of `file`.
@@ -168,7 +181,12 @@ pub(crate) fn go_work(file: &str, text: &str) -> GoWork {
         .filter(|(verb, _)| verb == "use")
         .filter_map(|(_, words)| normalized_path(dir.split('/').chain(words.first()?.split('/'))))
         .collect();
-    GoWork { dir: dir.to_string(), uses, replaces: replaces(dir, &directives) }
+    GoWork {
+        dir: dir.to_string(),
+        uses,
+        replaces: replaces(dir, &directives),
+        go_minor: go_minor(&directives),
+    }
 }
 
 // ---- build constraints ----------------------------------------------------------
@@ -294,10 +312,12 @@ fn target_tag(tag: &str) -> bool {
 struct Constraint<'a> {
     words: Vec<&'a str>,
     at: usize,
+    /// The `-tags` the user set: each is on, whatever it is called.
+    tags: &'a [String],
 }
 
 impl<'a> Constraint<'a> {
-    fn new(text: &'a str) -> Self {
+    fn new(text: &'a str, tags: &'a [String]) -> Self {
         let mut words = Vec::new();
         let mut start = None;
         for (at, ch) in text.char_indices() {
@@ -317,7 +337,7 @@ impl<'a> Constraint<'a> {
         if let Some(from) = start {
             words.push(&text[from..]);
         }
-        Self { words, at: 0 }
+        Self { words, at: 0, tags }
     }
 
     fn peek(&self) -> Option<&'a str> {
@@ -367,17 +387,24 @@ impl<'a> Constraint<'a> {
                 Some(value)
             }
             tag if tag.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.')) => {
-                Some(if target_tag(tag) { Tri::Unknown } else { Tri::No })
+                Some(if self.tags.iter().any(|set| set == tag) {
+                    Tri::Yes
+                } else if target_tag(tag) {
+                    Tri::Unknown
+                } else {
+                    Tri::No
+                })
             }
             _ => None,
         }
     }
 }
 
-/// Whether a `//go:build` expression is on with no build tags set: [`Tri::No`]
-/// only when it is certainly off. An expression that does not parse is unknown.
-pub(crate) fn evaluate_constraint(expression: &str) -> Tri {
-    let mut constraint = Constraint::new(expression);
+/// Whether a `//go:build` expression is on when `tags` are the build tags set
+/// (`go build -tags`): [`Tri::No`] only when it is certainly off. An expression
+/// that does not parse is unknown.
+pub(crate) fn evaluate_constraint(expression: &str, tags: &[String]) -> Tri {
+    let mut constraint = Constraint::new(expression, tags);
     match constraint.or(0) {
         Some(value) if constraint.at == constraint.words.len() => value,
         _ => Tri::Unknown,
@@ -385,6 +412,11 @@ pub(crate) fn evaluate_constraint(expression: &str) -> Tri {
 }
 
 // ---- resolution -----------------------------------------------------------------
+
+/// Whether `import` is the module path `module` or a package below it.
+fn path_within(import: &str, module: &str) -> bool {
+    import == module || import.strip_prefix(module).is_some_and(|rest| rest.starts_with('/'))
+}
 
 /// The directory an import path names, as seen from `file`.
 fn package_dir(
@@ -401,18 +433,42 @@ fn package_dir(
     let work = main.and_then(|main| {
         works.iter().filter(|work| work.uses.contains(&main.dir)).max_by_key(|w| w.dir.len())
     });
+    // A workspace with a `go work vendor` directory (a `go 1.22` or later
+    // `go.work`) resolves its own modules in place and every other import through
+    // `vendor/`, only to a package its `modules.txt` lists; `replace` was applied
+    // when it was vendored.
+    if let Some(work) = work {
+        let vendor = vendors.iter().find(|vendor| vendor.workspace && vendor.dir == work.dir);
+        if let Some(vendor) = vendor.filter(|_| work.go_minor.is_some_and(|minor| minor >= 22)) {
+            let member = modules
+                .iter()
+                .filter(|module| work.uses.contains(&module.dir))
+                .filter(|module| path_within(import, &module.path))
+                .max_by_key(|module| module.path.len());
+            if let Some(module) = member {
+                let rest = import[module.path.len()..].trim_start_matches('/');
+                return normalized_path(module.dir.split('/').chain(rest.split('/')));
+            }
+            return vendor
+                .packages
+                .iter()
+                .any(|package| package == import)
+                .then(|| {
+                    normalized_path(work.dir.split('/').chain(["vendor"]).chain(import.split('/')))
+                })
+                .flatten();
+        }
+    }
     // A module with a vendor directory (outside a workspace) resolves outside
     // imports through it, and only to a package its `modules.txt` lists.
     if let (None, Some(main)) = (work, main) {
         let vendored = main.go_minor.is_none_or(|minor| minor >= 14);
-        if let Some(vendor) =
-            vendors.iter().find(|vendor| vendor.dir == main.dir).filter(|_| vendored)
+        if let Some(vendor) = vendors
+            .iter()
+            .find(|vendor| !vendor.workspace && vendor.dir == main.dir)
+            .filter(|_| vendored)
         {
-            let own = import == main.path
-                || import
-                    .strip_prefix(main.path.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'));
-            if own {
+            if path_within(import, &main.path) {
                 let rest = import[main.path.len()..].trim_start_matches('/');
                 return normalized_path(main.dir.split('/').chain(rest.split('/')));
             }
@@ -453,9 +509,7 @@ fn package_dir(
     }
     let (path, dir) = targets
         .into_iter()
-        .filter(|(path, _)| {
-            import == *path || import.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'))
-        })
+        .filter(|(path, _)| path_within(import, path))
         .max_by_key(|(path, _)| path.len())?;
     let rest = import[path.len()..].trim_start_matches('/');
     normalized_path(dir?.split('/').chain(rest.split('/')))
@@ -468,12 +522,17 @@ pub(crate) fn resolve_go_imports(index: &mut CodeIndex) {
         return;
     }
     let mut excluded = HashSet::new();
+    let tags = if index.go_tags.is_empty() {
+        "no build tags set".to_string()
+    } else {
+        format!("build tags {} set", index.go_tags.join(","))
+    };
     for build in &index.go_builds {
-        if evaluate_constraint(&build.constraint) == Tri::No {
+        if evaluate_constraint(&build.constraint, &index.go_tags) == Tri::No {
             excluded.insert(build.file.clone());
             let form = if build.legacy { "// +build lines" } else { "//go:build" };
             index.notes.push(format!(
-                "{}: left out of its Go package: {form} {} is off with no build tags set",
+                "{}: left out of its Go package: {form} {} is off with {tags}",
                 build.file, build.constraint
             ));
         }
@@ -514,7 +573,7 @@ mod tests {
     use super::*;
 
     fn constraint(expression: &str) -> Tri {
-        evaluate_constraint(expression)
+        evaluate_constraint(expression, &[])
     }
 
     #[test]
@@ -704,7 +763,8 @@ mod tests {
         assert_eq!(found("// +build\n\npackage a\n"), None);
         assert_eq!(found("package a\n\n// +build ignore\n"), None);
         assert_eq!(found("// +buildx ignore\n\npackage a\n"), None);
-        let value = |text: &str| evaluate_constraint(&go_build("a.go", text).unwrap().constraint);
+        let value =
+            |text: &str| evaluate_constraint(&go_build("a.go", text).unwrap().constraint, &[]);
         assert_eq!(value("// +build ignore\n\npackage a\n"), Tri::No);
         assert_eq!(value("// +build !ignore\n\npackage a\n"), Tri::Yes);
         assert_eq!(value("// +build linux windows\n\npackage a\n"), Tri::Unknown);
@@ -797,5 +857,133 @@ mod tests {
         let (_dir, index) = vendored("go 1.21\n", &[("go.work", "go 1.21\nuse .\n")]);
         assert!(resolved(&index, "main.go", "example.com/lib/pkg").is_empty());
         assert_eq!(resolved(&index, "main.go", "example.com/other/pkg"), ["other/pkg/pkg.go"]);
+    }
+
+    const WORK_MAIN: &str = "package main\n\nimport (\n\t\"example.com/lib/util\"\n\t\"example.com/ext/pkg\"\n\t\"example.com/ext/unlisted\"\n\t\"example.com/fork/pkg\"\n)\n";
+
+    /// A workspace with `app` and `lib`, a `replace`, and a `vendor/` at the root.
+    fn work_vendored(go_line: &str, modules_txt: &str) -> (tempfile::TempDir, CodeIndex) {
+        let go_work =
+            format!("{go_line}\nuse (\n\t./app\n\t./lib\n)\nreplace example.com/fork => ./fork\n");
+        workspace(&[
+            ("go.work", go_work.as_str()),
+            ("app/go.mod", "module example.com/app\n\ngo 1.22\n"),
+            ("app/main.go", WORK_MAIN),
+            ("lib/go.mod", "module example.com/lib\n"),
+            ("lib/util/util.go", UTIL),
+            ("vendor/modules.txt", modules_txt),
+            ("vendor/example.com/ext/pkg/pkg.go", "package pkg\n"),
+            ("vendor/example.com/ext/unlisted/u.go", "package unlisted\n"),
+            ("fork/pkg/pkg.go", "package pkg\n"),
+        ])
+    }
+
+    const WORK_MODULES_TXT: &str =
+        "## workspace\n# example.com/ext v1.0.0\n## explicit; go 1.21\nexample.com/ext/pkg\n";
+
+    #[test]
+    fn a_go_work_vendor_directory_resolves_outside_imports_and_workspace_modules_stay_in_place() {
+        let (_dir, index) = work_vendored("go 1.22", WORK_MODULES_TXT);
+        assert!(index.go_vendors[0].workspace);
+        assert_eq!(index.go_works[0].go_minor, Some(22));
+        // A module the go.work uses resolves to its directory, not to vendor/.
+        assert_eq!(resolved(&index, "app/main.go", "example.com/lib/util"), ["lib/util/util.go"]);
+        // A listed package goes to vendor/; an unlisted one is not followed.
+        assert_eq!(
+            resolved(&index, "app/main.go", "example.com/ext/pkg"),
+            ["vendor/example.com/ext/pkg/pkg.go"]
+        );
+        assert!(resolved(&index, "app/main.go", "example.com/ext/unlisted").is_empty());
+        // `go work vendor` already applied the replace, so it is not consulted.
+        assert!(resolved(&index, "app/main.go", "example.com/fork/pkg").is_empty());
+    }
+
+    #[test]
+    fn a_go_work_vendor_directory_is_used_only_for_go_1_22_and_with_the_workspace_marker() {
+        // `go 1.21` in go.work does not default to vendor mode: the replace applies
+        // and an external package that only vendor/ holds is not followed.
+        let (_dir, index) = work_vendored("go 1.21", WORK_MODULES_TXT);
+        assert_eq!(resolved(&index, "app/main.go", "example.com/fork/pkg"), ["fork/pkg/pkg.go"]);
+        assert!(resolved(&index, "app/main.go", "example.com/ext/pkg").is_empty());
+        // No `go` line at all is not 1.22 either.
+        let (_dir, index) = work_vendored("", WORK_MODULES_TXT);
+        assert_eq!(resolved(&index, "app/main.go", "example.com/fork/pkg"), ["fork/pkg/pkg.go"]);
+        // Without `## workspace` the modules.txt is a module's, which a workspace ignores.
+        let module_txt = "# example.com/ext v1.0.0\n## explicit; go 1.21\nexample.com/ext/pkg\n";
+        let (_dir, index) = work_vendored("go 1.22", module_txt);
+        assert!(!index.go_vendors[0].workspace);
+        assert_eq!(resolved(&index, "app/main.go", "example.com/fork/pkg"), ["fork/pkg/pkg.go"]);
+        assert!(resolved(&index, "app/main.go", "example.com/ext/pkg").is_empty());
+    }
+
+    fn tagged(tags: &[&str]) -> (tempfile::TempDir, CodeIndex) {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            ("go.mod", "module example.com/app\n"),
+            ("util/util.go", UTIL),
+            ("util/slow.go", "//go:build integration && !short\n\npackage util\n"),
+            ("util/old.go", "// +build integration\n\npackage util\n"),
+            ("util/gen.go", "//go:build ignore\n\npackage util\n"),
+            ("util/unix.go", "//go:build linux && !integration\n\npackage util\n"),
+            ("main.go", "package main\n\nimport \"example.com/app/util\"\n"),
+        ] {
+            let full = dir.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        }
+        let options = crate::IndexOptions::with_go_tags(tags.iter().copied()).unwrap();
+        let index = crate::index_path_with(dir.path(), &options).unwrap();
+        (dir, index)
+    }
+
+    #[test]
+    fn build_tags_turn_a_constraint_on_and_the_notes_name_them() {
+        // No tags: the integration files and `ignore` are out.
+        let (_dir, index) = tagged(&[]);
+        assert_eq!(
+            resolved(&index, "main.go", "example.com/app/util"),
+            ["util/unix.go", "util/util.go"]
+        );
+        assert!(index.notes.iter().all(|note| note.ends_with("is off with no build tags set")));
+        // `-tags integration` (a comma or space list works too): the two files
+        // that need it come in, and the one that needs it off goes out.
+        for tags in [&["integration"][..], &["short,integration"][..], &["integration other"][..]] {
+            let (_dir, index) = tagged(tags);
+            let expected: &[&str] = if tags[0].contains("short") {
+                // `!short` is off when `short` is set.
+                &["util/old.go", "util/util.go"]
+            } else {
+                &["util/old.go", "util/slow.go", "util/util.go"]
+            };
+            assert_eq!(resolved(&index, "main.go", "example.com/app/util"), expected, "{tags:?}");
+        }
+        let (_dir, index) = tagged(&["integration"]);
+        assert!(index
+            .notes
+            .iter()
+            .any(|note| note.starts_with("util/gen.go")
+                && note.ends_with("build tags integration set")));
+        // Any named tag is on, a target tag included, and `ignore` brings in `gen.go`.
+        let (_dir, index) = tagged(&["ignore"]);
+        assert!(resolved(&index, "main.go", "example.com/app/util").contains(&"util/gen.go".into()));
+        // A name that is not a Go tag is refused rather than read as a tag that never matches.
+        assert!(crate::IndexOptions::with_go_tags(["a;b"]).is_err());
+        assert!(crate::IndexOptions::with_go_tags(["!x"]).is_err());
+        assert_eq!(
+            crate::IndexOptions::with_go_tags(["b, a", "a", ""]).unwrap().go_tags,
+            ["a", "b"]
+        );
+    }
+
+    #[test]
+    fn a_tag_that_is_a_target_name_is_on_when_set() {
+        let on = |expression: &str, tags: &[&str]| {
+            let tags: Vec<String> = tags.iter().map(ToString::to_string).collect();
+            evaluate_constraint(expression, &tags)
+        };
+        assert_eq!(on("linux && integration", &[]), Tri::No);
+        assert_eq!(on("linux && integration", &["integration"]), Tri::Unknown);
+        assert_eq!(on("windows", &["windows"]), Tri::Yes);
+        assert_eq!(on("!windows", &["windows"]), Tri::No);
     }
 }

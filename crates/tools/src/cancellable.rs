@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{kill_tree, read_limited};
+use super::{kill_tree, read_limited, Captured};
 
 /// The most output kept from one command: enough for a large test log.
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
@@ -81,8 +81,8 @@ pub fn run_shell_cancellable(
     // A job that moved to its own session is outside the group that is
     // signalled and can hold the pipes open, so the readers get a moment and
     // are then left behind.
-    let collect = |receiver: std::sync::mpsc::Receiver<String>| {
-        receiver.recv_timeout(Duration::from_millis(500)).unwrap_or_default()
+    let collect = |receiver: std::sync::mpsc::Receiver<Captured>| {
+        receiver.recv_timeout(Duration::from_millis(500)).unwrap_or_default().text_with_notice()
     };
     let (status, cancelled, timed_out) = loop {
         match child.try_wait() {

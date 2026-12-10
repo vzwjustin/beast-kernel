@@ -455,11 +455,14 @@ enum Commands {
         #[arg(long)]
         definitions: Option<String>,
     },
-    /// Print a CycloneDX bill of materials for the workspace's Cargo.lock.
+    /// Print a CycloneDX bill of materials: the packages the beast binary links, from Cargo.lock and `cargo tree`.
     Sbom {
         /// Add each package's declared license, read with `cargo metadata --locked --offline`.
         #[arg(long)]
         licenses: bool,
+        /// List every package in Cargo.lock, not only the ones the beast binary links.
+        #[arg(long)]
+        all: bool,
     },
     /// Write a reproducible release archive, its SBOM and a SHA256SUMS file; or check them with --verify.
     Package {
@@ -475,8 +478,11 @@ enum Commands {
         /// Add each package's declared license to the SBOM, as `beast sbom --licenses` does.
         #[arg(long)]
         licenses: bool,
-        /// Instead of packaging, check every file listed in DIR/SHA256SUMS. Exits non-zero on a mismatch.
-        #[arg(long, value_name = "DIR", conflicts_with_all = ["out", "binary", "target", "licenses"])]
+        /// List every package in Cargo.lock in the SBOM, not only the ones the beast binary links.
+        #[arg(long)]
+        all: bool,
+        /// Instead of packaging, check every file listed in DIR/SHA256SUMS, and that the archive holds beast, README.md and the SBOM beside it. Exits non-zero on a mismatch.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["out", "binary", "target", "licenses", "all"])]
         verify: Option<PathBuf>,
     },
     /// Print source lines that contain a literal query.
@@ -785,9 +791,13 @@ enum Commands {
         #[command(subcommand)]
         action: ExperimentAction,
     },
-    /// Read LSP JSON-RPC from stdin and write one response line per request.
+    /// Serve a read-only Language Server Protocol subset over stdio.
     ///
-    /// Stops at EOF. Does not open a socket.
+    /// Reads `Content-Length`-framed JSON-RPC from stdin and writes framed
+    /// replies to stdout. Answers documentSymbol, workspace/symbol, definition,
+    /// references and hover from the code index of `--workspace`, and reads
+    /// nothing outside it. Stops at `exit` (code 0 after `shutdown`, else 1) or
+    /// at EOF. Does not open a socket.
     Lsp,
     /// Read DAP JSON-RPC from stdin and write one response line per request.
     ///
@@ -1757,16 +1767,17 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             }
             Ok(0)
         }
-        Commands::Sbom { licenses } => {
+        Commands::Sbom { licenses, all } => {
+            let scope = sbom_scope(all);
             let bom = if licenses {
-                beast_runtime::sbom_with_licenses(&workspace)?
+                beast_runtime::sbom_with_licenses(&workspace, scope)?
             } else {
-                beast_runtime::sbom(&workspace)?
+                beast_runtime::sbom(&workspace, scope)?
             };
             println!("{}", serde_json::to_string_pretty(&bom).unwrap_or_default());
             Ok(0)
         }
-        Commands::Package { out, binary, target, licenses, verify } => {
+        Commands::Package { out, binary, target, licenses, all, verify } => {
             if let Some(dir) = verify {
                 let files = beast_runtime::package_verify(&dir)?;
                 print_value(cli.json, &serde_json::json!({"verified": files}));
@@ -1791,6 +1802,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 out_dir: &out,
                 target: &target,
                 licenses,
+                scope: sbom_scope(all),
             })?;
             print_value(cli.json, &report);
             Ok(0)
@@ -1952,7 +1964,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         }
         Commands::Experiment { action } => experiment_command(&workspace, cli.json, action),
         Commands::Lsp => {
-            serve_stdio_lines(|line| beast_runtime::handle_lsp_request(line, &workspace))
+            Ok(beast_runtime::serve_lsp(io::stdin().lock(), io::stdout().lock(), &workspace)?)
         }
         Commands::Dap => serve_stdio_lines(beast_runtime::handle_dap_request),
         Commands::Completions { shell } => {
@@ -1977,6 +1989,15 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
 ///
 /// An empty query is rejected before any file is read.
 /// A query that matches nothing prints `(none)`.
+/// `--all` lists the whole lockfile; the default lists what the binary links.
+fn sbom_scope(all: bool) -> beast_runtime::SbomScope {
+    if all {
+        beast_runtime::SbomScope::All
+    } else {
+        beast_runtime::SbomScope::Shipped
+    }
+}
+
 fn search_workspace(workspace: &Path, query: &str) -> beast_kernel::Result<u8> {
     if query.is_empty() {
         return Err(beast_kernel::BeastError::Invalid("search query must not be empty".into()));
@@ -2130,6 +2151,13 @@ fn compete_command(
         for item in &check.unchecked {
             println!("merge check: {} was not merged: {}", item.name, item.reason);
         }
+        // A conflict means two things: parts of one change that cannot be combined, or
+        // alternatives for one job, of which only one can be applied.
+        let role = if report.combine {
+            "parts of one change that cannot be combined"
+        } else {
+            "alternatives: they edit the same region, so only one can be applied"
+        };
         for pair in &check.pairs {
             if pair.clean {
                 println!(
@@ -2142,13 +2170,21 @@ fn compete_command(
             for found in &pair.conflicts {
                 let place = found.symbol.as_deref().map_or("the same lines", |name| name);
                 println!(
-                    "merge check: {} and {} conflict in {} ({}, {place})",
+                    "merge check: {} and {} conflict in {} ({}, {place}): {role}",
                     pair.a, pair.b, found.file, found.kind
                 );
             }
         }
         if let Some(why) = &report.blocked {
             println!("blocked by [agents] block_on_merge_conflict: {why}");
+        } else if config.agents.block_on_merge_conflict
+            && !report.combine
+            && check.pairs.iter().any(|pair| !pair.clean)
+        {
+            println!(
+                "block_on_merge_conflict is on and did not block: the candidates are \
+                 alternatives (pass --combine when they are parts of one change)"
+            );
         }
         println!("{}", report.note);
     }
@@ -2585,7 +2621,8 @@ enum ExtAction {
         /// The NAME of an environment variable that holds the private key.
         #[arg(long)]
         key_env: Option<String>,
-        /// hooks, mcp, filters, plugins, or skills. Inferred from the path when omitted.
+        /// hooks, mcp, filters, plugins, skills, or revocations. Inferred from the
+        /// path when omitted (never for a revocation feed; use `revoke-export`).
         #[arg(long)]
         kind: Option<String>,
     },
@@ -2641,8 +2678,24 @@ enum ExtAction {
     },
     /// Merge an offline revocation feed (a JSON file you downloaded, with
     /// `revoked` key ids and `manifests` digests) into `.beast/trust/revoked.json`.
-    /// Only adds; a malformed feed is refused whole. The feed is not signed.
+    /// Only adds; a malformed feed is refused whole. The feed's signature
+    /// (`<file>.sig`, from `revoke-export`) is checked against the trust list:
+    /// with `[extensions] require_signature = true` an unsigned or tampered feed,
+    /// or one by an untrusted key, is refused; with it off an unsigned feed is
+    /// merged but a bad signature or a revoked signing key still refuses it.
     RevokeImport { file: PathBuf },
+    /// Write this workspace's revocation list to `out` as a feed and sign it
+    /// (`<out>.sig`, kind `revocations`, dated today) so another workspace that
+    /// trusts the key can run `revoke-import`. The private key comes from a
+    /// mode-600 file or from an environment variable you name.
+    RevokeExport {
+        out: PathBuf,
+        #[arg(long, conflicts_with = "key_env", required_unless_present = "key_env")]
+        key_file: Option<PathBuf>,
+        /// The NAME of an environment variable that holds the private key.
+        #[arg(long)]
+        key_env: Option<String>,
+    },
     /// List trusted keys and the signature state of each manifest.
     List,
     /// Convert a `.mcp.json` file to `.beast/mcp.toml` entries. Shows a preview
@@ -2704,7 +2757,25 @@ fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel:
             print_value(json, &serde_json::json!({"revoked_manifest": digest}));
         }
         ExtAction::RevokeImport { file } => {
-            let report = beast_runtime::import_revocations(workspace, &file)?;
+            // No config file is the default (not required); a config that cannot be
+            // read is an error, so a typo never turns the requirement off.
+            let require = if workspace.join(".beast/config.toml").exists() {
+                BeastConfig::load(workspace)?.extensions.require_signature
+            } else {
+                false
+            };
+            let report = beast_runtime::import_revocations(workspace, &file, require)?;
+            print_value(json, &report);
+        }
+        ExtAction::RevokeExport { out, key_file, key_env } => {
+            let key = match (key_file, key_env) {
+                (Some(path), _) => beast_runtime::load_signing_key_file(&path)?,
+                (None, Some(name)) => beast_runtime::load_signing_key_env(&name)?,
+                (None, None) => {
+                    return Err(BeastError::Invalid("give --key-file or --key-env".into()))
+                }
+            };
+            let report = beast_runtime::export_revocations(workspace, &out, &key)?;
             print_value(json, &report);
         }
         ExtAction::Untrust { key } => {

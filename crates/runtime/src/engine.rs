@@ -171,8 +171,9 @@ const TEST_COMMAND_LIMIT: std::time::Duration = std::time::Duration::from_secs(3
 ///
 /// `Err` is a command that did not run: the policy refused it or it could not
 /// start. That is a blocked measurement, not a failing test. The guarded shell
-/// keeps the first 64 KiB of each of stdout and stderr, so failing names printed
-/// after that are not seen; a failing exit code still makes the run a failure.
+/// keeps the first `beast_tools::CAPTURE_LIMIT` (1 MiB) of each of stdout and
+/// stderr, so failing names printed after that are not seen, and the output
+/// then says so; a failing exit code still makes the run a failure.
 pub fn run_test_command(
     config: &BeastConfig,
     policy: &Policy,

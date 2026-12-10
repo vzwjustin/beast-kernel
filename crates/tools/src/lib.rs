@@ -735,16 +735,17 @@ fn run_command_stoppable(
     let (out_sender, out_receiver) = std::sync::mpsc::channel();
     let (err_sender, err_receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = out_sender.send(read_limited(stdout, 64 * 1024));
+        let _ = out_sender.send(read_limited(stdout, CAPTURE_LIMIT));
     });
     std::thread::spawn(move || {
-        let _ = err_sender.send(read_limited(stderr, 64 * 1024));
+        let _ = err_sender.send(read_limited(stderr, CAPTURE_LIMIT));
     });
     // A pipe stays open while any process holds it. A child that moved to its
     // own session is outside the group `kill_tree` signals, so the readers
     // are given a moment and then left behind instead of waited for.
-    let collect = |receiver: std::sync::mpsc::Receiver<String>| {
-        receiver.recv_timeout(Duration::from_millis(500)).unwrap_or_default()
+    let collect = |receiver: std::sync::mpsc::Receiver<Captured>| {
+        let captured = receiver.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
+        captured.text_with_notice()
     };
     let started = Instant::now();
     let status = loop {
@@ -782,26 +783,56 @@ fn run_command_stoppable(
     Ok((shell_limits::exit_code(status), combined))
 }
 
-fn read_limited(stream: Option<impl Read>, max: usize) -> String {
+/// The most bytes of each of stdout and stderr one guarded shell call keeps. A
+/// long test log is kept whole up to this (a workspace's whole test run is a
+/// few hundred KiB); a stream that goes past it is cut and the result says so.
+/// Two streams at the limit are about 2 MiB, which is all a session's stored-
+/// output allowance holds by default, so a result near the limit may not be
+/// kept for `tool_output`; the result then says that.
+pub const CAPTURE_LIMIT: usize = 1024 * 1024;
+
+/// What was read from one output stream.
+#[derive(Default)]
+struct Captured {
+    text: String,
+    /// Bytes past the limit that were read and thrown away.
+    dropped: usize,
+}
+
+impl Captured {
+    /// The text, followed by a line that says how much was dropped when the
+    /// limit cut it. The line never changes an exit code.
+    fn text_with_notice(self) -> String {
+        if self.dropped == 0 {
+            return self.text;
+        }
+        format!(
+            "{}\n[harness] {} more byte(s) of this stream were not captured (limit {CAPTURE_LIMIT} bytes per stream)",
+            self.text, self.dropped
+        )
+    }
+}
+
+fn read_limited(stream: Option<impl Read>, max: usize) -> Captured {
     let Some(mut stream) = stream else {
-        return String::new();
+        return Captured::default();
     };
     let mut kept = Vec::new();
-    let mut buf = [0u8; 4096];
+    let mut dropped = 0;
+    let mut buf = [0u8; 8192];
     loop {
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(count) => {
-                if kept.len() < max {
-                    let room = max - kept.len();
-                    kept.extend_from_slice(&buf[..count.min(room)]);
-                }
+                let room = max.saturating_sub(kept.len());
+                kept.extend_from_slice(&buf[..count.min(room)]);
+                dropped += count - count.min(room);
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    String::from_utf8_lossy(&kept).to_string()
+    Captured { text: String::from_utf8_lossy(&kept).to_string(), dropped }
 }
 
 fn kill_tree(pid: u32) {
@@ -1528,10 +1559,11 @@ fn argument_error(name: &str, arguments: &serde_json::Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{execute_tool, network_isolation_available, ToolContext};
+    use super::{execute_tool, network_isolation_available, ToolContext, CAPTURE_LIMIT};
     use beast_kernel::{sha256_hex, Capability, Policy};
     use std::collections::HashMap;
     use std::fs;
+    use std::time::Duration;
 
     #[test]
     fn a_shell_command_cannot_keep_a_change_to_harness_config_or_acceptance_criteria() {
@@ -1777,9 +1809,45 @@ mod tests {
         let output = execute_tool(
             &ctx,
             "shell",
-            &serde_json::json!({"command": "head -c 500000 /dev/zero | tr '\\0' a"}),
+            &serde_json::json!({"command": "head -c 1500000 /dev/zero | tr '\\0' a"}),
         );
-        assert!(output.content.len() <= 64 * 1024 + 64, "{}", output.content.len());
+        assert!(output.content.len() <= CAPTURE_LIMIT + 200, "{}", output.content.len());
+        assert!(output.content.contains("were not captured"), "{}", output.content.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_test_log_is_kept_past_the_old_64_kib_cut_and_a_cut_is_announced_and_keeps_the_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = context(root.path(), false);
+        // 200 KiB of passing lines, then the failing names a runner prints last: the old limit
+        // kept the first 64 KiB and lost them.
+        let log = "i=0; while [ $i -lt 4000 ]; do echo \"test module::case_$i ... ok\"; i=$((i+1)); done; \
+                   echo 'test module::late_failure ... FAILED'; echo 'test result: FAILED' >&2; exit 101";
+        let output = crate::run_guarded_shell(&ctx, log, Duration::from_secs(60), None).unwrap();
+        assert!(output.content.len() > 64 * 1024, "{}", output.content.len());
+        assert!(output.content.contains("test module::late_failure ... FAILED"));
+        assert!(output.content.contains("test result: FAILED"));
+        assert!(!output.content.contains("were not captured"));
+        assert_eq!((output.exit_code, output.is_error), (Some(101), true));
+
+        // Past the limit the result is cut, says so, and the exit code is the command's own: a
+        // cut never turns a failure into a success, nor a success into a failure.
+        let flood = "head -c 3000000 /dev/zero | tr '\\0' a; echo; echo tail-line >&2; exit 3";
+        let output = crate::run_guarded_shell(&ctx, flood, Duration::from_secs(60), None).unwrap();
+        let dropped = 3_000_001 - CAPTURE_LIMIT;
+        assert!(
+            output.content.contains(&format!("{dropped} more byte(s)")),
+            "{}",
+            output.content.len()
+        );
+        assert!(output.content.contains("tail-line"), "stderr is its own stream");
+        assert!(output.content.len() < 2 * CAPTURE_LIMIT + 400, "{}", output.content.len());
+        assert_eq!((output.exit_code, output.is_error), (Some(3), true));
+        let quiet = "head -c 2000000 /dev/zero | tr '\\0' a";
+        let ok = crate::run_guarded_shell(&ctx, quiet, Duration::from_secs(60), None).unwrap();
+        assert_eq!((ok.exit_code, ok.is_error), (Some(0), false));
+        assert!(ok.content.contains("more byte(s)"));
     }
 
     #[test]

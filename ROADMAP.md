@@ -19,7 +19,7 @@ States match `IMPLEMENTATION_STATUS.md`. A phase is not done because its directo
 
 ## Started, and not finished
 
-- LSP answers document symbols. DAP refuses to debug. Neither is an editor session.
+- LSP serves documentSymbol, workspace/symbol, definition, references and hover over framed stdio from the code index (read-only, tested against the real binary). No editor has been attached, and there are no diagnostics, completion, rename or open-buffer tracking; references are name-based call sites. DAP refuses to debug and is not an editor session.
 - ACP refuses credentials and file reads. It is not a full client.
 - SSH supervision caps at four commands and refuses a moved revision. It is not a fleet.
 - Gemini, Bedrock, and Hugging Face answer localhost fixtures. `doctor` still reports the live APIs unavailable.
