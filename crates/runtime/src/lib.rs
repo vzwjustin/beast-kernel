@@ -91,7 +91,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use beast_filters::{apply, FilterMode};
-use beast_index::{check_workspace_boundaries, index_path, unmatched_boundaries, Boundary};
+use beast_index::{check_workspace_boundaries, unmatched_boundaries, Boundary};
 use beast_kernel::{
     authorize, now_rfc3339, redact, resolve_in_workspace, self_improvement_block_reason,
     sha256_hex, AgentRole, AuthRequest, BeastError, Capability, Decision, ExecutionProfile, Policy,
@@ -109,11 +109,11 @@ pub use engine::{
     StagnationDetector, TestRun, Watch,
 };
 pub use ext::{
-    enforce_signature, generate_key, import_mcp_json, import_revocations, list_manifests,
-    load_mcp_servers, load_signing_key_env, load_signing_key_file, mcp_server_for, revoke_key,
-    revoke_manifest, revoked_keys, revoked_manifests, rotate_key, sign_manifest, signature_state,
-    trust_key, trusted_keys, untrust_key, write_imported, ManifestKind, McpServerEntry,
-    RevocationImport,
+    enforce_signature, export_revocations, generate_key, import_mcp_json, import_revocations,
+    list_manifests, load_mcp_servers, load_signing_key_env, load_signing_key_file, mcp_server_for,
+    revoke_key, revoke_manifest, revoked_keys, revoked_manifests, rotate_key, sign_manifest,
+    signature_state, trust_key, trusted_keys, untrust_key, write_imported, ManifestKind,
+    McpServerEntry, RevocationExport, RevocationImport,
 };
 pub use mcp::{
     mcp_call_tool, mcp_call_tool_with_env, mcp_list_tools, mcp_list_tools_with_env, McpCall,
@@ -192,6 +192,9 @@ pub struct BeastConfig {
     /// Signed-manifest rules for `.beast/` extensions.
     #[serde(default)]
     pub extensions: ExtensionsConfig,
+    /// How the code index reads the repository.
+    #[serde(default)]
+    pub index: IndexConfig,
     /// Whether the scripted `mock` provider may be used: as the configured
     /// provider, for a scripted run, or when the router picks a model. Turn it
     /// off in production so a run can only talk to a real provider.
@@ -217,6 +220,28 @@ pub struct BeastConfig {
 pub struct ExtensionsConfig {
     #[serde(default)]
     pub require_signature: bool,
+}
+
+/// Code-index settings in `.beast/config.toml`:
+///
+/// ```toml
+/// [index]
+/// go_tags = ["integration", "e2e"]
+/// ```
+///
+/// `go_tags` are the Go build tags (`go build -tags`) the index reads
+/// `//go:build` and `// +build` lines with: a file whose constraint needs one of
+/// them stays in its package. With none, a constraint on a tag no default build
+/// sets leaves the file out. A name may hold several tags separated by commas or
+/// spaces. They apply to `callers`, `graph`, the test-selection command,
+/// `code-search` and the `code_index` tool (everything that calls
+/// `index_workspace`); the language-server answers, `compete` and `merge` still
+/// read the default build.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexConfig {
+    #[serde(default)]
+    pub go_tags: Vec<String>,
 }
 
 /// Capabilities the user grants or takes away in `.beast/config.toml`:
@@ -366,6 +391,7 @@ impl BeastConfig {
             agents: AgentsConfig::default(),
             max_escalations: 0,
             extensions: ExtensionsConfig::default(),
+            index: IndexConfig::default(),
             allow_mock: true,
         }
     }
@@ -1032,12 +1058,12 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "signature_dates_and_revocation_feed",
         true,
-        "Extension signatures made by `beast ext sign` carry a signed UTC day and a key's expiry is judged on it; undated older signatures use the clock and a future date is refused. `beast ext revoke-import FILE` merges an offline feed of key ids and manifest digests into the revocation list, adding only and refusing a malformed file whole. The feed has no signature, so it proves nothing about its source; the date is the signer's own claim, so a stolen key must be revoked, and a clock a day behind refuses a fresh signature",
+        "Extension signatures made by `beast ext sign` carry a signed UTC day and a key's expiry is judged on it; undated older signatures use the clock and a future date is refused. `beast ext revoke-import FILE` merges an offline feed of key ids and manifest digests into the revocation list, adding only and refusing a malformed file whole. `beast ext revoke-export FILE --key-file K` writes this workspace's list as a feed and signs it (`FILE.sig`, kind `revocations`, Ed25519, the same trust list as manifests); with `require_signature` on, `revoke-import` refuses an unsigned feed, a tampered one and one signed by an untrusted, expired, rotated-out or revoked key, and with it off an unsigned feed is still merged (it can only add revocations) but a bad signature or a revoked signer is refused. The signature proves which trusted key vouched for the bytes, not that the list is complete: a feed cannot un-revoke anything, there is no feed freshness or version check (an old signed feed can be replayed, which only re-adds revocations), and nothing fetches a feed. The date is the signer's own claim, so a stolen key must be revoked, and a clock a day behind refuses a fresh signature",
     ));
     reports.push(report(
         "index_build_vendor_edges",
         true,
-        "Go `// +build` and `vendor/modules.txt` are read; target tags and `_GOOS`/`_GOARCH` suffixes are unknown so those files are kept; `-tags` is not read. Cargo implicit members and a dependent's `default-features = false` are honoured, TS side-effect imports are module edges, and a nameless npm member takes its folder name. None was run on a large real repository",
+        "Go `// +build` and `vendor/modules.txt` are read, and so is a `go 1.22` `go.work` with a `go work vendor` directory (its `## workspace` line decides; workspace modules resolve in place, other imports only to listed vendored packages). `[index] go_tags = [\"integration\"]` in `.beast/config.toml` is `go build -tags` for the index: a constraint that names a set tag is on, any other non-target tag is off; it reaches `callers`, `graph`, `tests-for`, `code-search` and the `code_index` tool, not the language-server answers, `compete` or `merge`. Target tags and `_GOOS`/`_GOARCH` suffixes are unknown so those files are kept; `-mod` flags are not read. A TS or JS dynamic `import(\"./x\")` with a string literal is a module edge (`const m = await import(...)` binds `m`, a destructured await names its members); a computed or template specifier, an assigned or returned promise that is later awaited elsewhere, and a `.then` callback's parameter are not followed to a definition. Cargo implicit members and a dependent's `default-features = false` are honoured, TS side-effect imports are module edges, and a nameless npm member takes its folder name. None was run on a large real repository",
     ));
     reports.push(report(
         "mutation_testing",
@@ -1408,7 +1434,19 @@ pub fn unmatched_architecture_rules(workspace: &Path) -> Result<Vec<String>> {
 }
 
 pub fn index_workspace(workspace: &Path) -> Result<beast_index::CodeIndex> {
-    index_path(workspace).map_err(BeastError::Invalid)
+    beast_index::index_path_with(workspace, &index_options(workspace)?).map_err(BeastError::Invalid)
+}
+
+/// What `[index]` in `.beast/config.toml` sets. No config file is the default
+/// (no tags); one that exists but cannot be read, or names a tag that is not a Go
+/// build tag, is an error rather than a silent default.
+pub(crate) fn index_options(workspace: &Path) -> Result<beast_index::IndexOptions> {
+    if !workspace.join(".beast/config.toml").exists() {
+        return Ok(beast_index::IndexOptions::default());
+    }
+    let config = BeastConfig::load(workspace)?;
+    beast_index::IndexOptions::with_go_tags(config.index.go_tags.iter().map(String::as_str))
+        .map_err(|error| BeastError::Invalid(format!("[index] go_tags: {error}")))
 }
 
 pub fn new_session_row(workspace: &Path, provider: &str, model: &str) -> SessionRow {

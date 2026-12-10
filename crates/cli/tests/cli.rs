@@ -1279,6 +1279,103 @@ fn go_replace_go_work_and_build_tags_decide_which_files_an_import_reaches() {
 }
 
 #[test]
+fn go_tags_from_the_index_config_bring_a_constrained_file_into_its_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let impact = impact_of(
+        dir.path(),
+        &[
+            ("go.mod", "module example.com/app\n"),
+            ("util/util.go", "package util\n\nfunc F() {}\n"),
+            (
+                "util/slow.go",
+                "//go:build integration && !short\n\npackage util\n\nfunc Slow() {}\n",
+            ),
+            ("util/old.go", "// +build e2e\n\npackage util\n"),
+            (
+                "main.go",
+                "package main\n\nimport \"example.com/app/util\"\n\nfunc main() { util.Slow() }\n",
+            ),
+        ],
+    );
+    assert!(beast(dir.path(), &["init"]).status.success());
+    // No tags: the constrained files are out of the package, with a note each.
+    assert_eq!(impact("util/slow.go"), Vec::<String>::new());
+    let notes = stderr_of(&beast(dir.path(), &["graph", "--impact", "util/slow.go", "--json"]));
+    assert!(notes.contains("util/slow.go: left out of its Go package"), "{notes}");
+    assert!(notes.contains("is off with no build tags set"), "{notes}");
+    let before = stdout_lines(&beast(dir.path(), &["callers", "Slow"]));
+    assert!(before.iter().all(|line| !line.contains("util/slow.go")), "{before:?}");
+
+    // `[index] go_tags` turns them on: the importer now depends on the files.
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("[index]\ngo_tags = []"), "{text}");
+    std::fs::write(&config, text.replace("go_tags = []", "go_tags = [\"integration\", \"e2e\"]"))
+        .unwrap();
+    assert_eq!(impact("util/slow.go"), vec!["main.go"]);
+    assert_eq!(impact("util/old.go"), vec!["main.go"]);
+    let callers = stdout_lines(&beast(dir.path(), &["callers", "Slow"]));
+    assert!(
+        callers.iter().any(
+            |line| line.starts_with("main.go:5 Slow (path util.Slow, resolved to util/slow.go")
+        ),
+        "{callers:?}"
+    );
+    let notes = stderr_of(&beast(dir.path(), &["graph", "--impact", "util/slow.go", "--json"]));
+    assert!(!notes.contains("util/slow.go: left out"), "{notes}");
+
+    // A name that is not a build tag is refused, not read as a tag that never matches.
+    std::fs::write(&config, text.replace("go_tags = []", "go_tags = [\"a;b\"]")).unwrap();
+    let refused = beast(dir.path(), &["callers", "Slow"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("go_tags"), "{refused:?}");
+}
+
+#[test]
+fn a_go_work_vendor_directory_and_dynamic_imports_decide_what_impact_and_callers_reach() {
+    let dir = tempfile::tempdir().unwrap();
+    let impact = impact_of(
+        dir.path(),
+        &[
+            ("go.work", "go 1.22\nuse (\n\t./app\n\t./lib\n)\n"),
+            ("app/go.mod", "module example.com/app\n\ngo 1.22\n"),
+            (
+                "app/main.go",
+                "package main\n\nimport (\n\t\"example.com/lib/util\"\n\t\"example.com/ext/pkg\"\n\t\"example.com/ext/unlisted\"\n)\n",
+            ),
+            ("lib/go.mod", "module example.com/lib\n"),
+            ("lib/util/util.go", "package util\n\nfunc F() {}\n"),
+            (
+                "vendor/modules.txt",
+                "## workspace\n# example.com/ext v1.0.0\n## explicit; go 1.21\nexample.com/ext/pkg\n",
+            ),
+            ("vendor/example.com/ext/pkg/pkg.go", "package pkg\n"),
+            ("vendor/example.com/ext/unlisted/u.go", "package unlisted\n"),
+            ("web/util.ts", "export function f() {}\n"),
+            ("web/other.ts", "export function f() {}\n"),
+            (
+                "web/app.ts",
+                "export async function run() {\n  const m = await import(\"./util\");\n  m.f();\n}\n",
+            ),
+            ("web/lazy.ts", "export const load = () => import(\"./util\");\n"),
+        ],
+    );
+    // A workspace module resolves in place, a listed vendored package resolves into
+    // vendor/, and a package modules.txt does not list reaches nothing.
+    assert_eq!(impact("lib/util/util.go"), vec!["app/main.go"]);
+    assert_eq!(impact("vendor/example.com/ext/pkg/pkg.go"), vec!["app/main.go"]);
+    assert_eq!(impact("vendor/example.com/ext/unlisted/u.go"), Vec::<String>::new());
+    // A dynamic import of a string literal is a module edge, and the awaited
+    // namespace binds `m`, so `m.f()` reaches `web/util.ts` and not `web/other.ts`.
+    assert_eq!(impact("web/util.ts"), vec!["web/app.ts", "web/lazy.ts"]);
+    assert_eq!(impact("web/other.ts"), Vec::<String>::new());
+    assert_eq!(
+        stdout_lines(&beast(dir.path(), &["callers", "f"])),
+        vec!["web/app.ts:3 f (path m.f, resolved to web/util.ts)"]
+    );
+}
+
+#[test]
 fn graph_impact_ignores_a_python_import_that_only_contains_the_stem_in_its_text() {
     let dir = tempfile::tempdir().unwrap();
     for (path, text) in [
@@ -8098,6 +8195,116 @@ fn ext_revoke_import_merges_an_offline_feed_and_refuses_a_malformed_one() {
     let listed = json_of(&beast(dir.path(), &["ext", "list", "--json"]));
     assert_eq!(listed["revoked_keys"][0]["reason"], "leaked upstream");
     assert_eq!(listed["revoked_manifests"].as_array().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn ext_revoke_export_signs_a_feed_and_import_checks_it_when_signatures_are_required() {
+    let keygen = |dir: &std::path::Path, name: &str| {
+        let key = dir.join(name);
+        let output = beast(dir, &["ext", "keygen", "--out", key.to_str().unwrap(), "--json"]);
+        (key, json_of(&output)["public_key"].as_str().unwrap().to_string())
+    };
+    // The publisher revokes a key it does not use, then publishes a signed feed.
+    let publisher = tempfile::tempdir().unwrap();
+    assert!(beast(publisher.path(), &["init"]).status.success());
+    let (publisher_key, publisher_public) = keygen(publisher.path(), "p.key");
+    let (_leaked_key, leaked_public) = keygen(publisher.path(), "leaked.key");
+    let leaked_id = json_of(&beast(
+        publisher.path(),
+        &["ext", "revoke", &leaked_public, "--reason", "leaked", "--json"],
+    ))["revoked"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let feed = publisher.path().join("feed.json");
+    let exported = json_of(&beast(
+        publisher.path(),
+        &[
+            "ext",
+            "revoke-export",
+            feed.to_str().unwrap(),
+            "--key-file",
+            publisher_key.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!((exported["keys"].clone(), exported["manifests"].clone()), (1.into(), 0.into()));
+    assert!(publisher.path().join("feed.json.sig").is_file());
+    // The key can also come from a named environment variable.
+    let seed = std::fs::read_to_string(&publisher_key).unwrap();
+    let from_env = std::process::Command::new(env!("CARGO_BIN_EXE_beast"))
+        .arg("--workspace")
+        .arg(publisher.path())
+        .args(["ext", "revoke-export", publisher.path().join("env.json").to_str().unwrap()])
+        .args(["--key-env", "BEAST_TEST_FEED_KEY"])
+        .env("BEAST_TEST_FEED_KEY", seed.trim())
+        .output()
+        .unwrap();
+    assert!(from_env.status.success(), "{}", String::from_utf8_lossy(&from_env.stderr));
+    assert!(publisher.path().join("env.json.sig").is_file());
+
+    // The consumer requires signatures and has a skill signed by the leaked key.
+    let consumer = tempfile::tempdir().unwrap();
+    assert!(beast(consumer.path(), &["init"]).status.success());
+    let config = consumer.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("require_signature = false", "require_signature = true"))
+        .unwrap();
+    let copy = |name: &str| {
+        let path = consumer.path().join(name);
+        std::fs::copy(&feed, &path).unwrap();
+        path
+    };
+    let unsigned = copy("unsigned.json");
+    let refused = beast(consumer.path(), &["ext", "revoke-import", unsigned.to_str().unwrap()]);
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && message.contains("unsigned"), "{message}");
+
+    // Signed by a key the consumer does not trust yet: refused.
+    let signed = copy("signed.json");
+    std::fs::copy(feed.with_extension("json.sig"), consumer.path().join("signed.json.sig"))
+        .unwrap();
+    let refused = beast(consumer.path(), &["ext", "revoke-import", signed.to_str().unwrap()]);
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && message.contains("not in"), "{message}");
+    assert!(!consumer.path().join(".beast/trust/revoked.json").exists());
+
+    // Trusted, but edited after signing: refused. Unedited: imported.
+    assert!(beast(consumer.path(), &["ext", "trust", &publisher_public]).status.success());
+    let tampered = copy("tampered.json");
+    std::fs::copy(feed.with_extension("json.sig"), consumer.path().join("tampered.json.sig"))
+        .unwrap();
+    let body = std::fs::read_to_string(&tampered).unwrap();
+    std::fs::write(&tampered, body.replace("leaked", "innocent")).unwrap();
+    let refused = beast(consumer.path(), &["ext", "revoke-import", tampered.to_str().unwrap()]);
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && message.contains("does not match"), "{message}");
+    assert!(!consumer.path().join(".beast/trust/revoked.json").exists());
+
+    let merged = json_of(&beast(
+        consumer.path(),
+        &["ext", "revoke-import", signed.to_str().unwrap(), "--json"],
+    ));
+    assert_eq!(merged["keys_added"], 1, "{merged}");
+    assert_eq!(merged["signature"]["state"], "trusted", "{merged}");
+    let listed = json_of(&beast(consumer.path(), &["ext", "list", "--json"]));
+    assert_eq!(listed["revoked_keys"][0]["reason"], "leaked");
+    assert_eq!(listed["revoked_keys"][0]["key_id"], leaked_id.as_str());
+
+    // With the requirement off an unsigned feed is merged again, a tampered one is not.
+    let required = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        required.replace("require_signature = true", "require_signature = false"),
+    )
+    .unwrap();
+    assert!(beast(consumer.path(), &["ext", "revoke-import", unsigned.to_str().unwrap()])
+        .status
+        .success());
+    assert!(!beast(consumer.path(), &["ext", "revoke-import", tampered.to_str().unwrap()])
+        .status
+        .success());
 }
 
 #[cfg(unix)]

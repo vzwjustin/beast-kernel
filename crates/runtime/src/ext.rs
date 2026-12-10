@@ -39,8 +39,14 @@
 //! it, not by its expiry.
 //!
 //! `beast ext revoke-import FILE` merges an offline revocation feed (see
-//! [`import_revocations`]) into the revocation list. The feed is not signed in
-//! this slice: it is a file the user chose to download and to import.
+//! [`import_revocations`]) into the revocation list. A feed is signed like a
+//! manifest, as kind `revocations`, by `beast ext revoke-export` (see
+//! [`export_revocations`]), and checked against the same trust list: with
+//! `require_signature` on, an unsigned feed, a tampered one, or one signed by an
+//! untrusted, expired, rotated-out or revoked key is refused before anything is
+//! read from it. With it off, an unsigned feed is still merged (it can only make
+//! loading stricter), but a feed whose signature is present and bad, or by a
+//! revoked key, is refused.
 //!
 //! Not covered: a WASM runtime.
 
@@ -70,6 +76,9 @@ pub enum ManifestKind {
     Filters,
     Plugins,
     Skills,
+    /// An offline revocation feed (see [`export_revocations`]). Never inferred
+    /// from a path: the feed can have any name.
+    Revocations,
 }
 
 impl ManifestKind {
@@ -81,16 +90,17 @@ impl ManifestKind {
             Self::Filters => "filters",
             Self::Plugins => "plugins",
             Self::Skills => "skills",
+            Self::Revocations => "revocations",
         }
     }
 
     pub fn parse(name: &str) -> Result<Self> {
-        [Self::Hooks, Self::Mcp, Self::Filters, Self::Plugins, Self::Skills]
+        [Self::Hooks, Self::Mcp, Self::Filters, Self::Plugins, Self::Skills, Self::Revocations]
             .into_iter()
             .find(|kind| kind.name() == name)
             .ok_or_else(|| {
                 BeastError::Invalid(format!(
-                    "unknown manifest kind {name}; use hooks, mcp, filters, plugins, or skills"
+                    "unknown manifest kind {name}; use hooks, mcp, filters, plugins, skills, or revocations"
                 ))
             })
     }
@@ -522,6 +532,39 @@ pub struct RevocationImport {
     pub keys_already_revoked: usize,
     pub manifests_added: usize,
     pub manifests_already_revoked: usize,
+    /// What the feed's signature said when it was imported.
+    pub signature: SignatureState,
+}
+
+/// What [`export_revocations`] wrote.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RevocationExport {
+    pub feed: PathBuf,
+    pub signature_file: PathBuf,
+    pub keys: usize,
+    pub manifests: usize,
+}
+
+/// Write the workspace's revocation list to `out` as a feed and sign it with
+/// `key` (kind `revocations`, dated today), so another workspace that trusts the
+/// key can import it with [`import_revocations`]. The list is read whole first, so
+/// a damaged list is refused rather than published. An existing `out` is replaced.
+pub fn export_revocations(
+    workspace: &Path,
+    out: &Path,
+    key: &SigningKey,
+) -> Result<RevocationExport> {
+    let list = read_revoked(workspace)?;
+    let text = serde_json::to_string_pretty(&list)
+        .map_err(|error| BeastError::Other(error.to_string()))?;
+    std::fs::write(out, format!("{text}\n"))?;
+    let signature_file = sign_manifest(out, Some(ManifestKind::Revocations), key)?;
+    Ok(RevocationExport {
+        feed: out.to_path_buf(),
+        signature_file,
+        keys: list.revoked.len(),
+        manifests: list.manifests.len(),
+    })
 }
 
 /// The largest feed file read.
@@ -545,16 +588,44 @@ fn is_lower_hex(text: &str, length: usize) -> bool {
 /// reordered, and an entry for a key or manifest the workspace never used is kept
 /// (it applies if one shows up later). A feed with any entry that is not a 16-hex
 /// key id (or a 64-hex digest) is refused whole and nothing is written, and so is
-/// a feed when the existing list is damaged. The feed carries no signature in this
-/// slice: whoever can hand the user a file can revoke a key, which can only make
-/// loading stricter, never looser.
-pub fn import_revocations(workspace: &Path, feed: &Path) -> Result<RevocationImport> {
+/// a feed when the existing list is damaged.
+///
+/// The signature is checked first, before the feed is parsed (see the module
+/// notes). With `require_signature` the feed must be signed (`beast ext
+/// revoke-export`, kind `revocations`) by a trusted key that is not expired,
+/// rotated out or revoked. Without it an unsigned feed is merged, since a feed can
+/// only make loading stricter, never looser; a feed with a bad signature or one
+/// by a revoked key is still refused.
+pub fn import_revocations(
+    workspace: &Path,
+    feed: &Path,
+    require_signature: bool,
+) -> Result<RevocationImport> {
     let metadata = std::fs::metadata(feed)?;
     if !metadata.is_file() || metadata.len() > MAX_FEED_BYTES {
         return Err(BeastError::Invalid(format!(
             "{} is not a regular file of at most {MAX_FEED_BYTES} bytes",
             feed.display()
         )));
+    }
+    let signature = signature_state(workspace, feed, Some(ManifestKind::Revocations), None)?;
+    let refused = match (&signature, require_signature) {
+        (SignatureState::Trusted { .. }, _) => None,
+        (SignatureState::Unsigned, true) => Some(format!(
+            "{}: refused: the revocation feed is unsigned, and [extensions] require_signature is true. Its publisher signs it with `beast ext revoke-export`; trust the publisher's key with `beast ext trust`",
+            feed.display()
+        )),
+        (
+            SignatureState::Invalid { .. }
+            | SignatureState::Revoked { .. }
+            | SignatureState::ManifestRevoked { .. },
+            _,
+        )
+        | (_, true) => enforce_signature(workspace, feed, ManifestKind::Revocations, true).err(),
+        _ => None,
+    };
+    if let Some(reason) = refused {
+        return Err(BeastError::PermissionDenied(format!("{reason}; nothing was imported")));
     }
     let text = std::fs::read_to_string(feed)?;
     let incoming: RevokedFile = serde_json::from_str(&text).map_err(|error| {
@@ -585,7 +656,7 @@ pub fn import_revocations(workspace: &Path, feed: &Path) -> Result<RevocationImp
         manifests.push(RevokedManifest { digest, file: entry.file, reason: entry.reason });
     }
     let mut list = read_revoked(workspace)?;
-    let mut report = RevocationImport::default();
+    let mut report = RevocationImport { signature, ..RevocationImport::default() };
     for entry in keys {
         if list.revoked.iter().any(|old| old.key_id == entry.key_id) {
             report.keys_already_revoked += 1;
@@ -708,9 +779,10 @@ pub fn untrust_key(workspace: &Path, id_or_key: &str) -> Result<bool> {
 // ---- verification -------------------------------------------------------------
 
 /// What a manifest's signature says.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum SignatureState {
+    #[default]
     Unsigned,
     /// The signature file is damaged or does not match the manifest.
     Invalid {
@@ -1467,14 +1539,15 @@ mod tests {
         );
         // Both the key and the manifest are refused only after the import.
         assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).is_ok());
-        let report = import_revocations(dir.path(), &feed).unwrap();
+        let report = import_revocations(dir.path(), &feed, false).unwrap();
         assert_eq!(
             report,
             RevocationImport {
                 keys_added: 1,
                 keys_already_revoked: 2,
                 manifests_added: 1,
-                manifests_already_revoked: 0
+                manifests_already_revoked: 0,
+                signature: SignatureState::Unsigned,
             }
         );
         let keys = revoked_keys(dir.path()).unwrap();
@@ -1488,12 +1561,15 @@ mod tests {
             .unwrap_err()
             .contains("revoked (bad)"));
         // Importing it again changes nothing.
-        let again = import_revocations(dir.path(), &feed).unwrap();
+        let again = import_revocations(dir.path(), &feed, false).unwrap();
         assert_eq!((again.keys_added, again.manifests_added), (0, 0));
         assert_eq!(std::fs::read_to_string(revoked_path(dir.path())).unwrap(), after);
         // A feed that removes nothing and an empty one leave the list alone.
         let empty = feed_file(dir.path(), "{}");
-        assert_eq!(import_revocations(dir.path(), &empty).unwrap(), RevocationImport::default());
+        assert_eq!(
+            import_revocations(dir.path(), &empty, false).unwrap(),
+            RevocationImport::default()
+        );
         assert_eq!(std::fs::read_to_string(revoked_path(dir.path())).unwrap(), after);
 
         // One bad entry refuses the whole feed, including its good entries.
@@ -1506,15 +1582,125 @@ mod tests {
             "not json",
         ] {
             let feed = feed_file(dir.path(), bad);
-            assert!(import_revocations(dir.path(), &feed).is_err(), "{bad}");
+            assert!(import_revocations(dir.path(), &feed, false).is_err(), "{bad}");
             assert_eq!(std::fs::read_to_string(revoked_path(dir.path())).unwrap(), after, "{bad}");
         }
-        assert!(import_revocations(dir.path(), &dir.path().join("missing.json")).is_err());
+        assert!(import_revocations(dir.path(), &dir.path().join("missing.json"), false).is_err());
         // A damaged existing list is not overwritten by a feed.
         std::fs::write(revoked_path(dir.path()), "{not json").unwrap();
         let good = feed_file(dir.path(), r#"{"revoked": [{"key_id": "1111111111111111"}]}"#);
-        assert!(import_revocations(dir.path(), &good).is_err());
+        assert!(import_revocations(dir.path(), &good, false).is_err());
         assert_eq!(std::fs::read_to_string(revoked_path(dir.path())).unwrap(), "{not json");
+    }
+
+    /// A publisher workspace that revoked one key and one manifest, and its signed feed.
+    fn signed_feed(publisher_key: &SigningKey) -> (tempfile::TempDir, PathBuf) {
+        let publisher = tempfile::tempdir().unwrap();
+        revoke_key(publisher.path(), &"cd".repeat(8), "leaked").unwrap();
+        let hooks = publisher.path().join("hooks.toml");
+        std::fs::write(&hooks, HOOKS).unwrap();
+        revoke_manifest(publisher.path(), &hooks, Some(ManifestKind::Hooks), "bad").unwrap();
+        let out = publisher.path().join("feed.json");
+        let exported = export_revocations(publisher.path(), &out, publisher_key).unwrap();
+        assert_eq!((exported.keys, exported.manifests), (1, 1));
+        assert_eq!(exported.signature_file, signature_path(&out));
+        (publisher, out)
+    }
+
+    #[test]
+    fn a_signed_feed_is_imported_only_from_a_trusted_key_when_signatures_are_required() {
+        let publisher_key = key(31);
+        let (_publisher, feed) = signed_feed(&publisher_key);
+        let consumer = tempfile::tempdir().unwrap();
+        let list = revoked_path(consumer.path());
+
+        // Required, no trusted key yet: the good signature is not enough.
+        let error = import_revocations(consumer.path(), &feed, true).unwrap_err().to_string();
+        assert!(error.contains("not in") && error.contains("nothing was imported"), "{error}");
+        assert!(!list.exists());
+
+        // Trusted: imported, and the report says which key vouched for it.
+        trust_key(consumer.path(), &public(&publisher_key), "publisher", None).unwrap();
+        let report = import_revocations(consumer.path(), &feed, true).unwrap();
+        assert_eq!((report.keys_added, report.manifests_added), (1, 1));
+        assert!(report.signature.is_trusted());
+        assert_eq!(revoked_keys(consumer.path()).unwrap()[0].key_id, "cd".repeat(8));
+    }
+
+    #[test]
+    fn an_unsigned_or_tampered_feed_is_refused_when_required_and_a_tampered_one_always() {
+        let publisher_key = key(32);
+        let (_publisher, feed) = signed_feed(&publisher_key);
+        let consumer = tempfile::tempdir().unwrap();
+        trust_key(consumer.path(), &public(&publisher_key), "publisher", None).unwrap();
+        let list = revoked_path(consumer.path());
+
+        // Unsigned: refused when required, merged when not.
+        let unsigned = consumer.path().join("unsigned.json");
+        std::fs::copy(&feed, &unsigned).unwrap();
+        let error = import_revocations(consumer.path(), &unsigned, true).unwrap_err().to_string();
+        assert!(error.contains("unsigned") && error.contains("require_signature"), "{error}");
+        assert!(!list.exists());
+
+        // Tampered after signing: refused with the flag on or off, nothing written.
+        let tampered = consumer.path().join("tampered.json");
+        std::fs::copy(&feed, &tampered).unwrap();
+        std::fs::copy(signature_path(&feed), signature_path(&tampered)).unwrap();
+        let text = std::fs::read_to_string(&tampered).unwrap();
+        std::fs::write(&tampered, text.replace("leaked", "stale")).unwrap();
+        for require in [true, false] {
+            let error =
+                import_revocations(consumer.path(), &tampered, require).unwrap_err().to_string();
+            assert!(error.contains("does not match"), "{error}");
+        }
+        // A signature for a manifest of another kind does not vouch for a feed.
+        let as_hooks = consumer.path().join("hooks.toml");
+        std::fs::copy(&feed, &as_hooks).unwrap();
+        sign_manifest(&as_hooks, Some(ManifestKind::Hooks), &publisher_key).unwrap();
+        std::fs::copy(signature_path(&as_hooks), signature_path(&feed)).unwrap();
+        assert!(import_revocations(consumer.path(), &feed, true).is_err());
+        assert!(!list.exists());
+
+        // Not required: the unsigned feed is merged.
+        let report = import_revocations(consumer.path(), &unsigned, false).unwrap();
+        assert_eq!((report.keys_added, report.signature.is_trusted()), (1, false));
+    }
+
+    #[test]
+    fn a_feed_by_an_expired_rotated_out_or_revoked_key_is_refused() {
+        let old = key(33);
+        let (_publisher, feed) = signed_feed(&old);
+        let consumer = tempfile::tempdir().unwrap();
+        let list = revoked_path(consumer.path());
+
+        trust_key(consumer.path(), &public(&old), "old", Some("2000-01-01")).unwrap();
+        // Signed today, so a key that expired in 2000 does not vouch for it.
+        let error = import_revocations(consumer.path(), &feed, true).unwrap_err().to_string();
+        assert!(error.contains("expired"), "{error}");
+
+        trust_key(consumer.path(), &public(&old), "old", None).unwrap();
+        rotate_key(consumer.path(), &public(&old), &public(&key(34)), "new", None).unwrap();
+        let error = import_revocations(consumer.path(), &feed, true).unwrap_err().to_string();
+        assert!(error.contains("rotated out"), "{error}");
+        assert!(!list.exists());
+
+        // A revoked key is refused whether or not signatures are required.
+        revoke_key(consumer.path(), &public(&old), "stolen").unwrap();
+        for require in [true, false] {
+            let error = import_revocations(consumer.path(), &feed, require).unwrap_err();
+            assert!(error.to_string().contains("revoked (stolen)"), "{error}");
+        }
+        assert_eq!(revoked_keys(consumer.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn exporting_refuses_a_damaged_list() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(TRUST_DIR)).unwrap();
+        std::fs::write(revoked_path(dir.path()), "{not json").unwrap();
+        let out = dir.path().join("feed.json");
+        assert!(export_revocations(dir.path(), &out, &key(35)).is_err());
+        assert!(!out.exists());
     }
 
     #[cfg(unix)]

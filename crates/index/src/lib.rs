@@ -41,9 +41,10 @@
 //! longest module path that prefixes the import path; a `replace` in the
 //! importer's `go.mod` or in a `go.work`, and the `use` list of a `go.work`
 //! that holds the importer's module, are read too; a file whose `//go:build` or
-//! `// +build` constraint is off with no build tags set is left out; a module
-//! with `vendor/modules.txt` resolves outside imports through `vendor/`; see
-//! `go_resolve`): the package
+//! `// +build` constraint is off is left out, judged with the Go build tags of
+//! [`IndexOptions::go_tags`] (none by default); a module with `vendor/modules.txt`
+//! resolves outside imports through `vendor/`, and so does a `go 1.22` `go.work`
+//! with a `go work vendor` directory; see `go_resolve`): the package
 //! directory's non-test `.go` files. A call
 //! `pkg.F()` is followed to the one of them that defines `F`, and [`impact`]
 //! and [`tests_affected`] judge a Go file by its resolved imports. A Rust path
@@ -55,7 +56,11 @@
 //! one that resolves nowhere is external and reaches nothing. A stem-or-path
 //! text match is kept only for an import line that was not read that way (a
 //! file the parser could not read) and for Go without a `go.mod`. A TypeScript
-//! or JavaScript side-effect `import "./x";` is read as a module edge. A Rust `use` or `mod x;` under `#[cfg(feature = "x")]` (or inside
+//! or JavaScript side-effect `import "./x";` is read as a module edge. So is a
+//! dynamic `import("./x")` whose argument is a string literal: `const m = await
+//! import("./x")` binds `m` like `import * as m`, `const { f } = await
+//! import("./x")` is a named import, and any other use is a module edge; a
+//! computed specifier is not read. A Rust `use` or `mod x;` under `#[cfg(feature = "x")]` (or inside
 //! an inline `mod` with one) is left out when `x` is neither a default feature
 //! of the crate's own `Cargo.toml` nor turned on by a crate of the repository
 //! that depends on it; any other `#[cfg]` is kept as active and noted in
@@ -381,6 +386,8 @@ pub struct CodeIndex {
     pub go_builds: Vec<GoBuild>,
     /// Each `vendor/modules.txt` found.
     pub go_vendors: Vec<GoVendor>,
+    /// The Go build tags the index was built with ([`IndexOptions::go_tags`]).
+    pub go_tags: Vec<String>,
     /// The library crates of the `Cargo.toml` files found, so a `use` that
     /// starts with a crate's name reaches that crate's files. See [`RustCrate`].
     pub rust_crates: Vec<RustCrate>,
@@ -397,8 +404,47 @@ pub struct Boundary {
     pub forbidden_dependencies: Vec<String>,
 }
 
+/// What a caller may set when it builds an index.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexOptions {
+    /// Go build tags, as `go build -tags` takes them. A `//go:build` or
+    /// `// +build` constraint that needs one of them is on, so the file stays in
+    /// its package; with none set, a constraint on a tag that no default build sets
+    /// leaves the file out. Each tag is a Go identifier (letters, digits, `_`, `.`).
+    pub go_tags: Vec<String>,
+}
+
+impl IndexOptions {
+    /// Options whose Go tags come from `-tags` text: names separated by commas
+    /// or spaces. A name that is not a Go build tag is an error, so a typo is not
+    /// read as a tag that never matches.
+    pub fn with_go_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
+        let mut go_tags: Vec<String> = Vec::new();
+        for tag in tags.into_iter().flat_map(|text| text.split([',', ' '])) {
+            if tag.is_empty() {
+                continue;
+            }
+            if !tag.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.')) {
+                return Err(format!(
+                    "{tag:?} is not a Go build tag (letters, digits, `_` and `.`)"
+                ));
+            }
+            if !go_tags.iter().any(|known| known == tag) {
+                go_tags.push(tag.to_string());
+            }
+        }
+        go_tags.sort();
+        Ok(Self { go_tags })
+    }
+}
+
 pub fn index_path(root: &Path) -> Result<CodeIndex, String> {
-    let mut index = CodeIndex::default();
+    index_path_with(root, &IndexOptions::default())
+}
+
+/// [`index_path`] with `options`.
+pub fn index_path_with(root: &Path, options: &IndexOptions) -> Result<CodeIndex, String> {
+    let mut index = CodeIndex { go_tags: options.go_tags.clone(), ..CodeIndex::default() };
     let mut files = Vec::new();
     for entry in WalkDir::new(root).follow_links(false) {
         let entry = entry.map_err(|error| error.to_string())?;
@@ -510,7 +556,17 @@ fn text_hash(text: &str) -> u64 {
 /// cache. The result equals what [`index_path`] returns for the same tree.
 /// The hash is not a cryptographic one: a collision would keep a stale entry.
 pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIndex, String> {
-    let mut index = CodeIndex::default();
+    index_path_cached_with(root, cache, &IndexOptions::default())
+}
+
+/// [`index_path_cached`] with `options`. The cache holds each file's constraint
+/// text, not its value, so changing the Go tags needs no new cache.
+pub fn index_path_cached_with(
+    root: &Path,
+    cache: &mut IndexCache,
+    options: &IndexOptions,
+) -> Result<CachedIndex, String> {
+    let mut index = CodeIndex { go_tags: options.go_tags.clone(), ..CodeIndex::default() };
     let (mut parsed, mut reused) = (0usize, 0usize);
     let mut seen = std::collections::HashSet::new();
     let mut files = Vec::new();
@@ -758,6 +814,9 @@ fn parse_typescript_with(
         index.named_imports.extend(scan.named);
         for specifier in scan.requires {
             push_import(index, path, &format!("require({specifier:?})"));
+        }
+        for specifier in scan.dynamic_imports {
+            push_import(index, path, &format!("import({specifier:?})"));
         }
         collect_definitions_and_calls(
             path,
@@ -1268,6 +1327,8 @@ struct TypescriptScan {
     default_export: Option<DefaultExport>,
     /// The string of every `require("...")` call, bound to a name or not.
     requires: Vec<String>,
+    /// The string of every dynamic `import("...")` call, bound to a name or not.
+    dynamic_imports: Vec<String>,
 }
 
 /// The string a TypeScript string literal node holds, without quotes. A
@@ -1296,6 +1357,47 @@ fn require_specifier(call: Node<'_>, source: &[u8]) -> Option<String> {
         return None;
     }
     string_value(arguments.named_child(0)?, source)
+}
+
+/// The string a dynamic `import("...")` names when `call` is exactly that: a call
+/// of the `import` keyword whose first argument is a string literal (a second
+/// argument is the import attributes). A template string or any other
+/// expression is not read.
+fn dynamic_import_specifier(call: Node<'_>, source: &[u8]) -> Option<String> {
+    if call.kind() != "call_expression" {
+        return None;
+    }
+    if call.child_by_field_name("function")?.kind() != "import" {
+        return None;
+    }
+    let arguments = call.child_by_field_name("arguments")?;
+    if !(1..=2).contains(&arguments.named_child_count()) {
+        return None;
+    }
+    string_value(arguments.named_child(0)?, source)
+}
+
+/// `(name, local)` of each plain entry of an object destructuring pattern:
+/// `{ a, b: c }` is `("a", "a")` and `("b", "c")`. A rest element, a nested
+/// pattern and a default value are skipped.
+fn pattern_names(pattern: Node<'_>, source: &[u8]) -> Vec<(String, String)> {
+    let mut cursor = pattern.walk();
+    pattern
+        .named_children(&mut cursor)
+        .filter_map(|entry| match entry.kind() {
+            "shorthand_property_identifier_pattern" => {
+                node_text(entry, source).map(|name| (name.clone(), name))
+            }
+            "pair_pattern" => {
+                let key = entry.child_by_field_name("key")?;
+                let value = entry.child_by_field_name("value")?;
+                (key.kind() == "property_identifier" && value.kind() == "identifier")
+                    .then(|| Some((node_text(key, source)?, node_text(value, source)?)))
+                    .flatten()
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The name an `export default` statement exports, when it is a function, a
@@ -1366,7 +1468,13 @@ fn scan_named(
 /// `const x = require("./x")` or `import x = require("./x")` binds `x`
 /// ([`BindingKind::TsRequire`]). A named import binds no module (it is a
 /// [`NamedImport`], as are `export { a } from` and `export * from`), and neither
-/// does a destructuring `require`. The default export is recorded for the
+/// does a destructuring `require`. A dynamic `import("./x")` whose argument is a
+/// string literal is read like this: `const m = await import("./x")` binds `m`
+/// ([`BindingKind::TsNamespace`]), `const { f, g: h } = await import("./x")` is
+/// a named import of `f` and `g`, and any other use (a bare call, `.then`, an
+/// unnamed `await`, a destructuring with no plain entry) is a
+/// [`NamedKind::SideEffect`] edge. A computed or template specifier is not
+/// read. The default export is recorded for the
 /// `export default` statement at any depth; a file with two keeps the first.
 fn typescript_import_scan(path: &str, root: Node<'_>, source: &[u8]) -> TypescriptScan {
     let mut scan = TypescriptScan {
@@ -1374,7 +1482,10 @@ fn typescript_import_scan(path: &str, root: Node<'_>, source: &[u8]) -> Typescri
         named: Vec::new(),
         default_export: None,
         requires: Vec::new(),
+        dynamic_imports: Vec::new(),
     };
+    // The `import()` calls a declaration above already bound to a name.
+    let mut bound_calls: HashSet<usize> = HashSet::new();
     let bind = |scan: &mut TypescriptScan, local: Option<String>, spec: Option<String>, kind| {
         if let (Some(local), Some(spec)) = (local, spec) {
             scan.bindings.push(ImportBinding {
@@ -1459,10 +1570,59 @@ fn typescript_import_scan(path: &str, root: Node<'_>, source: &[u8]) -> Typescri
             if let (Some(name), Some(required)) = (name, required) {
                 bind(&mut scan, node_text(name, source), Some(required), BindingKind::TsRequire);
             }
+            // `const m = await import("./x")` and `const { f } = await import("./x")`.
+            let awaited = node
+                .child_by_field_name("value")
+                .filter(|value| value.kind() == "await_expression")
+                .and_then(|value| value.named_child(0));
+            let imported =
+                awaited.and_then(|call| Some((call, dynamic_import_specifier(call, source)?)));
+            if let (Some((call, spec)), Some(target)) = (imported, node.child_by_field_name("name"))
+            {
+                match target.kind() {
+                    "identifier" => {
+                        bind(
+                            &mut scan,
+                            node_text(target, source),
+                            Some(spec),
+                            BindingKind::TsNamespace,
+                        );
+                        bound_calls.insert(call.id());
+                    }
+                    "object_pattern" => {
+                        let names = pattern_names(target, source);
+                        if !names.is_empty() {
+                            bound_calls.insert(call.id());
+                        }
+                        for (name, local) in names {
+                            scan_named(
+                                &mut scan,
+                                path,
+                                (Some(local), name),
+                                Some(spec.clone()),
+                                NamedKind::Import,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         "call_expression" => {
             if let Some(required) = require_specifier(node, source) {
                 scan.requires.push(required);
+            }
+            if let Some(spec) = dynamic_import_specifier(node, source) {
+                scan.dynamic_imports.push(spec.clone());
+                if !bound_calls.contains(&node.id()) {
+                    scan_named(
+                        &mut scan,
+                        path,
+                        (None, String::new()),
+                        Some(spec),
+                        NamedKind::SideEffect,
+                    );
+                }
             }
         }
         "export_statement" => {
@@ -7297,6 +7457,84 @@ fn checks(f: &mut String, value: Option<i32>) {
             .iter()
             .all(|import| import.kind != super::NamedKind::SideEffect
                 || (import.local.is_none() && import.name.is_empty())));
+    }
+
+    #[test]
+    fn a_dynamic_import_with_a_string_literal_is_a_module_edge_that_callers_and_impact_follow() {
+        let dir = workspace(&[
+            ("web/util.ts", "export function f() {}\nexport function g() {}\n"),
+            ("web/other.ts", "export function f() {}\n"),
+            (
+                "web/ns.ts",
+                "export async function run() {\n  const m = await import(\"./util\");\n  m.f();\n}\n",
+            ),
+            (
+                "web/named.ts",
+                "export async function run() {\n  const { f: h, g } = await import(\"./util\");\n  h();\n  g();\n}\n",
+            ),
+            ("web/lazy.ts", "export const load = () => import(\"./util\").then((m) => m.g());\n"),
+            (
+                "web/computed.ts",
+                "export const a = (n: string) => import(n);\nexport const b = () => import(`./util`);\nexport const c = () => import(\"lodash\");\n",
+            ),
+            (
+                "web/util.test.ts",
+                "test(\"loads\", async () => {\n  await import(\"./util\");\n});\n",
+            ),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        // `m` binds the module like `import * as m`, so `m.f()` reaches util.ts and
+        // not the other file that also defines `f`; so do the destructured names.
+        assert_eq!(resolved_binding(&index, "web/ns.ts", "m"), Some("web/util.ts".into()));
+        let callers = callers_of(&index, "f");
+        assert!(
+            callers
+                .iter()
+                .any(|hit| hit.starts_with("web/ns.ts:3 f") && hit.contains("web/util.ts")),
+            "{callers:?}"
+        );
+        assert!(
+            callers
+                .iter()
+                .any(|hit| hit.starts_with("web/named.ts:3 f") && hit.contains("web/util.ts")),
+            "{callers:?}"
+        );
+        assert!(callers.iter().all(|hit| !hit.contains("web/other.ts")), "{callers:?}");
+        let callers = callers_of(&index, "g");
+        assert!(
+            callers
+                .iter()
+                .any(|hit| hit.starts_with("web/named.ts:4 g") && hit.contains("web/util.ts")),
+            "{callers:?}"
+        );
+        // Every file that imports util.ts dynamically is in its impact; other.ts has none.
+        let mut reached = impact(&index, "web/util.ts");
+        reached.sort();
+        assert_eq!(reached, ["web/lazy.ts", "web/named.ts", "web/ns.ts", "web/util.test.ts"]);
+        assert!(impact(&index, "web/other.ts").is_empty());
+        let tests = selected(&dir, &["web/util.ts"]);
+        assert!(tests.iter().any(|(name, ..)| name.starts_with("web/util.test.ts")), "{tests:?}");
+        // The unbound uses are module edges; a computed or template specifier is not
+        // read, and a package stays external.
+        let mut edges: Vec<_> = index
+            .named_imports
+            .iter()
+            .filter(|import| import.kind == super::NamedKind::SideEffect)
+            .map(|import| (import.file.as_str(), import.spec.as_str(), import.resolved.as_deref()))
+            .collect();
+        edges.sort_by_key(|(file, ..)| *file);
+        assert_eq!(
+            edges,
+            [
+                ("web/computed.ts", "lodash", None),
+                ("web/lazy.ts", "./util", Some("web/util.ts")),
+                ("web/util.test.ts", "./util", Some("web/util.ts")),
+            ]
+        );
+        assert!(index
+            .imports
+            .iter()
+            .any(|edge| edge.from == "web/lazy.ts" && edge.target == "import(\"./util\")"));
     }
 
     #[test]

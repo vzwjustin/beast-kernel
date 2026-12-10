@@ -2585,7 +2585,8 @@ enum ExtAction {
         /// The NAME of an environment variable that holds the private key.
         #[arg(long)]
         key_env: Option<String>,
-        /// hooks, mcp, filters, plugins, or skills. Inferred from the path when omitted.
+        /// hooks, mcp, filters, plugins, skills, or revocations. Inferred from the
+        /// path when omitted (never for a revocation feed; use `revoke-export`).
         #[arg(long)]
         kind: Option<String>,
     },
@@ -2641,8 +2642,24 @@ enum ExtAction {
     },
     /// Merge an offline revocation feed (a JSON file you downloaded, with
     /// `revoked` key ids and `manifests` digests) into `.beast/trust/revoked.json`.
-    /// Only adds; a malformed feed is refused whole. The feed is not signed.
+    /// Only adds; a malformed feed is refused whole. The feed's signature
+    /// (`<file>.sig`, from `revoke-export`) is checked against the trust list:
+    /// with `[extensions] require_signature = true` an unsigned or tampered feed,
+    /// or one by an untrusted key, is refused; with it off an unsigned feed is
+    /// merged but a bad signature or a revoked signing key still refuses it.
     RevokeImport { file: PathBuf },
+    /// Write this workspace's revocation list to `out` as a feed and sign it
+    /// (`<out>.sig`, kind `revocations`, dated today) so another workspace that
+    /// trusts the key can run `revoke-import`. The private key comes from a
+    /// mode-600 file or from an environment variable you name.
+    RevokeExport {
+        out: PathBuf,
+        #[arg(long, conflicts_with = "key_env", required_unless_present = "key_env")]
+        key_file: Option<PathBuf>,
+        /// The NAME of an environment variable that holds the private key.
+        #[arg(long)]
+        key_env: Option<String>,
+    },
     /// List trusted keys and the signature state of each manifest.
     List,
     /// Convert a `.mcp.json` file to `.beast/mcp.toml` entries. Shows a preview
@@ -2704,7 +2721,25 @@ fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel:
             print_value(json, &serde_json::json!({"revoked_manifest": digest}));
         }
         ExtAction::RevokeImport { file } => {
-            let report = beast_runtime::import_revocations(workspace, &file)?;
+            // No config file is the default (not required); a config that cannot be
+            // read is an error, so a typo never turns the requirement off.
+            let require = if workspace.join(".beast/config.toml").exists() {
+                BeastConfig::load(workspace)?.extensions.require_signature
+            } else {
+                false
+            };
+            let report = beast_runtime::import_revocations(workspace, &file, require)?;
+            print_value(json, &report);
+        }
+        ExtAction::RevokeExport { out, key_file, key_env } => {
+            let key = match (key_file, key_env) {
+                (Some(path), _) => beast_runtime::load_signing_key_file(&path)?,
+                (None, Some(name)) => beast_runtime::load_signing_key_env(&name)?,
+                (None, None) => {
+                    return Err(BeastError::Invalid("give --key-file or --key-env".into()))
+                }
+            };
+            let report = beast_runtime::export_revocations(workspace, &out, &key)?;
             print_value(json, &report);
         }
         ExtAction::Untrust { key } => {

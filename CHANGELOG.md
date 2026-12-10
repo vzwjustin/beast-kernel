@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Extensions: `ext revoke-export` writes and signs a revocation feed and `ext revoke-import` verifies it against the trust list (required with `require_signature`; a bad signature is always refused). Index: Go `-tags` from `[index] go_tags`, `go.work` vendor directories, and TS/JS dynamic `import("./x")` edges. Not done: fetching or versioning a feed, a `-tags` CLI flag, and a run on a real Go repository.
 - Linux app: the subscriptions read has its own slot, so changing the workspace while a task runs no longer stops the task. The task keeps running in its old folder and its chip names that folder; a workspace change drops the old folder's session snapshot so the task's session is not looked for in the new one.
 - Fix: a cancelled worker job stops its running command at once. The shell tool, the end-of-run contract command runner and the measured test commands now honour the run's stop flag; before, a cancel waited for the command or the shell tool's 20 second limit.
 - Batch: merge, compete, bisect, extensions, imports, debugging and the Linux app.
