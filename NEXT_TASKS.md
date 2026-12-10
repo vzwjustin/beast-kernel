@@ -59,3 +59,4 @@ Do not start a swarm, a vector database, or a Kubernetes runner for these tasks.
 54. Give each agent worktree its own target dir or fix the shared-target collision (cargo hashes crates by workspace-relative path, so parallel worktrees overwrite each other's artifacts and `package_writes_a_reproducible_archive` can fail).
 55. Linux app: run it with Orca on a real desktop, under Wayland and a real portal; run git off the UI thread and persist the theme choice; make `beast sbom` and `package --licenses` list only the crates the `beast` binary contains.
 56. Genome and eval: npm member without a `name` falls back to the folder name; a second independent labeller and compound-word splitting for the code-search eval; reading TS side-effect imports as edges.
+57. Give workers serve/register/submit a page that never shows the shared secret; run tools in their own job slot so a tool does not cancel a chat task; add a Stop click test under Xvfb.
