@@ -1245,24 +1245,25 @@ async fn settle_all(
                 let unverified = state == AgentState::Done
                     && parent.env.request.task_graph.is_some()
                     && report.status != TaskStatus::Verified;
-                let mut outcome = Settled {
-                    satisfied: state == AgentState::Done && !unverified,
-                    why_not: if unverified {
-                        format!(
+                let mut outcome =
+                    Settled {
+                        satisfied: state == AgentState::Done && !unverified,
+                        why_not: if unverified {
+                            format!(
                             "ended done but no contract check passed for it (status {}, verdict \
                              {}{})",
                             crate::status_name(&report.status),
                             report.verdict,
                             if child.contract.is_none() { "; the task has no contract" } else { "" }
                         )
-                    } else {
-                        format!("ended {state} (status {})", crate::status_name(&report.status))
-                    },
-                    state: state.to_string(),
-                    changes: "none".into(),
-                    summary: cap(&redact(&report.assistant_text), DEP_SUMMARY_CHARS),
-                    applied: None,
-                };
+                        } else {
+                            format!("ended {state} (status {})", crate::status_name(&report.status))
+                        },
+                        state: state.to_string(),
+                        changes: "none".into(),
+                        summary: cap(&redact(&report.assistant_text), DEP_SUMMARY_CHARS),
+                        applied: None,
+                    };
                 match &change {
                     Change::Applied(files) => {
                         outcome.changes = format!("applied to the workspace: {}", file_list(files));
