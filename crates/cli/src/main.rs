@@ -2465,6 +2465,21 @@ enum ExtAction {
         key: String,
         #[arg(long, default_value = "")]
         label: String,
+        /// Trust the key through this day (YYYY-MM-DD, UTC); after it a manifest it signed is refused.
+        #[arg(long)]
+        expires: Option<String>,
+    },
+    /// Trust a new key and mark a trusted one as rotated out: a manifest the old
+    /// key signed is refused, and the reason names the new key.
+    Rotate {
+        /// The key being replaced: its id or public key.
+        old: String,
+        /// The new public key (hex, or a file holding it).
+        new: String,
+        #[arg(long, default_value = "")]
+        label: String,
+        #[arg(long)]
+        expires: Option<String>,
     },
     /// Remove a key from the trust list by id or public key.
     Untrust { key: String },
@@ -2472,6 +2487,15 @@ enum ExtAction {
     /// on, even if the key is in the trust list. Recorded in `.beast/trust/revoked.json`.
     Revoke {
         key: String,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Revoke one manifest, signed or not: it is refused from now on, even with
+    /// `require_signature` off. Editing it makes it a different manifest.
+    RevokeManifest {
+        manifest: PathBuf,
+        #[arg(long)]
+        kind: Option<String>,
         #[arg(long, default_value = "")]
         reason: String,
     },
@@ -2519,10 +2543,21 @@ fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel:
             print_value(json, &state);
             return Ok(u8::from(!state.is_trusted()));
         }
-        ExtAction::Trust { key, label } => {
+        ExtAction::Trust { key, label, expires } => {
             let key = std::fs::read_to_string(&key).unwrap_or(key);
-            let id = beast_runtime::trust_key(workspace, &key, &label)?;
-            print_value(json, &serde_json::json!({"trusted": id}));
+            let id = beast_runtime::trust_key(workspace, &key, &label, expires.as_deref())?;
+            print_value(json, &serde_json::json!({"trusted": id, "expires": expires}));
+        }
+        ExtAction::Rotate { old, new, label, expires } => {
+            let new = std::fs::read_to_string(&new).unwrap_or(new);
+            let (rotated_out, trusted) =
+                beast_runtime::rotate_key(workspace, &old, &new, &label, expires.as_deref())?;
+            print_value(json, &serde_json::json!({"rotated_out": rotated_out, "trusted": trusted}));
+        }
+        ExtAction::RevokeManifest { manifest, kind, reason } => {
+            let digest =
+                beast_runtime::revoke_manifest(workspace, &manifest, kind_of(kind)?, &reason)?;
+            print_value(json, &serde_json::json!({"revoked_manifest": digest}));
         }
         ExtAction::Untrust { key } => {
             let removed = beast_runtime::untrust_key(workspace, &key)?;
@@ -2539,7 +2574,14 @@ fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel:
                 .unwrap_or(false);
             let keys: Vec<_> = beast_runtime::trusted_keys(workspace)
                 .into_iter()
-                .map(|key| serde_json::json!({"id": key.id(), "label": key.label}))
+                .map(|key| {
+                    serde_json::json!({
+                        "id": key.id(),
+                        "label": key.label,
+                        "expires": key.expires,
+                        "rotated_to": key.rotated_to,
+                    })
+                })
                 .collect();
             print_value(
                 json,
@@ -2547,6 +2589,7 @@ fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel:
                     "require_signature": require,
                     "trusted_keys": keys,
                     "revoked_keys": beast_runtime::revoked_keys(workspace)?,
+                    "revoked_manifests": beast_runtime::revoked_manifests(workspace)?,
                     "manifests": beast_runtime::list_manifests(workspace),
                 }),
             );

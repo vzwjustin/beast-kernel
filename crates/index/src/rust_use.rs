@@ -26,7 +26,8 @@ pub struct RustUse {
     pub glob: bool,
     pub public: bool,
     pub nested: bool,
-    /// The predicate of each `#[cfg(...)]` directly above the declaration.
+    /// The predicate of each `#[cfg(...)]` directly above the declaration, then
+    /// those of the inline `mod` blocks around it.
     pub cfg: Vec<String>,
 }
 
@@ -80,7 +81,7 @@ pub(crate) fn collect(path: &str, source: &[u8], node: Node<'_>, index: &mut Cod
                     glob,
                     public,
                     nested,
-                    cfg: cfg_predicates(node, source),
+                    cfg: item_cfg(node, source),
                 });
             }
         }
@@ -105,11 +106,25 @@ pub(crate) fn collect(path: &str, source: &[u8], node: Node<'_>, index: &mut Cod
                 name,
                 path_attr,
                 line: node_line(node),
-                cfg: cfg_predicates(node, source),
+                cfg: item_cfg(node, source),
             });
         }
         _ => {}
     }
+}
+
+/// The predicates that gate `node`: its own `#[cfg(...)]` attributes, then
+/// those of each inline `mod { ... }` it is inside, innermost first.
+fn item_cfg(node: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut found = cfg_predicates(node, source);
+    let mut parent = node.parent();
+    while let Some(ancestor) = parent {
+        if ancestor.kind() == "mod_item" {
+            found.extend(cfg_predicates(ancestor, source));
+        }
+        parent = ancestor.parent();
+    }
+    found
 }
 
 /// The predicate of each `#[cfg(...)]` attribute directly above `node`

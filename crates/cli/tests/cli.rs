@@ -1210,6 +1210,74 @@ fn go_imports_resolve_through_go_mod_for_callers_impact_and_tests_for() {
     );
 }
 
+/// Write `files` under `root` and return a function that lists, sorted, the
+/// files `beast graph --impact <file>` reports.
+fn impact_of(root: &std::path::Path, files: &[(&str, &str)]) -> impl Fn(&str) -> Vec<String> {
+    for (path, text) in files {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    let root = root.to_path_buf();
+    move |file: &str| {
+        let mut found: Vec<String> = json_of(&beast(&root, &["graph", "--impact", file, "--json"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect();
+        found.sort();
+        found
+    }
+}
+
+#[test]
+fn go_replace_go_work_and_build_tags_decide_which_files_an_import_reaches() {
+    let dir = tempfile::tempdir().unwrap();
+    let import = |paths: &[&str]| {
+        let imports: String = paths.iter().map(|path| format!("\t\"{path}\"\n")).collect();
+        format!("package main\n\nimport (\n{imports})\n")
+    };
+    let util = "package util\n\nfunc F() {}\n";
+    let impact = impact_of(
+        dir.path(),
+        &[
+            (
+                "go.work",
+                "go 1.22\nuse (\n\t./app\n\t./lib\n)\nreplace example.com/ext => ./third/ext\n",
+            ),
+            ("app/go.mod", "module example.com/app\n"),
+            (
+                "app/main.go",
+                &import(&[
+                    "example.com/lib/util",
+                    "example.com/other/util",
+                    "example.com/ext/util",
+                ]),
+            ),
+            ("lib/go.mod", "module example.com/lib\n"),
+            ("lib/util/util.go", util),
+            ("lib/util/gen.go", "//go:build ignore\n\npackage util\n\nfunc Gen() {}\n"),
+            ("other/go.mod", "module example.com/other\n"),
+            ("other/util/util.go", util),
+            ("third/ext/util/util.go", util),
+            ("svc/go.mod", "module example.com/svc\n\nreplace example.com/dep => ../dep\n"),
+            ("svc/main.go", &import(&["example.com/dep/util"])),
+            ("dep/util/util.go", util),
+        ],
+    );
+    // The workspace module, a `go.work` replace, and a `go.mod` replace each resolve.
+    assert_eq!(impact("lib/util/util.go"), vec!["app/main.go"]);
+    assert_eq!(impact("third/ext/util/util.go"), vec!["app/main.go"]);
+    assert_eq!(impact("dep/util/util.go"), vec!["svc/main.go"]);
+    // A module the workspace does not `use` does not resolve from inside it.
+    assert_eq!(impact("other/util/util.go"), Vec::<String>::new());
+    // A file the build tags leave out is not part of the package, and a note says so.
+    assert_eq!(impact("lib/util/gen.go"), Vec::<String>::new());
+    let notes = stderr_of(&beast(dir.path(), &["graph", "--impact", "lib/util/gen.go", "--json"]));
+    assert!(notes.contains("lib/util/gen.go: left out of its Go package"), "{notes}");
+}
+
 #[test]
 fn graph_impact_ignores_a_python_import_that_only_contains_the_stem_in_its_text() {
     let dir = tempfile::tempdir().unwrap();
@@ -1278,6 +1346,36 @@ fn rust_cfg_gated_use_and_mod_are_skipped_only_when_a_default_feature_decides_it
     // The enabled variant is still followed.
     let on = beast(dir.path(), &["graph", "--impact", "src/on.rs", "--json"]);
     assert_eq!(json_of(&on), serde_json::json!(["src/user.rs"]));
+}
+
+#[test]
+fn rust_cfg_follows_a_dependents_features_and_an_enclosing_inline_mod() {
+    let dir = tempfile::tempdir().unwrap();
+    let impact = impact_of(
+        dir.path(),
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"core\", \"app\"]\n"),
+            ("core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\n\n[features]\ndefault = []\nextra = []\nnever = []\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[features]\nunused = []\n\n[dependencies]\ncore = { path = \"../core\", features = [\"extra\"] }\n"),
+            (
+                "core/src/lib.rs",
+                "#[cfg(feature = \"extra\")]\nmod extra;\n#[cfg(feature = \"never\")]\nmod never;\n#[cfg(feature = \"never\")]\nmod wrapped {\n    use crate::extra::e;\n}\n",
+            ),
+            ("core/src/extra.rs", "pub fn e() {}\n"),
+            ("core/src/never.rs", "pub fn n() {}\n"),
+        ],
+    );
+    // `extra` is not a default feature of `core`, but `app` turns it on.
+    assert_eq!(impact("core/src/extra.rs"), vec!["core/src/lib.rs"]);
+    assert_eq!(impact("core/src/never.rs"), Vec::<String>::new());
+    // The `use` inside the inline `mod` that `never` gates off does not reach `extra.rs`.
+    let notes =
+        stderr_of(&beast(dir.path(), &["graph", "--impact", "core/src/extra.rs", "--json"]));
+    assert!(
+        notes.contains("core/src/lib.rs:7: skipped use under #[cfg(feature = \"never\")]"),
+        "{notes}"
+    );
+    assert!(!notes.contains("lib.rs:2: skipped"), "{notes}");
 }
 
 /// A workspace with a Python package, a TypeScript directory and a Rust crate
@@ -6815,6 +6913,95 @@ fn require_signature_refuses_one_skill_alone_and_a_revoked_key_refuses_its_skill
     assert!(!beast(dir.path(), &["ext", "trust", &public]).status.success());
     let state = json_of(&beast(dir.path(), &["ext", "list", "--json"]));
     assert_eq!(state["revoked_keys"][0]["reason"], "leaked");
+}
+
+#[cfg(unix)]
+#[test]
+fn ext_revokes_one_manifest_with_signatures_optional_and_expires_and_rotates_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let skills = dir.path().join(".beast/skills");
+    std::fs::create_dir_all(&skills).unwrap();
+    for name in ["good", "bad"] {
+        std::fs::write(
+            skills.join(format!("{name}.toml")),
+            format!("name = \"{name}\"\ninstructions = \"x\"\nrequested = [\"read_file\"]\n"),
+        )
+        .unwrap();
+    }
+    // `require_signature` is off: both unsigned skills load.
+    let listed = json_of(&beast(dir.path(), &["skills", "--json"]));
+    assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
+    // Revoking one manifest refuses it alone, and `ext verify` and `ext list` say why.
+    let bad = skills.join("bad.toml");
+    let revoke = beast(
+        dir.path(),
+        &["ext", "revoke-manifest", bad.to_str().unwrap(), "--reason", "wrong", "--json"],
+    );
+    assert!(revoke.status.success(), "{}", String::from_utf8_lossy(&revoke.stderr));
+    let listed = json_of(&beast(dir.path(), &["skills", "--json"]));
+    assert_eq!(listed[0]["name"], "good", "{listed}");
+    assert!(listed.to_string().contains("this manifest is revoked (wrong)"), "{listed}");
+    let (ok, body) = ext_state(dir.path(), &bad, &[]);
+    assert!(!ok && body.contains("manifest_revoked"), "{body}");
+    let state = json_of(&beast(dir.path(), &["ext", "list", "--json"]));
+    assert_eq!(state["revoked_manifests"][0]["reason"], "wrong");
+
+    // A key trusted until a past day is refused with that day once signatures are required.
+    let key = dir.path().join("a.key");
+    let public =
+        json_of(&beast(dir.path(), &["ext", "keygen", "--out", key.to_str().unwrap(), "--json"]))
+            ["public_key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let good = skills.join("good.toml");
+    let sign = |key: &std::path::Path| {
+        assert!(beast(
+            dir.path(),
+            &["ext", "sign", good.to_str().unwrap(), "--key-file", key.to_str().unwrap()]
+        )
+        .status
+        .success());
+    };
+    sign(&key);
+    assert!(!beast(dir.path(), &["ext", "trust", &public, "--expires", "soon"]).status.success());
+    assert!(beast(dir.path(), &["ext", "trust", &public, "--expires", "2000-01-01"])
+        .status
+        .success());
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("require_signature = false", "require_signature = true"))
+        .unwrap();
+    let listed = json_of(&beast(dir.path(), &["skills", "--json"]));
+    assert!(listed.to_string().contains("trust expired on 2000-01-01"), "{listed}");
+    let (ok, body) = ext_state(dir.path(), &good, &[]);
+    assert!(!ok && body.contains("expired"), "{body}");
+
+    // Trusting it again with a later day works; rotating it out refuses it, naming the new key.
+    assert!(beast(dir.path(), &["ext", "trust", &public, "--expires", "2999-12-31"])
+        .status
+        .success());
+    assert!(ext_state(dir.path(), &good, &[]).0);
+    let new_key = dir.path().join("b.key");
+    let new_public = json_of(&beast(
+        dir.path(),
+        &["ext", "keygen", "--out", new_key.to_str().unwrap(), "--json"],
+    ))["public_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rotated = json_of(&beast(dir.path(), &["ext", "rotate", &public, &new_public, "--json"]));
+    let new_id = rotated["trusted"].as_str().unwrap().to_string();
+    let (ok, body) = ext_state(dir.path(), &good, &[]);
+    assert!(!ok && body.contains("rotated_out") && body.contains(&new_id), "{body}");
+    let listed = json_of(&beast(dir.path(), &["skills", "--json"]));
+    assert!(listed.to_string().contains("rotated out in favour of key"), "{listed}");
+    // Signing again with the new key is trusted.
+    sign(&new_key);
+    assert!(ext_state(dir.path(), &good, &[]).0);
+    let state = json_of(&beast(dir.path(), &["ext", "list", "--json"]));
+    assert_eq!(state["trusted_keys"].as_array().unwrap().len(), 2, "{state}");
 }
 
 #[cfg(unix)]

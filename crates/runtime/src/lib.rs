@@ -109,9 +109,9 @@ pub use engine::{
 };
 pub use ext::{
     enforce_signature, generate_key, import_mcp_json, list_manifests, load_mcp_servers,
-    load_signing_key_env, load_signing_key_file, mcp_server_for, revoke_key, revoked_keys,
-    sign_manifest, signature_state, trust_key, trusted_keys, untrust_key, write_imported,
-    ManifestKind, McpServerEntry,
+    load_signing_key_env, load_signing_key_file, mcp_server_for, revoke_key, revoke_manifest,
+    revoked_keys, revoked_manifests, rotate_key, sign_manifest, signature_state, trust_key,
+    trusted_keys, untrust_key, write_imported, ManifestKind, McpServerEntry,
 };
 pub use mcp::{
     mcp_call_tool, mcp_call_tool_with_env, mcp_list_tools, mcp_list_tools_with_env, McpCall,
@@ -194,8 +194,10 @@ pub struct BeastConfig {
 ///
 /// With it set, the loaders refuse a hook set, MCP server file, filter pack,
 /// plugin manifest, or skill that is unsigned or signed by a key that is not
-/// in `.beast/trust/`. A signature proves origin, not safety: a loaded
-/// manifest is still held to the policy. Off by default.
+/// in `.beast/trust/`, or by a key whose trust has expired or been rotated out.
+/// A signature proves origin, not safety: a loaded manifest is still held to
+/// the policy. Off by default. A revoked key or a revoked manifest
+/// (`beast ext revoke`, `beast ext revoke-manifest`) is refused either way.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionsConfig {

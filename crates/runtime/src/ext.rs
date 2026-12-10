@@ -16,17 +16,26 @@
 //!
 //! A key can be revoked: `.beast/trust/revoked.json` lists key ids, and a
 //! signature by a revoked key is refused whether or not the key is trusted
-//! (see [`revoke_key`]). The list is read on every check and an unreadable one
-//! refuses, so a damaged file does not let a revoked key through.
+//! (see [`revoke_key`]). One manifest can be revoked on its own by the digest of
+//! its signed bytes (see [`revoke_manifest`]), signed or not. Revocations apply
+//! even when `[extensions] require_signature` is off. The list is read on every
+//! check and an unreadable one refuses, so a damaged file does not let a revoked
+//! key through.
 //!
-//! Not covered: key rotation, timestamps (a signature has no expiry), and a WASM
-//! runtime.
+//! A trusted key can carry an expiry date and can be rotated out for a new key
+//! (see [`rotate_key`]). An expired or rotated-out key is no longer trusted: with
+//! `require_signature` on, a manifest it signed is refused and the reason names
+//! the date or the new key. These two checks are about trust in the key, so they
+//! apply only when a trusted signature is required.
+//!
+//! Not covered: timestamps inside a signature (a key's expiry is judged when the
+//! manifest is loaded, not when it was signed), and a WASM runtime.
 
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use beast_kernel::{redact, sha256_hex, BeastError, Capability, Policy, Result};
+use beast_kernel::{now_rfc3339, redact, sha256_hex, BeastError, Capability, Policy, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
@@ -270,6 +279,38 @@ pub struct TrustedKey {
     pub public_key: String,
     #[serde(default)]
     pub label: String,
+    /// Last day (`YYYY-MM-DD`, UTC) the key is trusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+    /// The id of the key that replaced this one; set by [`rotate_key`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated_to: Option<String>,
+}
+
+/// Whether `text` is a calendar date written `YYYY-MM-DD`.
+fn valid_date(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('-').collect();
+    let [year, month, day] = parts[..] else { return false };
+    let number = |part: &str, width: usize| {
+        if part.len() == width && part.bytes().all(|byte| byte.is_ascii_digit()) {
+            part.parse::<u32>().ok()
+        } else {
+            None
+        }
+    };
+    let (Some(year), Some(month), Some(day)) = (number(year, 4), number(month, 2), number(day, 2))
+    else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day)
 }
 
 impl TrustedKey {
@@ -310,33 +351,97 @@ pub struct RevokedKey {
     pub reason: String,
 }
 
+/// One revoked manifest: the SHA-256 of its signed bytes (the kind and the
+/// content with LF line ends), so the same text revoked as another kind, or
+/// changed, is a different manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokedManifest {
+    pub digest: String,
+    /// The file name when it was revoked; for the reader, not matched.
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RevokedFile {
     #[serde(default)]
     revoked: Vec<RevokedKey>,
+    #[serde(default)]
+    manifests: Vec<RevokedManifest>,
 }
 
 fn revoked_path(workspace: &Path) -> PathBuf {
     workspace.join(TRUST_DIR).join("revoked.json")
 }
 
-/// The revoked keys. No file is an empty list; a file that cannot be read or
-/// parsed is an error, so that it is never read as an empty list.
-pub fn revoked_keys(workspace: &Path) -> Result<Vec<RevokedKey>> {
+/// The whole revocation list. No file is an empty list; a file that cannot be
+/// read or parsed is an error, so that it is never read as an empty list.
+fn read_revoked(workspace: &Path) -> Result<RevokedFile> {
     let path = revoked_path(workspace);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RevokedFile::default())
+        }
         Err(error) => return Err(error.into()),
     };
-    let file: RevokedFile = serde_json::from_str(&text).map_err(|error| {
+    serde_json::from_str(&text).map_err(|error| {
         BeastError::Invalid(format!(
-            "{}: {error}; keys are refused until it is fixed",
+            "{}: {error}; keys and manifests are refused until it is fixed",
             path.display()
         ))
-    })?;
-    Ok(file.revoked)
+    })
+}
+
+fn write_revoked(workspace: &Path, file: &RevokedFile) -> Result<()> {
+    std::fs::create_dir_all(workspace.join(TRUST_DIR))?;
+    let text =
+        serde_json::to_string_pretty(file).map_err(|error| BeastError::Other(error.to_string()))?;
+    std::fs::write(revoked_path(workspace), format!("{text}\n"))?;
+    Ok(())
+}
+
+/// The revoked keys; see [`read_revoked`] for how a bad file reads.
+pub fn revoked_keys(workspace: &Path) -> Result<Vec<RevokedKey>> {
+    Ok(read_revoked(workspace)?.revoked)
+}
+
+/// The revoked manifests; see [`read_revoked`] for how a bad file reads.
+pub fn revoked_manifests(workspace: &Path) -> Result<Vec<RevokedManifest>> {
+    Ok(read_revoked(workspace)?.manifests)
+}
+
+/// The digest [`revoke_manifest`] records for `manifest`.
+fn manifest_digest(manifest: &Path, kind: ManifestKind) -> Result<String> {
+    Ok(sha256_hex(&canonical_bytes(kind, &std::fs::read(manifest)?)))
+}
+
+/// Revoke one manifest, signed or not: it is refused from now on whatever key
+/// signed it and whether or not `require_signature` is on. Editing the manifest
+/// makes it a different one. Returns the digest; revoking twice keeps the first
+/// entry.
+pub fn revoke_manifest(
+    workspace: &Path,
+    manifest: &Path,
+    kind: Option<ManifestKind>,
+    reason: &str,
+) -> Result<String> {
+    let digest = manifest_digest(manifest, kind_for(manifest, kind)?)?;
+    let mut file = read_revoked(workspace)?;
+    if !file.manifests.iter().any(|entry| entry.digest == digest) {
+        let name = manifest.file_name().map(|name| name.to_string_lossy().to_string());
+        file.manifests.push(RevokedManifest {
+            digest: digest.clone(),
+            file: name.unwrap_or_default(),
+            reason: reason.to_string(),
+        });
+        write_revoked(workspace, &file)?;
+    }
+    Ok(digest)
 }
 
 /// Revoke a key by id or by its public key in hex. A signature by it is refused
@@ -352,34 +457,92 @@ pub fn revoke_key(workspace: &Path, id_or_key: &str, reason: &str) -> Result<Str
             "revoke takes a key id (16 hex digits) or a public key in hex".into(),
         ));
     }
-    let mut revoked = revoked_keys(workspace)?;
-    if !revoked.iter().any(|entry| entry.key_id == id) {
-        revoked.push(RevokedKey { key_id: id.clone(), reason: reason.to_string() });
-        std::fs::create_dir_all(workspace.join(TRUST_DIR))?;
-        let text = serde_json::to_string_pretty(&RevokedFile { revoked })
-            .map_err(|error| BeastError::Other(error.to_string()))?;
-        std::fs::write(revoked_path(workspace), format!("{text}\n"))?;
+    let mut file = read_revoked(workspace)?;
+    if !file.revoked.iter().any(|entry| entry.key_id == id) {
+        file.revoked.push(RevokedKey { key_id: id.clone(), reason: reason.to_string() });
+        write_revoked(workspace, &file)?;
     }
     Ok(id)
 }
 
-/// Add a public key (hex) to the trust list. Returns its id. A revoked key is
-/// refused.
-pub fn trust_key(workspace: &Path, public_key: &str, label: &str) -> Result<String> {
+fn write_trusted(workspace: &Path, entry: &TrustedKey) -> Result<()> {
+    let dir = workspace.join(TRUST_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let text = serde_json::to_string_pretty(entry)
+        .map_err(|error| BeastError::Other(error.to_string()))?;
+    std::fs::write(dir.join(format!("{}.json", entry.id())), format!("{text}\n"))?;
+    Ok(())
+}
+
+/// Add a public key (hex) to the trust list, optionally until the end of the
+/// day `expires` (`YYYY-MM-DD`, UTC). Returns its id. A revoked key is refused,
+/// and so is one that was rotated out (`untrust` it first to start over).
+pub fn trust_key(
+    workspace: &Path,
+    public_key: &str,
+    label: &str,
+    expires: Option<&str>,
+) -> Result<String> {
     let bytes = decode32(public_key, "a public key")?;
     VerifyingKey::from_bytes(&bytes)
         .map_err(|_| BeastError::Invalid("not a valid Ed25519 public key".into()))?;
+    if let Some(date) = expires.filter(|date| !valid_date(date)) {
+        return Err(BeastError::Invalid(format!("--expires {date:?} must be a date, YYYY-MM-DD")));
+    }
     let id = key_id(&bytes);
     if revoked_keys(workspace)?.iter().any(|entry| entry.key_id == id) {
         return Err(BeastError::Conflict(format!("key {id} is revoked and cannot be trusted")));
     }
-    let dir = workspace.join(TRUST_DIR);
-    std::fs::create_dir_all(&dir)?;
-    let entry = TrustedKey { public_key: hex::encode(bytes), label: label.to_string() };
-    let text = serde_json::to_string_pretty(&entry)
-        .map_err(|error| BeastError::Other(error.to_string()))?;
-    std::fs::write(dir.join(format!("{id}.json")), format!("{text}\n"))?;
+    if let Some(successor) = trusted_keys(workspace)
+        .into_iter()
+        .find(|key| key.id() == id)
+        .and_then(|key| key.rotated_to)
+    {
+        return Err(BeastError::Conflict(format!(
+            "key {id} was rotated out in favour of {successor}; untrust it first to trust it again"
+        )));
+    }
+    let entry = TrustedKey {
+        public_key: hex::encode(bytes),
+        label: label.to_string(),
+        expires: expires.map(str::to_string),
+        rotated_to: None,
+    };
+    write_trusted(workspace, &entry)?;
     Ok(id)
+}
+
+/// Replace the trusted key `old` (id or public key) with `new_public_key`: the
+/// new key is trusted, and `old` stays in the list marked as rotated out, so a
+/// manifest it signed is refused with a reason that names the new key. Returns
+/// the two ids. Nothing changes when the new key cannot be trusted.
+pub fn rotate_key(
+    workspace: &Path,
+    old: &str,
+    new_public_key: &str,
+    label: &str,
+    expires: Option<&str>,
+) -> Result<(String, String)> {
+    let old_id = match decode32(old, "key") {
+        Ok(bytes) => key_id(&bytes),
+        Err(_) => old.trim().to_string(),
+    };
+    let mut retired =
+        trusted_keys(workspace).into_iter().find(|key| key.id() == old_id).ok_or_else(|| {
+            BeastError::NotFound(format!("key {old_id} is not in the trust list; trust it first"))
+        })?;
+    if let Some(successor) = &retired.rotated_to {
+        return Err(BeastError::Conflict(format!(
+            "key {old_id} was already rotated out in favour of {successor}"
+        )));
+    }
+    if key_id(&decode32(new_public_key, "a public key")?) == old_id {
+        return Err(BeastError::Invalid("the new key is the key being rotated out".into()));
+    }
+    let new_id = trust_key(workspace, new_public_key, label, expires)?;
+    retired.rotated_to = Some(new_id.clone());
+    write_trusted(workspace, &retired)?;
+    Ok((old_id, new_id))
 }
 
 /// Remove a key by id or by its public key in hex. False when it was not trusted.
@@ -423,6 +586,21 @@ pub enum SignatureState {
         key_id: String,
         reason: String,
     },
+    /// This manifest, signed or not, is on the revocation list.
+    ManifestRevoked {
+        reason: String,
+    },
+    /// The signature is good and the key is in the trust list, but its expiry
+    /// date has passed.
+    Expired {
+        key_id: String,
+        expires: String,
+    },
+    /// The signature is good, but the key was replaced by another one.
+    RotatedOut {
+        key_id: String,
+        replaced_by: String,
+    },
 }
 
 impl SignatureState {
@@ -465,13 +643,18 @@ pub fn signature_state(
     only_key: Option<&str>,
 ) -> Result<SignatureState> {
     let kind = kind_for(manifest, kind)?;
+    let digest = manifest_digest(manifest, kind)?;
+    let revoked = read_revoked(workspace)?;
+    if let Some(entry) = revoked.manifests.into_iter().find(|entry| entry.digest == digest) {
+        return Ok(SignatureState::ManifestRevoked { reason: entry.reason });
+    }
     let signed_by = match inspect(manifest, kind) {
         Ok(None) => return Ok(SignatureState::Unsigned),
         Ok(Some(key)) => key,
         Err(reason) => return Ok(SignatureState::Invalid { reason }),
     };
     let id = key_id(&decode32(&signed_by, "public key")?);
-    if let Some(entry) = revoked_keys(workspace)?.into_iter().find(|entry| entry.key_id == id) {
+    if let Some(entry) = revoked.revoked.into_iter().find(|entry| entry.key_id == id) {
         return Ok(SignatureState::Revoked { key_id: id, reason: entry.reason });
     }
     if let Some(only) = only_key {
@@ -482,28 +665,52 @@ pub fn signature_state(
             SignatureState::Untrusted { key_id: id }
         });
     }
-    Ok(trusted_keys(workspace).into_iter().find(|key| key.public_key == signed_by).map_or(
-        SignatureState::Untrusted { key_id: id.clone() },
-        |key| SignatureState::Trusted { key_id: id, label: key.label },
-    ))
+    let Some(key) = trusted_keys(workspace).into_iter().find(|key| key.public_key == signed_by)
+    else {
+        return Ok(SignatureState::Untrusted { key_id: id });
+    };
+    if let Some(replaced_by) = key.rotated_to {
+        return Ok(SignatureState::RotatedOut { key_id: id, replaced_by });
+    }
+    // A date that is not a date counts as passed, so a damaged entry is refused.
+    if let Some(expires) = key.expires {
+        if !valid_date(&expires) || expires.as_str() < &now_rfc3339()[..10] {
+            return Ok(SignatureState::Expired { key_id: id, expires });
+        }
+    }
+    Ok(SignatureState::Trusted { key_id: id, label: key.label })
 }
 
-/// Refuse `manifest` when `require` is set and it is not signed by a trusted
-/// key. With `require` unset this always allows it. The error text says what
-/// to do.
+/// Refuse `manifest` when it, or the key that signed it, is revoked: always,
+/// whether or not `require` is set. With `require` set it is also refused when
+/// it is not signed by a trusted key that has not expired or been rotated out.
+/// The error text says what to do.
 pub fn enforce_signature(
     workspace: &Path,
     manifest: &Path,
     kind: ManifestKind,
     require: bool,
 ) -> std::result::Result<(), String> {
-    if !require {
-        return Ok(());
-    }
     let file =
         manifest.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
-    match signature_state(workspace, manifest, Some(kind), None).map_err(|error| error.to_string())? {
+    let state = signature_state(workspace, manifest, Some(kind), None)
+        .map_err(|error| error.to_string())?;
+    if !require
+        && !matches!(state, SignatureState::Revoked { .. } | SignatureState::ManifestRevoked { .. })
+    {
+        return Ok(());
+    }
+    match state {
         SignatureState::Trusted { .. } => Ok(()),
+        SignatureState::ManifestRevoked { reason } => Err(format!(
+            "{file}: refused: this manifest is revoked ({reason}). Change it, or remove it"
+        )),
+        SignatureState::Expired { key_id, expires } => Err(format!(
+            "{file}: refused: signed by key {key_id}, whose trust expired on {expires}. Sign it with a current key and trust that key with `beast ext trust`"
+        )),
+        SignatureState::RotatedOut { key_id, replaced_by } => Err(format!(
+            "{file}: refused: signed by key {key_id}, which was rotated out in favour of key {replaced_by}. Sign it again with the new key"
+        )),
         SignatureState::Unsigned => Err(format!(
             "{file}: refused: unsigned, and [extensions] require_signature is true. Sign it with `beast ext sign` and trust the key with `beast ext trust`"
         )),
@@ -844,7 +1051,7 @@ mod tests {
         sign_manifest(&path, None, &signer).unwrap();
         let state = |only: Option<&str>| signature_state(dir.path(), &path, None, only).unwrap();
         assert!(matches!(state(None), SignatureState::Untrusted { .. }));
-        trust_key(dir.path(), &public(&signer), "me").unwrap();
+        trust_key(dir.path(), &public(&signer), "me", None).unwrap();
         assert!(matches!(state(None), SignatureState::Trusted { label, .. } if label == "me"));
         // CRLF line ends do not change the signed bytes.
         std::fs::write(&path, HOOKS.replace('\n', "\r\n")).unwrap();
@@ -856,7 +1063,7 @@ mod tests {
         let (dir, path) = workspace_with(".beast/hooks.toml", HOOKS);
         let (signer, other) = (key(1), key(2));
         sign_manifest(&path, None, &signer).unwrap();
-        trust_key(dir.path(), &public(&signer), "").unwrap();
+        trust_key(dir.path(), &public(&signer), "", None).unwrap();
         std::fs::write(&path, HOOKS.replace("true", "false")).unwrap();
         let state = signature_state(dir.path(), &path, None, None).unwrap();
         assert!(matches!(state, SignatureState::Invalid { .. }), "{state:?}");
@@ -885,7 +1092,7 @@ mod tests {
         assert!(error.contains("unsigned") && error.contains("require_signature"), "{error}");
         let signer = key(3);
         sign_manifest(&path, None, &signer).unwrap();
-        let id = trust_key(dir.path(), &public(&signer), "ci").unwrap();
+        let id = trust_key(dir.path(), &public(&signer), "ci", None).unwrap();
         assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).is_ok());
         assert_eq!(trusted_keys(dir.path()).len(), 1);
         assert!(untrust_key(dir.path(), &id).unwrap());
@@ -899,7 +1106,7 @@ mod tests {
         let (dir, path) = workspace_with(".beast/hooks.toml", HOOKS);
         let signer = key(5);
         sign_manifest(&path, None, &signer).unwrap();
-        let id = trust_key(dir.path(), &public(&signer), "ci").unwrap();
+        let id = trust_key(dir.path(), &public(&signer), "ci", None).unwrap();
         assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).is_ok());
         assert_eq!(revoke_key(dir.path(), &public(&signer), "leaked").unwrap(), id);
         assert_eq!(revoke_key(dir.path(), &id, "again").unwrap(), id);
@@ -909,13 +1116,98 @@ mod tests {
         // It stays refused with the key still in the trust list or given on the command line.
         let state = signature_state(dir.path(), &path, None, Some(&public(&signer))).unwrap();
         assert!(matches!(state, SignatureState::Revoked { .. }));
-        assert!(trust_key(dir.path(), &public(&signer), "").is_err());
+        assert!(trust_key(dir.path(), &public(&signer), "", None).is_err());
         // The revocation list is not a trusted key.
         assert_eq!(trusted_keys(dir.path()).len(), 1);
         assert!(revoke_key(dir.path(), "nothex", "").is_err());
         std::fs::write(revoked_path(dir.path()), "{not json").unwrap();
         let error = enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).unwrap_err();
         assert!(error.contains("refused until it is fixed"), "{error}");
+    }
+
+    #[test]
+    fn one_manifest_can_be_revoked_with_the_signature_requirement_off() {
+        let (dir, path) = workspace_with(".beast/hooks.toml", HOOKS);
+        let other = dir.path().join(".beast/plugins/p.toml");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, HOOKS).unwrap();
+        // Unsigned and not required: loads, until this manifest is revoked.
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, false).is_ok());
+        let digest = revoke_manifest(dir.path(), &path, None, "bad hook").unwrap();
+        assert_eq!(revoke_manifest(dir.path(), &path, None, "again").unwrap(), digest);
+        assert_eq!(revoked_manifests(dir.path()).unwrap().len(), 1);
+        let error = enforce_signature(dir.path(), &path, ManifestKind::Hooks, false).unwrap_err();
+        assert!(error.contains("revoked (bad hook)"), "{error}");
+        assert!(matches!(
+            signature_state(dir.path(), &path, None, None).unwrap(),
+            SignatureState::ManifestRevoked { .. }
+        ));
+        // The same text as another kind, or another file kind, is another manifest.
+        assert!(enforce_signature(dir.path(), &other, ManifestKind::Plugins, false).is_ok());
+        // Changing the manifest makes it a different one; a key revocation is kept.
+        std::fs::write(&path, HOOKS.replace("true", "false")).unwrap();
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, false).is_ok());
+        let signer = key(8);
+        revoke_key(dir.path(), &public(&signer), "leaked").unwrap();
+        assert_eq!(revoked_manifests(dir.path()).unwrap().len(), 1);
+        assert_eq!(revoked_keys(dir.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_revoked_key_refuses_its_signature_even_when_signatures_are_not_required() {
+        let (dir, path) = workspace_with(".beast/hooks.toml", HOOKS);
+        let signer = key(9);
+        sign_manifest(&path, None, &signer).unwrap();
+        // Signed by a key nobody trusts, not required: fine.
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, false).is_ok());
+        revoke_key(dir.path(), &public(&signer), "leaked").unwrap();
+        let error = enforce_signature(dir.path(), &path, ManifestKind::Hooks, false).unwrap_err();
+        assert!(error.contains("revoked (leaked)"), "{error}");
+        // A damaged list refuses too, rather than letting a revoked key through.
+        std::fs::write(revoked_path(dir.path()), "{not json").unwrap();
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, false).is_err());
+    }
+
+    #[test]
+    fn an_expired_key_is_refused_with_its_date_and_a_future_expiry_is_trusted() {
+        let (dir, path) = workspace_with(".beast/hooks.toml", HOOKS);
+        let signer = key(10);
+        sign_manifest(&path, None, &signer).unwrap();
+        assert!(trust_key(dir.path(), &public(&signer), "", Some("tomorrow")).is_err());
+        assert!(trust_key(dir.path(), &public(&signer), "", Some("2026-02-30")).is_err());
+        trust_key(dir.path(), &public(&signer), "ci", Some("2999-12-31")).unwrap();
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).is_ok());
+        trust_key(dir.path(), &public(&signer), "ci", Some("2000-01-01")).unwrap();
+        let error = enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).unwrap_err();
+        assert!(error.contains("trust expired on 2000-01-01"), "{error}");
+        assert!(matches!(
+            signature_state(dir.path(), &path, None, None).unwrap(),
+            SignatureState::Expired { .. }
+        ));
+        // Expiry is about trust: with no requirement the manifest still loads.
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, false).is_ok());
+        assert_eq!(trusted_keys(dir.path())[0].expires.as_deref(), Some("2000-01-01"));
+    }
+
+    #[test]
+    fn a_rotated_out_key_is_refused_and_names_its_successor() {
+        let (dir, path) = workspace_with(".beast/hooks.toml", HOOKS);
+        let (old, new) = (key(11), key(12));
+        sign_manifest(&path, None, &old).unwrap();
+        let old_id = trust_key(dir.path(), &public(&old), "old", None).unwrap();
+        assert!(rotate_key(dir.path(), &public(&new), &public(&old), "", None).is_err());
+        assert!(rotate_key(dir.path(), &old_id, &public(&old), "", None).is_err());
+        let (from, to) = rotate_key(dir.path(), &old_id, &public(&new), "new", None).unwrap();
+        assert_eq!(from, old_id);
+        let error = enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).unwrap_err();
+        assert!(error.contains("rotated out") && error.contains(&to), "{error}");
+        assert!(rotate_key(dir.path(), &old_id, &public(&key(13)), "", None).is_err());
+        // Re-signing with the new key is trusted; the old key cannot be trusted again as is.
+        sign_manifest(&path, None, &new).unwrap();
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).is_ok());
+        assert!(trust_key(dir.path(), &public(&old), "", None).is_err());
+        assert!(untrust_key(dir.path(), &old_id).unwrap());
+        assert!(trust_key(dir.path(), &public(&old), "", None).is_ok());
     }
 
     #[cfg(unix)]
@@ -1003,7 +1295,7 @@ mod tests {
         assert!(matches!(load_mcp_servers(dir.path(), true), Err(BeastError::PermissionDenied(_))));
         let signer = key(4);
         sign_manifest(&path, None, &signer).unwrap();
-        trust_key(dir.path(), &public(&signer), "").unwrap();
+        trust_key(dir.path(), &public(&signer), "", None).unwrap();
         assert_eq!(load_mcp_servers(dir.path(), true).unwrap().len(), 1);
         let mut policy = Policy::workspace_default(dir.path().to_path_buf());
         assert!(mcp_server_for(dir.path(), true, &policy, "a").is_ok());

@@ -1,6 +1,8 @@
 //! `#[cfg(...)]` on Rust `use` and `mod x;`: is the item off in the default
-//! configuration? Only a `feature = "x"` test is decided, from the default
-//! features of the nearest `Cargo.toml` with a `[package]`. Everything else
+//! configuration? Only a `feature = "x"` test is decided, from the features
+//! enabled for the nearest `Cargo.toml` with a `[package]`: its default features
+//! plus the features that crates of the repository depending on it turn on. A
+//! `#[cfg]` on an enclosing inline `mod` applies to what is inside it. Everything else
 //! (`test`, `unix`, `target_os = ..`, `debug_assertions`, ..) depends on the
 //! target or the build flags and is unknown, so that item stays read as active.
 
@@ -11,14 +13,14 @@ use std::path::{Path, PathBuf};
 use crate::CodeIndex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tri {
+pub(crate) enum Tri {
     Yes,
     No,
     Unknown,
 }
 
 impl Tri {
-    fn not(self) -> Self {
+    pub(crate) fn not(self) -> Self {
         match self {
             Self::Yes => Self::No,
             Self::No => Self::Yes,
@@ -39,7 +41,12 @@ fn skip_space(text: &[u8], at: &mut usize) {
 /// Evaluates one predicate (`feature = "x"`, `any(..)`, `all(..)`, `not(..)`,
 /// or any other atom, which is unknown). A predicate that does not parse is
 /// unknown.
-fn eval(text: &[u8], at: &mut usize, feature: &dyn Fn(&str) -> Tri, depth: usize) -> Tri {
+fn evaluate_predicate(
+    text: &[u8],
+    at: &mut usize,
+    feature: &dyn Fn(&str) -> Tri,
+    depth: usize,
+) -> Tri {
     // A source file can nest predicates without limit, and this runs over whatever
     // repository is indexed, so past a depth no real code reaches it is unknown.
     if depth > MAX_DEPTH {
@@ -66,7 +73,7 @@ fn eval(text: &[u8], at: &mut usize, feature: &dyn Fn(&str) -> Tri, depth: usize
                     Some(b',') => *at += 1,
                     Some(_) => {
                         let before = *at;
-                        values.push(eval(text, at, feature, depth + 1));
+                        values.push(evaluate_predicate(text, at, feature, depth + 1));
                         if *at == before {
                             return Tri::Unknown;
                         }
@@ -106,16 +113,14 @@ fn eval(text: &[u8], at: &mut usize, feature: &dyn Fn(&str) -> Tri, depth: usize
     }
 }
 
-/// The features a manifest turns on by default: `default` and everything it
-/// lists, transitively. [`None`] when the text is not a manifest with `[package]`.
-fn default_features(manifest: &str) -> Option<BTreeSet<String>> {
-    let manifest: toml::Value = toml::from_str(manifest).ok()?;
-    manifest.get("package")?;
+/// Turns on `names` in `enabled` and everything they list in the manifest's
+/// `[features]`, transitively. True when something was added.
+fn enable(manifest: &toml::Value, enabled: &mut BTreeSet<String>, names: Vec<String>) -> bool {
     let table = manifest.get("features").and_then(|value| value.as_table());
-    let mut on = BTreeSet::new();
-    let mut pending = vec!["default".to_string()];
+    let before = enabled.len();
+    let mut pending = names;
     while let Some(name) = pending.pop() {
-        if !on.insert(name.clone()) {
+        if !enabled.insert(name.clone()) {
             continue;
         }
         let listed = table.and_then(|table| table.get(&name)).and_then(|value| value.as_array());
@@ -126,44 +131,186 @@ fn default_features(manifest: &str) -> Option<BTreeSet<String>> {
             pending.push(entry.split('/').next().unwrap_or(entry).to_string());
         }
     }
-    Some(on)
+    enabled.len() != before
+}
+
+/// A dependency of one package on another package of the repository.
+struct Edge {
+    from: PathBuf,
+    to: PathBuf,
+    /// The key of the dependency in `from`'s manifest.
+    name: String,
+    optional: bool,
+    features: Vec<String>,
+}
+
+/// Every `Cargo.toml` under `root`, by directory, parsed. A directory that has
+/// one that does not parse is left out.
+fn read_manifests(root: &Path) -> HashMap<PathBuf, toml::Value> {
+    let mut found = HashMap::new();
+    for entry in walkdir::WalkDir::new(root).follow_links(false).into_iter().flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_file()
+            || path.file_name().is_none_or(|name| name != "Cargo.toml")
+            || crate::skipped(root, path)
+        {
+            continue;
+        }
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        let parsed = fs::read_to_string(path).ok().and_then(|text| toml::from_str(&text).ok());
+        if let Some(parsed) = parsed {
+            found.insert(relative.parent().unwrap_or(Path::new("")).to_path_buf(), parsed);
+        }
+    }
+    found
+}
+
+/// The dependency tables of a manifest: `[dependencies]`, `[dev-dependencies]`,
+/// `[build-dependencies]`, and the same under `[target.<cfg>]`.
+fn dependency_tables(manifest: &toml::Value) -> Vec<&toml::value::Table> {
+    const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+    let mut tables = Vec::new();
+    let targets = manifest
+        .get("target")
+        .and_then(|value| value.as_table())
+        .into_iter()
+        .flat_map(|t| t.values());
+    for holder in std::iter::once(manifest).chain(targets) {
+        for kind in KINDS {
+            tables.extend(holder.get(kind).and_then(|value| value.as_table()));
+        }
+    }
+    tables
+}
+
+fn feature_list(spec: &toml::Value) -> impl Iterator<Item = String> + '_ {
+    spec.get("features")
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|feature| feature.as_str().map(str::to_string))
+}
+
+/// The package-to-package dependencies of the repository: a `path` dependency,
+/// or a `workspace = true` one that the workspace root gives a `path`.
+fn dependency_edges(manifests: &HashMap<PathBuf, toml::Value>) -> Vec<Edge> {
+    let join = |dir: &Path, relative: &str| {
+        crate::normalized_path(dir.to_string_lossy().split('/').chain(relative.split('/')))
+            .map(PathBuf::from)
+    };
+    let mut edges = Vec::new();
+    for (dir, manifest) in
+        manifests.iter().filter(|(_, manifest)| manifest.get("package").is_some())
+    {
+        // The nearest enclosing `[workspace]`, which names the shared dependencies.
+        let root = dir.ancestors().find(|ancestor| {
+            manifests.get(*ancestor).is_some_and(|m| m.get("workspace").is_some())
+        });
+        let shared =
+            root.and_then(|root| manifests[root].get("workspace")?.get("dependencies")?.as_table());
+        for (name, spec) in dependency_tables(manifest).into_iter().flatten() {
+            let mut features: Vec<String> = feature_list(spec).collect();
+            let mut optional = spec.get("optional").and_then(|v| v.as_bool()) == Some(true);
+            let mut target =
+                spec.get("path").and_then(|path| path.as_str()).map(|p| (dir.as_path(), p));
+            if spec.get("workspace").and_then(|value| value.as_bool()) == Some(true) {
+                let entry = shared.and_then(|shared| shared.get(name));
+                features.extend(entry.into_iter().flat_map(feature_list));
+                optional |= entry.and_then(|e| e.get("optional")?.as_bool()) == Some(true);
+                let path = entry.and_then(|entry| entry.get("path")?.as_str());
+                target = root.zip(path);
+            }
+            let Some(to) = target.and_then(|(base, path)| join(base, path)) else {
+                continue;
+            };
+            if manifests.get(&to).is_some_and(|manifest| manifest.get("package").is_some()) {
+                edges.push(Edge { from: dir.clone(), to, name: name.clone(), optional, features });
+            }
+        }
+    }
+    edges
+}
+
+/// The features on in each package of the repository: its default features, and
+/// what the packages that depend on it turn on (`features = [..]` on the
+/// dependency, and `dep/feature` in a feature of the dependent that is on).
+/// Packages are read as built together, so a dependent's request counts whether
+/// or not it sets `default-features = false`. A directory with a `Cargo.toml`
+/// that has no `[package]` is [`None`].
+fn enabled_features(root: &Path) -> HashMap<PathBuf, Option<BTreeSet<String>>> {
+    let manifests = read_manifests(root);
+    let mut enabled: HashMap<PathBuf, Option<BTreeSet<String>>> = manifests
+        .iter()
+        .map(|(dir, manifest)| {
+            let mut on = BTreeSet::new();
+            let package = manifest.get("package").is_some();
+            if package {
+                enable(manifest, &mut on, vec!["default".to_string()]);
+            }
+            (dir.clone(), package.then_some(on))
+        })
+        .collect();
+    let edges = dependency_edges(&manifests);
+    loop {
+        let mut changed = false;
+        for edge in &edges {
+            let Some(from) = enabled.get(&edge.from).cloned().flatten() else {
+                continue;
+            };
+            let listed: Vec<&str> = from
+                .iter()
+                .filter_map(|feature| {
+                    manifests[&edge.from].get("features")?.get(feature)?.as_array()
+                })
+                .flatten()
+                .filter_map(|entry| entry.as_str())
+                .collect();
+            let wanted = format!("dep:{}", edge.name);
+            let active =
+                !edge.optional || from.contains(&edge.name) || listed.contains(&wanted.as_str());
+            let mut requested = Vec::new();
+            if active {
+                requested.extend(edge.features.iter().cloned());
+            }
+            for entry in listed {
+                if let Some((dependency, feature)) = entry.split_once('/') {
+                    let conditional = dependency.strip_suffix('?');
+                    if conditional.unwrap_or(dependency) == edge.name
+                        && (conditional.is_none() || active)
+                    {
+                        requested.push(feature.to_string());
+                    }
+                }
+            }
+            if let Some(Some(to)) = enabled.get_mut(&edge.to) {
+                changed |= enable(&manifests[&edge.to], to, requested);
+            }
+        }
+        if !changed {
+            return enabled;
+        }
+    }
 }
 
 struct Judge<'a> {
     root: &'a Path,
-    manifests: HashMap<PathBuf, Option<BTreeSet<String>>>,
+    enabled: Option<HashMap<PathBuf, Option<BTreeSet<String>>>>,
     notes: Vec<String>,
 }
 
 impl Judge<'_> {
-    /// The default features of the crate that `file` is in, with the manifest's
-    /// directory.
+    /// The features on in the crate that `file` is in, with the manifest's
+    /// directory. The nearest `Cargo.toml` decides: one without `[package]` (a
+    /// workspace root) ends the search as unknown.
     fn features(&mut self, file: &str) -> Option<(PathBuf, BTreeSet<String>)> {
-        let mut dir = Path::new(file).parent();
-        while let Some(current) = dir {
-            let key = current.to_path_buf();
-            if !self.manifests.contains_key(&key) {
-                let manifest = fs::read_to_string(self.root.join(current).join("Cargo.toml"));
-                let parsed = manifest.ok().map(|text| default_features(&text));
-                // No manifest here: look in the parent. A manifest without
-                // `[package]` (a workspace root) ends the search as unknown.
-                match parsed {
-                    Some(features) => {
-                        self.manifests.insert(key.clone(), features);
-                    }
-                    None => {
-                        dir = current.parent();
-                        continue;
-                    }
-                }
-            }
-            return self.manifests[&key].clone().map(|features| (key, features));
-        }
-        None
+        let enabled = self.enabled.get_or_insert_with(|| enabled_features(self.root));
+        Path::new(file).parent()?.ancestors().find_map(|dir| {
+            enabled.get(dir).map(|features| features.clone().map(|on| (dir.to_path_buf(), on)))
+        })?
     }
 
     /// Whether the item stays: false only when a `cfg` predicate is certainly
-    /// false by the crate's default features. A kept item with an unknown
+    /// false by the features on in the crate. A kept item with an unknown
     /// predicate, and a skipped one, each leave a note.
     fn keep(&mut self, file: &str, line: u32, what: &str, cfgs: &[String]) -> bool {
         let mut keep = true;
@@ -174,13 +321,13 @@ impl Judge<'_> {
                 Some(_) => Tri::No,
                 None => Tri::Unknown,
             };
-            match eval(predicate.as_bytes(), &mut 0, &lookup, 0) {
+            match evaluate_predicate(predicate.as_bytes(), &mut 0, &lookup, 0) {
                 Tri::No => {
                     keep = false;
                     let manifest =
                         features.map_or_else(String::new, |(dir, _)| dir.join("Cargo.toml").display().to_string());
                     self.notes.push(format!(
-                        "{file}:{line}: skipped {what} under #[cfg({predicate})]: off in the default features of {manifest}"
+                        "{file}:{line}: skipped {what} under #[cfg({predicate})]: off in the features enabled for {manifest} (its defaults and what dependent crates turn on)"
                     ));
                 }
                 Tri::Unknown if predicate != "test" => self.notes.push(format!(
@@ -196,7 +343,7 @@ impl Judge<'_> {
 /// Drops the Rust `use` leaves and `mod x;` declarations whose `#[cfg]` is off
 /// in the default features, and records a note for each decision.
 pub(crate) fn apply(root: &Path, index: &mut CodeIndex) {
-    let mut judge = Judge { root, manifests: HashMap::new(), notes: Vec::new() };
+    let mut judge = Judge { root, enabled: None, notes: Vec::new() };
     index.rust_uses.retain(|item| judge.keep(&item.file, item.line, "use", &item.cfg));
     index.rust_mod_decls.retain(|item| judge.keep(&item.file, item.line, "mod", &item.cfg));
     index.notes.extend(judge.notes);
@@ -208,7 +355,7 @@ mod tests {
 
     fn decide(predicate: &str, on: &[&str]) -> Tri {
         let on: BTreeSet<String> = on.iter().map(|name| (*name).to_string()).collect();
-        eval(
+        evaluate_predicate(
             predicate.as_bytes(),
             &mut 0,
             &|name| {
@@ -246,9 +393,80 @@ mod tests {
 
     #[test]
     fn default_features_follow_the_default_list() {
-        let manifest = "[package]\nname = \"x\"\n[features]\ndefault = [\"a\"]\na = [\"b\", \"dep:c\"]\nb = []\nextra = []\n";
-        let on = default_features(manifest).unwrap();
+        let manifest: toml::Value = toml::from_str("[package]\nname = \"x\"\n[features]\ndefault = [\"a\"]\na = [\"b\", \"dep:c\"]\nb = []\nextra = []\n").unwrap();
+        let mut on = BTreeSet::new();
+        assert!(enable(&manifest, &mut on, vec!["default".to_string()]));
         assert!(on.contains("a") && on.contains("b") && !on.contains("extra"));
-        assert!(default_features("[workspace]\nmembers = []\n").is_none());
+        assert!(!enable(&manifest, &mut on, vec!["a".to_string()]));
+    }
+
+    fn keep_flags(files: &[(&str, &str)], path: &str, cfg: &str) -> (bool, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            let full = dir.path().join(name);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        }
+        let mut judge = Judge { root: dir.path(), enabled: None, notes: Vec::new() };
+        let kept = judge.keep(path, 1, "use", &[cfg.to_string()]);
+        (kept, judge.notes)
+    }
+
+    #[test]
+    fn a_dependent_crate_turns_on_a_feature_of_the_crate_it_uses() {
+        let files = [
+            ("Cargo.toml", "[workspace]\nmembers = [\"core\", \"app\", \"tool\"]\n[workspace.dependencies]\ncore = { path = \"core\", features = [\"shared\"] }\n"),
+            ("core/Cargo.toml", "[package]\nname = \"core\"\n[features]\ndefault = []\nfast = []\nshared = []\nchained = []\nlate = []\nnever = []\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\n[features]\ndefault = [\"turbo\"]\nturbo = [\"core/chained\"]\n[dependencies]\ncore = { path = \"../core\", features = [\"fast\"] }\n"),
+            ("tool/Cargo.toml", "[package]\nname = \"tool\"\n[dependencies]\ncore.workspace = true\n[dev-dependencies]\nother = { path = \"../core\", features = [\"late\"], optional = true }\n"),
+        ];
+        let off = |feature: &str| {
+            !keep_flags(&files, "core/src/lib.rs", &format!("feature = \"{feature}\"")).0
+        };
+        // Asked for on the dependency, through the workspace table, through a
+        // feature of the dependent that is on by default.
+        assert!(!off("fast") && !off("shared") && !off("chained"));
+        // An optional dependency that nothing enables does not count; nor does a feature nobody asks for.
+        assert!(off("late") && off("never"));
+        let (kept, notes) = keep_flags(&files, "core/src/lib.rs", "feature = \"never\"");
+        assert!(
+            !kept && notes[0].contains("core/Cargo.toml") && notes[0].contains("dependent crates"),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn an_optional_dependency_counts_once_a_feature_enables_it() {
+        let files = [
+            ("core/Cargo.toml", "[package]\nname = \"core\"\n[features]\nextra = []\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\n[features]\ndefault = [\"with-core\"]\nwith-core = [\"dep:core\"]\n[dependencies]\ncore = { path = \"../core\", features = [\"extra\"], optional = true }\n"),
+        ];
+        assert!(keep_flags(&files, "core/src/lib.rs", "feature = \"extra\"").0);
+        let files = [
+            files[0],
+            ("app/Cargo.toml", "[package]\nname = \"app\"\n[dependencies]\ncore = { path = \"../core\", features = [\"extra\"], optional = true }\n"),
+        ];
+        assert!(!keep_flags(&files, "core/src/lib.rs", "feature = \"extra\"").0);
+    }
+
+    #[test]
+    fn a_cfg_on_an_enclosing_inline_mod_gates_the_items_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            ("Cargo.toml", "[package]\nname = \"x\"\n[features]\ndefault = [\"on\"]\non = []\noff = []\n"),
+            (
+                "src/lib.rs",
+                "#[cfg(feature = \"off\")]\nmod gated {\n    use crate::a::A;\n    mod deeper;\n    mod inner {\n        use crate::b::B;\n    }\n}\n#[cfg(feature = \"on\")]\nmod open {\n    use crate::c::C;\n}\n",
+            ),
+        ] {
+            let full = dir.path().join(name);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        }
+        let index = crate::index_path(dir.path()).unwrap();
+        let used: Vec<_> = index.rust_uses.iter().map(|item| item.path.join("::")).collect();
+        assert_eq!(used, ["crate::c::C"]);
+        assert!(index.rust_mod_decls.is_empty(), "{:?}", index.rust_mod_decls);
+        assert_eq!(index.notes.len(), 3, "{:?}", index.notes);
     }
 }
