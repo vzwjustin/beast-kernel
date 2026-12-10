@@ -785,9 +785,13 @@ enum Commands {
         #[command(subcommand)]
         action: ExperimentAction,
     },
-    /// Read LSP JSON-RPC from stdin and write one response line per request.
+    /// Serve a read-only Language Server Protocol subset over stdio.
     ///
-    /// Stops at EOF. Does not open a socket.
+    /// Reads `Content-Length`-framed JSON-RPC from stdin and writes framed
+    /// replies to stdout. Answers documentSymbol, workspace/symbol, definition,
+    /// references and hover from the code index of `--workspace`, and reads
+    /// nothing outside it. Stops at `exit` (code 0 after `shutdown`, else 1) or
+    /// at EOF. Does not open a socket.
     Lsp,
     /// Read DAP JSON-RPC from stdin and write one response line per request.
     ///
@@ -1952,7 +1956,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         }
         Commands::Experiment { action } => experiment_command(&workspace, cli.json, action),
         Commands::Lsp => {
-            serve_stdio_lines(|line| beast_runtime::handle_lsp_request(line, &workspace))
+            Ok(beast_runtime::serve_lsp(io::stdin().lock(), io::stdout().lock(), &workspace)?)
         }
         Commands::Dap => serve_stdio_lines(beast_runtime::handle_dap_request),
         Commands::Completions { shell } => {

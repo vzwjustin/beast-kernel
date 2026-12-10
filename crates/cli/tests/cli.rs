@@ -1873,39 +1873,6 @@ fn reduce_rejects_an_empty_needle_without_reading_stdin() {
 }
 
 #[test]
-fn lsp_initialize_names_beast_and_advertises_document_symbols() {
-    use std::io::Write;
-    use std::process::Stdio;
-
-    let dir = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_beast"))
-        .arg("--workspace")
-        .arg(dir.path())
-        .arg("lsp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("beast binary");
-    let mut stdin = child.stdin.take().expect("stdin");
-    writeln!(
-        stdin,
-        "{}",
-        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-    )
-    .unwrap();
-    drop(stdin);
-
-    let output = stop_at_eof(child);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 1, "{stdout}");
-    assert!(stdout.contains("beast"), "{stdout}");
-    assert!(stdout.contains("documentSymbolProvider"), "{stdout}");
-}
-
-#[test]
 fn dap_set_breakpoints_reports_unsupported() {
     use std::io::Write;
     use std::process::Stdio;
