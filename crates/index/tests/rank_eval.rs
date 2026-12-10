@@ -15,13 +15,21 @@
 //! about other repositories or languages, and the validation split is nine
 //! queries, so a single query moves its numbers by more than a tenth.
 //!
+//! A second corpus, the `semver` crate checked in under
+//! `tests/fixtures/semver-1.0.28/`, has its own 21 queries in
+//! `rank_eval_semver.toml` and its own floors ([`SEMVER_FLOORS`]). It exists to
+//! show how the scorer does on code it was not tuned on. Its queries were
+//! written before the scorer was run on it, and the scorer was not changed
+//! afterwards. It has one labeller and 21 queries, so it is a second smoke test,
+//! not a benchmark.
+//!
 //! To tune without reading the validation numbers, set
 //! `BEAST_RANK_EVAL_SPLIT=train`: only the train queries are scored then.
 //! Ranking runs without the dirty-file nudge (`dirty: None`) so the result
 //! does not depend on which files the working tree has changed.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use beast_index::{index_path, rank_symbols, CodeIndex, RankOptions};
 use serde::Deserialize;
@@ -138,10 +146,49 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn load_fixture() -> Fixture {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/rank_eval.toml");
-    let text = std::fs::read_to_string(&path).expect("rank_eval.toml is readable");
-    toml::from_str(&text).expect("rank_eval.toml parses")
+fn load_fixture(file: &str) -> Fixture {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join(file);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("{file} is readable"));
+    toml::from_str(&text).unwrap_or_else(|error| panic!("{file} parses: {error}"))
+}
+
+/// Floors for the `semver` corpus: the train split, the validation split, and
+/// all queries. Each is the measured value minus about one query's worth (1/14
+/// on train, 1/7 on validation, 1/21 on all). They were set once, from the first
+/// measurement, and there was no earlier floor to lower.
+///
+/// ```text
+///             hit@1  hit@3  hit@10  MRR
+/// train       .143   .286   .429    .224
+/// validation  .286   .429   .571    .386
+/// all         .190   .333   .476    .278
+/// ```
+///
+/// These are lower than the figures for this repository's own source. For seven
+/// of the 21 queries the labelled definition is not in the first 100; each shares
+/// few words with the identifier it wants (`wildcard`, `pad`, `op`, `default`,
+/// `from_iter`, `numeric_identifier`, `cmp`), and the scorer is mostly lexical.
+/// It was not changed after this was measured.
+const SEMVER_FLOORS: [(&str, Floor); 3] = [
+    ("train", Floor { hit1: 0.07, hit3: 0.21, hit10: 0.35, mrr: 0.15 }),
+    ("validation", Floor { hit1: 0.14, hit3: 0.28, hit10: 0.42, mrr: 0.24 }),
+    ("all", Floor { hit1: 0.14, hit3: 0.28, hit10: 0.42, mrr: 0.23 }),
+];
+
+/// The vendored `semver` sources copied to a temporary directory, with the
+/// `.txt` suffix that keeps this repository's own index from reading them
+/// removed, so the directory indexes as a second repository.
+fn semver_corpus() -> tempfile::TempDir {
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/semver-1.0.28/src");
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    std::fs::create_dir(dir.path().join("src")).expect("the corpus directory is created");
+    for entry in std::fs::read_dir(&source).expect("the vendored sources are present") {
+        let path = entry.expect("a directory entry").path();
+        let name = path.file_name().and_then(|name| name.to_str()).expect("a UTF-8 file name");
+        let target = name.strip_suffix(".txt").expect("vendored files end in .txt");
+        std::fs::copy(&path, dir.path().join("src").join(target)).expect("a vendored file copies");
+    }
+    dir
 }
 
 fn split_label(label: &str) -> (&str, &str) {
@@ -171,17 +218,16 @@ fn best_rank(index: &CodeIndex, root: &std::path::Path, query: &Query) -> (Optio
     (rank, top)
 }
 
-#[test]
-fn every_label_names_a_definition_that_exists() {
-    let root = repo_root();
-    let index = index_path(&root).expect("the repository indexes");
+/// Every label names a definition the index finds under `root`, ids are
+/// unique, and the set is big enough to read a split from.
+fn check_labels(root: &Path, fixture: &Fixture, at_least: usize, validation_at_least: usize) {
+    let index = index_path(root).expect("the corpus indexes");
     let defined: BTreeSet<(&str, &str)> = index
         .symbols
         .iter()
         .filter(|symbol| symbol.kind != "call")
         .map(|symbol| (symbol.path.as_str(), symbol.name.as_str()))
         .collect();
-    let fixture = load_fixture();
     let mut ids = BTreeSet::new();
     for query in &fixture.query {
         assert!(ids.insert(query.id.as_str()), "duplicate query id {}", query.id);
@@ -196,16 +242,26 @@ fn every_label_names_a_definition_that_exists() {
             );
         }
     }
-    assert!(fixture.query.len() >= 20, "the set must hold at least 20 queries");
+    assert!(fixture.query.len() >= at_least, "the set must hold at least {at_least} queries");
     let validation = fixture.query.iter().filter(|query| query.split == "validation").count();
-    assert!(validation >= 6, "the validation split must hold at least 6 queries");
+    assert!(
+        validation >= validation_at_least,
+        "the validation split must hold at least {validation_at_least} queries"
+    );
 }
 
-#[test]
-fn ranking_quality_on_this_repository_stays_above_the_measured_floor() {
-    let root = repo_root();
-    let index = index_path(&root).expect("the repository indexes");
-    let fixture = load_fixture();
+/// The split rule both fixtures state: every third query is validation.
+fn check_split_rule(fixture: &Fixture) {
+    for (position, query) in fixture.query.iter().enumerate() {
+        let expected = if (position + 1) % 3 == 0 { "validation" } else { "train" };
+        assert_eq!(query.split, expected, "{} breaks the every-third rule", query.id);
+    }
+}
+
+/// Rank every query of `fixture` over `root`, print the report and assert the
+/// floors. Under `BEAST_RANK_EVAL_SPLIT=train` only train queries are scored.
+fn measure(root: &Path, fixture: &Fixture, floors: &[(&str, Floor); 3]) {
+    let index = index_path(root).expect("the corpus indexes");
     let only_train = std::env::var("BEAST_RANK_EVAL_SPLIT").is_ok_and(|split| split == "train");
 
     let mut by_split = [Metrics::default(), Metrics::default(), Metrics::default()];
@@ -214,7 +270,7 @@ fn ranking_quality_on_this_repository_stays_above_the_measured_floor() {
         if only_train && query.split != "train" {
             continue;
         }
-        let (rank, top) = best_rank(&index, &root, query);
+        let (rank, top) = best_rank(&index, root, query);
         by_split[usize::from(query.split == "validation")].add(rank);
         by_split[2].add(rank);
         report.push(format!(
@@ -224,7 +280,7 @@ fn ranking_quality_on_this_repository_stays_above_the_measured_floor() {
             rank.map_or_else(|| format!(">{DEPTH}"), |rank| rank.to_string())
         ));
     }
-    for ((label, _), metrics) in FLOORS.iter().zip(&by_split) {
+    for ((label, _), metrics) in floors.iter().zip(&by_split) {
         if metrics.queries > 0 {
             report.push(metrics.line(label));
         }
@@ -232,9 +288,12 @@ fn ranking_quality_on_this_repository_stays_above_the_measured_floor() {
     println!("{}", report.join("\n"));
     // A test runner may hide what a test prints; this keeps the report.
     if let Ok(path) = std::env::var("BEAST_RANK_EVAL_OUT") {
-        std::fs::write(path, report.join("\n")).expect("the report file is writable");
+        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        text.push_str(&report.join("\n"));
+        text.push('\n');
+        std::fs::write(path, text).expect("the report file is writable");
     }
-    for ((label, floor), metrics) in FLOORS.iter().zip(&by_split) {
+    for ((label, floor), metrics) in floors.iter().zip(&by_split) {
         if metrics.queries == 0 {
             continue;
         }
@@ -243,4 +302,29 @@ fn ranking_quality_on_this_repository_stays_above_the_measured_floor() {
         assert!(metrics.rate(metrics.hit10) >= floor.hit10, "{label} hit@10 fell below its floor");
         assert!(metrics.mrr() >= floor.mrr, "{label} MRR fell below its floor");
     }
+}
+
+#[test]
+fn every_label_names_a_definition_that_exists() {
+    let fixture = load_fixture("rank_eval.toml");
+    check_labels(&repo_root(), &fixture, 20, 6);
+}
+
+#[test]
+fn ranking_quality_on_this_repository_stays_above_the_measured_floor() {
+    measure(&repo_root(), &load_fixture("rank_eval.toml"), &FLOORS);
+}
+
+#[test]
+fn every_second_repository_label_names_a_definition_and_the_split_rule_holds() {
+    let fixture = load_fixture("rank_eval_semver.toml");
+    let corpus = semver_corpus();
+    check_labels(corpus.path(), &fixture, 20, 6);
+    check_split_rule(&fixture);
+}
+
+#[test]
+fn ranking_quality_on_the_second_repository_stays_above_the_measured_floor() {
+    let corpus = semver_corpus();
+    measure(corpus.path(), &load_fixture("rank_eval_semver.toml"), &SEMVER_FLOORS);
 }

@@ -1,0 +1,147 @@
+# Labelled queries for `crates/index/tests/rank_eval.rs` over a second
+# repository: the `src/*.rs` of the `semver` 1.0.28 crate, checked in unchanged
+# under `fixtures/semver-1.0.28/` (see `SOURCE.txt` there).
+#
+# Same form as `rank_eval.toml`: a task description and the definitions a person
+# would want to open first, as `path::name` relative to the crate directory.
+#
+# These were written by reading the crate's source, in one sitting, before the
+# scorer was run on this corpus, and before any floor for it existed. They were
+# not changed after the first measurement, except that the label `src/lib.rs::STAR`
+# of `sv-match-all` was dropped when the label check showed the index does not
+# record an associated const as a definition (the query's rank, >100, was the same
+# with and without it). The scorer was not changed for them.
+# The labeller is one person, not the one who wrote the first fixture, but also
+# not blind to how the scorer works. `split` follows the same rule as the first
+# fixture, fixed before measuring: every third query (3, 6, 9, ...) is
+# `validation`, the others are `train`.
+#
+# 21 queries, one small crate, one labeller. It shows whether the ranking works
+# on code that its scorer was not tuned on; it cannot show that the ranking is
+# good in general.
+
+[[query]]
+id = "sv-leading-zero"
+split = "train"
+text = "reject a version number component that has a leading zero or does not fit in a u64"
+expect = ["src/parse.rs::numeric_identifier"]
+
+[[query]]
+id = "sv-wildcard"
+split = "train"
+text = "recognise a star, x or capital X standing for any version component"
+expect = ["src/parse.rs::wildcard"]
+
+[[query]]
+id = "sv-operator"
+split = "validation"
+text = "read the comparison operator at the start of a comparator: equals, greater, less, tilde or caret"
+expect = ["src/parse.rs::op"]
+
+[[query]]
+id = "sv-req-list"
+split = "train"
+text = "parse a comma separated list of comparators into one requirement"
+expect = ["src/parse.rs::version_req"]
+
+[[query]]
+id = "sv-caret"
+split = "train"
+text = "decide whether a version satisfies a caret requirement, where a zero major version is stricter"
+expect = ["src/eval.rs::matches_caret"]
+
+[[query]]
+id = "sv-tilde"
+split = "validation"
+text = "tilde requirements allow patch level updates but not a new minor version"
+expect = ["src/eval.rs::matches_tilde"]
+
+[[query]]
+id = "sv-prerelease-gate"
+split = "train"
+text = "a pre-release version satisfies a requirement only when a comparator names a pre-release of the same major minor and patch"
+expect = ["src/eval.rs::pre_is_compatible", "src/eval.rs::matches_req"]
+
+[[query]]
+id = "sv-prerelease-order"
+split = "train"
+text = "order two pre-release strings, numeric identifiers sorting before alphanumeric ones"
+expect = ["src/impls.rs::cmp"]
+
+[[query]]
+id = "sv-precedence"
+split = "validation"
+text = "order two versions by semantic version precedence, ignoring build metadata"
+expect = ["src/lib.rs::cmp_precedence"]
+
+[[query]]
+id = "sv-new-version"
+split = "train"
+text = "make a version from major, minor and patch numbers without parsing any text"
+expect = ["src/lib.rs::new"]
+
+[[query]]
+id = "sv-pad"
+split = "train"
+text = "write a version to a formatter honouring width, fill and alignment"
+expect = ["src/display.rs::pad"]
+
+[[query]]
+id = "sv-digits"
+split = "validation"
+text = "count how many decimal digits a number has"
+expect = ["src/display.rs::digits"]
+
+[[query]]
+id = "sv-inline"
+split = "train"
+text = "short identifiers are stored in the eight bytes of the pointer and longer ones in a heap allocation"
+expect = ["src/identifier.rs::new_unchecked"]
+
+[[query]]
+id = "sv-heap-length"
+split = "train"
+text = "read the length stored as a base 128 varint at the head of a heap allocated identifier"
+expect = ["src/identifier.rs::decode_len"]
+
+[[query]]
+id = "sv-varint-size"
+split = "validation"
+text = "how many bytes a length takes when it is written as a varint"
+expect = ["src/identifier.rs::bytes_for_varint"]
+
+[[query]]
+id = "sv-serde-read"
+split = "train"
+text = "deserialize a version from a string using serde"
+expect = ["src/serde.rs::visit_str", "src/serde.rs::deserialize", "src/serde.rs::VersionVisitor"]
+
+[[query]]
+id = "sv-error-text"
+split = "train"
+text = "error message that says which part of the version was unexpected"
+expect = ["src/error.rs::fmt", "src/error.rs::ErrorKind", "src/error.rs::Position"]
+
+[[query]]
+id = "sv-quote-char"
+split = "validation"
+text = "show a character in an error message, escaping control characters"
+expect = ["src/error.rs::QuotedChar"]
+
+[[query]]
+id = "sv-match-all"
+split = "train"
+text = "the requirement that matches every version"
+expect = ["src/lib.rs::default"]
+
+[[query]]
+id = "sv-one-comparator"
+split = "train"
+text = "check one comparator against one version, including its pre-release rule"
+expect = ["src/eval.rs::matches_comparator"]
+
+[[query]]
+id = "sv-from-iter"
+split = "validation"
+text = "collect comparators from an iterator into a version requirement"
+expect = ["src/impls.rs::from_iter"]

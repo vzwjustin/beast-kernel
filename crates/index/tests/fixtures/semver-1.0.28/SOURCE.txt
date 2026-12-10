@@ -1,0 +1,6 @@
+The files under src/ are the unmodified src/*.rs of the `semver` crate, version
+1.0.28, from crates.io (https://github.com/dtolnay/semver), licensed MIT OR
+Apache-2.0 (LICENSE-MIT and LICENSE-APACHE are copied beside them). They carry a
+.txt suffix so that the index of this repository, which `rank_eval.rs` also
+measures, does not read them; the test copies them to a temporary directory
+without the suffix and indexes that directory as a second repository.

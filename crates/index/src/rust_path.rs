@@ -29,6 +29,8 @@ pub(crate) struct RustPaths<'a> {
     uses: HashMap<&'a str, Vec<&'a RustUse>>,
     /// `mod name;` declarations per file.
     decls: HashMap<&'a str, Vec<&'a RustModDecl>>,
+    /// The library file of each crate named by exactly one `Cargo.toml`.
+    crates: HashMap<&'a str, &'a str>,
 }
 
 impl<'a> RustPaths<'a> {
@@ -49,7 +51,21 @@ impl<'a> RustPaths<'a> {
         for decl in &index.rust_mod_decls {
             decls.entry(decl.file.as_str()).or_default().push(decl);
         }
-        Self { files: index.files.iter().map(String::as_str).collect(), inline, uses, decls }
+        let mut crates: HashMap<&str, Option<&str>> = HashMap::new();
+        for item in &index.rust_crates {
+            crates
+                .entry(item.name.as_str())
+                .and_modify(|root| *root = None)
+                .or_insert(Some(item.root.as_str()));
+        }
+        let crates = crates.into_iter().filter_map(|(name, root)| Some((name, root?))).collect();
+        Self {
+            files: index.files.iter().map(String::as_str).collect(),
+            inline,
+            uses,
+            decls,
+            crates,
+        }
     }
 
     /// The one indexed file the qualifier of `call` names, or [`None`] when it
@@ -107,6 +123,15 @@ impl<'a> RustPaths<'a> {
                 (directory, parent, &segments[1..])
             }
             "self" | "super" => return None,
+            // A crate named in the path, when the file has no module or `use`
+            // of that name (which would shadow it).
+            _ if !self.names_local(file, first) => {
+                let root = self.crates.get(first).and_then(|root| self.files.get(root).copied());
+                match root {
+                    Some(root) => (own_directory(root), Some(root), &segments[1..]),
+                    None => (own_directory(file), Some(file), segments),
+                }
+            }
             _ => (own_directory(file), Some(file), segments),
         };
         if rest.is_empty() {
@@ -158,6 +183,23 @@ impl<'a> RustPaths<'a> {
             }
         }
         current
+    }
+
+    /// Whether `file` has a child module, an inline module or a `use` called
+    /// `name`, so a path that starts with it means that and not a crate.
+    fn names_local(&self, file: &str, name: &str) -> bool {
+        let directory = own_directory(file);
+        self.inline
+            .get(file)
+            .is_some_and(|modules| modules.iter().any(|(known, _, _)| *known == name))
+            || self
+                .uses
+                .get(file)
+                .is_some_and(|uses| uses.iter().any(|item| item.local.as_deref() == Some(name)))
+            || self.decls.get(file).is_some_and(|decls| decls.iter().any(|decl| decl.name == name))
+            || [format!("{name}.rs"), format!("{name}/mod.rs")]
+                .iter()
+                .any(|candidate| self.files.contains(in_directory(&directory, candidate).as_str()))
     }
 
     /// `first::...` where `first` is brought in by exactly one `use` of `file`:
