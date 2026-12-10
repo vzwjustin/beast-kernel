@@ -173,6 +173,19 @@ fn apply(style: &mut egui::Style, p: &Palette) {
     }
 }
 
+/// A tick box with a square box. egui draws it with the widgets' 8 px corner
+/// radius, which on a box 14 px wide is a circle and reads as a radio button.
+pub fn square_checkbox(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+            state.corner_radius = egui::CornerRadius::same(2);
+        }
+        ui.checkbox(on, label)
+    })
+    .inner
+}
+
 /// A button the eye goes to first. It is the only place the accent colour is used.
 pub fn primary(
     ui: &mut egui::Ui,

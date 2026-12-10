@@ -190,6 +190,10 @@ pub struct ResultRecord {
     pub verdict: String,
     pub provider_error: Option<String>,
     pub limitations: Vec<String>,
+    /// A contract command was still running at its `max_seconds` and the worker
+    /// killed it. The verdict is then not `verified`.
+    #[serde(default)]
+    pub timed_out: bool,
     /// The snapshot the run started from, as the worker received it.
     pub snapshot_sha256: String,
     pub diff: BlobRef,

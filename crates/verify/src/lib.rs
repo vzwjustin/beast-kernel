@@ -235,6 +235,15 @@ fn follow_ups_widen_by_default() -> bool {
     true
 }
 
+/// How an unmet command check says it was killed at its `max_seconds`.
+const TIME_LIMIT_DETAIL: &str = "killed after the limit of";
+
+/// Whether this check is a command that was killed at its time limit.
+#[must_use]
+pub fn killed_at_time_limit(check: &CheckResult) -> bool {
+    check.status == CheckStatus::Unmet && check.detail.starts_with(TIME_LIMIT_DETAIL)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Requirement {
@@ -620,7 +629,7 @@ fn run_requirement(
                 }
                 Ok(None) => (
                     CheckStatus::Unmet,
-                    format!("killed after the limit of {}s", max_seconds.unwrap_or(0)),
+                    format!("{TIME_LIMIT_DETAIL} {}s", max_seconds.unwrap_or(0)),
                 ),
                 Err(error) => (CheckStatus::Blocked, error),
             };

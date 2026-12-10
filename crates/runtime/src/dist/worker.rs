@@ -440,6 +440,9 @@ fn run_job(
         verdict: report.verdict.to_string(),
         provider_error: report.provider_error.clone().map(|text| redact(&text)),
         limitations: report.limitations.clone(),
+        timed_out: report.certificate.as_ref().is_some_and(|certificate| {
+            certificate.verification.iter().any(beast_verify::killed_at_time_limit)
+        }),
         snapshot_sha256: spec.snapshot.sha256.clone(),
         diff: BlobRef::of(&diff),
         stdout: BlobRef::of(&stdout),

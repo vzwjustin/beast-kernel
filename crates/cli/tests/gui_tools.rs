@@ -415,38 +415,57 @@ fn workers_lists_the_registry_and_the_jobs() {
     assert_eq!(headline(&jobs), "No jobs were sent to workers", "{}", jobs.text);
 }
 
-/// A real `beast workers serve` on loopback, started the way a person would start it
-/// in a terminal, and stopped when dropped. (The window's single tool slot is for the
-/// register and submit steps; the worker lives in its own process.)
+/// A real `beast workers serve` on loopback, started from the Start a worker form in a
+/// window of its own (its serve slot), and stopped when dropped.
 struct Worker {
-    child: std::process::Child,
+    window: Model,
     addr: String,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.window.cancel_serve();
+        let start = Instant::now();
+        while self.window.running_serve().is_some() && start.elapsed() < Duration::from_secs(20) {
+            self.window.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
-fn serve(dir: &Path, secret: &str) -> Worker {
-    use std::io::{BufRead, BufReader};
-    let mut child = Command::new(beast())
-        .env("BEAST_TEST_GUI_WORKER_SECRET", secret)
-        .arg("--workspace")
-        .arg(dir)
-        .args(["--json", "workers", "serve", "--listen", "127.0.0.1:0"])
-        .args(["--secret-env", "BEAST_TEST_GUI_WORKER_SECRET"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("worker process");
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    let announced: serde_json::Value = serde_json::from_str(line.trim())
-        .unwrap_or_else(|error| panic!("the worker printed {line:?}: {error}"));
-    Worker { child, addr: announced["listening"].as_str().unwrap().to_string() }
+fn serve(dir: &Path, secret: &str, fields: &[(&str, &str)]) -> Worker {
+    let mut window = model_for(dir);
+    let mode = tools::mode_by_id("workers-serve").unwrap();
+    let mut values = tools::defaults(mode, None);
+    let mut set = |field: &str, value: &str| {
+        let index = mode.fields.iter().position(|f| f.id == field).unwrap();
+        values[index] = value.to_string();
+    };
+    set("listen", "127.0.0.1:0");
+    set("secret", secret);
+    for (field, value) in fields {
+        set(field, value);
+    }
+    *window.form(mode) = values;
+    window.run_tool(mode);
+    assert_eq!(window.tool_note, None, "the Start a worker form was refused");
+    // The worker prints one line, with the port it got, as soon as it listens.
+    let start = Instant::now();
+    let addr = loop {
+        assert!(start.elapsed() < Duration::from_secs(60), "the worker did not start");
+        window.tick();
+        let run = window.serve_run.as_ref().unwrap();
+        assert!(run.running(), "the worker stopped: {}", run.text);
+        let announced = run.text.lines().find_map(|line| {
+            let line: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+            line.get("listening")?.as_str().map(String::from)
+        });
+        if let Some(addr) = announced {
+            break addr;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Worker { window, addr }
 }
 
 #[test]
@@ -454,7 +473,13 @@ fn a_worker_is_registered_and_sent_a_job_from_the_forms_without_the_secret_leaki
     const SECRET: &str = "gui-form-secret-0123456789";
     let worker_dir = tempfile::tempdir().unwrap();
     init(worker_dir.path());
-    let worker = serve(worker_dir.path(), SECRET);
+    let worker = serve(worker_dir.path(), SECRET, &[("id", "gui-worker")]);
+    assert_eq!(
+        worker.window.running_serve(),
+        Some("Start a worker"),
+        "the worker holds the serve slot, not the tool slot"
+    );
+    assert_eq!(worker.window.tool_block_reason(), None);
 
     let dir = tempfile::tempdir().unwrap();
     init(dir.path());
@@ -525,6 +550,118 @@ fn a_worker_is_registered_and_sent_a_job_from_the_forms_without_the_secret_leaki
     let mode = tools::mode_by_id("workers-submit").unwrap();
     let preview = model.tool_command(mode).unwrap_or_default();
     assert!(!preview.contains(SECRET), "{preview}");
+
+    // Apply the verified job's diff from its form: it lands in this workspace, once.
+    let job = std::fs::read_dir(&results)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .into_owned();
+    let applied = run_mode(&mut model, "workers-apply", &[("job", &job)]);
+    assert_eq!(headline(&applied), "Applied the diff to 1 file", "{}", applied.text);
+    assert_eq!(tone(&applied), Tone::Good);
+    assert_eq!(std::fs::read_to_string(dir.path().join("out.txt")).unwrap(), "from-worker\n");
+    let twice = run_mode(&mut model, "workers-apply", &[("job", &job)]);
+    assert_eq!(tone(&twice), Tone::Problem, "the same diff does not apply twice: {}", twice.text);
+
+    // A job that has ended cannot be cancelled, and the card does not quote the secret.
+    let late = run_mode(&mut model, "workers-cancel", &[("job", &job), ("secret", SECRET)]);
+    assert_eq!(tone(&late), Tone::Problem, "{}", late.text);
+    assert!(hint(&late).contains("not running"), "{}", hint(&late));
+
+    // A job that is still running on the worker is cancelled from its form. It is sent
+    // from a second process (as from a terminal) because the window's tool slot would
+    // be held by the send, and the worker is serving in its own slot beside both.
+    write(
+        dir.path(),
+        "nap.json",
+        &serde_json::json!([
+            {"type": "tool", "name": "shell", "arguments": {"command": "sleep 120"}},
+            {"type": "text", "text": "never reached"}
+        ])
+        .to_string(),
+    );
+    let mut sender = Command::new(beast())
+        .env("BEAST_TEST_GUI_SENDER_SECRET", SECRET)
+        .current_dir(dir.path())
+        .arg("--workspace")
+        .arg(dir.path())
+        .args(["--json", "workers", "submit", "--task", "nap", "--script", "nap.json"])
+        .args(["--wait-secs", "120"])
+        .args(["--secret-env", "BEAST_TEST_GUI_SENDER_SECRET"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("sender process");
+    let start = Instant::now();
+    let running = loop {
+        let out = Command::new(beast())
+            .args(["--json", "workers", "jobs", "--workspace"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        let jobs: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        let found = jobs["jobs"].as_array().into_iter().flatten().find_map(|row| {
+            (row["state"] == "running").then(|| row["id"].as_str().unwrap().to_string())
+        });
+        if let Some(id) = found {
+            break id;
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            let _ = sender.kill();
+            panic!("the sleeping job never started");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // The worker may not have taken the job yet; it says so and the form is run again.
+    let cancelled = loop {
+        let run = run_mode(&mut model, "workers-cancel", &[("job", &running), ("secret", SECRET)]);
+        if tone(&run) == Tone::Good {
+            break run;
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            let _ = sender.kill();
+            panic!("the job was never cancelled: {}", run.text);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(headline(&cancelled), format!("Job {running} was cancelled"), "{}", cancelled.text);
+    let ended = Instant::now();
+    let status = loop {
+        if let Some(status) = sender.try_wait().unwrap() {
+            break status;
+        }
+        // The worker takes about 20 seconds to hand back a cancelled job (see KNOWN_ISSUES).
+        if ended.elapsed() > Duration::from_secs(90) {
+            let _ = sender.kill();
+            panic!("the cancelled send did not end");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success(), "a cancelled send does not exit 0");
+    let jobs = run_mode(&mut model, "workers-jobs", &[]);
+    assert!(jobs.text.contains("\"cancelled\""), "{}", jobs.text);
+
+    // Forget the worker from its form; the registry is empty and a second try says so.
+    let removed = run_mode(&mut model, "workers-remove", &[("id", "gui-worker")]);
+    assert_eq!(headline(&removed), "Worker forgotten", "{}", removed.text);
+    let list = run_mode(&mut model, "workers-list", &[]);
+    assert_eq!(headline(&list), "No workers registered", "{}", list.text);
+    let again = run_mode(&mut model, "workers-remove", &[("id", "gui-worker")]);
+    assert_eq!(tone(&again), Tone::Problem, "{}", again.text);
+
+    // None of it kept the secret, in a card, a command or the worker's own window.
+    let serving = worker.window.serve_run.as_ref().unwrap();
+    for run in [&applied, &twice, &late, &cancelled, &removed, serving] {
+        assert!(!format!("{run:?}").contains(SECRET), "{run:?}");
+    }
+    for run in [&late, &cancelled, serving] {
+        assert!(run.command.contains("--secret-env BEAST_GUI_SHARED_SECRET"), "{}", run.command);
+    }
+    assert!(worker.window.running_serve().is_some(), "the worker served through all of it");
 }
 
 #[test]

@@ -219,6 +219,8 @@ pub struct SubmitReport {
     pub worker_session_id: String,
     pub status: String,
     pub verdict: String,
+    /// The worker killed a contract command at its time limit.
+    pub timed_out: bool,
     pub snapshot_sha256: String,
     pub snapshot_files: usize,
     /// Files left out of the snapshot (secrets, links).
@@ -334,6 +336,13 @@ pub fn submit_job(store: &Store, options: &SubmitOptions<'_>) -> Result<SubmitRe
     let outcome = exchange(&worker, options, &spec, &snapshot);
     let (state, detail) = match &outcome {
         Ok(done) if done.record.verdict == "verified" => ("succeeded", "verified".to_string()),
+        Ok(done) if done.record.timed_out => (
+            "failed",
+            format!(
+                "timed out: the worker killed a command at its time limit (verdict {})",
+                done.record.verdict
+            ),
+        ),
         Ok(done) => ("failed", format!("the worker's verdict was {}", done.record.verdict)),
         Err(BeastError::Interrupted) => ("cancelled", "cancelled by `beast workers cancel`".into()),
         Err(error) => ("failed", error.to_string()),
@@ -376,6 +385,7 @@ pub fn submit_job(store: &Store, options: &SubmitOptions<'_>) -> Result<SubmitRe
         worker_session_id: done.record.session_id.clone(),
         status: done.record.status.clone(),
         verdict: done.record.verdict.clone(),
+        timed_out: done.record.timed_out,
         snapshot_sha256: spec.snapshot.sha256,
         snapshot_files: stats.files,
         snapshot_skipped: stats.skipped,

@@ -388,11 +388,13 @@ impl App {
         }
     }
 
-    /// One chip for the task and one for the tool that are running, each with its own Stop.
+    /// One chip for the task, one for the tool and one for the worker that are running,
+    /// each with its own Stop.
     fn running_chips(&mut self, ui: &mut egui::Ui) {
         let task = self.model.running();
         let tool = self.model.running_tool().map(str::to_string);
-        if !task && tool.is_none() {
+        let serve = self.model.running_serve().map(str::to_string);
+        if !task && tool.is_none() && serve.is_none() {
             return;
         }
         ui.horizontal_wrapped(|ui| {
@@ -416,6 +418,17 @@ impl App {
                     .clicked()
                 {
                     self.model.cancel_tool();
+                }
+            }
+            if let Some(name) = serve {
+                let human =
+                    Human { tone: Tone::Working, headline: format!("Running: {name}"), hint: None };
+                theme::chip(ui, &human);
+                if secondary(ui, true, "Stop worker", None)
+                    .on_hover_text("Ask the running worker to stop. A task and a tool go on.")
+                    .clicked()
+                {
+                    self.model.cancel_serve();
                 }
             }
         });
@@ -1436,7 +1449,7 @@ mod tests {
         // Only a run or a tool sleeps; the reads at start-up end at once.
         std::fs::write(
             &script,
-            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in run|sbom) exec sleep 30;; esac; done\n",
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in run|sbom|serve) exec sleep 30;; esac; done\n",
         )
         .unwrap();
         std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
@@ -1479,6 +1492,79 @@ mod tests {
         assert!(find(&update, Role::Button, "Stop tool").is_none(), "{all:?}");
         app.model.cancel();
         while app.model.running() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            frames(&ctx, &mut app, egui::RawInput::default(), 1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_tick_box_is_square_where_the_theme_rounds_a_plain_one_into_a_circle() {
+        fn small_boxes(shape: &egui::epaint::Shape, found: &mut Vec<u8>) {
+            match shape {
+                egui::epaint::Shape::Vec(shapes) => {
+                    shapes.iter().for_each(|shape| small_boxes(shape, found));
+                }
+                egui::epaint::Shape::Rect(rect) if rect.rect.width() < 20.0 => {
+                    found.push(rect.corner_radius.nw);
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        install_theme(&ctx);
+        let radius_of_the_box = |square: bool| {
+            let mut on = true;
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if square {
+                        theme::square_checkbox(ui, &mut on, "Tick");
+                    } else {
+                        ui.checkbox(&mut on, "Tick");
+                    }
+                });
+            });
+            let mut found = Vec::new();
+            output.shapes.iter().for_each(|clipped| small_boxes(&clipped.shape, &mut found));
+            found
+        };
+        assert_eq!(radius_of_the_box(false), [8], "a plain tick box takes the theme's radius");
+        assert_eq!(radius_of_the_box(true), [2], "the square one is nearly square");
+    }
+
+    #[test]
+    fn a_serving_worker_has_its_own_chip_and_stop_and_the_workers_page_still_runs_a_tool() {
+        let (ctx, mut app) = sleeping_app();
+        let workers = beast_gui::tools::all_tools().find(|tool| tool.id == "workers").unwrap();
+        app.model.open_tool(beast_gui::tools::Open::Tool(workers));
+        let serve_at = workers.modes.iter().position(|mode| mode.id == "workers-serve").unwrap();
+        app.model.tool_mode = serve_at;
+        let serve = &workers.modes[serve_at];
+        let mut values = beast_gui::tools::defaults(serve, None);
+        let secret = serve.fields.iter().position(|field| field.id == "secret").unwrap();
+        values[secret] = "a-long-enough-secret-123".into();
+        *app.model.form(serve) = values;
+        app.model.run_tool(serve);
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        let all = texts(&update);
+        assert!(all.contains(&"Running: Start a worker"), "{all:?}");
+        assert!(find(&update, Role::Button, "Stop worker").is_some(), "{all:?}");
+        // The page of the running worker offers Stop for it.
+        assert!(all.contains(&"Stop"), "{all:?}");
+        // The tool slot is free: another tool runs beside the worker.
+        assert_eq!(app.model.tool_block_reason(), None);
+        let sbom = beast_gui::tools::mode_by_id("sbom").unwrap();
+        app.model.run_tool(sbom);
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        let all = texts(&update);
+        assert!(all.contains(&"Running: Start a worker"), "{all:?}");
+        assert!(all.contains(&"Running: Bill of materials"), "{all:?}");
+        assert!(find(&update, Role::Button, "Stop worker").is_some(), "{all:?}");
+        assert!(find(&update, Role::Button, "Stop tool").is_some(), "{all:?}");
+        app.model.cancel_tool();
+        app.model.cancel_serve();
+        let start = std::time::Instant::now();
+        while app.model.running_tool().is_some() || app.model.running_serve().is_some() {
             assert!(start.elapsed() < Duration::from_secs(20));
             frames(&ctx, &mut app, egui::RawInput::default(), 1);
             std::thread::sleep(Duration::from_millis(10));

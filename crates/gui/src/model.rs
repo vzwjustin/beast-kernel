@@ -480,6 +480,36 @@ fn tool_done(key: &str, out: &str) -> Human {
             let text = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("?");
             good("Worker registered", Some(&format!("{} at {}", text("id"), text("addr"))))
         }
+        "workers-cancel" => {
+            let value = json_of(out).unwrap_or_default();
+            let text = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("?");
+            good(
+                &format!("Job {} was cancelled", text("id")),
+                Some(&format!(
+                    "{} stopped it and killed the process group of its command. A descendant that left the group survives.",
+                    text("worker_id")
+                )),
+            )
+        }
+        "workers-apply" => {
+            let value = json_of(out).unwrap_or_default();
+            let files: Vec<&str> = value
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map(|files| files.iter().filter_map(|file| file.as_str()).collect())
+                .unwrap_or_default();
+            good(
+                &format!("Applied the diff to {}", count(files.len(), "file", "files")),
+                Some(&format!(
+                    "Changed in your workspace: {}. Hooks were not run.",
+                    files.iter().take(5).copied().collect::<Vec<_>>().join(", ")
+                )),
+            )
+        }
+        "workers-remove" => good(
+            "Worker forgotten",
+            Some("It is out of this workspace's registry. The worker itself keeps running."),
+        ),
         "workers-submit" => {
             let value = json_of(out).unwrap_or_default();
             let place = value.get("result_dir").and_then(|v| v.as_str());
@@ -708,8 +738,14 @@ fn tool_exit_one(key: &str, out: &str, err: &str) -> Human {
             caution("A run failed, as you asked to be told", Some("Show details has each task."))
         }
         "workers-submit" => {
-            let verdict = json_of(out)
-                .and_then(|v| v.get("verdict").and_then(|s| s.as_str().map(String::from)));
+            let value = json_of(out).unwrap_or_default();
+            if value.get("timed_out").and_then(serde_json::Value::as_bool) == Some(true) {
+                return problem(
+                    "The worker stopped the job at its time limit",
+                    Some("A command ran past its max_seconds and was killed. Show details has the report. Nothing was applied to your files."),
+                );
+            }
+            let verdict = value.get("verdict").and_then(|s| s.as_str().map(String::from));
             problem(
                 &format!(
                     "The worker's verdict is {}",
@@ -962,6 +998,13 @@ pub struct Model {
     /// The shared secret of the running tool, kept only to cut it out of any
     /// output that echoes it. Never written anywhere.
     tool_secret: Option<String>,
+    /// The latest run of a tool that runs until it is stopped (`workers serve`).
+    pub serve_run: Option<ToolRun>,
+    /// Its own process slot, beside the tool's: a worker that is listening does
+    /// not stop a register or a send from running in the window.
+    serve_job: Option<Job>,
+    /// [`Self::tool_secret`] for the serve slot.
+    serve_secret: Option<String>,
     /// False while the folder is only the current directory, which nobody picked.
     folder_chosen: bool,
     /// Whether a task has been run from this window.
@@ -1041,6 +1084,9 @@ impl Model {
             tool_run: None,
             tool_job: None,
             tool_secret: None,
+            serve_run: None,
+            serve_job: None,
+            serve_secret: None,
             forms: HashMap::new(),
             field_target: None,
             commands_job: None,
@@ -1237,26 +1283,44 @@ impl Model {
     /// Why Run is off for a tool, or `None` when it may run.
     #[must_use]
     pub fn tool_block_reason(&self) -> Option<String> {
+        self.slot_block_reason(false)
+    }
+
+    /// Why Run is off for a tool in the tool slot (`long` false) or in the slot of
+    /// a tool that runs until stopped (`long` true), or `None` when it may run.
+    #[must_use]
+    pub fn slot_block_reason(&self, long: bool) -> Option<String> {
         if self.beast().is_none() {
             return Some("This needs the beast binary.".into());
         }
-        self.tool_job
-            .is_some()
-            .then(|| "A tool is already running. Wait for it to finish, or press Stop.".into())
+        let (busy, what) = if long {
+            (self.serve_job.is_some(), "The worker is already running. Press Stop to end it.")
+        } else {
+            (
+                self.tool_job.is_some(),
+                "A tool is already running. Wait for it to finish, or press Stop.",
+            )
+        };
+        busy.then(|| what.into())
     }
 
     /// Run the command a tool form builds. A form that is not filled in is not run.
     pub fn run_tool(&mut self, mode: &'static Mode) {
-        if self.tool_block_reason().is_some() {
+        if self.slot_block_reason(mode.long).is_some() {
             return;
         }
         let values = self.form(mode).clone();
         match tools::argv(&self.workspace, mode, &values) {
             Ok(args) => {
-                let label = tools::title_of(mode.id).unwrap_or(mode.label).to_string();
+                let label = if mode.long {
+                    mode.label
+                } else {
+                    tools::title_of(mode.id).unwrap_or(mode.label)
+                };
                 self.start_tool(
+                    mode.long,
                     mode.id.to_string(),
-                    label,
+                    label.to_string(),
                     &args,
                     tools::secret_env(mode, &values),
                 );
@@ -1294,16 +1358,24 @@ impl Model {
                 let mut args = self.global();
                 args.push(name.clone());
                 args.extend(words);
-                self.start_tool(format!("more:{name}"), format!("beast {name}"), &args, Vec::new());
+                self.start_tool(
+                    false,
+                    format!("more:{name}"),
+                    format!("beast {name}"),
+                    &args,
+                    Vec::new(),
+                );
             }
             Err(note) => self.tool_note = Some(note),
         }
     }
 
-    /// Start a tool in its own slot, beside a task that may be running. `env` is
-    /// given to the child only: it is not in `args`, so not in the preview or the card.
+    /// Start a tool in its own slot, beside a task that may be running: the serve
+    /// slot when `long`, else the tool slot. `env` is given to the child only: it
+    /// is not in `args`, so not in the preview or the card.
     fn start_tool(
         &mut self,
+        long: bool,
         key: String,
         label: String,
         args: &[String],
@@ -1311,15 +1383,20 @@ impl Model {
     ) {
         let Some(binary) = self.located.path.clone() else { return };
         self.tool_note = None;
-        self.tool_run = Some(ToolRun {
+        let run = ToolRun {
             key,
             label,
             command: preview(&self.located, args),
             text: "Waiting for beast output…".into(),
             human: None,
-        });
-        self.tool_secret = env.first().map(|(_, value)| value.clone());
-        self.tool_job = Some(Job::spawn_with_env(&binary, args, &self.workspace, &env));
+        };
+        let secret = env.first().map(|(_, value)| value.clone());
+        let job = Job::spawn_with_env(&binary, args, &self.workspace, &env);
+        if long {
+            (self.serve_run, self.serve_secret, self.serve_job) = (Some(run), secret, Some(job));
+        } else {
+            (self.tool_run, self.tool_secret, self.tool_job) = (Some(run), secret, Some(job));
+        }
     }
 
     /// The name of the tool that is running now, for the top bar.
@@ -1329,11 +1406,31 @@ impl Model {
         self.tool_job.is_some().then_some(run.label.as_str())
     }
 
+    /// The name of the tool that runs until stopped, while it runs, for the top bar.
+    #[must_use]
+    pub fn running_serve(&self) -> Option<&str> {
+        let run = self.serve_run.as_ref().filter(|run| run.running())?;
+        self.serve_job.is_some().then_some(run.label.as_str())
+    }
+
     /// Ask the running tool to stop. A task that is running is left alone.
     pub fn cancel_tool(&self) {
         if let Some(job) = &self.tool_job {
             job.cancel();
         }
+    }
+
+    /// Ask the running worker to stop. The tool and a task that are running are left alone.
+    pub fn cancel_serve(&self) {
+        if let Some(job) = &self.serve_job {
+            job.cancel();
+        }
+    }
+
+    /// The latest run of the page with this mode id, whichever slot it ran in.
+    #[must_use]
+    pub fn run_of(&self, key: &str) -> Option<&ToolRun> {
+        [&self.tool_run, &self.serve_run].into_iter().flatten().find(|run| run.key == key)
     }
 
     /// Open a dialog for a field of a form. Its answer is written into the field.
@@ -1820,6 +1917,7 @@ impl Model {
         self.poll_probes();
         let mut live = self.job.is_some()
             || self.tool_job.is_some()
+            || self.serve_job.is_some()
             || self.git_busy()
             || self.picker.is_open()
             || self.commands_job.is_some()
@@ -1881,30 +1979,9 @@ impl Model {
     /// Read the tool's output so far, or its end. The secret, if the tool had one,
     /// is cut out of the text first, so a command that echoes it shows only dots.
     fn poll_tool(&mut self) {
-        let Some(job) = &self.tool_job else { return };
-        let (output, finished) = (job.snapshot(), job.is_finished());
-        let secret = self.tool_secret.clone();
-        if let Some(run) = &mut self.tool_run {
-            let clean = |text: &str| redact(&strip_ansi(text), secret.as_deref());
-            let clean = Output {
-                stdout: clean(&output.stdout),
-                stderr: clean(&output.stderr),
-                launch_error: output
-                    .launch_error
-                    .as_deref()
-                    .map(|text| redact(text, secret.as_deref())),
-                ..output
-            };
-            if finished {
-                run.text = final_text(&clean);
-                run.human = Some(describe_tool(&run.key, &clean));
-            } else {
-                run.text = live_text(&clean);
-            }
-        }
-        if finished {
-            self.tool_job = None;
-            self.tool_secret = None;
+        let tool = poll_slot(&mut self.tool_job, &mut self.tool_run, &mut self.tool_secret);
+        let serve = poll_slot(&mut self.serve_job, &mut self.serve_run, &mut self.serve_secret);
+        if tool || serve {
             self.refresh_sessions();
             self.git_stale();
         }
@@ -1955,6 +2032,41 @@ impl Model {
             }
         }
     }
+}
+
+/// Read one tool slot's output so far, or its end, into its run. Returns whether
+/// the process ended just now, which frees the slot. The secret, if the tool had
+/// one, is cut out of the text first, so a command that echoes it shows only dots.
+fn poll_slot(
+    job: &mut Option<Job>,
+    run: &mut Option<ToolRun>,
+    secret: &mut Option<String>,
+) -> bool {
+    let Some(process) = job else { return false };
+    let (output, finished) = (process.snapshot(), process.is_finished());
+    if let Some(run) = run {
+        let clean = |text: &str| redact(&strip_ansi(text), secret.as_deref());
+        let clean = Output {
+            stdout: clean(&output.stdout),
+            stderr: clean(&output.stderr),
+            launch_error: output
+                .launch_error
+                .as_deref()
+                .map(|text| redact(text, secret.as_deref())),
+            ..output
+        };
+        if finished {
+            run.text = final_text(&clean);
+            run.human = Some(describe_tool(&run.key, &clean));
+        } else {
+            run.text = live_text(&clean);
+        }
+    }
+    if finished {
+        *job = None;
+        *secret = None;
+    }
+    finished
 }
 
 // ---- OpenSession: what the reply shows, from the stored events -------------
@@ -2882,6 +2994,11 @@ mod tests {
             ("workers-register", 0, "{\"id\": \"w1\", \"addr\": \"127.0.0.1:7878\"}", "", ok, "Worker registered"),
             ("workers-submit", 0, "{\"verdict\": \"verified\", \"result_dir\": \"/w/.beast/dist/results/j1\"}", "", ok, "verdict is verified"),
             ("workers-submit", 1, "{\"verdict\": \"rejected\"}", "", bad, "verdict is rejected"),
+            ("workers-submit", 1, "{\"verdict\": \"rejected\", \"timed_out\": true}", "", bad, "stopped the job at its time limit"),
+            ("workers-submit", 1, "{\"verdict\": \"rejected\", \"timed_out\": false}", "", bad, "verdict is rejected"),
+            ("workers-cancel", 0, "{\"id\": \"j1\", \"worker_id\": \"w1\", \"state\": \"cancelled\"}", "", ok, "Job j1 was cancelled"),
+            ("workers-apply", 0, "{\"job_id\": \"j1\", \"files\": [\"a.txt\", \"b.txt\"]}", "", ok, "Applied the diff to 2 files"),
+            ("workers-remove", 0, "{\"removed\": \"w1\"}", "", ok, "Worker forgotten"),
             ("bench-run", 0, "pass rate 100.0% (3 passed, 0 failed, 0 errored of 3); a pass is the verified verdict only\n", "", ok, "Pass rate 100.0% (3 passed, 0 failed"),
             ("bench-run", 0, "pass rate 66.7% (2 passed, 1 failed, 0 errored of 3); a pass is\n", "", hmm, "Pass rate 66.7%"),
             ("bench-run", 1, "pass rate 66.7%\n", "", hmm, "A run failed"),
@@ -2924,6 +3041,9 @@ mod tests {
             "workers-serve",
             "workers-register",
             "workers-submit",
+            "workers-cancel",
+            "workers-apply",
+            "workers-remove",
             "bench-run",
             "bench-compare",
             "debug-script",
@@ -3616,6 +3736,93 @@ mod tests {
         model.cancel_tool();
         tick_until(&mut model, "the tool did not stop", |m| m.running_tool().is_none());
         assert!(!alive(tool_pid));
+    }
+
+    #[test]
+    fn a_worker_that_is_serving_does_not_hold_the_tool_slot_and_each_stop_ends_only_its_own() {
+        const SECRET: &str = "never-show-0123456789-abcdef";
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("beast");
+        // Records its pid under the command it was given, echoes the secret it
+        // was handed (as a careless worker might) and stays up.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in serve|register) name=$a;; esac; done\n\
+             echo $$ > \"$(dirname \"$0\")/$name.pid\"\n\
+             echo \"started $name leak: $BEAST_GUI_SHARED_SECRET\"\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let located = Located { path: Some(script), ..Located::default() };
+        let mut model = Model::new(dir.path().to_path_buf(), located);
+        let fill = |model: &mut Model, id: &str, secret: &str| {
+            let mode = crate::tools::mode_by_id(id).unwrap();
+            let mut values = crate::tools::defaults(mode, None);
+            let index = |field: &str| mode.fields.iter().position(|f| f.id == field).unwrap();
+            values[index("secret")] = secret.into();
+            if id == "workers-register" {
+                values[index("addr")] = "127.0.0.1:7878".into();
+            }
+            *model.form(mode) = values;
+            mode
+        };
+
+        let serve = fill(&mut model, "workers-serve", SECRET);
+        assert!(serve.long);
+        model.run_tool(serve);
+        assert_eq!(model.tool_note, None);
+        assert_eq!(model.running_serve(), Some("Start a worker"));
+        // The worker listens in its own slot: the tool slot is free, so a register runs.
+        assert_eq!(model.tool_block_reason(), None);
+        assert_eq!(model.running_tool(), None);
+        let register = fill(&mut model, "workers-register", SECRET);
+        model.run_tool(register);
+        assert_eq!(model.tool_note, None);
+        assert_eq!(model.running_tool(), Some("Workers"));
+        let (serve_pid, register_pid) =
+            (pid_of(&mut model, dir.path(), "serve"), pid_of(&mut model, dir.path(), "register"));
+        assert_ne!(serve_pid, register_pid);
+        tick_until(&mut model, "no output from both", |m| {
+            m.serve_run.as_ref().is_some_and(|run| run.text.contains("started serve"))
+                && m.tool_run.as_ref().is_some_and(|run| run.text.contains("started register"))
+        });
+        assert!(alive(serve_pid) && alive(register_pid), "both run at the same time");
+        // Each slot takes one run at a time, and each page finds its own card.
+        assert!(model.slot_block_reason(true).is_some());
+        assert!(model.tool_block_reason().is_some());
+        assert_eq!(model.run_of("workers-serve").unwrap().key, "workers-serve");
+        assert_eq!(model.run_of("workers-register").unwrap().key, "workers-register");
+        // The secret reached the children, and is in no preview, command, card or output.
+        for run in [model.serve_run.as_ref().unwrap(), model.tool_run.as_ref().unwrap()] {
+            assert!(run.text.contains("leak: ••••••••"), "{}", run.text);
+            assert!(!format!("{run:?}").contains(SECRET), "{run:?}");
+            assert!(run.command.contains("--secret-env BEAST_GUI_SHARED_SECRET"), "{run:?}");
+        }
+        assert!(!model.tool_command(serve).unwrap().contains(SECRET));
+
+        // Stop the worker: the register goes on.
+        model.cancel_serve();
+        tick_until(&mut model, "the worker did not stop", |m| m.running_serve().is_none());
+        assert!(!alive(serve_pid) && alive(register_pid), "Stop on the worker ended the tool");
+        assert_eq!(model.running_tool(), Some("Workers"));
+        assert_eq!(model.slot_block_reason(true), None);
+        let human = model.serve_run.as_ref().unwrap().human.clone().unwrap();
+        assert_eq!(human.headline, "Stopped: you cancelled it");
+        assert!(model.serve_secret.is_none(), "the secret is forgotten when the worker ends");
+        assert!(!format!("{:?}", model.serve_run).contains(SECRET));
+
+        // Start it again, then stop the tool: the worker goes on.
+        std::fs::remove_file(dir.path().join("serve.pid")).unwrap();
+        model.run_tool(serve);
+        let serve_pid = pid_of(&mut model, dir.path(), "serve");
+        model.cancel_tool();
+        tick_until(&mut model, "the tool did not stop", |m| m.running_tool().is_none());
+        assert!(!alive(register_pid) && alive(serve_pid), "Stop on the tool ended the worker");
+        assert_eq!(model.running_serve(), Some("Start a worker"));
+        model.cancel_serve();
+        tick_until(&mut model, "the worker did not stop", |m| m.running_serve().is_none());
+        assert!(!alive(serve_pid));
     }
 
     #[test]
