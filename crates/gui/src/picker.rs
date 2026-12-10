@@ -17,11 +17,15 @@ pub enum Pick {
     /// The dialog closed without a folder: cancelled, or no portal or zenity to show it.
     Nothing,
     Folder(PathBuf),
+    /// A file, from [`Picker::open_file`].
+    File(PathBuf),
 }
 
 #[derive(Default)]
 pub struct Picker {
     answer: Option<Receiver<Option<PathBuf>>>,
+    /// Whether the open dialog asks for a file, not a folder.
+    file: bool,
 }
 
 impl Picker {
@@ -33,6 +37,10 @@ impl Picker {
     /// Open the dialog, starting in `start` when that is a directory. Does
     /// nothing while a dialog is already open.
     pub fn open(&mut self, start: &Path) {
+        if self.answer.is_some() {
+            return;
+        }
+        self.file = false;
         let start = start.is_dir().then(|| start.to_path_buf());
         self.open_with(move || {
             let mut dialog = rfd::FileDialog::new().set_title("Choose a workspace folder");
@@ -40,6 +48,22 @@ impl Picker {
                 dialog = dialog.set_directory(start);
             }
             dialog.pick_folder()
+        });
+    }
+
+    /// Open the dialog for one file, starting in `start` when that is a directory.
+    pub fn open_file(&mut self, start: &Path) {
+        if self.answer.is_some() {
+            return;
+        }
+        self.file = true;
+        let start = start.is_dir().then(|| start.to_path_buf());
+        self.open_with(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Choose a file");
+            if let Some(start) = start {
+                dialog = dialog.set_directory(start);
+            }
+            dialog.pick_file()
         });
     }
 
@@ -68,7 +92,8 @@ impl Picker {
             Err(TryRecvError::Disconnected) => None,
         };
         self.answer = None;
-        answer.map_or(Pick::Nothing, Pick::Folder)
+        let wrap = if self.file { Pick::File } else { Pick::Folder };
+        answer.map_or(Pick::Nothing, wrap)
     }
 }
 
@@ -114,6 +139,16 @@ mod tests {
         assert_eq!(picker.poll(), Pick::Waiting);
         picker.open_with(|| None);
         assert_eq!(wait(&mut picker), Pick::Nothing);
+    }
+
+    #[test]
+    fn a_file_dialog_answers_with_a_file_and_a_folder_dialog_with_a_folder() {
+        let mut picker = Picker { file: true, ..Picker::default() };
+        picker.open_with(|| Some(PathBuf::from("/work/a.diff")));
+        assert_eq!(wait(&mut picker), Pick::File(PathBuf::from("/work/a.diff")));
+        picker.file = false;
+        picker.open_with(|| Some(PathBuf::from("/work")));
+        assert_eq!(wait(&mut picker), Pick::Folder(PathBuf::from("/work")));
     }
 
     #[test]

@@ -8,6 +8,7 @@
 
 mod chat;
 mod theme;
+mod tools_ui;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -38,6 +39,9 @@ const SHORTCUT_FOCUS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAN
 const SHORTCUT_SIDEBAR: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
 const SHORTCUT_CHANGES: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::D);
+/// The command palette of tools. A `/` at the start of the composer opens it too.
+const SHORTCUT_PALETTE: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::P);
 
 /// Below this width the sidebar is hidden, and below the next the Changes panel.
 const SIDEBAR_MIN_WIDTH: f32 = 720.0;
@@ -98,6 +102,11 @@ struct App {
     focus_composer: bool,
     fitted: bool,
     reply_items: Option<OpenSession>,
+    /// The sidebar group to open on the next frame, after a tool was chosen elsewhere.
+    reveal: Option<String>,
+    palette: tools_ui::PaletteState,
+    /// Whether the sidebar lists every session or only the recent ones.
+    all_sessions: bool,
 }
 
 impl App {
@@ -110,6 +119,9 @@ impl App {
             focus_composer: false,
             fitted: false,
             reply_items: None,
+            reveal: None,
+            palette: tools_ui::PaletteState::default(),
+            all_sessions: false,
         }
     }
 }
@@ -176,12 +188,26 @@ impl App {
                 .frame(page(p.panel, Margin::symmetric(14, 12)))
                 .show(ctx, |ui| self.changes_panel(ui));
         }
-        egui::TopBottomPanel::bottom("composer_panel")
-            .frame(page(p.window, Margin::symmetric(24, 12)))
-            .show(ctx, |ui| column(ui, COLUMN, |ui| self.composer(ui)));
-        egui::CentralPanel::default()
-            .frame(page(p.window, Margin::symmetric(24, 16)))
-            .show(ctx, |ui| self.reply_view(ui));
+        if self.model.open.is_some() {
+            egui::CentralPanel::default()
+                .frame(page(p.window, Margin::symmetric(24, 16)))
+                .show(ctx, |ui| self.tool_view(ui));
+        } else {
+            egui::TopBottomPanel::bottom("composer_panel")
+                .frame(page(p.window, Margin::symmetric(24, 12)))
+                .show(ctx, |ui| column(ui, COLUMN, |ui| self.composer(ui)));
+            if let Some(query) = self.composer_palette(ctx) {
+                egui::TopBottomPanel::bottom("palette_panel")
+                    .frame(page(p.window, Margin::symmetric(24, 4)))
+                    .show(ctx, |ui| {
+                        column(ui, COLUMN, |ui| self.composer_palette_panel(ui, &query));
+                    });
+            }
+            egui::CentralPanel::default()
+                .frame(page(p.window, Margin::symmetric(24, 16)))
+                .show(ctx, |ui| self.reply_view(ui));
+        }
+        self.palette_window(ctx);
         self.settings(ctx);
     }
 
@@ -206,6 +232,12 @@ impl App {
         if take(&SHORTCUT_CHANGES) {
             self.changes_open = !self.changes_open;
         }
+        if take(&SHORTCUT_PALETTE) && self.model.beast().is_some() {
+            self.palette.standalone = !self.palette.standalone;
+            self.palette.query.clear();
+            self.palette.selected = 0;
+        }
+        self.palette_keys(ctx);
         if take(&SHORTCUT_SEND) && self.model.beast().is_some() {
             self.model.run_task();
         }
@@ -220,6 +252,7 @@ impl App {
             self.focus_composer = true;
         }
         if take(&SHORTCUT_FOCUS) {
+            self.model.open = None;
             self.focus_composer = true;
         }
     }
@@ -382,10 +415,16 @@ impl App {
                 ui.label(RichText::new("Nothing has run in this folder yet.").weak());
             }
             let mut picked = None;
+            let total = self.model.sessions.len();
+            let mut left = if self.all_sessions { usize::MAX } else { tools_ui::RECENT_SESSIONS };
             for (day, rows) in group_sessions(&self.model.sessions, today_number()) {
+                if left == 0 {
+                    break;
+                }
                 ui.add_space(6.0);
                 ui.label(RichText::new(day.label()).small().strong().color(col(p.weak)));
-                for index in rows {
+                for index in rows.into_iter().take(left) {
+                    left = left.saturating_sub(1);
                     let row = &self.model.sessions[index];
                     let selected = self.model.selected_session.as_deref() == Some(row.id.as_str());
                     let title = match self.model.titles.get(&row.id) {
@@ -409,9 +448,20 @@ impl App {
                     });
                 }
             }
+            if total > tools_ui::RECENT_SESSIONS {
+                let label = if self.all_sessions {
+                    "Show fewer".to_string()
+                } else {
+                    format!("Show all {total} sessions")
+                };
+                if ui.small_button(label).clicked() {
+                    self.all_sessions = !self.all_sessions;
+                }
+            }
             if let Some(id) = picked {
                 self.model.select_session(&id);
             }
+            self.sidebar_tools(ui);
         });
     }
 
@@ -430,7 +480,10 @@ impl App {
                 }
             });
         });
-        egui::CollapsingHeader::new("Subscriptions").default_open(true).show(ui, |ui| {
+        // Open from the start only when the window is tall enough to leave the
+        // sessions and tools above it some room.
+        let roomy = ui.ctx().content_rect().height() >= 820.0;
+        egui::CollapsingHeader::new("Subscriptions").default_open(roomy).show(ui, |ui| {
             let mut connect = None;
             for row in self.model.rows() {
                 ui.horizontal(|ui| {
@@ -759,7 +812,9 @@ impl App {
         }
         if !short {
             ui.label(
-                RichText::new("Enter sends · Shift+Enter adds a line · Ctrl+K comes back here")
+                RichText::new(
+                    "Enter sends · Shift+Enter adds a line · / opens the tools · Ctrl+K comes back here",
+                )
                     .small()
                     .weak(),
             );
@@ -1066,6 +1121,226 @@ mod tests {
         assert_eq!(buttons(1400.0), (true, true));
         assert_eq!(buttons(900.0), (true, false));
         assert_eq!(buttons(600.0), (false, false));
+    }
+
+    /// Frames on one context, so focus and open menus carry over. Returns the last tree.
+    fn frames(
+        ctx: &egui::Context,
+        app: &mut App,
+        input: egui::RawInput,
+        count: usize,
+    ) -> TreeUpdate {
+        let mut last = None;
+        for index in 0..count {
+            let input = if index == 0 { input.clone() } else { egui::RawInput::default() };
+            let output = ctx.run(input, |ctx| app.show(ctx));
+            last = output.platform_output.accesskit_update.or(last);
+        }
+        last.expect("no accessibility update")
+    }
+
+    fn live_app() -> (egui::Context, App) {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        install_theme(&ctx);
+        let mut app = app(Some("/bin/true"));
+        settle(&ctx, &mut app);
+        (ctx, app)
+    }
+
+    #[test]
+    fn the_sidebar_lists_the_tool_groups_and_a_group_opens_to_its_tools() {
+        let (ctx, mut app) = live_app();
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        let all = texts(&update);
+        for group in [
+            "Tools",
+            "Understand code",
+            "Review and merge",
+            "Run and compare",
+            "Debug",
+            "Release and trust",
+        ] {
+            assert!(all.contains(&group), "{group}: {all:?}");
+        }
+        // Groups start closed, so no tool row is in the tree yet.
+        assert!(find(&update, Role::Button, "Code search").is_none());
+        assert!(find(&update, Role::Button, "New task").is_some(), "New task stays on top");
+        // A tool chosen elsewhere opens its group.
+        app.reveal = Some("Understand code".into());
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        for tool in [
+            "Code search",
+            "Impact and imports",
+            "Tests for a change",
+            "Callers of a name",
+            "Crate genome",
+        ] {
+            assert!(find(&update, Role::Button, tool).is_some(), "{tool}");
+        }
+        // The open state is kept by egui in memory, so the group is still open without being asked.
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        assert!(find(&update, Role::Button, "Code search").is_some());
+    }
+
+    #[test]
+    fn a_tool_page_replaces_the_conversation_and_a_new_task_brings_it_back() {
+        let (ctx, mut app) = live_app();
+        app.model.open_tool(beast_gui::tools::Open::Tool(&beast_gui::tools::GROUPS[0].tools[0]));
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        let all = texts(&update);
+        assert!(all.contains(&"Code search"), "{all:?}");
+        assert!(all.contains(&"What to look for"), "{all:?}");
+        assert!(find(&update, Role::Button, "Run").is_some());
+        assert!(
+            find(&update, Role::Button, "Send").is_none(),
+            "the composer is not on a tool page"
+        );
+        app.model.new_task();
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        assert!(find(&update, Role::Button, "Send").is_some(), "the chat is back");
+        assert!(!texts(&update).contains(&"What to look for"));
+    }
+
+    #[test]
+    fn every_tool_page_draws_its_labelled_fields_and_a_run_button() {
+        let (ctx, mut app) = live_app();
+        for tool in beast_gui::tools::all_tools() {
+            for index in 0..tool.modes.len() {
+                app.model.open_tool(beast_gui::tools::Open::Tool(tool));
+                app.model.tool_mode = index;
+                let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+                let all = texts(&update);
+                assert!(all.contains(&tool.title), "{}: {all:?}", tool.id);
+                let mode = &tool.modes[index];
+                if tool.modes.len() > 1 {
+                    assert!(all.contains(&mode.label), "{}: mode {}", tool.id, mode.label);
+                }
+                for field in mode.fields {
+                    assert!(
+                        all.contains(&field.label)
+                            || (field.kind == beast_gui::tools::Kind::Check
+                                && update.nodes.iter().any(|(_, n)| text(n) == field.label)),
+                        "{}: no label {}: {all:?}",
+                        mode.id,
+                        field.label
+                    );
+                }
+                assert!(find(&update, Role::Button, "Run").is_some(), "{}", mode.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_field_starts_filled_with_the_open_session() {
+        let mut app = app_with_session(
+            "verified",
+            &[("user_instruction", serde_json::json!({"text": "hi"}))],
+        );
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        install_theme(&ctx);
+        // The first frame reads the session list; open the tool after it.
+        frames(&ctx, &mut app, egui::RawInput::default(), 1);
+        app.model.open_tool(beast_gui::tools::Open::Tool(
+            beast_gui::tools::all_tools().find(|tool| tool.id == "debug").unwrap(),
+        ));
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::TextInput && text(node) == "s1"),
+            "the session box is not filled with s1"
+        );
+    }
+
+    #[test]
+    fn a_slash_in_the_composer_opens_the_palette_and_enter_opens_a_tool() {
+        let (ctx, mut app) = live_app();
+        app.focus_composer = true;
+        frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        assert!(ctx.memory(|m| m.has_focus(composer_id())));
+        // No slash, no palette.
+        assert!(find(
+            &frames(&ctx, &mut app, egui::RawInput::default(), 1),
+            Role::Button,
+            "Bill of materials"
+        )
+        .is_none());
+        app.model.task_text = "/sbom".into();
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        assert!(find(&update, Role::Button, "Bill of materials").is_some(), "{:?}", texts(&update));
+        assert!(
+            find(&update, Role::Button, "Code search").is_none(),
+            "the list is filtered as you type"
+        );
+        // Enter opens the page and does not send the text as a task.
+        frames(&ctx, &mut app, press(Key::Enter, Modifiers::NONE), 2);
+        assert!(app.model.pending_task.is_none(), "Enter in the palette sent a task");
+        match &app.model.open {
+            Some(beast_gui::tools::Open::Tool(tool)) => assert_eq!(tool.id, "sbom"),
+            other => panic!("{other:?}"),
+        }
+        assert!(app.model.task_text.is_empty());
+        // Its group is open in the sidebar.
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        assert!(find(&update, Role::Button, "Package a release").is_some());
+    }
+
+    #[test]
+    fn escape_closes_the_slash_palette_and_down_moves_the_choice() {
+        let (ctx, mut app) = live_app();
+        app.focus_composer = true;
+        frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        app.model.task_text = "/".into();
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        assert!(
+            find(&update, Role::Button, "Code search").is_some(),
+            "a bare slash lists every tool"
+        );
+        frames(&ctx, &mut app, press(Key::ArrowDown, Modifiers::NONE), 2);
+        assert_eq!(app.palette.selected, 1);
+        frames(&ctx, &mut app, press(Key::Enter, Modifiers::NONE), 2);
+        match &app.model.open {
+            Some(beast_gui::tools::Open::Tool(tool)) => assert_eq!(tool.id, "impact"),
+            other => panic!("{other:?}"),
+        }
+        // Back in the chat, Esc dismisses the list and keeps the text.
+        app.model.new_task();
+        app.focus_composer = true;
+        frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        app.model.task_text = "/x".into();
+        frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        frames(&ctx, &mut app, press(Key::Escape, Modifiers::NONE), 2);
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        assert_eq!(app.model.task_text, "/x");
+        assert!(app.model.open.is_none());
+        assert!(
+            !texts(&update)
+                .iter()
+                .any(|t| t.starts_with("No tool matches") || t.starts_with("Tools  ")),
+            "the list is still showing after Esc"
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_p_opens_a_search_box_and_esc_closes_it() {
+        let (ctx, mut app) = live_app();
+        let both = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        let update = frames(&ctx, &mut app, press(Key::P, both), 3);
+        assert!(app.palette.standalone);
+        let (label, _) = find(&update, Role::Label, "Search tools").expect("the search label");
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, n)| n.role() == Role::TextInput && n.labelled_by() == [*label]),
+            "the search box is not named by its label"
+        );
+        assert!(find(&update, Role::Button, "Lessons").is_some(), "every tool is listed");
+        frames(&ctx, &mut app, press(Key::Escape, Modifiers::NONE), 2);
+        assert!(!app.palette.standalone);
     }
 
     fn palettes() -> [(&'static str, &'static Palette); 2] {
