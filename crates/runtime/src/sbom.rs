@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 
 use crate::package::BUILD_TARGET;
 
-/// Which packages of the lockfile a bill of materials lists.
+/// Which packages `beast sbom` and `beast package` list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SbomScope {
     /// The packages the `beast` binary links: `beast-cli`'s normal
