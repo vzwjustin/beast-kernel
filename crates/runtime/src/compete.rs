@@ -41,15 +41,18 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use beast_kernel::{BeastError, Result};
+use beast_provider::ScriptStep;
+use beast_store::Store;
 use beast_tools::{
     apply_unified_diff, create_experiment_worktree_at, patch_target_paths,
     remove_experiment_worktree, run_shell_cancellable,
 };
 use serde::Serialize;
 
+use crate::dist::{submit_job, Secret, SubmitOptions, DEFAULT_HEARTBEAT_TTL_SECS};
 use crate::engine::TestRun;
 use crate::merge::{check_diffs, DiffMergeCheck};
 use crate::BeastConfig;
@@ -132,6 +135,12 @@ pub struct CompeteReport {
     /// changed no common file are not listed. A clean pair can be combined as
     /// text; this does not build or test the combination.
     pub merge_check: DiffMergeCheck,
+    /// Set when `[agents] block_on_merge_conflict` is on and a pair of
+    /// candidates conflicts: the candidates were meant to be combined and
+    /// cannot be, so the run is not accepted (`beast compete` exits 1). The
+    /// `winner` is still the first verified candidate; this says why that is
+    /// not enough. Unset when the setting is off, which is the default.
+    pub blocked: Option<String>,
     /// The first verified candidate in the ranking, if there is one.
     pub winner: Option<String>,
     pub stop_at_first_verified: bool,
@@ -446,6 +455,81 @@ pub fn compete_with_options(
     compete_core(workspace, config, candidates, test_command, options, &shell_runner)
 }
 
+/// Where [`compete_on_worker`] runs each test command.
+pub struct RemoteTests<'a> {
+    /// The coordinator's store: the worker registry and the job records.
+    pub store: &'a Store,
+    /// A registered worker's id.
+    pub worker: &'a str,
+    pub secret: &'a Secret,
+    pub allow_non_loopback: bool,
+    /// How long to wait for each test run to come back.
+    pub wait: Duration,
+}
+
+/// [`compete_with_options`] with the test command run on a registered worker
+/// instead of here.
+///
+/// Each candidate is still applied to its own worktree here, through this
+/// workspace's applier and policy. Then that worktree (secrets and `.git` left
+/// out) is sent to the worker as a `beast workers submit` job whose contract is
+/// the test command, so the worker must have been started with
+/// `--allow-command` for exactly that command and must run the mock provider
+/// (the job's script only ends the run; the contract is the test). The result
+/// is the worker's verdict: exit 0 when it verified and 1 when it did not. The
+/// command's output does not come back, so failing test names are not read and
+/// a candidate is not compared with the base's failures; a candidate verifies
+/// when the worker verifies it. A worker runs at most `max_jobs` at once, so
+/// with more `jobs` than that a busy worker refuses and the comparison fails.
+/// A run in flight is not cancelled by `stop_at_first_verified`.
+pub fn compete_on_worker(
+    workspace: &Path,
+    config: &BeastConfig,
+    candidates: &[Candidate],
+    test_command: &str,
+    options: &CompeteOptions,
+    remote: &RemoteTests<'_>,
+) -> Result<CompeteReport> {
+    let contract = format!(
+        "id = \"compete\"\n[[requirements]]\ntype = \"command\"\nid = \"test\"\n\
+         command = {}\nexpect_exit = 0\n",
+        toml::Value::String(test_command.to_string())
+    );
+    let runner = |dir: &Path, _command: &str, _cancel: &AtomicBool| -> Result<Measured> {
+        let started = Instant::now();
+        let report = submit_job(
+            remote.store,
+            &SubmitOptions {
+                workspace: dir,
+                worker: Some(remote.worker),
+                task: "run the test command on this tree".into(),
+                script: Some(vec![ScriptStep::Text { text: "done".into() }]),
+                contract: Some(contract.clone()),
+                secret: remote.secret,
+                allow_non_loopback: remote.allow_non_loopback,
+                ttl_secs: DEFAULT_HEARTBEAT_TTL_SECS,
+                wait: remote.wait,
+                session: None,
+            },
+        )?;
+        let passed = report.verdict == "verified";
+        Ok(Measured {
+            elapsed: started.elapsed(),
+            cancelled: false,
+            run: TestRun {
+                exit_code: Some(i32::from(!passed)),
+                passed,
+                failures: Vec::new(),
+                output: format!(
+                    "worker {} job {}: {}",
+                    report.worker_id, report.job_id, report.verdict
+                ),
+            },
+        })
+    };
+    compete_core(workspace, config, candidates, test_command, options, &runner)
+}
+
 /// The mean of `durations` in whole milliseconds, `None` when there are none.
 fn mean_millis(durations: &[Duration]) -> Option<u64> {
     let count = u64::try_from(durations.len()).ok().filter(|count| *count > 0)?;
@@ -593,6 +677,8 @@ fn compete_core(
     // change with the measured durations that reorder the ranking.
     let overlaps = overlaps(&results);
     let merge_check = check_diffs(workspace, &config.policy_for(workspace), &revision, candidates);
+    let blocked =
+        config.agents.block_on_merge_conflict.then(|| blocking_conflicts(&merge_check)).flatten();
     let ranking = rank(results, options.stop_at_first_verified);
     let named = |status: CandidateStatus| -> Vec<String> {
         ranking.iter().filter(|r| r.status == status).map(|r| r.name.clone()).collect()
@@ -609,6 +695,7 @@ fn compete_core(
         ranking,
         overlaps,
         merge_check,
+        blocked,
         winner,
         stop_at_first_verified: options.stop_at_first_verified,
         repeat,
@@ -616,6 +703,21 @@ fn compete_core(
         skipped,
         note: NOTE,
     })
+}
+
+/// The conflicts of `check` as one sentence, or `None` when no pair conflicts.
+/// A diff that was not checked is not a conflict and does not count.
+fn blocking_conflicts(check: &DiffMergeCheck) -> Option<String> {
+    let found: Vec<String> = check
+        .pairs
+        .iter()
+        .filter(|pair| !pair.clean)
+        .map(|pair| {
+            let files: Vec<&str> = pair.conflicts.iter().map(|c| c.file.as_str()).collect();
+            format!("{} and {} conflict in {}", pair.a, pair.b, files.join(", "))
+        })
+        .collect();
+    (!found.is_empty()).then(|| found.join("; "))
 }
 
 /// Evaluate candidates `0..count` on up to `jobs` threads, each worker taking

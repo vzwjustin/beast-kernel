@@ -92,6 +92,33 @@ pub struct RunRequest {
     /// The same for each sub-agent, by place in the run: the scripts of its
     /// continuations on stronger models. For tests with the mock provider.
     pub child_escalation_scripts: Vec<Vec<Vec<ScriptStep>>>,
+    /// Image files inside the workspace that go with the task. Each is read
+    /// through the path jail and the read policy before the run starts, and is
+    /// sent with every request only when the model's card declares vision.
+    /// A card that does not refuses the request with the capability error, and
+    /// a failover model that does declare it takes the turn.
+    pub images: Vec<PathBuf>,
+    /// A JSON Schema the final answer must match. It goes with each request
+    /// (natively where the card declares it works, otherwise as an instruction
+    /// in the system text, with a recorded note); a final answer that does not
+    /// match is sent back once for repair, then the run fails.
+    pub response_schema: Option<beast_provider::ResponseSchema>,
+    /// `images`, read. Set by the runtime.
+    pub(crate) image_parts: Vec<beast_provider::ImagePart>,
+    /// Set by `beast tasks run`: the run hands its sub-agents to the task-graph
+    /// scheduler instead of the wave runner.
+    pub task_graph: Option<TaskGraphRun>,
+}
+
+/// What a task-graph run adds to its parent run.
+#[derive(Clone, Debug)]
+pub struct TaskGraphRun {
+    /// The payload of the `task_graph` event, written before the first request.
+    pub record: serde_json::Value,
+    /// The contract of each sub-agent, by place in the run (the Nth child takes
+    /// the Nth entry). A child ends verified only when its contract check
+    /// passes, and a task waiting for one that did not is not started.
+    pub contracts: Vec<Option<beast_verify::Contract>>,
 }
 
 /// A live view of each model request: `on_delta` gets reply text as it
@@ -238,7 +265,26 @@ impl RunRequest {
             escalation: None,
             escalation_scripts: Vec::new(),
             child_escalation_scripts: Vec::new(),
+            images: Vec::new(),
+            response_schema: None,
+            image_parts: Vec::new(),
+            task_graph: None,
         }
+    }
+
+    /// Read the images and check the schema, so a bad path or schema stops the
+    /// run before anything is recorded.
+    pub(crate) fn attach_inputs(
+        &mut self,
+        config: &BeastConfig,
+        workspace: &std::path::Path,
+    ) -> Result<()> {
+        if let Some(schema) = &self.response_schema {
+            schema.check().map_err(BeastError::Invalid)?;
+        }
+        let policy = self.policy_override.clone().unwrap_or_else(|| config.policy_for(workspace));
+        self.image_parts = crate::ask::load_images(workspace, &policy, &self.images)?;
+        Ok(())
     }
 }
 
@@ -479,6 +525,7 @@ pub async fn execute(
     let config = renamed.as_ref().unwrap_or(config);
     let workspace =
         request.workspace_override.clone().unwrap_or_else(|| PathBuf::from(&config.workspace));
+    request.attach_inputs(config, &workspace)?;
     // A run that crashed left its children recorded as running, with their
     // worktrees on disk. This one cleans them up before it starts its own.
     crate::agents::reap_crashed_agents(store, &workspace)?;
@@ -527,33 +574,33 @@ pub async fn execute(
     let row = crate::new_session_row(&workspace, &config.provider, &config.model);
     let session_id = row.id.clone();
     let task_id = Uuid::new_v4().to_string();
-    let now = row.created_at.clone();
     // The lease is taken before the session row exists, so another process
     // that sees the new session cannot resume it ahead of this run.
     let lease_owner = Uuid::new_v4().to_string();
     store.acquire_session_lease(&session_id, &lease_owner, now_ms(), LEASE_TTL_MS)?;
-    let recorded = record_new_session(store, &request, &row, &task_id, &profile, &now, &tightened)
-        .and_then(|()| match (&baseline_run, &request.test_command) {
-            (Some(run), Some(command)) => {
-                record_test_run(store, &session_id, "baseline", command, run)
-            }
-            _ => Ok(()),
-        })
-        .and_then(|()| match decision {
-            Some(decision) => store
-                .append_event(
-                    &session_id,
-                    "model_routed",
-                    serde_json::json!({
-                        "model": decision.model_id,
-                        "provider": decision.provider,
-                        "fallbacks": decision.fallbacks,
-                        "reasons": decision.reasons,
-                    }),
-                )
-                .map(|_| ()),
-            None => Ok(()),
-        });
+    let recorded =
+        record_new_session(store, &request, &row, &task_id, &profile, &tightened, &budget)
+            .and_then(|()| match (&baseline_run, &request.test_command) {
+                (Some(run), Some(command)) => {
+                    record_test_run(store, &session_id, "baseline", command, run)
+                }
+                _ => Ok(()),
+            })
+            .and_then(|()| match decision {
+                Some(decision) => store
+                    .append_event(
+                        &session_id,
+                        "model_routed",
+                        serde_json::json!({
+                            "model": decision.model_id,
+                            "provider": decision.provider,
+                            "fallbacks": decision.fallbacks,
+                            "reasons": decision.reasons,
+                        }),
+                    )
+                    .map(|_| ()),
+                None => Ok(()),
+            });
     if let Err(error) = recorded {
         return Err(release_after(store, &session_id, &lease_owner, error));
     }
@@ -920,10 +967,11 @@ fn record_new_session(
     row: &beast_store::SessionRow,
     task_id: &str,
     profile: &ExecutionProfile,
-    now: &str,
     tightened: &[Tightened],
+    budget: &Budget,
 ) -> Result<()> {
     let session_id = row.id.as_str();
+    let now = row.created_at.as_str();
     store.create_session(row)?;
     store.put_task(&Task {
         id: task_id.to_string(),
@@ -949,10 +997,21 @@ fn record_new_session(
         true,
         now,
     ))?;
+    if let Some(run) = &request.task_graph {
+        store.append_event(session_id, "task_graph", run.record.clone())?;
+    }
     if let Some(contract) = &request.contract {
         bind_contract(store, session_id, contract, now, tightened)?;
     }
-    record_verification_inputs(store, session_id, request)
+    record_verification_inputs(store, session_id, request)?;
+    record_run_budget(store, session_id, budget)
+}
+
+/// Record the limits a run is held to, after the contract lowered them, so a
+/// reader such as `beast watch` shows the real limit and not the config's.
+fn record_run_budget(store: &Store, session_id: &str, budget: &Budget) -> Result<()> {
+    store.append_event(session_id, "run_budget", serde_json::json!({"budget": budget}))?;
+    Ok(())
 }
 
 /// Give the lease back after `error` stopped a run before its loop, and
@@ -1035,6 +1094,7 @@ async fn resume_leg(
             workspace.display()
         )));
     }
+    request.attach_inputs(config, &workspace)?;
     let lease_owner = Uuid::new_v4().to_string();
     store.acquire_session_lease(session_id, &lease_owner, now_ms(), LEASE_TTL_MS)?;
     let prepared = match prepare_resume(store, config, &session, workspace, &request, &lease_owner)
@@ -1119,7 +1179,7 @@ fn record_verification_inputs(store: &Store, session_id: &str, request: &RunRequ
 }
 
 /// Fill `request` from the last `verification_inputs` event of the session.
-fn restore_verification_inputs(
+pub(crate) fn restore_verification_inputs(
     store: &Store,
     session_id: &str,
     request: &mut RunRequest,
@@ -1195,7 +1255,7 @@ fn bind_contract(
 /// have the same content hash, so a resume cannot swap in a weaker one. A
 /// session with no bound contract is bound to the supplied one, and the
 /// limits it lowers in `budget`, the budget of this resume, are recorded.
-fn resolve_contract(
+pub(crate) fn resolve_contract(
     store: &Store,
     session_id: &str,
     events: &[beast_kernel::Event],
@@ -1372,6 +1432,7 @@ fn prepare_resume(
             "allowance": allowance,
         }),
     )?;
+    record_run_budget(store, session_id, &budget)?;
     let objective = task.objective.clone();
     let state = Prepared {
         workspace,
@@ -1742,8 +1803,23 @@ async fn drive_leased(
         self::transcript_budget(config.transcript_token_budget, card.as_ref());
     let mut output_cap = output_limit(config.max_output_tokens, card.as_ref());
     // The adapter is the card's, when the card names one.
-    let provider = build_provider(config, &workspace, request.script.clone(), card.as_ref());
-    let compiled = compile_context(store, &session_id, &request.task, &request.contract)?;
+    let mut provider = build_provider(config, &workspace, request.script.clone(), card.as_ref());
+    // Notes the adapter made about fitting a request to a card, recorded once each.
+    let mut noted = std::collections::HashSet::new();
+    let mut schema_repaired = false;
+    let (skill_context, skill_notes) = skill_components(config, &workspace);
+    if !skill_context.is_empty() || !skill_notes.is_empty() {
+        store.append_event(
+            &session_id,
+            "skills_in_context",
+            serde_json::json!({
+                "loaded": skill_context.iter().map(|item| &item.id).collect::<Vec<_>>(),
+                "left_out": skill_notes,
+            }),
+        )?;
+    }
+    let compiled =
+        compile_context(store, &session_id, &request.task, &request.contract, &skill_context)?;
     let report = redact(&beast_context::budget_report(&compiled, 8_000));
     store.append_event(
         &session_id,
@@ -1777,7 +1853,8 @@ async fn drive_leased(
             )?;
             break;
         }
-        let compiled = compile_context(store, &session_id, &request.task, &request.contract)?;
+        let compiled =
+            compile_context(store, &session_id, &request.task, &request.contract, &skill_context)?;
         store.append_event(
             &session_id,
             "context_compiled",
@@ -1830,6 +1907,8 @@ async fn drive_leased(
                     .as_ref()
                     .map(|previous| shared_prefix(previous, &digests)),
                 "tools": names,
+                "images": request.image_parts.len(),
+                "response_schema": request.response_schema.as_ref().map(|schema| &schema.name),
             }),
         )?;
         previous_request = Some(digests);
@@ -1855,14 +1934,28 @@ async fn drive_leased(
                 if let Some(next) = next {
                     // The router listed another model. The same turn is asked
                     // again there, with the transcript as it stands.
+                    let moved = BeastConfig { model: next, ..config.clone() };
+                    card = model_card(&moved).ok().flatten();
+                    let adapter = card.as_ref().map_or_else(
+                        || beast_provider::AdapterKind::for_provider(&moved.provider),
+                        ModelCard::adapter_kind,
+                    );
                     store.append_event(
                         &session_id,
                         "provider_failover",
-                        serde_json::json!({"from": config.model, "to": next}),
+                        serde_json::json!({
+                            "from": config.model,
+                            "to": moved.model,
+                            "adapter": adapter.label(),
+                        }),
                     )?;
-                    let moved = BeastConfig { model: next, ..config.clone() };
                     store.update_session(&session_id, "running", &moved.model, &moved.provider)?;
-                    card = model_card(&moved).ok().flatten();
+                    // The new card may name another wire protocol, so the
+                    // adapter is derived again from it. A scripted run has
+                    // no adapter, and rebuilding would restart its script.
+                    if request.script.is_none() {
+                        provider = build_provider(&moved, &workspace, None, card.as_ref());
+                    }
                     transcript_budget =
                         self::transcript_budget(moved.transcript_token_budget, card.as_ref());
                     output_cap = output_limit(moved.max_output_tokens, card.as_ref());
@@ -1893,7 +1986,69 @@ async fn drive_leased(
             }),
         )?;
         let truncated = generated.truncated();
+        // What the adapter changed to fit the request to the card (an image,
+        // the schema as system text): each note is recorded once per run.
+        for note in generated
+            .events
+            .iter()
+            .filter_map(|event| event.strip_prefix(beast_provider::NEGOTIATION_EVENT_PREFIX))
+        {
+            if noted.insert(note.to_string()) {
+                store.append_event(
+                    &session_id,
+                    "capability_note",
+                    serde_json::json!({"model": config.model, "note": note}),
+                )?;
+            }
+        }
+        // A final answer is checked against the schema, when the run has one.
+        let answer_check = request
+            .response_schema
+            .as_ref()
+            .filter(|_| calls.is_empty() && !truncated)
+            .map(|schema| (schema, beast_provider::check_structured(schema, &generated)));
         transcript.push(generated.message);
+        if let Some((schema, checked)) = answer_check {
+            match checked {
+                Ok(_) => {
+                    store.append_event(
+                        &session_id,
+                        "structured_output",
+                        serde_json::json!({"schema": schema.name, "valid": true, "repaired": schema_repaired}),
+                    )?;
+                }
+                Err(problems) if !schema_repaired => {
+                    schema_repaired = true;
+                    store.append_event(
+                        &session_id,
+                        "structured_output",
+                        serde_json::json!({"schema": schema.name, "valid": false, "problems": problems}),
+                    )?;
+                    transcript.push(Message::text(
+                        Role::User,
+                        format!(
+                            "That reply did not match the required JSON schema.\nProblems:\n- {}\nReply again with only the corrected JSON value.",
+                            problems.join("\n- ")
+                        ),
+                    ));
+                    continue;
+                }
+                Err(problems) => {
+                    store.append_event(
+                        &session_id,
+                        "structured_output",
+                        serde_json::json!({"schema": schema.name, "valid": false, "problems": problems, "repaired": true}),
+                    )?;
+                    provider_error = Some(format!(
+                        "structured output did not match the schema {:?} after one repair: {}",
+                        schema.name,
+                        problems.join("; ")
+                    ));
+                    status = TaskStatus::Failed;
+                    break;
+                }
+            }
+        }
         if truncated {
             // A call in a cut reply may be missing part of its arguments, so
             // none of them runs. Each is answered with an error instead.
@@ -2657,7 +2812,10 @@ fn generate_request(
         permission_mode: request.and_then(|request| request.permission_mode.clone()),
         max_output_tokens,
         capabilities,
-        ..GenerateRequest::default()
+        response_schema: request.and_then(|request| request.response_schema.clone()),
+        images: request.map(|request| request.image_parts.clone()).unwrap_or_default(),
+        // The images go with the task: the first user message.
+        image_message: transcript.iter().position(|message| message.role == Role::User),
     }
 }
 
@@ -3304,8 +3462,61 @@ fn compile_context(
     session_id: &str,
     task: &str,
     contract: &Option<beast_verify::Contract>,
+    extra: &[beast_context::Component],
 ) -> Result<beast_context::CompiledContext> {
-    Ok(compile(&context_components(store, session_id, task, contract)?, 8_000))
+    let mut components = context_components(store, session_id, task, contract)?;
+    components.extend_from_slice(extra);
+    Ok(compile(&components, 8_000))
+}
+
+/// Characters of one skill's instructions that go into a run's context.
+const SKILL_CONTEXT_CHARS: usize = 2_000;
+
+/// The skills under `.beast/skills` as context components, and a note for each
+/// file left out. A skill is repository text: it is optional context at repository
+/// trust, never mandatory, and it grants nothing, since a capability comes only
+/// from the policy. With `require_signature` on, a skill that is unsigned,
+/// untrusted or revoked is left out and named in the note.
+fn skill_components(
+    config: &BeastConfig,
+    workspace: &std::path::Path,
+) -> (Vec<beast_context::Component>, Vec<serde_json::Value>) {
+    let dir = workspace.join(".beast/skills");
+    if !dir.is_dir() {
+        return (Vec::new(), Vec::new());
+    }
+    let require = config.extensions.require_signature;
+    let loaded = beast_context::load_skills_where(&dir, &|path| {
+        crate::ext::enforce_signature(workspace, path, crate::ext::ManifestKind::Skills, require)
+    });
+    let (skills, refused) = match loaded {
+        Ok(loaded) => loaded,
+        Err(error) => return (Vec::new(), vec![serde_json::json!({"error": error})]),
+    };
+    let components = skills
+        .iter()
+        .map(|skill| {
+            let body: String = skill.instructions.chars().take(SKILL_CONTEXT_CHARS).collect();
+            let id = format!("skill:{}", skill.name);
+            let mut component = component_from_text(
+                &id,
+                &id,
+                Trust::Repository,
+                false,
+                &redact(&format!("Skill {}: {body}", skill.name)),
+            );
+            component.kind = "Skill".into();
+            component
+        })
+        .collect();
+    let notes = refused
+        .iter()
+        .map(|(path, reason)| {
+            let file = path.file_name().map(|name| name.to_string_lossy().to_string());
+            serde_json::json!({"file": file, "refused": reason})
+        })
+        .collect();
+    (components, notes)
 }
 
 /// The components a request for `session_id` is compiled from, before selection.
@@ -3465,7 +3676,7 @@ fn build_certificate(draft: CertificateDraft) -> EvidenceCertificate {
 }
 
 pub fn explain_session(store: &Store, session_id: &str) -> Result<String> {
-    let compiled = compile_context(store, session_id, "continue", &None)?;
+    let compiled = compile_context(store, session_id, "continue", &None, &[])?;
     Ok(compiled.system)
 }
 
@@ -3649,7 +3860,7 @@ mod tests {
             })
             .unwrap();
 
-        let matched = compile_context(&store, "session", "fix the overflow", &None).unwrap();
+        let matched = compile_context(&store, "session", "fix the overflow", &None, &[]).unwrap();
         assert!(contains_text(&matched, "check the overflow bound"));
         let lessons = matched
             .selected
@@ -3660,7 +3871,7 @@ mod tests {
         assert_eq!(lessons.len(), 1);
         assert!(!lessons[0].mandatory);
 
-        let absent = compile_context(&store, "session", "rename a comment", &None).unwrap();
+        let absent = compile_context(&store, "session", "rename a comment", &None, &[]).unwrap();
         assert!(!contains_text(&absent, "check the overflow bound"));
     }
 

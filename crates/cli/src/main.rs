@@ -68,6 +68,17 @@ enum Commands {
         /// Also write `.beast/contracts/<name>.toml` from a built-in example: `library` or `service`.
         #[arg(long)]
         contract: Option<String>,
+        /// Provider to write into the config instead of the default `mock`, such as
+        /// `openai`, `anthropic` or `ollama`. Needs `--model`.
+        #[arg(long, requires = "model")]
+        provider: Option<String>,
+        /// Model id to write into the config. Needs `--provider`.
+        #[arg(long, requires = "provider")]
+        model: Option<String>,
+        /// Turn the mock provider off for this workspace (`allow_mock = false`).
+        /// Needs a real `--provider` and `--model`, since nothing else would run.
+        #[arg(long, requires = "provider")]
+        disable_mock: bool,
     },
     /// Run one non-interactive task.
     Run {
@@ -93,6 +104,18 @@ enum Commands {
         /// current failure sets the contract is verified with.
         #[arg(long)]
         test_command: Option<String>,
+        /// An image file inside the workspace to send with the task. May be
+        /// repeated. Sent only to a model whose card declares vision; a card
+        /// that does not refuses the request.
+        #[arg(long)]
+        image: Vec<PathBuf>,
+        /// A JSON Schema file the final answer must match. It is sent natively
+        /// when the card declares that works, and as system text otherwise.
+        #[arg(long)]
+        schema: Option<PathBuf>,
+        /// The name the provider is told for the schema.
+        #[arg(long, default_value = "response", requires = "schema")]
+        schema_name: String,
     },
     /// Continue a stored session from its recorded events. This calls the model again.
     ///
@@ -261,8 +284,8 @@ enum Commands {
     /// Run a local worker command and record the outcome, or work with workers over TCP.
     ///
     /// `beast workers <session> --command <cmd>` runs one shell command and records it on the
-    /// session. `beast workers serve|register|list|remove|submit` starts a worker, keeps a
-    /// registry of them, and sends a job to one. Remote workers use a shared secret and no
+    /// session. `beast workers serve|register|list|remove|submit|jobs|cancel|apply` starts a
+    /// worker, keeps a registry of them, sends a job to one, stops it, and applies its diff. Remote workers use a shared secret and no
     /// TLS: loopback or a trusted network only.
     #[command(visible_alias = "worker", args_conflicts_with_subcommands = true)]
     Workers {
@@ -274,9 +297,19 @@ enum Commands {
         action: Option<worker::WorkerAction>,
     },
     /// Check a contract file.
+    ///
+    /// With `--session <id>` the check is run on a stored session's final change: the contract
+    /// the session was bound to (or `--contract`), the failure sets and the change it was
+    /// verified with, and its intent record, so an `intent` requirement can be judged outside
+    /// the run. The change is the workspace against the revision the run started at, read now.
+    /// Nothing is written to the session. Contract commands run directly in the workspace.
     Verify {
+        /// The contract file. Required unless `--session` names a session bound to a contract.
+        #[arg(long, required_unless_present = "session")]
+        contract: Option<PathBuf>,
+        /// Check this stored session's change, with its recorded intent.
         #[arg(long)]
-        contract: PathBuf,
+        session: Option<String>,
         /// Unified diff of the change. Enables the test-weakening and not-a-fix checks.
         #[arg(long)]
         diff: Option<PathBuf>,
@@ -490,7 +523,7 @@ enum Commands {
     /// ranked by change size, then by measured test duration. Nothing is applied to the workspace.
     /// For each pair of candidates that changed a common file it also runs a three-way merge of
     /// the two diffs and reports whether they conflict in a definition or in the same lines
-    /// (`merge_check`), without running `beast conflicts`. Exits 1 when none is verified. Test commands run directly on this machine, not in a
+    /// (`merge_check`), without running `beast conflicts`. Exits 1 when none is verified, or when `[agents] block_on_merge_conflict = true` is set in `.beast/config.toml` and two candidates conflict. Test commands run directly on this machine, not in a
     /// container or VM.
     Compete {
         /// Shell command run in each worktree, as `beast run --test-command` runs one.
@@ -510,6 +543,19 @@ enum Commands {
         /// whose runs disagree is `flaky`: it ranks below verified candidates and is not a winner.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         repeat: u32,
+        /// Run the test command on this registered worker (see `beast workers`) instead of here.
+        /// Each candidate is still applied here; its tree is sent to the worker as a job whose
+        /// contract is the test command, so the worker needs `--allow-command` for exactly that
+        /// command and the mock provider. Only the worker's verdict comes back: no failing test
+        /// names, no comparison with the base's failures. A busy worker refuses, so keep
+        /// `--jobs` within its `--max-jobs`. Not encrypted: see `beast workers serve`.
+        #[arg(long)]
+        worker: Option<String>,
+        #[command(flatten)]
+        secret: worker::SecretArgs,
+        /// With --worker, allow a worker that is not on a loopback address.
+        #[arg(long)]
+        allow_non_loopback: bool,
         /// Unified diff files, at least two. Each is named by its file stem.
         #[arg(required = true, num_args = 2..)]
         diffs: Vec<PathBuf>,
@@ -534,7 +580,7 @@ enum Commands {
     /// to OURS. A file with a conflict is left as OURS has it. `--write-to` and `--branch` write
     /// the merged tree only to a new directory or a new branch you name, and only without
     /// conflicts. Renames are read as a delete and an add; a binary file, symlink or submodule
-    /// both sides changed is a conflict; a clean merge is not proof the code builds. Exits 1
+    /// both sides changed is a conflict; a clean merge is not proof the code builds (`--verify` builds or tests it). Exits 1
     /// when there is a conflict.
     Merge {
         /// The common ancestor (any revision `git` resolves).
@@ -551,6 +597,21 @@ enum Commands {
         /// not move to it.
         #[arg(long, value_name = "NAME")]
         branch: Option<String>,
+        /// After a clean merge, build or test the merged tree in the scratch worktree and
+        /// report verified, failed or unchecked. Without `--test-command` the command
+        /// requirements of `contracts/protected/*.toml` are run; with neither there is
+        /// nothing to run and the merge is reported unchecked, not clean. The commands run
+        /// through the same guarded path as the `shell` tool (Exec check, network isolation,
+        /// resource limits). `--write-to` and `--branch` write only a verified tree. Exits 1
+        /// unless the tree is clean and verified.
+        #[arg(long)]
+        verify: bool,
+        /// With `--verify`: the command to run with `sh -c`; it must exit 0.
+        #[arg(long, requires = "verify")]
+        test_command: Option<String>,
+        /// With `--verify`: seconds one command may run before it is killed (default 600).
+        #[arg(long, requires = "verify")]
+        timeout_secs: Option<u64>,
     },
     /// Find the first commit in `good..bad` where a test command starts failing.
     ///
@@ -961,15 +1022,28 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> beast_kernel::Result<u8> {
     let workspace = cli.workspace.canonicalize().unwrap_or(cli.workspace.clone());
     match cli.command {
-        Commands::Init { contract } => {
-            let application = App::init(&workspace)?;
+        Commands::Init { contract, provider, model, disable_mock } => {
+            let mut application = App::init(&workspace)?;
+            if let (Some(provider), Some(model)) = (provider, model) {
+                if disable_mock && provider == "mock" {
+                    return Err(beast_kernel::BeastError::Invalid(
+                        "--disable-mock needs a real provider, not `mock`".into(),
+                    ));
+                }
+                application.config.provider = provider;
+                application.config.model = model;
+                application.config.allow_mock = !disable_mock;
+                application.config.save(&workspace)?;
+            }
             let template =
                 contract.map(|kind| App::write_contract_template(&workspace, &kind)).transpose()?;
             print_value(
                 cli.json,
                 &serde_json::json!({
                     "workspace": workspace,
+                    "provider": application.config.provider,
                     "model": application.config.model,
+                    "allow_mock": application.config.allow_mock,
                     "contract": template,
                 }),
             );
@@ -985,10 +1059,22 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             profile,
             isolated,
             test_command,
+            image,
+            schema,
+            schema_name,
         } => {
             let mut request = scripted_request(task, script, contract)?;
             request.profile = profile.as_deref().map(parse_profile).transpose()?;
             request.test_command = test_command;
+            request.images = image;
+            request.response_schema = schema
+                .map(|path| {
+                    let (name, value) = read_schema_file(&path, schema_name)?;
+                    Ok::<_, beast_kernel::BeastError>(beast_provider::ResponseSchema::new(
+                        &name, value,
+                    ))
+                })
+                .transpose()?;
             let report = if isolated {
                 App::run_isolated(&workspace, request).await?
             } else {
@@ -1024,20 +1110,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Ask { prompt, image, schema, schema_name, strict, provider, model, base_url } => {
             let mut application = App::open(&workspace)?;
             apply_model_flags(&mut application, provider, model, base_url);
-            let schema = match schema {
-                Some(path) => {
-                    let text = std::fs::read_to_string(&path)?;
-                    let value: serde_json::Value =
-                        serde_json::from_str(&text).map_err(|error| {
-                            beast_kernel::BeastError::Invalid(format!(
-                                "{} is not JSON: {error}",
-                                path.display()
-                            ))
-                        })?;
-                    Some((schema_name, value))
-                }
-                None => None,
-            };
+            let schema = schema.map(|path| read_schema_file(&path, schema_name)).transpose()?;
             let answer = application
                 .ask(beast_runtime::AskRequest { prompt, images: image, schema, strict })
                 .await?;
@@ -1374,7 +1447,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Workers { session, command, action: None } => {
             let (Some(session), Some(command)) = (session, command) else {
                 return Err(beast_kernel::BeastError::Invalid(
-                    "give a session and --command, or one of serve, register, list, remove, submit"
+                    "give a session and --command, or one of serve, register, list, remove, submit, jobs, cancel, apply"
                         .into(),
                 ));
             };
@@ -1390,23 +1463,49 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             );
             Ok(u8::from(report.state != "succeeded"))
         }
-        Commands::Verify { contract, diff, baseline_failures, current_failures } => {
-            // The workspace's standing contracts are checked with the file's.
-            let standing = beast_verify::load_standing_contracts(&workspace)
-                .map_err(beast_kernel::BeastError::Invalid)?;
-            let loaded =
-                beast_verify::with_standing(Some(load_contract_file(&contract)?), standing)
-                    .ok_or_else(|| {
-                        beast_kernel::BeastError::Invalid("no contract to verify".into())
-                    })?;
-            let diff = diff.map(std::fs::read_to_string).transpose()?;
+        Commands::Verify { contract, session, diff, baseline_failures, current_failures } => {
+            // A stored session supplies what its run was verified with: the bound contract,
+            // the intent record, the failure sets and the change. Flags given here replace them.
+            let stored = session
+                .as_deref()
+                .map(|id| App::open(&workspace)?.session_verification(id))
+                .transpose()?;
+            let intent = stored.as_ref().map(|stored| stored.intent.clone());
+            let contract = match contract {
+                Some(file) => {
+                    // The workspace's standing contracts are checked with the file's.
+                    let standing = beast_verify::load_standing_contracts(&workspace)
+                        .map_err(beast_kernel::BeastError::Invalid)?;
+                    beast_verify::with_standing(Some(load_contract_file(&file)?), standing)
+                }
+                None => stored.as_ref().and_then(|stored| stored.contract.clone()),
+            };
+            let loaded = contract.ok_or_else(|| {
+                beast_kernel::BeastError::Invalid(if session.is_some() {
+                    "the session was not bound to a contract; pass --contract".into()
+                } else {
+                    "no contract to verify".into()
+                })
+            })?;
+            let diff = match diff {
+                Some(path) => Some(std::fs::read_to_string(path)?),
+                None => stored.as_ref().and_then(|stored| stored.diff.clone()),
+            };
+            let (stored_baseline, stored_current) = stored
+                .as_ref()
+                .map(|stored| (stored.baseline_failures.clone(), stored.current_failures.clone()))
+                .unwrap_or_default();
+            let baseline_failures =
+                if baseline_failures.is_empty() { stored_baseline } else { baseline_failures };
+            let current_failures =
+                if current_failures.is_empty() { stored_current } else { current_failures };
             let request = beast_verify::VerifyRequest {
                 contract: &loaded,
                 workspace: &workspace,
                 baseline_failures: &baseline_failures,
                 current_failures: &current_failures,
                 diff: diff.as_deref(),
-                intent: None,
+                intent: intent.as_ref(),
             };
             let outcome = match diff.as_deref() {
                 Some(diff) => beast_verify::verify_with_counterfactual(
@@ -1429,6 +1528,11 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 cli.json,
                 &serde_json::json!({
                     "verdict": outcome.verdict.to_string(),
+                    // Where the change checked came from, when a session was named.
+                    "session": stored.as_ref().map(|stored| serde_json::json!({
+                        "id": session,
+                        "change_source": stored.diff_source,
+                    })),
                     "checks": outcome.checks,
                     "cheating": outcome.cheating,
                     // How the failure sets moved against the diff. Never an accepting value.
@@ -1534,6 +1638,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         }
         Commands::Graph { importers, impact, cycles, definitions } => {
             let index = beast_runtime::index_workspace(&workspace)?;
+            print_index_notes(&index);
             if let Some(target) = importers {
                 print_value(cli.json, &beast_index::importers_of(&index, &target));
             } else if let Some(file) = impact {
@@ -1601,17 +1706,56 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Fingerprint { spec, record, against, suggest, overwrite } => {
             fingerprint_command(&workspace, &spec, record, against, suggest, overwrite, cli.json)
         }
-        Commands::Compete { test_command, jobs, stop_at_first_verified, repeat, diffs } => {
+        Commands::Compete {
+            test_command,
+            jobs,
+            stop_at_first_verified,
+            repeat,
+            worker,
+            secret,
+            allow_non_loopback,
+            diffs,
+        } => {
             let options = beast_runtime::CompeteOptions {
                 jobs,
                 stop_at_first_verified,
                 repeat: repeat as usize,
             };
-            compete_command(&workspace, &test_command, &options, &diffs, cli.json)
+            let remote = match worker {
+                Some(id) => Some((id, secret.load()?, allow_non_loopback)),
+                None if secret.given() || allow_non_loopback => {
+                    return Err(beast_kernel::BeastError::Invalid(
+                        "--secret-file, --secret-env and --allow-non-loopback go with --worker"
+                            .into(),
+                    ))
+                }
+                None => None,
+            };
+            compete_command(&workspace, &test_command, &options, remote, &diffs, cli.json)
         }
         Commands::Conflicts { diffs } => conflicts_command(&workspace, &diffs, cli.json),
-        Commands::Merge { base, ours, theirs, write_to, branch } => {
-            let args = merge::MergeArgs { base, ours, theirs, write_to, branch, json: cli.json };
+        Commands::Merge {
+            base,
+            ours,
+            theirs,
+            write_to,
+            branch,
+            verify,
+            test_command,
+            timeout_secs,
+        } => {
+            let timeout_secs = timeout_secs.unwrap_or(600);
+            let args = merge::MergeArgs {
+                base,
+                ours,
+                theirs,
+                write_to,
+                branch,
+                verify,
+                test_command,
+                timeout_secs,
+                json: cli.json,
+            };
             merge::merge_command(&workspace, &args)
         }
         Commands::Bisect { good, bad, test_command, timeout_secs } => {
@@ -1774,6 +1918,7 @@ fn compete_command(
     workspace: &Path,
     test_command: &str,
     options: &beast_runtime::CompeteOptions,
+    remote: Option<(String, beast_runtime::dist::Secret, bool)>,
     diffs: &[PathBuf],
     json: bool,
 ) -> beast_kernel::Result<u8> {
@@ -1787,13 +1932,32 @@ fn compete_command(
         candidates.push(beast_runtime::CompeteCandidate { name: name.to_string(), diff });
     }
     let config = beast_runtime::BeastConfig::load(workspace)?;
-    let report = beast_runtime::compete_with_options(
-        workspace,
-        &config,
-        &candidates,
-        test_command,
-        options,
-    )?;
+    let report = match remote {
+        None => beast_runtime::compete_with_options(
+            workspace,
+            &config,
+            &candidates,
+            test_command,
+            options,
+        )?,
+        Some((worker, secret, allow_non_loopback)) => {
+            let application = beast_runtime::App::open(workspace)?;
+            beast_runtime::compete_on_worker(
+                workspace,
+                &config,
+                &candidates,
+                test_command,
+                options,
+                &beast_runtime::RemoteTests {
+                    store: &application.store,
+                    worker: &worker,
+                    secret: &secret,
+                    allow_non_loopback,
+                    wait: std::time::Duration::from_secs(600),
+                },
+            )?
+        }
+    };
     if json {
         print_value(true, &report);
     } else {
@@ -1858,9 +2022,12 @@ fn compete_command(
                 );
             }
         }
+        if let Some(why) = &report.blocked {
+            println!("blocked by [agents] block_on_merge_conflict: {why}");
+        }
         println!("{}", report.note);
     }
-    Ok(u8::from(report.winner.is_none()))
+    Ok(u8::from(report.winner.is_none() || report.blocked.is_some()))
 }
 
 /// `beast fingerprint`: record a reference, compare two commands, or check one against a record.
@@ -1934,11 +2101,20 @@ fn fingerprint_command(
     Ok(u8::from(report.diverged()))
 }
 
+/// Print what the index decided on its own (a Rust `use` or `mod` skipped or
+/// kept under `#[cfg]`) to stderr, one line each, so stdout stays the answer.
+fn print_index_notes(index: &beast_index::CodeIndex) {
+    for note in &index.notes {
+        eprintln!("note: {note}");
+    }
+}
+
 fn callers_command(workspace: &Path, name: &str) -> beast_kernel::Result<u8> {
     if name.is_empty() {
         return Err(beast_kernel::BeastError::Invalid("callers name must not be empty".into()));
     }
     let index = beast_runtime::index_workspace(workspace)?;
+    print_index_notes(&index);
     let hits = beast_index::callers_of(&index, name);
     if hits.is_empty() {
         println!("(none)");
@@ -1992,6 +2168,7 @@ fn tests_for_command(workspace: &Path, files: &[PathBuf], json: bool) -> beast_k
         relative
     };
     let index = beast_runtime::index_workspace(workspace)?;
+    print_index_notes(&index);
     let hits = beast_index::tests_affected(&index, &changed);
     if json {
         eprintln!("{TESTS_FOR_CAVEAT}");
@@ -2284,6 +2461,13 @@ enum ExtAction {
     },
     /// Remove a key from the trust list by id or public key.
     Untrust { key: String },
+    /// Revoke a key by id or public key: a signature by it is refused from now
+    /// on, even if the key is in the trust list. Recorded in `.beast/trust/revoked.json`.
+    Revoke {
+        key: String,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
     /// List trusted keys and the signature state of each manifest.
     List,
     /// Convert a `.mcp.json` file to `.beast/mcp.toml` entries. Shows a preview
@@ -2338,6 +2522,10 @@ fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel:
             print_value(json, &serde_json::json!({"removed": removed}));
             return Ok(u8::from(!removed));
         }
+        ExtAction::Revoke { key, reason } => {
+            let id = beast_runtime::revoke_key(workspace, &key, &reason)?;
+            print_value(json, &serde_json::json!({"revoked": id}));
+        }
         ExtAction::List => {
             let require = BeastConfig::load(workspace)
                 .map(|config| config.extensions.require_signature)
@@ -2351,6 +2539,7 @@ fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel:
                 &serde_json::json!({
                     "require_signature": require,
                     "trusted_keys": keys,
+                    "revoked_keys": beast_runtime::revoked_keys(workspace)?,
                     "manifests": beast_runtime::list_manifests(workspace),
                 }),
             );
@@ -2798,16 +2987,27 @@ fn read_task_graph(file: &Path) -> beast_kernel::Result<beast_runtime::TaskGraph
 }
 
 fn print_task_plan_text(plan: &beast_runtime::TaskPlan) {
-    println!("{} tasks in {} waves", plan.tasks, plan.waves.len());
+    println!(
+        "{} tasks on {} levels (a task starts when the tasks it waits for have ended, not when its level starts)",
+        plan.tasks,
+        plan.waves.len()
+    );
     for (number, wave) in plan.waves.iter().enumerate() {
-        println!("wave {number}:");
+        println!("level {number}:");
         for task in wave {
             let waits = if task.after.is_empty() {
                 String::new()
             } else {
                 format!(" after {}", task.after.join(", "))
             };
-            println!("  {:<16} {:<13} priority {}{waits}", task.id, task.role, task.priority);
+            let contract = task.contract.as_deref().map_or_else(
+                || " no contract: it ends unverified and blocks what waits for it".to_string(),
+                |id| format!(" contract {id}"),
+            );
+            println!(
+                "  {:<16} {:<13} priority {}{waits};{contract}",
+                task.id, task.role, task.priority
+            );
         }
     }
     for joined in &plan.joined {
@@ -2841,13 +3041,19 @@ fn print_task_report_text(report: &beast_runtime::TaskReport) {
     for joined in &report.joined {
         println!("joined: {} repeats {}", joined.id, joined.into);
     }
+    for same in &report.earlier {
+        println!(
+            "same work as before: {} repeats {} of session {} (it is run again)",
+            same.task, same.earlier_task, same.session
+        );
+    }
     for stuck in &report.stuck {
         println!("never ran: {} ({}): {}", stuck.task, stuck.kind, stuck.reason);
     }
     println!(
         "{}",
         if report.complete {
-            "every task ended done (done is the sub-agent's own end state, not a contract check)"
+            "every task ended verified (its contract check passed)"
         } else {
             "the graph is not complete"
         }
@@ -2912,6 +3118,18 @@ fn apply_model_flags(
     if let Some(base_url) = base_url {
         application.config.base_url = Some(base_url);
     }
+}
+
+/// A JSON Schema file and the name the provider is told for it.
+fn read_schema_file(
+    path: &std::path::Path,
+    name: String,
+) -> beast_kernel::Result<(String, serde_json::Value)> {
+    let text = fs::read_to_string(path)?;
+    let value = serde_json::from_str(&text).map_err(|error| {
+        beast_kernel::BeastError::Invalid(format!("{} is not JSON: {error}", path.display()))
+    })?;
+    Ok((name, value))
 }
 
 fn scripted_request(

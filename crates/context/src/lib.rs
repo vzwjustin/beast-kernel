@@ -15,7 +15,7 @@ pub use watch::apply_watch;
 
 mod skills;
 
-pub use skills::{grant_skill, load_skills, Skill};
+pub use skills::{grant_skill, load_skills, load_skills_where, Skill};
 
 mod budget_report;
 mod lesson_prompt;

@@ -168,6 +168,16 @@ fn reply(
     StructuredReply { value, response, mode, repaired, notes, usage }
 }
 
+/// The JSON value in `response` when it matches `schema`; otherwise the
+/// problems in plain words. For a caller that runs its own loop and repairs
+/// the reply itself, as the agent loop does.
+pub fn check_structured(
+    schema: &ResponseSchema,
+    response: &GenerateResponse,
+) -> Result<Value, Vec<String>> {
+    judge(schema, response).map(|(value, _)| value)
+}
+
 /// The JSON in a response and whether it matches. The error is a list of
 /// problems in plain words.
 fn judge(

@@ -459,6 +459,43 @@ async fn an_intent_requirement_rejects_an_out_of_scope_edit_and_verifies_an_in_s
 }
 
 #[tokio::test]
+async fn skills_enter_a_run_as_optional_context_and_an_unsigned_one_is_left_out_when_signatures_are_required(
+) {
+    let dir = workspace();
+    let application = app(dir.path());
+    let skills = dir.path().join(".beast/skills");
+    fs::create_dir_all(&skills).unwrap();
+    fs::write(
+        skills.join("alpha.toml"),
+        "name = \"alpha\"\ninstructions = \"Prefer small commits.\"\nrequested = []\n",
+    )
+    .unwrap();
+    let mut request = RunRequest::task("say done");
+    request.script = Some(vec![done()]);
+    let report = application.run(request).await.unwrap();
+    let loaded = events_of(&application, &report.session_id, "skills_in_context");
+    assert_eq!(loaded[0]["loaded"], serde_json::json!(["skill:alpha"]), "{loaded:?}");
+    let compiled = events_of(&application, &report.session_id, "context_compiled");
+    assert!(compiled[0]["selected"].as_array().unwrap().iter().any(|id| id == "skill:alpha"));
+
+    // With signatures required, the same unsigned skill is named and left out.
+    let config = dir.path().join(".beast/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains("require_signature = false"), "{text}");
+    fs::write(&config, text.replace("require_signature = false", "require_signature = true"))
+        .unwrap();
+    let strict = app(dir.path());
+    let mut request = RunRequest::task("say done");
+    request.script = Some(vec![done()]);
+    let report = strict.run(request).await.unwrap();
+    let left_out = events_of(&strict, &report.session_id, "skills_in_context");
+    assert_eq!(left_out[0]["loaded"], serde_json::json!([]), "{left_out:?}");
+    assert_eq!(left_out[0]["left_out"][0]["file"], "alpha.toml", "{left_out:?}");
+    let compiled = events_of(&strict, &report.session_id, "context_compiled");
+    assert!(!compiled[0]["selected"].as_array().unwrap().iter().any(|id| id == "skill:alpha"));
+}
+
+#[tokio::test]
 async fn tokens_reports_that_a_new_file_observation_changes_the_system_message() {
     let dir = workspace();
     fs::write(dir.path().join("a.txt"), "one\n").unwrap();
@@ -4255,6 +4292,11 @@ async fn a_contract_given_on_resume_binds_its_budget_and_a_standing_one_binds_ev
         .map(|item| item["field"].as_str().unwrap())
         .collect();
     assert_eq!(fields, ["max_tool_calls", "max_loop_turns"]);
+    // The effective budget, after the contract lowered it, is recorded once at the start.
+    let recorded = events_of(&application, &stopped.session_id, "run_budget");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0]["budget"]["max_tool_calls"], 1);
+    assert_eq!(recorded[0]["budget"]["max_loop_turns"], 6);
     // The file is changed on disk. The session keeps the table it was bound to.
     fs::write(
         dir.path().join("contracts/protected/limit.toml"),
@@ -4266,6 +4308,10 @@ async fn a_contract_given_on_resume_binds_its_budget_and_a_standing_one_binds_ev
     let again = application.resume(&stopped.session_id, bare).await.unwrap();
     assert_eq!(again.status, TaskStatus::BudgetExhausted, "{again:?}");
     assert_eq!(events_of(&application, &stopped.session_id, "tool_result").len(), 1);
+    // The resume records its own budget, which still carries the bound table.
+    let recorded = events_of(&application, &stopped.session_id, "run_budget");
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[1]["budget"]["max_tool_calls"], 1);
 }
 
 #[test]
@@ -5221,6 +5267,66 @@ async fn two_children_that_edit_one_function_are_flagged_and_two_that_edit_diffe
         let text = result["output"].as_str().unwrap();
         assert!(text.contains("APPLIED") && !text.contains("Merge check"), "{text}");
     }
+}
+
+#[tokio::test]
+async fn with_block_on_merge_conflict_the_second_child_that_edits_one_function_is_not_applied() {
+    let base = lib_source("1", "26", "3");
+    let batch = |first: String, second: String| {
+        parent_request(
+            vec![spawns(&[("implementer", "first"), ("implementer", "second")]), done()],
+            vec![
+                vec![write_step("lib.rs", &first), done()],
+                vec![write_step("lib.rs", &second), done()],
+            ],
+        )
+    };
+    let repo = || {
+        let dir = git_workspace();
+        fs::write(dir.path().join("lib.rs"), &base).unwrap();
+        git_in(dir.path(), &["add", "lib.rs"]);
+        git_in(dir.path(), &["commit", "-qm", "lib"]);
+        dir
+    };
+
+    // Different lines of `one`, which git alone would merge: with the setting on, the
+    // second change is held back and its diff is handed to the parent.
+    let dir = repo();
+    let mut application = parallel_app(dir.path(), 2, 2);
+    application.config.agents.block_on_merge_conflict = true;
+    let report = application
+        .run(batch(lib_source("10", "26", "3"), lib_source("1", "260", "3")))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
+        lib_source("10", "26", "3"),
+        "only the first change was applied"
+    );
+    let results = events_of(&application, &report.session_id, "tool_result");
+    let second = results[1]["output"].as_str().unwrap();
+    assert!(
+        second.contains("NOT applied") && second.contains("block_on_merge_conflict"),
+        "{second}"
+    );
+    assert!(second.contains("`one` in lib.rs"), "{second}");
+    let finished = events_of(&application, &report.session_id, "agent_finished");
+    assert_eq!(
+        (finished[0]["applied"].as_bool(), finished[1]["applied"].as_bool()),
+        (Some(true), Some(false))
+    );
+    assert!(finished[1]["merge_check"].as_str().unwrap().contains("same_definition"));
+    assert_eq!(worktrees_listed(dir.path()), 1);
+
+    // Different functions: the check finds nothing and both are applied.
+    let dir = repo();
+    let mut application = parallel_app(dir.path(), 2, 2);
+    application.config.agents.block_on_merge_conflict = true;
+    application.run(batch(lib_source("10", "26", "3"), lib_source("1", "26", "30"))).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
+        lib_source("10", "26", "30")
+    );
 }
 
 #[tokio::test]
@@ -6406,4 +6512,73 @@ async fn a_child_does_not_escalate_unless_its_role_is_on_auto() {
     let child = child_session(&application, &report.session_id, 0);
     assert!(events_of(&application, &child, "model_escalated").is_empty());
     assert!(fs::read_to_string(dir.path().join("demo.py")).unwrap().contains("return a - b"));
+}
+
+#[tokio::test]
+async fn a_task_graph_is_recorded_before_it_runs_and_a_task_is_verified_only_by_its_contract() {
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 4);
+    let graph = crate::TaskGraph::from_file(
+        "g.toml",
+        r#"
+[[task]]
+id = "checked"
+role = "reviewer"
+task = "read a.txt"
+[[task.script]]
+type = "text"
+text = "read it"
+[task.contract]
+id = "holds-one"
+[[task.contract.requirements]]
+type = "file_contains"
+id = "one"
+path = "a.txt"
+text = "one"
+
+[[task]]
+id = "unchecked"
+role = "reviewer"
+task = "read b.txt"
+[[task.script]]
+type = "text"
+text = "read it"
+
+[[task]]
+id = "dependent"
+role = "reviewer"
+task = "summarise what the unchecked task read"
+after = ["unchecked"]
+[[task.script]]
+type = "text"
+text = "never runs"
+"#,
+    )
+    .unwrap();
+    let report = application.run_task_graph(&graph).await.unwrap();
+
+    // The graph is in the session ahead of the first model request and of every agent.
+    let kinds: Vec<String> = application
+        .store
+        .events(&report.session_id)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    let at = |kind: &str| kinds.iter().position(|seen| seen == kind).unwrap();
+    assert!(at("task_graph") < at("model_response") && at("task_graph") < at("agent_spawned"));
+    let recorded = &events_of(&application, &report.session_id, "task_graph")[0];
+    assert_eq!(recorded["tasks"].as_array().unwrap().len(), 3, "{recorded}");
+    assert_eq!(recorded["tasks"][0]["contract"], "holds-one");
+
+    let state = |id: &str| report.tasks.iter().find(|task| task.id == id).unwrap().state.clone();
+    assert_eq!(state("checked"), "verified");
+    assert_eq!(state("unchecked"), "unverified");
+    assert_eq!(state("dependent"), "cancelled");
+    assert!(!report.complete);
+    let why = &report.stuck.iter().find(|stuck| stuck.task == "dependent").unwrap().reason;
+    assert!(why.contains("`unchecked`") && why.contains("was not verified"), "{why}");
+    assert!(why.contains("the task has no contract"), "{why}");
+    let told = &report.tasks.iter().find(|task| task.id == "dependent").unwrap().result;
+    assert!(told.contains("no contract check passed for it"), "{told}");
 }

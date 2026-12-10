@@ -14,8 +14,13 @@
 //! is still refused. The trust list is `.beast/trust/*.json`, one public key
 //! each; the shell guard puts back any change a command makes there.
 //!
-//! Not covered: revocation lists, key rotation, timestamps (a signature has no
-//! expiry), and a WASM runtime.
+//! A key can be revoked: `.beast/trust/revoked.json` lists key ids, and a
+//! signature by a revoked key is refused whether or not the key is trusted
+//! (see [`revoke_key`]). The list is read on every check and an unreadable one
+//! refuses, so a damaged file does not let a revoked key through.
+//!
+//! Not covered: key rotation, timestamps (a signature has no expiry), and a WASM
+//! runtime.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -296,12 +301,78 @@ pub fn trusted_keys(workspace: &Path) -> Vec<TrustedKey> {
         .collect()
 }
 
-/// Add a public key (hex) to the trust list. Returns its id.
+/// One entry of `.beast/trust/revoked.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokedKey {
+    pub key_id: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokedFile {
+    #[serde(default)]
+    revoked: Vec<RevokedKey>,
+}
+
+fn revoked_path(workspace: &Path) -> PathBuf {
+    workspace.join(TRUST_DIR).join("revoked.json")
+}
+
+/// The revoked keys. No file is an empty list; a file that cannot be read or
+/// parsed is an error, so that it is never read as an empty list.
+pub fn revoked_keys(workspace: &Path) -> Result<Vec<RevokedKey>> {
+    let path = revoked_path(workspace);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let file: RevokedFile = serde_json::from_str(&text).map_err(|error| {
+        BeastError::Invalid(format!(
+            "{}: {error}; keys are refused until it is fixed",
+            path.display()
+        ))
+    })?;
+    Ok(file.revoked)
+}
+
+/// Revoke a key by id or by its public key in hex. A signature by it is refused
+/// from now on, even if the key is (or is later) in the trust list. Returns the
+/// key id; revoking a key twice keeps the first entry.
+pub fn revoke_key(workspace: &Path, id_or_key: &str, reason: &str) -> Result<String> {
+    let id = match decode32(id_or_key, "key") {
+        Ok(bytes) => key_id(&bytes),
+        Err(_) => id_or_key.trim().to_string(),
+    };
+    if id.len() != 16 || !id.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err(BeastError::Invalid(
+            "revoke takes a key id (16 hex digits) or a public key in hex".into(),
+        ));
+    }
+    let mut revoked = revoked_keys(workspace)?;
+    if !revoked.iter().any(|entry| entry.key_id == id) {
+        revoked.push(RevokedKey { key_id: id.clone(), reason: reason.to_string() });
+        std::fs::create_dir_all(workspace.join(TRUST_DIR))?;
+        let text = serde_json::to_string_pretty(&RevokedFile { revoked })
+            .map_err(|error| BeastError::Other(error.to_string()))?;
+        std::fs::write(revoked_path(workspace), format!("{text}\n"))?;
+    }
+    Ok(id)
+}
+
+/// Add a public key (hex) to the trust list. Returns its id. A revoked key is
+/// refused.
 pub fn trust_key(workspace: &Path, public_key: &str, label: &str) -> Result<String> {
     let bytes = decode32(public_key, "a public key")?;
     VerifyingKey::from_bytes(&bytes)
         .map_err(|_| BeastError::Invalid("not a valid Ed25519 public key".into()))?;
     let id = key_id(&bytes);
+    if revoked_keys(workspace)?.iter().any(|entry| entry.key_id == id) {
+        return Err(BeastError::Conflict(format!("key {id} is revoked and cannot be trusted")));
+    }
     let dir = workspace.join(TRUST_DIR);
     std::fs::create_dir_all(&dir)?;
     let entry = TrustedKey { public_key: hex::encode(bytes), label: label.to_string() };
@@ -346,6 +417,11 @@ pub enum SignatureState {
     Trusted {
         key_id: String,
         label: String,
+    },
+    /// The signature is good, but its key is on the revocation list.
+    Revoked {
+        key_id: String,
+        reason: String,
     },
 }
 
@@ -395,6 +471,9 @@ pub fn signature_state(
         Err(reason) => return Ok(SignatureState::Invalid { reason }),
     };
     let id = key_id(&decode32(&signed_by, "public key")?);
+    if let Some(entry) = revoked_keys(workspace)?.into_iter().find(|entry| entry.key_id == id) {
+        return Ok(SignatureState::Revoked { key_id: id, reason: entry.reason });
+    }
     if let Some(only) = only_key {
         let only = decode32(only, "--public-key")?;
         return Ok(if key_id(&only) == id {
@@ -429,6 +508,9 @@ pub fn enforce_signature(
             "{file}: refused: unsigned, and [extensions] require_signature is true. Sign it with `beast ext sign` and trust the key with `beast ext trust`"
         )),
         SignatureState::Invalid { reason } => Err(format!("{file}: refused: {reason}")),
+        SignatureState::Revoked { key_id, reason } => Err(format!(
+            "{file}: refused: signed by key {key_id}, which is revoked ({reason}). Sign it with a key that is not revoked"
+        )),
         SignatureState::Untrusted { key_id } => Err(format!(
             "{file}: refused: signed by key {key_id}, which is not in {TRUST_DIR}. Add it with `beast ext trust` if you trust it"
         )),
@@ -810,6 +892,30 @@ mod tests {
         assert!(!untrust_key(dir.path(), &id).unwrap());
         let error = enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).unwrap_err();
         assert!(error.contains("not in"), "{error}");
+    }
+
+    #[test]
+    fn a_revoked_key_is_refused_even_when_trusted_and_a_damaged_list_refuses() {
+        let (dir, path) = workspace_with(".beast/hooks.toml", HOOKS);
+        let signer = key(5);
+        sign_manifest(&path, None, &signer).unwrap();
+        let id = trust_key(dir.path(), &public(&signer), "ci").unwrap();
+        assert!(enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).is_ok());
+        assert_eq!(revoke_key(dir.path(), &public(&signer), "leaked").unwrap(), id);
+        assert_eq!(revoke_key(dir.path(), &id, "again").unwrap(), id);
+        assert_eq!(revoked_keys(dir.path()).unwrap().len(), 1);
+        let error = enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).unwrap_err();
+        assert!(error.contains("revoked (leaked)"), "{error}");
+        // It stays refused with the key still in the trust list or given on the command line.
+        let state = signature_state(dir.path(), &path, None, Some(&public(&signer))).unwrap();
+        assert!(matches!(state, SignatureState::Revoked { .. }));
+        assert!(trust_key(dir.path(), &public(&signer), "").is_err());
+        // The revocation list is not a trusted key.
+        assert_eq!(trusted_keys(dir.path()).len(), 1);
+        assert!(revoke_key(dir.path(), "nothex", "").is_err());
+        std::fs::write(revoked_path(dir.path()), "{not json").unwrap();
+        let error = enforce_signature(dir.path(), &path, ManifestKind::Hooks, true).unwrap_err();
+        assert!(error.contains("refused until it is fixed"), "{error}");
     }
 
     #[cfg(unix)]

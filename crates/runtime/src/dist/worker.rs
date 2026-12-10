@@ -1,9 +1,10 @@
 //! The worker: listen, authenticate, run jobs under the worker's own policy.
 
+use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use beast_kernel::{redact, BeastError, ExecutionProfile, Result};
@@ -57,6 +58,8 @@ struct Shared {
     running: AtomicU32,
     connections: AtomicU32,
     stop: Arc<AtomicBool>,
+    /// The cancel flag of each running job, by job id.
+    cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// The worker's workspace as the operator gave it. Its `.beast/` holds the
     /// config, the database and the scratch directories of running jobs.
     workspace: PathBuf,
@@ -116,6 +119,7 @@ impl Worker {
                 running: AtomicU32::new(0),
                 connections: AtomicU32::new(0),
                 stop,
+                cancels: Mutex::new(HashMap::new()),
                 workspace,
             }),
         })
@@ -210,6 +214,21 @@ fn serve_connection(shared: &Shared, stream: TcpStream) -> Result<()> {
         .map_err(|error| BeastError::Invalid(format!("bad request: {error}")))?;
     match request {
         Request::Ping => send_json(&mut channel, &Response::Pong(advert(shared))),
+        Request::Cancel { job_id } => {
+            let flag = shared.cancels.lock().ok().and_then(|jobs| jobs.get(&job_id).cloned());
+            match flag {
+                Some(flag) => {
+                    // The run loop and the tool in flight both watch this flag;
+                    // the tool's process group is killed.
+                    flag.store(true, Ordering::SeqCst);
+                    send_json(&mut channel, &Response::Cancelled { job_id })
+                }
+                None => send_json(
+                    &mut channel,
+                    &Response::Refused { message: format!("no running job {job_id}") },
+                ),
+            }
+        }
         Request::Job(spec) => {
             let Some(_slot) = Slot::take(shared) else {
                 return send_json(
@@ -222,9 +241,22 @@ fn serve_connection(shared: &Shared, stream: TcpStream) -> Result<()> {
                     },
                 );
             };
+            let cancel = match Running::register(shared, &spec.job_id) {
+                Ok(running) => running,
+                Err(error) => {
+                    return send_json(
+                        &mut channel,
+                        &Response::Refused { message: error.to_string() },
+                    )
+                }
+            };
             // A refusal is the only reply a failed job gets, and it is sent
             // after the snapshot was read, so the client is not left writing.
-            match receive_and_run(shared, &mut channel, &spec) {
+            let ran = receive_and_run(shared, &mut channel, &spec, &cancel.flag);
+            if cancel.flag.load(Ordering::SeqCst) {
+                return send_json(&mut channel, &Response::Cancelled { job_id: spec.job_id });
+            }
+            match ran {
                 Ok(outputs) => {
                     let named: Vec<NamedBlob> = outputs
                         .iter()
@@ -247,6 +279,37 @@ fn serve_connection(shared: &Shared, stream: TcpStream) -> Result<()> {
                     &Response::Refused { message: redact(&error.to_string()) },
                 ),
             }
+        }
+    }
+}
+
+/// A running job's cancel flag in the worker's table, removed when dropped.
+struct Running<'a> {
+    shared: &'a Shared,
+    id: String,
+    flag: Arc<AtomicBool>,
+}
+
+impl<'a> Running<'a> {
+    fn register(shared: &'a Shared, id: &str) -> Result<Self> {
+        check_id("job id", id)?;
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut jobs = shared
+            .cancels
+            .lock()
+            .map_err(|_| BeastError::Other("the worker's job table is poisoned".into()))?;
+        if jobs.contains_key(id) {
+            return Err(BeastError::Invalid(format!("job {id} is already running")));
+        }
+        jobs.insert(id.to_string(), Arc::clone(&flag));
+        Ok(Self { shared, id: id.to_string(), flag })
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut jobs) = self.shared.cancels.lock() {
+            jobs.remove(&self.id);
         }
     }
 }
@@ -284,6 +347,7 @@ fn receive_and_run(
     shared: &Shared,
     channel: &mut Channel<TcpStream>,
     spec: &JobSpec,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<Vec<(&'static str, Vec<u8>)>> {
     // The announcement is checked before any byte of the snapshot is read.
     spec.snapshot.check_announced()?;
@@ -292,7 +356,7 @@ fn receive_and_run(
     spec.snapshot.verify(&snapshot)?;
     // Nothing is waited for while the job runs.
     channel.set_read_timeout(None)?;
-    run_job(shared, spec, &snapshot)
+    run_job(shared, spec, &snapshot, cancel)
 }
 
 /// Check a job against this worker, run it, and return its outputs:
@@ -301,8 +365,8 @@ fn run_job(
     shared: &Shared,
     spec: &JobSpec,
     snapshot: &[u8],
+    cancel: &Arc<AtomicBool>,
 ) -> Result<Vec<(&'static str, Vec<u8>)>> {
-    check_id("job id", &spec.job_id)?;
     let contract = parse_contract(spec.contract.as_deref(), &shared.allowed_commands)?;
     if spec.script.is_some() && shared.app.config.provider != "mock" {
         return Err(BeastError::PermissionDenied(
@@ -337,6 +401,7 @@ fn run_job(
     request.extensions_root = Some(workspace);
     // The directory is private to this job, so file claims have nothing to guard.
     request.isolated = true;
+    request.cancel = Some(Arc::clone(cancel));
 
     // The worker's configuration, with only the workspace pointed at the job.
     // The provider, model, budget and policy are the worker's.

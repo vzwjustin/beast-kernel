@@ -497,6 +497,82 @@ fn mission_interactive_on_a_pty_quits_on_q() {
 }
 
 #[test]
+fn watch_on_a_pty_draws_the_session_quits_on_q_and_restores_the_terminal() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let init = beast(dir.path(), &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    // The run is still going while the view is open: its one tool call sleeps.
+    let script = dir.path().join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"type":"tool","name":"shell","arguments":{"command":"sleep 30"}},
+            {"type":"text","text":"done"}]"#,
+    )
+    .unwrap();
+    let mut run = Command::new(env!("CARGO_BIN_EXE_beast"))
+        .arg("--workspace")
+        .arg(dir.path())
+        .args(["run", "--task", "paintwatchframe", "--script", script.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("background run");
+    let store = beast_store::Store::open_read_only(&beast_store::db_path(dir.path())).unwrap();
+    let started = std::time::Instant::now();
+    let session = loop {
+        let ids = beast_tui::session_ids(&store).unwrap_or_default();
+        let ready = ids.first().filter(|id| {
+            store.events(id).is_ok_and(|events| {
+                events.iter().any(|event| event.kind == "run_budget")
+                    && events.iter().any(|event| event.kind == "model_response")
+            })
+        });
+        if let Some(id) = ready {
+            break id.clone();
+        }
+        assert!(started.elapsed().as_secs() < 30, "the background run never started");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+
+    let helper = dir.path().join("mission_interactive_pty.py");
+    std::fs::write(&helper, include_str!("mission_interactive_pty.py")).unwrap();
+    let child = Command::new("python3")
+        .arg(&helper)
+        .arg(env!("CARGO_BIN_EXE_beast"))
+        .arg(dir.path())
+        .arg(&session)
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("python pty helper");
+    let output = wait_for_child(child, std::time::Duration::from_secs(15));
+    let _ = run.kill();
+    let _ = run.wait();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let seen: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|_| {
+        panic!("no report from the pty helper\nstdout {stdout}\nstderr {stderr}")
+    });
+
+    let frame = seen["frame"].as_str().unwrap();
+    for word in [session.as_str(), "following", "paintwatchframe", "shell", "running"] {
+        assert!(frame.contains(word), "{word} missing from the frame {frame}");
+    }
+    // The meter reads the run's recorded budget, not only the config.
+    // Ratatui does not send the spaces of a line, so the words run together.
+    assert!(frame.contains("toolcalls0of40"), "{frame}");
+    assert_eq!(seen["raw_while_running"], true, "{seen}");
+    assert_eq!(seen["exit"], 0, "q must end the view cleanly: {seen}");
+    assert_eq!(seen["entered_alt_screen"], true, "{seen}");
+    assert_eq!(seen["left_alt_screen"], true, "{seen}");
+    assert_eq!(seen["cursor_shown"], true, "{seen}");
+    assert_eq!(seen["cooked_after"], true, "{seen}");
+}
+
+#[test]
 fn session_list_prints_sessions_in_the_command_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
@@ -1061,6 +1137,147 @@ fn tests_for_follows_import_bindings_to_the_file_a_call_reaches() {
     // `web/other.ts` also defines `bar`, but `foo` is `web/foo.ts`.
     let unrelated = stdout_lines(&beast(dir.path(), &["tests-for", "web/other.ts"]));
     assert!(unrelated.iter().all(|line| !line.contains("app.test.ts")), "{unrelated:?}");
+}
+
+/// A Go module with a package imported by path, an alias, and a decoy package
+/// whose directory name is a substring of the first.
+fn write_go_workspace(root: &std::path::Path) {
+    let files: [(&str, &str); 7] = [
+        ("go.mod", "module example.com/app // comment\n\ngo 1.22\n"),
+        ("calc/add.go", "package calc\n\nfunc Add(a, b int) int { return a + b }\n"),
+        ("calc/sub.go", "package calc\n\nfunc Sub(a, b int) int { return a - b }\n"),
+        ("calcium/add.go", "package calcium\n\nfunc Add(a, b int) int { return a + b }\n"),
+        (
+            "cmd/main.go",
+            "package main\n\nimport (\n\t\"fmt\"\n\tmath \"example.com/app/calc\"\n)\n\nfunc main() { fmt.Println(math.Add(1, 2)) }\n",
+        ),
+        (
+            "cmd/main_test.go",
+            "package main\n\nimport \"testing\"\nimport \"example.com/app/calc\"\n\nfunc TestSub(t *testing.T) { _ = calc.Sub(3, 1) }\n",
+        ),
+        ("cmd/other.go", "package main\n\nimport \"example.com/app/calcium\"\n\nfunc other() { _ = calcium.Add(1, 2) }\n"),
+    ];
+    for (path, text) in files {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+}
+
+#[test]
+fn go_imports_resolve_through_go_mod_for_callers_impact_and_tests_for() {
+    let dir = tempfile::tempdir().unwrap();
+    write_go_workspace(dir.path());
+
+    // `math.Add` reaches `calc/add.go` through the alias, not `calcium/add.go`.
+    let callers = stdout_lines(&beast(dir.path(), &["callers", "Add"]));
+    assert!(
+        callers
+            .iter()
+            .any(|line| line
+                .starts_with("cmd/main.go:8 Add (path math.Add, resolved to calc/add.go")),
+        "{callers:?}"
+    );
+    assert!(
+        callers.iter().any(|line| line
+            .starts_with("cmd/other.go:5 Add (path calcium.Add, resolved to calcium/add.go")),
+        "{callers:?}"
+    );
+
+    let impact = |file: &str| {
+        let mut files: Vec<String> =
+            json_of(&beast(dir.path(), &["graph", "--impact", file, "--json"]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_string())
+                .collect();
+        files.sort();
+        files
+    };
+    // Every file of the imported package is reached, a longer directory name is not.
+    assert_eq!(impact("calc/add.go"), vec!["cmd/main.go", "cmd/main_test.go"]);
+    assert_eq!(impact("calc/sub.go"), vec!["cmd/main.go", "cmd/main_test.go"]);
+    assert_eq!(impact("calcium/add.go"), vec!["cmd/other.go"]);
+
+    // A change to `calc/sub.go` selects the test that calls `calc.Sub`.
+    let tests = stdout_lines(&beast(dir.path(), &["tests-for", "calc/sub.go"]));
+    assert!(
+        tests.iter().any(|line| line.starts_with(
+            "cmd/main_test.go:6 TestSub  [direct] calls Sub (path calc.Sub) defined in calc/sub.go"
+        )),
+        "{tests:?}"
+    );
+}
+
+#[test]
+fn graph_impact_ignores_a_python_import_that_only_contains_the_stem_in_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, text) in [
+        ("pkg/__init__.py", ""),
+        ("pkg/mod.py", "def f():\n    pass\n"),
+        ("pkg/modern.py", "def g():\n    pass\n"),
+        ("user.py", "from pkg import modern\n\nmodern.g()\n"),
+        ("web/lib.ts", "export function a() {}\n"),
+        ("web/lib2.ts", "export function b() {}\n"),
+        ("web/app.ts", "import { b } from \"./lib2\";\nb();\n"),
+    ] {
+        let full = dir.path().join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    let impact = |file: &str| {
+        json_of(&beast(dir.path(), &["graph", "--impact", file, "--json"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    // The text of `from pkg import modern` contains `mod`; the resolved import
+    // names `pkg/modern.py` only. Likewise `"./lib2"` contains `lib`.
+    assert_eq!(impact("pkg/mod.py"), Vec::<String>::new());
+    assert_eq!(impact("pkg/modern.py"), vec!["user.py"]);
+    assert_eq!(impact("web/lib.ts"), Vec::<String>::new());
+    assert_eq!(impact("web/lib2.ts"), vec!["web/app.ts"]);
+}
+
+#[test]
+fn rust_cfg_gated_use_and_mod_are_skipped_only_when_a_default_feature_decides_it() {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, text) in [
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[features]\ndefault = [\"fast\"]\nfast = []\nslow = []\n"),
+        (
+            "src/lib.rs",
+            "#[cfg(feature = \"fast\")]\nmod on;\n#[cfg(feature = \"slow\")]\nmod off;\n#[cfg(unix)]\nmod platform;\n",
+        ),
+        ("src/on.rs", "pub fn f() {}\n"),
+        ("src/off.rs", "pub fn f() {}\n"),
+        ("src/platform.rs", "pub fn p() {}\n"),
+        (
+            "src/user.rs",
+            "#[cfg(feature = \"slow\")]\nuse crate::off::f;\n#[cfg(feature = \"fast\")]\nuse crate::on::f as g;\n\npub fn run() { g(); }\n",
+        ),
+    ] {
+        let full = dir.path().join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    let out = beast(dir.path(), &["graph", "--impact", "src/off.rs", "--json"]);
+    assert_eq!(json_of(&out), serde_json::json!([]));
+    let notes = stderr_of(&out);
+    assert!(
+        notes.contains("src/user.rs:2: skipped use under #[cfg(feature = \"slow\")]"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("src/lib.rs:4: skipped mod under #[cfg(feature = \"slow\")]"),
+        "{notes}"
+    );
+    assert!(notes.contains("src/lib.rs:6: kept mod under #[cfg(unix)]"), "{notes}");
+    // The enabled variant is still followed.
+    let on = beast(dir.path(), &["graph", "--impact", "src/on.rs", "--json"]);
+    assert_eq!(json_of(&on), serde_json::json!(["src/user.rs"]));
 }
 
 /// A workspace with a Python package, a TypeScript directory and a Rust crate
@@ -3165,9 +3382,23 @@ fn task_graph_workspace(delegations: u32) -> tempfile::TempDir {
     dir
 }
 
+/// A task's contract: `path` must hold `text`.
+fn file_contract(path: &str, text: &str) -> String {
+    format!(
+        "[task.contract]\nid = \"has-{text}\"\n[[task.contract.requirements]]\ntype = \
+         \"file_contains\"\nid = \"holds-{text}\"\npath = \"{path}\"\ntext = \"{text}\"\n"
+    )
+}
+
 fn three_task_graph() -> String {
     // `lint` comes first in the file, `build` has the higher priority, and `report`
     // waits for both. `lint-again` is `lint` in other case, spacing and file order.
+    // Each task has a contract: a task ends verified only when its check passes.
+    let (lint, build, report) = (
+        file_contract("a.txt", "one"),
+        file_contract("out.txt", "built"),
+        file_contract("out.txt", "built"),
+    );
     r#"
 [[task]]
 id = "lint"
@@ -3182,7 +3413,7 @@ arguments = { path = "a.txt" }
 [[task.script]]
 type = "text"
 text = "lint: a.txt read"
-
+@LINT@
 [[task]]
 id = "build"
 role = "implementer"
@@ -3195,13 +3426,13 @@ arguments = { path = "out.txt", content = "built by build\n" }
 [[task.script]]
 type = "text"
 text = "build: wrote out.txt"
-
+@BUILD@
 [[task]]
 id = "lint-again"
 role = "reviewer"
 task = "  READ a.txt   and report what it HOLDS "
 files = ["a.txt"]
-
+@LINT@
 [[task]]
 id = "report"
 role = "reviewer"
@@ -3214,8 +3445,10 @@ arguments = { path = "out.txt" }
 [[task.script]]
 type = "text"
 text = "report: saw the build output"
-"#
-    .to_string()
+@REPORT@"#
+        .replace("@LINT@", &lint)
+        .replace("@BUILD@", &build)
+        .replace("@REPORT@", &report)
 }
 
 #[test]
@@ -3251,15 +3484,19 @@ fn a_task_graph_runs_in_dependency_and_priority_order_and_its_results_are_stored
     let ids = |key: &str| -> Vec<String> {
         report[key].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
     };
-    // Handed over by wave and priority; ended in the same order, report last.
+    // Handed over by priority. `build` and `lint` start together, so which ends
+    // first is not fixed; `report` waits for both and ends last.
     let handed: Vec<&str> =
         report["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
     assert_eq!(handed, ["build", "lint", "report"]);
-    assert_eq!(ids("finished_order"), ["build", "lint", "report"]);
+    let ended = ids("finished_order");
+    assert_eq!(ended.len(), 3, "{ended:?}");
+    assert_eq!(ended[2], "report");
     assert_eq!(report["joined"][0]["into"], "lint");
     for task in report["tasks"].as_array().unwrap() {
-        assert_eq!(task["state"], "done", "{task}");
-        assert_eq!(task["status"], "unverified", "done is not verified: {task}");
+        assert_eq!(task["state"], "verified", "{task}");
+        assert_eq!(task["status"], "verified", "{task}");
+        assert!(task["contract"].is_string(), "{task}");
     }
     let build = &report["tasks"][0];
     assert_eq!(build["applied"], true);
@@ -3288,9 +3525,17 @@ fn a_task_graph_runs_in_dependency_and_priority_order_and_its_results_are_stored
     let status = json_of(&status);
     assert_eq!(status["finished_order"], report["finished_order"]);
     assert_eq!(status["tasks"][1]["agent"], report["tasks"][1]["agent"]);
+    // The joined duplicate was written to the session before the run, so a read
+    // of the session, not only the run that made it, shows it.
+    assert_eq!(status["joined"], report["joined"]);
     let text = beast(dir.path(), &["tasks", "status", session]);
     let text = String::from_utf8(text.stdout).unwrap();
-    assert!(text.contains("ended in this order: build, lint, report"), "{text}");
+    assert!(text.contains("ended in this order: ") && text.contains(", report\n"), "{text}");
+    assert!(text.contains("joined: lint-again repeats lint"), "{text}");
+    let debug = json_of(&beast(dir.path(), &["debug", session, "--json"]));
+    assert_eq!(debug["task_graph"]["joined"][0]["id"], "lint-again", "{debug}");
+    assert_eq!(debug["task_graph"]["complete"], true);
+    assert_eq!(debug["task_graph"]["tasks"].as_array().unwrap().len(), 3);
     assert!(beast(dir.path(), &["inspect", session]).status.success());
     // The bare command still lists the workspace's recorded tasks.
     assert!(beast(dir.path(), &["tasks", "--json"]).status.success());
@@ -3445,6 +3690,219 @@ text = "tried"
     )
     .unwrap();
     assert!(replay.contains("WriteFile"), "{replay}");
+}
+
+/// One reviewer task of a graph file whose script is one shell command, with
+/// a passing contract (`a.txt` holds `one`).
+fn shell_task(id: &str, priority: i64, after: &[&str], command: &str) -> String {
+    let after: Vec<String> = after.iter().map(|name| format!("\"{name}\"")).collect();
+    format!(
+        "[[task]]\nid = \"{id}\"\nrole = \"reviewer\"\ntask = \"run the {id} step\"\n\
+         priority = {priority}\nafter = [{}]\n[[task.script]]\ntype = \"tool\"\nname = \"shell\"\n\
+         arguments = {{ command = '{command}' }}\n[[task.script]]\ntype = \"text\"\n\
+         text = \"{id} done\"\n{}\n",
+        after.join(", "),
+        file_contract("a.txt", "one")
+    )
+}
+
+#[test]
+fn a_task_starts_when_its_own_dependencies_end_and_ready_tasks_start_by_priority() {
+    let dir = task_graph_workspace(5);
+    let sync = tempfile::tempdir().unwrap();
+    let (log, mark) = (sync.path().join("log"), sync.path().join("late-started"));
+    let log_line = |name: &str| format!("echo {name} >> {}", log.display());
+    // `slow` holds one of the two places until `late` has started. `late` is the
+    // lowest priority and `hi` waits for `quick`. Run in waves, `hi` could not
+    // start before `slow` ended, `late` would then start first and `slow` would
+    // never see its marker; here `hi` starts the moment `quick` ends.
+    let slow = format!(
+        "{}; n=0; while [ ! -e {} ]; do n=$((n+1)); [ $n -gt 150 ] && exit 7; sleep 0.1; done",
+        log_line("slow"),
+        mark.display()
+    );
+    let graph = [
+        shell_task("slow", 9, &[], &slow),
+        shell_task("quick", 5, &[], &log_line("quick")),
+        shell_task("hi", 100, &["quick"], &log_line("hi")),
+        shell_task("late", 1, &[], &format!("{}; touch {}", log_line("late"), mark.display())),
+    ]
+    .concat();
+    let file = dir.path().join("graph.toml");
+    std::fs::write(&file, graph).unwrap();
+    let run = beast(dir.path(), &["tasks", "run", file.to_str().unwrap(), "--json"]);
+    assert!(
+        run.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let report = json_of(&run);
+    assert_eq!(report["complete"], true, "{report}");
+    let log = std::fs::read_to_string(&log).unwrap();
+    let started: Vec<&str> = log.lines().collect();
+    // `slow` and `quick` fill the two places, in either order; then the higher
+    // priority `hi` goes ahead of `late`, though it was made ready later.
+    assert_eq!(started.len(), 4, "{log}");
+    assert!(started[..2].contains(&"slow") && started[..2].contains(&"quick"), "{log}");
+    assert_eq!(started[2..], ["hi", "late"], "{log}");
+    // The calls are handed to the scheduler in priority order.
+    let handed: Vec<&str> =
+        report["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert_eq!(handed, ["hi", "slow", "quick", "late"]);
+}
+
+#[test]
+fn a_task_without_a_passing_contract_ends_unverified_and_blocks_what_waits_for_it() {
+    let dir = task_graph_workspace(8);
+    let task = |id: &str, after: &str, contract: &str| {
+        format!(
+            "[[task]]\nid = \"{id}\"\nrole = \"reviewer\"\ntask = \"look at {id}\"\n\
+             after = [{after}]\n[[task.script]]\ntype = \"text\"\ntext = \"{id} done\"\n{contract}\n"
+        )
+    };
+    let graph = [
+        task("ok", "", &file_contract("a.txt", "one")),
+        task("nocontract", "", ""),
+        task("badcheck", "", &file_contract("a.txt", "zzz")),
+        task("after-ok", "\"ok\"", &file_contract("a.txt", "one")),
+        task("after-none", "\"nocontract\"", &file_contract("a.txt", "one")),
+        task("after-bad", "\"badcheck\"", &file_contract("a.txt", "one")),
+        task("deep", "\"after-none\"", &file_contract("a.txt", "one")),
+    ]
+    .concat();
+    let file = dir.path().join("graph.toml");
+    std::fs::write(&file, graph).unwrap();
+    let plan = json_of(&beast(dir.path(), &["tasks", "plan", file.to_str().unwrap(), "--json"]));
+    let planned = |id: &str| -> serde_json::Value {
+        plan["waves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|wave| wave.as_array().unwrap())
+            .find(|task| task["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(planned("nocontract")["contract"], serde_json::Value::Null);
+    assert_eq!(planned("ok")["contract"], "has-one");
+
+    let run = beast(dir.path(), &["tasks", "run", file.to_str().unwrap(), "--json"]);
+    assert_eq!(run.status.code(), Some(1), "{}", String::from_utf8_lossy(&run.stderr));
+    let report = json_of(&run);
+    assert_eq!(report["complete"], false);
+    let line = |id: &str| -> serde_json::Value {
+        report["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap().clone()
+    };
+    // The sub-agent ended done in each of these; only a passing check verifies.
+    assert_eq!(
+        (line("ok")["state"].as_str(), line("ok")["status"].as_str()),
+        (Some("verified"), Some("verified"))
+    );
+    assert_eq!(line("after-ok")["state"], "verified");
+    assert_eq!(line("nocontract")["state"], "unverified");
+    assert_eq!(line("nocontract")["status"], "unverified");
+    assert_eq!(line("badcheck")["state"], "unverified");
+    assert_eq!(line("badcheck")["status"], "rejected");
+    for blocked in ["after-none", "after-bad", "deep"] {
+        assert_eq!(line(blocked)["state"], "cancelled", "{blocked}");
+        assert!(line(blocked)["agent"].is_string() && line(blocked)["session"].is_null());
+    }
+    let told = line("after-none")["result"].as_str().unwrap().to_string();
+    assert!(
+        told.contains("dependency `nocontract`") && told.contains("no contract check passed"),
+        "{told}"
+    );
+    let why = |id: &str| -> String {
+        let stuck = report["stuck"].as_array().unwrap();
+        let entry = stuck.iter().find(|s| s["task"] == id).unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(entry["kind"], "blocked");
+        entry["reason"].as_str().unwrap().to_string()
+    };
+    assert!(why("after-none").contains("was not verified"), "{}", why("after-none"));
+    assert!(why("after-none").contains("the task has no contract"), "{}", why("after-none"));
+    assert!(why("after-bad").contains("status rejected"), "{}", why("after-bad"));
+    assert!(why("deep").contains("`after-none` -> `nocontract`"), "{}", why("deep"));
+    // Reading the stored session says the same, and the text names the reason.
+    let session = report["session_id"].as_str().unwrap();
+    let stored = json_of(&beast(dir.path(), &["tasks", "status", session, "--json"]));
+    assert_eq!(stored["stuck"], report["stuck"]);
+    assert_eq!(stored["complete"], false);
+    let text = String::from_utf8(beast(dir.path(), &["tasks", "status", session]).stdout).unwrap();
+    assert!(
+        text.contains("never ran: deep (blocked)") && text.contains("the graph is not complete"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_task_graph_run_finds_the_same_work_in_an_earlier_sessions_graph() {
+    let dir = task_graph_workspace(4);
+    let task = |id: &str, text: &str| {
+        format!(
+            "[[task]]\nid = \"{id}\"\nrole = \"reviewer\"\ntask = \"{text}\"\n[[task.script]]\n\
+             type = \"text\"\ntext = \"{id} done\"\n{}\n",
+            file_contract("a.txt", "one")
+        )
+    };
+    let run = |name: &str, graph: String| -> serde_json::Value {
+        let file = dir.path().join(name);
+        std::fs::write(&file, graph).unwrap();
+        let out = beast(dir.path(), &["tasks", "run", file.to_str().unwrap(), "--json"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        json_of(&out)
+    };
+    let first = run(
+        "one.toml",
+        [task("look", "Read a.txt and say what it holds"), task("other", "Count the lines")]
+            .concat(),
+    );
+    assert_eq!(first["earlier"], serde_json::json!([]));
+    let first_session = first["session_id"].as_str().unwrap();
+
+    // The same work under another id, in other case and spacing, and a new task.
+    let second = run(
+        "two.toml",
+        [task("copy", "  read A.TXT and say   what it holds"), task("fresh", "List the files")]
+            .concat(),
+    );
+    assert_eq!(
+        second["earlier"],
+        serde_json::json!([{"task": "copy", "session": first_session, "earlier_task": "look"}]),
+        "{second}"
+    );
+    // A third graph repeats work of two earlier sessions: the most recent names it.
+    let second_session = second["session_id"].as_str().unwrap();
+    let third = run(
+        "three.toml",
+        [task("again", "read a.txt and say what it holds"), task("fresh", "List the files")]
+            .concat(),
+    );
+    assert_eq!(
+        third["earlier"],
+        serde_json::json!([
+            {"task": "again", "session": second_session, "earlier_task": "copy"},
+            {"task": "fresh", "session": second_session, "earlier_task": "fresh"},
+        ]),
+        "{third}"
+    );
+    // The tasks still ran: the duplicate is reported, not skipped.
+    assert_eq!(third["complete"], true, "{third}");
+    assert_eq!(third["tasks"].as_array().unwrap().len(), 2);
+
+    // It is in the session, so reading the session later shows it, and so does `debug`.
+    let session = third["session_id"].as_str().unwrap();
+    let status = json_of(&beast(dir.path(), &["tasks", "status", session, "--json"]));
+    assert_eq!(status["earlier"], third["earlier"]);
+    let text = String::from_utf8(beast(dir.path(), &["tasks", "status", session]).stdout).unwrap();
+    assert!(
+        text.contains(&format!(
+            "same work as before: again repeats copy of session {second_session}"
+        )),
+        "{text}"
+    );
+    let debug = json_of(&beast(dir.path(), &["debug", session, "--json"]));
+    assert_eq!(debug["task_graph"]["earlier_sessions_with_the_same_work"], third["earlier"]);
 }
 
 #[test]
@@ -4134,6 +4592,109 @@ fn merge_reports_two_edits_to_one_function_with_the_symbol_and_both_hunks_and_wr
     assert!(!inside.exists());
 }
 
+/// What `beast merge --verify` printed as JSON, with the exit code.
+fn merge_verify(
+    dir: &std::path::Path,
+    base: &str,
+    extra: &[&str],
+) -> (Option<i32>, serde_json::Value) {
+    let mut args = vec!["--json", "merge", base, "ours", "theirs", "--verify"];
+    args.extend_from_slice(extra);
+    let output = beast(dir, &args);
+    (output.status.code(), json_of(&output))
+}
+
+#[test]
+fn merge_verify_builds_the_merged_tree_and_calls_it_clean_only_when_the_check_passes() {
+    let ours = MERGE_BASE_LIB.replace("    1\n", "    10\n");
+    let theirs = MERGE_BASE_LIB.replace("    3\n", "    30\n");
+    let (dir, base) = merge_repo(&ours, &theirs);
+    assert!(beast(dir.path(), &["init"]).status.success());
+    // Both sides' edits are in the merged tree and neither is in the other side's, so a
+    // command that needs both is a check of the merged tree and not of `ours`.
+    let both = "grep -q '    10' lib.rs && grep -q '    30' lib.rs";
+
+    // No command and no contract: the text merge is clean, and it is not called clean.
+    let (code, report) = merge_verify(dir.path(), &base, &[]);
+    assert_eq!((code, report["clean"].as_bool()), (Some(1), Some(true)), "{report}");
+    assert_eq!(report["verify"]["status"], "unchecked", "{report}");
+    assert!(report["verify"]["reason"].as_str().unwrap().contains("nothing was built"));
+
+    // A passing command: verified, exit 0, and the branch is written.
+    let (code, report) =
+        merge_verify(dir.path(), &base, &["--test-command", both, "--branch", "combined"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["verify"]["status"], "verified", "{report}");
+    assert_eq!(report["verify"]["commands"][0]["exit_code"], 0);
+    assert_eq!(report["branch"], "combined");
+    let text =
+        beast(dir.path(), &["merge", &base, "ours", "theirs", "--verify", "--test-command", both]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("clean and verified;"), "{text}");
+
+    // A command that fails on the merged tree: failed, exit 1, the output is kept, and
+    // nothing is written although the text merge had no conflict.
+    let failing = "echo 'FAILED: type mismatch'; exit 3";
+    let (code, report) =
+        merge_verify(dir.path(), &base, &["--test-command", failing, "--branch", "broken"]);
+    assert_eq!((code, report["clean"].as_bool()), (Some(1), Some(true)), "{report}");
+    assert_eq!(report["verify"]["status"], "failed", "{report}");
+    assert_eq!(report["verify"]["commands"][0]["exit_code"], 3);
+    assert!(report["verify"]["commands"][0]["output_tail"].as_str().unwrap().contains("FAILED"));
+    assert!(report["not_written"].as_str().unwrap().contains("not verified"), "{report}");
+    assert!(git_stdout(dir.path(), &["branch", "--list", "broken"]).is_empty());
+    let text = beast(
+        dir.path(),
+        &["merge", &base, "ours", "theirs", "--verify", "--test-command", failing],
+    );
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("NOT clean: the merged tree is failed"), "{text}");
+    assert!(!text.contains("clean and verified"), "{text}");
+
+    // The workspace's standing contract is used when no command is given.
+    std::fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
+    std::fs::write(
+        dir.path().join("contracts/protected/gate.toml"),
+        format!(
+            "id = \"gate\"\n[[requirements]]\ntype = \"command\"\nid = \"both-edits\"\n\
+             command = \"{both}\"\nexpect_exit = 0\n"
+        ),
+    )
+    .unwrap();
+    let (code, report) = merge_verify(dir.path(), &base, &[]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["verify"]["commands"][0]["source"], "gate/both-edits", "{report}");
+
+    // The check runs under the run's policy: with exec denied nothing is run, and that is
+    // `unchecked`, not a pass.
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("deny = []", "deny = [\"exec\"]")).unwrap();
+    let (code, report) = merge_verify(dir.path(), &base, &["--test-command", "true"]);
+    assert_eq!(code, Some(1), "{report}");
+    assert_eq!(report["verify"]["status"], "unchecked", "{report}");
+    assert!(report["verify"]["reason"].as_str().unwrap().contains("Exec is not granted"));
+    std::fs::write(&config, text).unwrap();
+
+    // A conflict has no merged tree to check.
+    let (dir, base) = merge_repo(
+        &MERGE_BASE_LIB.replace("pub fn two() -> i32 {", "pub fn two() -> i64 {"),
+        &MERGE_BASE_LIB.replace("    2\n", "    20\n"),
+    );
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let (code, report) = merge_verify(dir.path(), &base, &["--test-command", "true"]);
+    assert_eq!((code, report["clean"].as_bool()), (Some(1), Some(false)), "{report}");
+    assert_eq!(report["verify"]["status"], "unchecked");
+    assert!(report["verify"]["commands"].as_array().unwrap().is_empty());
+
+    // `--test-command` alone is refused, and no scratch worktree is left behind.
+    assert!(!beast(dir.path(), &["merge", &base, "ours", "theirs", "--test-command", "true"])
+        .status
+        .success());
+    let left = std::fs::read_dir(dir.path().join(".beast/worktrees")).map_or(0, Iterator::count);
+    assert_eq!(left, 0);
+}
+
 #[test]
 fn compete_says_which_candidates_can_be_merged_and_which_collide_in_a_definition() {
     let dir = tempfile::tempdir().unwrap();
@@ -4180,6 +4741,161 @@ fn compete_says_which_candidates_can_be_merged_and_which_collide_in_a_definition
         text.contains("merge check: first and second both change lib.rs and can be merged"),
         "{text}"
     );
+}
+
+#[test]
+fn verify_session_judges_the_intent_requirement_against_a_stored_sessions_change() {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+    std::fs::write(dir.path().join("README"), "one\n").unwrap();
+    commit_all(dir.path(), "first");
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let contract = dir.path().join("../intent-contract.toml");
+    std::fs::write(
+        &contract,
+        "id = \"scope\"\n[[requirements]]\ntype = \"intent\"\nid = \"stays-in-scope\"\n",
+    )
+    .unwrap();
+    let write = |path: &str| {
+        format!(
+            r#"{{"type":"tool","name":"write_file","arguments":{{"path":"{path}","content":"x\n"}}}}"#
+        )
+    };
+    let run = |task: &str, files: &[&str]| {
+        let steps: Vec<String> = files.iter().map(|path| write(path)).collect();
+        let script = dir.path().join("../script.json");
+        std::fs::write(
+            &script,
+            format!("[{},{{\"type\":\"text\",\"text\":\"done\"}}]", steps.join(",")),
+        )
+        .unwrap();
+        let output = beast(
+            dir.path(),
+            &[
+                "run",
+                "--task",
+                task,
+                "--script",
+                script.to_str().unwrap(),
+                "--contract",
+                contract.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        json_of(&output)["session_id"].as_str().unwrap().to_string()
+    };
+    let verify = |args: &[&str]| {
+        let mut all = vec!["verify", "--json"];
+        all.extend_from_slice(args);
+        let output = beast(dir.path(), &all);
+        (output.status.code(), json_of(&output))
+    };
+    let check_of = |report: &serde_json::Value| {
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["id"] == "stays-in-scope")
+            .unwrap_or_else(|| panic!("{report}"))
+            .clone()
+    };
+
+    // The task names notes/a.txt; the run also wrote stray.txt. Outside a run the
+    // requirement used to be blocked, because there was no session to read.
+    let stray = run("create notes/a.txt with one line", &["notes/a.txt", "stray.txt"]);
+    let (code, report) = verify(&["--contract", contract.to_str().unwrap()]);
+    assert_eq!(report["verdict"], "blocked", "{report}");
+    assert_ne!(code, Some(0), "{report}");
+
+    // With the session the same contract (the one the session was bound to) is judged.
+    let (code, report) = verify(&["--session", &stray]);
+    assert_eq!(report["verdict"], "rejected", "{report}");
+    assert_ne!(code, Some(0));
+    let check = check_of(&report);
+    assert_eq!(check["status"], "unmet", "{report}");
+    assert!(check["detail"].as_str().unwrap().contains("stray.txt"), "{report}");
+
+    // The next run starts from a clean tree, so its change is read from git.
+    commit_all(dir.path(), "after the stray run");
+    let tidy = run("create notes/b.txt with one line", &["notes/b.txt"]);
+    let (code, report) = verify(&["--session", &tidy]);
+    assert_eq!(report["session"]["change_source"], "git", "{report}");
+    assert_eq!((code, report["verdict"].as_str()), (Some(0), Some("verified")), "{report}");
+    assert_eq!(check_of(&report)["status"], "satisfied");
+
+    // The change is read from the workspace now, so a file added by hand after the run, which
+    // no tool reported, is part of what is judged.
+    std::fs::write(dir.path().join("by_hand.txt"), "y\n").unwrap();
+    let (_, report) = verify(&["--session", &tidy]);
+    assert_eq!(report["verdict"], "rejected", "{report}");
+    assert!(check_of(&report)["detail"].as_str().unwrap().contains("by_hand.txt"), "{report}");
+
+    // Reading a session changes nothing in it, a session that does not exist is an error,
+    // and without `--session` a contract file is still required.
+    let events =
+        |id: &str| json_of(&beast(dir.path(), &["export", id]))["events"].as_array().unwrap().len();
+    let before = events(&tidy);
+    let _ = verify(&["--session", &tidy]);
+    assert_eq!(events(&tidy), before);
+    assert!(!beast(dir.path(), &["verify", "--session", "no-such-session"]).status.success());
+    assert!(!beast(dir.path(), &["verify"]).status.success());
+}
+
+#[test]
+fn compete_is_blocked_by_a_merge_conflict_only_when_the_setting_is_turned_on() {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+    std::fs::write(dir.path().join("lib.rs"), MERGE_BASE_LIB).unwrap();
+    commit_all(dir.path(), "base");
+    assert!(beast(dir.path(), &["init"]).status.success());
+    for (name, line, from, to) in
+        [("first", 2, "1", "10"), ("second", 8, "3", "30"), ("third", 2, "1", "11")]
+    {
+        std::fs::write(
+            dir.path().join(format!("{name}.diff")),
+            format!("--- a/lib.rs\n+++ b/lib.rs\n@@ -{line} +{line} @@\n-    {from}\n+    {to}\n"),
+        )
+        .unwrap();
+    }
+    let compete = |pair: [&str; 2]| {
+        let output =
+            beast(dir.path(), &["--json", "compete", "--test-command", "true", pair[0], pair[1]]);
+        (output.status.code(), json_of(&output))
+    };
+
+    // Default: the conflict is reported and the run is still accepted.
+    let (code, report) = compete(["first.diff", "third.diff"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["merge_check"]["pairs"][0]["clean"], false);
+    assert!(report["blocked"].is_null(), "{report}");
+
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("block_on_merge_conflict = false"), "off unless asked: {text}");
+    std::fs::write(
+        &config,
+        text.replace("block_on_merge_conflict = false", "block_on_merge_conflict = true"),
+    )
+    .unwrap();
+
+    let (code, report) = compete(["first.diff", "third.diff"]);
+    assert_eq!(code, Some(1), "{report}");
+    assert!(
+        report["blocked"].as_str().unwrap().contains("first and third conflict in lib.rs"),
+        "{report}"
+    );
+    assert!(report["winner"].is_string(), "a candidate still verified: {report}");
+    let text =
+        beast(dir.path(), &["compete", "--test-command", "true", "first.diff", "third.diff"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("blocked by [agents] block_on_merge_conflict:"), "{text}");
+
+    // Candidates that merge cleanly are not blocked.
+    let (code, report) = compete(["first.diff", "second.diff"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert!(report["blocked"].is_null(), "{report}");
 }
 
 /// Ten commits `c0` to `c9`. Each rewrites `app.txt` to `state_of(index)` and
@@ -5737,6 +6453,78 @@ fn ask_uses_the_gemini_adapter_a_card_names_and_maps_usage_metadata() {
     assert_eq!(parts[1], serde_json::json!({"text": "describe"}));
 }
 
+fn beast_run_inputs(
+    dir: &std::path::Path,
+    base: &str,
+    model: &str,
+    args: &[&str],
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_beast"));
+    command
+        .arg("--workspace")
+        .arg(dir)
+        .args(["run", "--task", "what number is in shot.png"])
+        .args(args)
+        .args(["--provider", "openai", "--model", model, "--base-url", base, "--json"])
+        .env("OPENAI_API_KEY", "key-run");
+    command.output().expect("beast binary")
+}
+
+#[test]
+fn run_sends_an_image_and_a_schema_only_to_a_card_that_declares_them() {
+    let dir = ask_workspace();
+    std::fs::write(
+        dir.path().join(".beast/models.toml"),
+        card_toml(
+            "vision-model",
+            "openai",
+            "supports_vision = true\nsupports_structured_output = true",
+        ) + &card_toml("text-only", "openai", ""),
+    )
+    .unwrap();
+    let schema = dir.path().join("schema.json");
+    std::fs::write(
+        &schema,
+        r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#,
+    )
+    .unwrap();
+    let args = ["--image", "shot.png", "--schema", schema.to_str().unwrap()];
+
+    // A card that declares nothing refuses the image before any connection.
+    let (base, seen) = serve_capturing(vec![]);
+    let out = beast_run_inputs(dir.path(), &base, "text-only", &args);
+    let report = json_of(&out);
+    assert_eq!(report["status"], "Failed", "{report}");
+    let error = report["provider_error"].as_str().unwrap();
+    assert!(error.contains("1 image") && error.contains("does not declare vision"), "{error}");
+    assert!(seen.lock().unwrap().is_empty(), "a refused request must open no connection");
+
+    // A card that declares both gets the image and the schema natively.
+    let (base, seen) = serve_capturing(vec![(
+        "application/json",
+        r#"{"choices":[{"message":{"content":"{\"n\":7}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":4}}"#.into(),
+    )]);
+    let out = beast_run_inputs(dir.path(), &base, "vision-model", &args);
+    let report = json_of(&out);
+    assert_eq!(report["status"], "Unverified", "{report}");
+    assert!(report["provider_error"].is_null(), "{report}");
+    assert_eq!(report["assistant"], "{\"n\":7}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let (path, head, body) = &seen[0];
+    assert_eq!(path, "/chat/completions");
+    assert!(head.contains("authorization: bearer key-run"), "{head}");
+    assert_eq!(body["response_format"]["type"], "json_schema");
+    assert_eq!(body["response_format"]["json_schema"]["name"], "response");
+    let user = body["messages"].as_array().unwrap().iter().find(|m| m["role"] == "user").unwrap();
+    assert_eq!(user["content"][1]["type"], "image_url", "{body}");
+
+    // The session records the check of the answer.
+    let replay = beast(dir.path(), &["replay", report["session_id"].as_str().unwrap()]);
+    let text = String::from_utf8_lossy(&replay.stdout);
+    assert!(text.contains("structured_output"), "{text}");
+}
+
 #[test]
 fn ask_names_the_conflict_when_a_card_wants_the_gemini_rest_adapter_under_the_gemini_cli_id() {
     let dir = ask_workspace();
@@ -5980,6 +6768,57 @@ fn ext_signs_verifies_trusts_and_require_signature_refuses_the_unsigned() {
 
 #[cfg(unix)]
 #[test]
+fn require_signature_refuses_one_skill_alone_and_a_revoked_key_refuses_its_skills() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let skills = dir.path().join(".beast/skills");
+    std::fs::create_dir_all(&skills).unwrap();
+    for name in ["signed", "unsigned"] {
+        std::fs::write(
+            skills.join(format!("{name}.toml")),
+            format!("name = \"{name}\"\ninstructions = \"x\"\nrequested = [\"read_file\"]\n"),
+        )
+        .unwrap();
+    }
+    let key = dir.path().join("k.key");
+    let keygen = beast(dir.path(), &["ext", "keygen", "--out", key.to_str().unwrap(), "--json"]);
+    let public = json_of(&keygen)["public_key"].as_str().unwrap().to_string();
+    let signed = skills.join("signed.toml");
+    assert!(beast(
+        dir.path(),
+        &["ext", "sign", signed.to_str().unwrap(), "--key-file", key.to_str().unwrap()]
+    )
+    .status
+    .success());
+    assert!(beast(dir.path(), &["ext", "trust", &public]).status.success());
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("require_signature = false", "require_signature = true"))
+        .unwrap();
+
+    // The unsigned skill is refused alone; the signed one is still listed.
+    let listed = json_of(&beast(dir.path(), &["skills", "--json"]));
+    assert_eq!(listed[0]["name"], "signed", "{listed}");
+    assert_eq!(listed[0]["granted"][0], "read_file");
+    assert_eq!(listed[1]["file"], "unsigned.toml");
+    assert!(listed[1]["refused"].as_str().unwrap().contains("unsigned"), "{listed}");
+
+    // Revoking the key refuses its skill too, and `ext verify` says why.
+    let revoke = beast(dir.path(), &["ext", "revoke", &public, "--reason", "leaked", "--json"]);
+    assert!(revoke.status.success(), "{}", String::from_utf8_lossy(&revoke.stderr));
+    let (ok, body) = ext_state(dir.path(), &signed, &[]);
+    assert!(!ok && body.contains("revoked") && body.contains("leaked"), "{body}");
+    let listed = json_of(&beast(dir.path(), &["skills", "--json"]));
+    assert!(listed.as_array().unwrap().iter().all(|item| item.get("name").is_none()), "{listed}");
+    assert!(listed.to_string().contains("revoked (leaked)"), "{listed}");
+    // A revoked key cannot be trusted again, and the list shows it.
+    assert!(!beast(dir.path(), &["ext", "trust", &public]).status.success());
+    let state = json_of(&beast(dir.path(), &["ext", "list", "--json"]));
+    assert_eq!(state["revoked_keys"][0]["reason"], "leaked");
+}
+
+#[cfg(unix)]
+#[test]
 fn ext_import_previews_then_writes_and_the_server_runs_with_its_env() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
@@ -6118,4 +6957,38 @@ fn a_real_provider_still_answers_with_the_mock_provider_turned_off() {
     );
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(json_of(&out)["text"], "Real answer.");
+}
+
+#[test]
+fn init_can_write_a_real_provider_and_turn_the_mock_off_in_one_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let init = beast(
+        dir.path(),
+        &["init", "--provider", "openai", "--model", "real-model", "--disable-mock", "--json"],
+    );
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let shown = json_of(&init);
+    assert_eq!(shown["provider"], "openai");
+    assert_eq!(shown["model"], "real-model");
+    assert_eq!(shown["allow_mock"], false);
+    let saved = std::fs::read_to_string(dir.path().join(".beast/config.toml")).unwrap();
+    assert!(saved.contains("allow_mock = false") && saved.contains("provider = \"openai\""));
+    // A scripted run is refused afterwards, so nothing falls back to the mock.
+    let script = dir.path().join("script.json");
+    std::fs::write(&script, r#"[{"type":"text","text":"done"}]"#).unwrap();
+    let run = beast(
+        dir.path(),
+        &["run", "--task", "say done", "--script", script.to_str().unwrap(), "--json"],
+    );
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("allow_mock"), "{run:?}");
+
+    // The mock cannot be disabled while it is the chosen provider, and a provider needs a model.
+    let other = tempfile::tempdir().unwrap();
+    let bad = beast(
+        other.path(),
+        &["init", "--provider", "mock", "--model", "mock-fast", "--disable-mock"],
+    );
+    assert!(!bad.status.success());
+    assert!(!beast(other.path(), &["init", "--provider", "openai"]).status.success());
 }

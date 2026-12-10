@@ -223,10 +223,31 @@ impl App {
                 json!({"id": check.id, "status": format!("{:?}", check.status), "detail": cut(&check.detail)})
             })
             .collect();
+        // A task-graph run: what it recorded before it started and how each task ended.
+        let task_graph = events
+            .iter()
+            .any(|event| event.kind == "task_graph")
+            .then(|| self.task_graph_status(session_id))
+            .transpose()?
+            .map(|report| {
+                json!({
+                    "tasks": report.tasks.iter().map(|task| json!({
+                        "id": task.id,
+                        "state": task.state,
+                        "status": task.status,
+                        "contract": task.contract,
+                    })).collect::<Vec<_>>(),
+                    "joined": report.joined,
+                    "earlier_sessions_with_the_same_work": report.earlier,
+                    "never_ran": report.stuck,
+                    "complete": report.complete,
+                })
+            });
         Ok(json!({
             "session_id": session_id,
             "status": session.status,
             "model": session.model,
+            "task_graph": task_graph,
             "objective": cut(&task.objective),
             "verdict": certificate.as_ref().map(|item| item.verdict.to_string()),
             "no_certificate": certificate.is_none(),
@@ -315,40 +336,36 @@ impl App {
             return Ok(json!([]));
         }
         let policy = self.config.policy_for(workspace);
-        // shortcut: one unsigned skill refuses the whole listing, because
-        // `load_skills` reads the directory as one unit; split it per file
-        // when skills are loaded into runs.
-        if self.config.extensions.require_signature {
-            for entry in std::fs::read_dir(&dir)?.flatten() {
-                let path = entry.path();
-                if path.extension().is_some_and(|extension| extension == "toml") {
-                    crate::ext::enforce_signature(
-                        workspace,
-                        &path,
-                        crate::ext::ManifestKind::Skills,
-                        true,
-                    )
-                    .map_err(BeastError::PermissionDenied)?;
-                }
-            }
-        }
-        let skills = beast_context::load_skills(&dir).map_err(BeastError::Invalid)?;
-        Ok(skills
-            .iter()
-            .map(|skill| {
-                let granted = beast_context::grant_skill(skill, &policy);
-                json!({
-                    "name": skill.name,
-                    "requested": skill.requested,
-                    "granted": granted,
-                    "denied": skill
-                        .requested
-                        .iter()
-                        .filter(|capability| !granted.contains(capability))
-                        .collect::<Vec<_>>(),
-                })
+        // Each file is checked on its own, as the loader reads it: an unsigned,
+        // untrusted or revoked skill is refused alone and the rest still load.
+        let require = self.config.extensions.require_signature;
+        let (skills, refused) = beast_context::load_skills_where(&dir, &|path| {
+            crate::ext::enforce_signature(
+                workspace,
+                path,
+                crate::ext::ManifestKind::Skills,
+                require,
+            )
+        })
+        .map_err(BeastError::Invalid)?;
+        let listed = skills.iter().map(|skill| {
+            let granted = beast_context::grant_skill(skill, &policy);
+            json!({
+                "name": skill.name,
+                "requested": skill.requested,
+                "granted": granted,
+                "denied": skill
+                    .requested
+                    .iter()
+                    .filter(|capability| !granted.contains(capability))
+                    .collect::<Vec<_>>(),
             })
-            .collect())
+        });
+        let refused = refused.iter().map(|(path, reason)| {
+            let file = path.file_name().map(|name| name.to_string_lossy().to_string());
+            json!({"file": file, "refused": reason, "granted": []})
+        });
+        Ok(listed.chain(refused).collect())
     }
 
     /// The built-in model cards with `.beast/models.toml` laid over them.
@@ -656,6 +673,7 @@ pub fn agents_report(store: &Store, workspace: &Path, config: &BeastConfig) -> R
     let mut report = json!({
         "enabled": enabled,
         "max_parallel": config.agents.max_parallel,
+        "block_on_merge_conflict": config.agents.block_on_merge_conflict,
         "roles": roles,
         "agents": agents,
     });

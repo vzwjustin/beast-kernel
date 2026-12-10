@@ -210,7 +210,25 @@ CREATE TABLE IF NOT EXISTS workers (
     registered_ms INTEGER NOT NULL,
     last_heartbeat_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS remote_jobs (
+    id TEXT PRIMARY KEY,
+    worker_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
 "#;
+
+/// A job this coordinator sent to a worker. `state` is `running` until the
+/// submit ends it as `succeeded`, `failed` or `cancelled`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteJobRow {
+    pub id: String,
+    pub worker_id: String,
+    pub state: String,
+    pub detail: String,
+    pub created_ms: u64,
+}
 
 /// A worker a coordinator knows about: where it listens, what it said it can
 /// run, how many jobs it takes at once, and when it last answered.
@@ -1321,6 +1339,57 @@ impl Store {
                     max_jobs: row.get::<_, i64>(3)? as u32,
                     registered_ms: row.get::<_, i64>(4)? as u64,
                     last_heartbeat_ms: row.get::<_, i64>(5)? as u64,
+                })
+            })
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        Ok(rows)
+    }
+
+    /// Record a job as running on a worker.
+    pub fn start_remote_job(&self, id: &str, worker_id: &str, now_ms: u64) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO remote_jobs (id, worker_id, state, detail, created_ms)
+             VALUES (?1, ?2, 'running', '', ?3)",
+            params![id, worker_id, now_ms as i64],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    /// End a running remote job. A job that already ended keeps its state, so a
+    /// cancel and the submit that saw it can both write `cancelled`.
+    /// Returns whether this call ended it.
+    pub fn finish_remote_job(&self, id: &str, state: &str, detail: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE remote_jobs SET state = ?1, detail = ?2 WHERE id = ?3 AND state = 'running'",
+                params![state, detail, id],
+            )
+            .map_err(storage)?;
+        Ok(changed > 0)
+    }
+
+    /// Every remote job, oldest first.
+    pub fn remote_jobs(&self) -> Result<Vec<RemoteJobRow>> {
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT id, worker_id, state, detail, created_ms FROM remote_jobs
+                 ORDER BY created_ms, id",
+            )
+            .map_err(storage)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(RemoteJobRow {
+                    id: row.get(0)?,
+                    worker_id: row.get(1)?,
+                    state: row.get(2)?,
+                    detail: row.get(3)?,
+                    created_ms: row.get::<_, i64>(4)? as u64,
                 })
             })
             .map_err(storage)?

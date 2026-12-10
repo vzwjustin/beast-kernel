@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Provider loop: a failover rebuilds the provider from the new card's adapter. `beast run` takes `--image`, `--schema` and `--schema-name`, sent only to cards that declare vision or structured output, with recorded notes, one repair, and a failing run on a bad final answer.
+- `beast workers apply|jobs|cancel` apply a returned diff under the coordinator's own policy, claims and protected-path checks, list remote jobs and stop one (the worker kills the command's process group). `beast compete --worker NAME` runs each candidate's test command on a registered worker.
+- `beast merge --verify` builds or tests the merged tree and calls it clean only when the check passes. `[agents] block_on_merge_conflict` (off by default) makes the sub-agent and compete merge checks block. `beast verify --session` judges the intent requirement against a stored session's change.
+- A `run_budget` event records the run's effective budget; `beast watch` shows it, ran on a real pseudo-terminal in a test, and no longer hides the request and tool-call meters. `http_request` TLS failures name the certificate error; tests cover https against a local TLS server and `pty` under bubblewrap.
+- Go imports resolve through `go.mod`; `impact` uses resolved Python and TS edges; Rust `#[cfg(feature)]` on `use` and `mod` is read. Skill signatures are checked per file, skills enter a run as optional context (`skills_in_context` event), and `beast ext revoke` keeps a revocation list.
+- `beast tasks run` starts a task when its own dependencies end, writes a `task_graph` event before the run, and ends a task verified only when its `[task.contract]` check passes.
+- `beast init --provider P --model M [--disable-mock]` writes a real provider into a new config.
+
 - Added a switch to turn the mock provider off: `allow_mock = false` in `.beast/config.toml` refuses a run whose provider is `mock` or that is scripted, and the router never picks a mock card. `beast doctor` reports it as `mock_provider`. The default stays on.
 - Providers: model cards declare vision and structured-output support; requests are checked against the card before sending; `beast ask` sends one request with workspace images and a JSON schema (validated, repaired once); a native Gemini `generateContent` adapter is selected by a card's `adapter`; `beast model route --needs-vision` lists exclusions with reasons. Tested against local mock servers only, never a real endpoint.
 - Added the `pty` tool and `http_request`, which needs `network` and a host in the new `[policy] network_hosts`.

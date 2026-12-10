@@ -106,6 +106,10 @@ fn collect(
             }
             continue;
         }
+        // A linked worktree has a `.git` file, not a directory.
+        if matches!(name.as_ref(), ".git" | ".beast") {
+            continue;
+        }
         if !kind.is_file() || beast_tools::secret_path(&relative) {
             stats.skipped.push(relative);
             continue;

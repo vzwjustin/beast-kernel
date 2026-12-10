@@ -10,19 +10,24 @@
 //!
 //! The graph is then run by the sub-agent machinery that already exists
 //! (`spawn_agent`, see `agents.rs`): [`App::run_task_graph`] makes one parent
-//! turn whose calls are the tasks, in scheduling order, with `id` and `after`
-//! set from the graph. That machinery levels the calls into waves, starts a task
-//! only when everything it waits for has ended done and its change was applied,
-//! gives a dependent the applied changes and final messages of what it waited
-//! for, splits the parent's budget, applies the role's narrowed policy, and
-//! refuses a task whose dependency was refused. Nothing here starts a child, so
-//! a task graph holds no permission of its own: a file cannot name a capability
-//! (unknown keys are an error), and the policy still has to grant `spawn_agent`.
+//! turn whose calls are the tasks, in priority order, with `id` and `after`
+//! set from the graph. For a graph run that machinery starts a task as soon as
+//! the tasks it waits for have ended (not after a whole earlier level), the
+//! highest priority first among the ready ones, and only when each of them
+//! ended verified: a task is verified when the contract check of its sub-agent
+//! passes, and one that ends otherwise is unverified and blocks what waits for
+//! it. It gives a dependent the applied changes and final messages of what it
+//! waited for, splits the parent's budget, and applies the role's narrowed
+//! policy. Nothing here starts a child, so a task graph holds no permission of
+//! its own: a file cannot name a capability (unknown keys are an error), and
+//! the policy still has to grant `spawn_agent`.
 //!
 //! What this module adds is the file, the admission checks, the order the calls
-//! are made in (priority within a wave), and [`diagnose`], which reads the end
-//! state of a run and names every task that never ran and why, including a set
-//! of tasks that wait for each other.
+//! are made in, the `task_graph` event written to the session before the run
+//! (the graph, the joined duplicates, and duplicates of tasks an earlier
+//! session recorded), and [`diagnose`], which reads the end state of a run and
+//! names every task that never ran and why, including a set of tasks that wait
+//! for each other.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -32,6 +37,7 @@ use beast_kernel::{
 };
 use beast_provider::{ScriptCall, ScriptStep};
 use beast_store::Store;
+use beast_verify::Contract;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -66,6 +72,10 @@ pub struct TaskSpec {
     /// A scripted run for the mock provider, for tests and demonstrations.
     #[serde(default)]
     pub script: Option<Vec<ScriptStep>>,
+    /// What decides that the task is verified: the contract check of its
+    /// sub-agent. A task without one cannot end verified.
+    #[serde(default)]
+    pub contract: Option<Contract>,
 }
 
 /// A graph file: `[[task]]` tables in TOML, or a `task` array in JSON.
@@ -118,6 +128,12 @@ pub fn normalize_files(files: &[String]) -> Vec<String> {
     names
 }
 
+/// What makes two tasks the same work: the role, the text and the files, in
+/// their normal form.
+fn work_key(role: AgentRole, task: &str, files: &[String]) -> String {
+    format!("{role}\n{}\n{}", normalize_text(task), normalize_files(files).join("\u{0}"))
+}
+
 /// A task that passed the checks.
 #[derive(Clone, Debug)]
 pub struct Task {
@@ -130,10 +146,11 @@ pub struct Task {
     pub after: Vec<usize>,
     pub priority: i64,
     pub script: Option<Vec<ScriptStep>>,
+    pub contract: Option<Contract>,
 }
 
 /// A task of the file that was joined to another because it is the same work.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Joined {
     pub id: String,
     pub into: String,
@@ -185,17 +202,8 @@ impl TaskGraph {
         }
 
         // The same work: the first task that holds it keeps it.
-        let keys: Vec<String> = specs
-            .iter()
-            .map(|spec| {
-                format!(
-                    "{}\n{}\n{}",
-                    spec.role,
-                    normalize_text(&spec.task),
-                    normalize_files(&spec.files).join("\u{0}")
-                )
-            })
-            .collect();
+        let keys: Vec<String> =
+            specs.iter().map(|spec| work_key(spec.role, &spec.task, &spec.files)).collect();
         let mut holder: HashMap<&str, usize> = HashMap::new();
         let canonical: Vec<usize> = keys
             .iter()
@@ -241,6 +249,13 @@ impl TaskGraph {
             let (mut mine, mut theirs) = (waits[at].clone(), waits[first].clone());
             mine.sort_unstable();
             theirs.sort_unstable();
+            if specs[at].contract != specs[first].contract {
+                return Err(bad(format!(
+                    "task `{}` repeats the work of task `{}` (same role, task and files) but has \
+                     a different contract; give them the same contract or change the work",
+                    specs[at].id, specs[first].id
+                )));
+            }
             if mine != theirs {
                 let names = |deps: &[usize]| {
                     if deps.is_empty() {
@@ -293,6 +308,7 @@ impl TaskGraph {
                 after: waits[old].iter().filter_map(|dep| place.get(dep).copied()).collect(),
                 priority: priority[new],
                 script: spec.script.clone(),
+                contract: spec.contract.clone(),
             });
         }
         let ids: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
@@ -328,7 +344,8 @@ impl TaskGraph {
 
     /// The tasks levelled by what they wait for: wave 0 waits for nothing and
     /// each later wave waits only for earlier ones. Within a wave the higher
-    /// priority comes first, then file order.
+    /// priority comes first, then file order. A level is a way to read the
+    /// graph: the scheduler does not start a level together.
     #[must_use]
     pub fn waves(&self) -> Vec<Vec<usize>> {
         let mut level: Vec<Option<usize>> = vec![None; self.tasks.len()];
@@ -364,11 +381,15 @@ impl TaskGraph {
         waves
     }
 
-    /// The order the tasks are handed to the sub-agent machinery: the waves one
-    /// after the other.
+    /// The order the tasks are handed to the scheduler: higher priority first,
+    /// then file order. The scheduler starts the first of these whose
+    /// dependencies have ended whenever a place is free, so this is the order
+    /// among ready tasks on any level.
     #[must_use]
     pub fn order(&self) -> Vec<usize> {
-        self.waves().into_iter().flatten().collect()
+        let mut order: Vec<usize> = (0..self.tasks.len()).collect();
+        order.sort_by_key(|&at| (std::cmp::Reverse(self.tasks[at].priority), at));
+        order
     }
 }
 
@@ -434,6 +455,8 @@ pub enum NodeState {
     Done,
     /// Ran and did not end done, with the reason.
     Failed(String),
+    /// Ended, but no contract check passed for it, with the reason.
+    Unverified(String),
     /// Never started, with the reason it was given.
     Refused(String),
     /// Never started and nothing says why.
@@ -512,6 +535,7 @@ pub fn diagnose(nodes: &[Node]) -> Vec<Stuck> {
                     let cause = &nodes[current];
                     let how = match &cause.state {
                         NodeState::Failed(why) => format!("failed ({why})"),
+                        NodeState::Unverified(why) => format!("was not verified ({why})"),
                         NodeState::Refused(why) => format!("was refused ({why})"),
                         _ => "never started".to_string(),
                     };
@@ -535,13 +559,17 @@ pub struct TaskLine {
     pub id: String,
     pub role: String,
     pub after: Vec<String>,
-    /// `done`, `failed`, `cancelled`, `crashed`, `queued`, `running`, or
-    /// `refused` for a task that never got a sub-agent.
+    /// `verified` or `unverified` for a task that ended done in a graph run
+    /// (`done` in a session that has no `task_graph` event), `failed`,
+    /// `cancelled`, `crashed`, `queued`, `running`, or `refused` for a task that
+    /// never got a sub-agent.
     pub state: String,
+    /// The id of the task's contract, if the graph gave it one.
+    pub contract: Option<String>,
     pub agent: Option<String>,
     /// The sub-agent's own session.
     pub session: Option<String>,
-    /// How the sub-agent's run ended; `done` is not `verified`.
+    /// How the sub-agent's run ended; `verified` only when its contract check passed.
     pub status: Option<String>,
     pub verdict: Option<String>,
     pub applied: bool,
@@ -558,12 +586,72 @@ pub struct TaskReport {
     pub tasks: Vec<TaskLine>,
     /// The ids in the order the sub-agents ended.
     pub finished_order: Vec<String>,
-    /// Duplicates joined to another task before the run. Not recorded in the
-    /// session, so only the run that made them reports them.
+    /// Duplicates joined to another task before the run, as the session's
+    /// `task_graph` event recorded them.
     pub joined: Vec<Joined>,
+    /// Tasks whose work an earlier session's recorded graph already held.
+    pub earlier: Vec<EarlierDuplicate>,
     pub stuck: Vec<Stuck>,
-    /// Every task ended `done` and none is stuck.
+    /// Every task ended verified and none is stuck (`done` for a session that
+    /// has no `task_graph` event).
     pub complete: bool,
+}
+
+/// A task whose role, text and files equal those of a task in an earlier
+/// session's graph. It is reported, not skipped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlierDuplicate {
+    pub task: String,
+    pub session: String,
+    pub earlier_task: String,
+}
+
+/// The payload of the `task_graph` event: the tasks as they will run, the
+/// duplicates joined, and the tasks an earlier session in `workspace` recorded
+/// the same work for (the most recent such session names it).
+fn graph_record(store: &Store, workspace: &str, graph: &TaskGraph) -> Result<Value> {
+    let ids = |places: &[usize]| -> Vec<String> {
+        places.iter().map(|&at| graph.tasks[at].id.clone()).collect()
+    };
+    let tasks: Vec<Value> = graph
+        .tasks
+        .iter()
+        .map(|task| {
+            json!({
+                "id": task.id,
+                "role": task.role.as_str(),
+                "task": task.text,
+                "after": ids(&task.after),
+                "priority": task.priority,
+                "files": task.files,
+                "contract": task.contract.as_ref().map(|contract| contract.id.clone()),
+                // The digest lets a later graph find the same work.
+                "work": crate::fingerprint(work_key(task.role, &task.text, &[]).as_bytes()),
+            })
+        })
+        .collect();
+    let mut earlier: Vec<EarlierDuplicate> = Vec::new();
+    for session in store.sessions_in_workspace(workspace)?.iter().rev() {
+        if !store.event_kind_counts(&session.id)?.iter().any(|(kind, _)| kind == "task_graph") {
+            continue;
+        }
+        for event in store.events(&session.id)?.iter().filter(|event| event.kind == "task_graph") {
+            for old in event.payload["tasks"].as_array().into_iter().flatten() {
+                let Some(work) = old["work"].as_str() else { continue };
+                for task in tasks.iter().filter(|task| task["work"] == work) {
+                    let name = task["id"].as_str().unwrap_or_default();
+                    if earlier.iter().all(|found| found.task != name) {
+                        earlier.push(EarlierDuplicate {
+                            task: name.to_string(),
+                            session: session.id.clone(),
+                            earlier_task: old["id"].as_str().unwrap_or_default().to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(json!({"tasks": tasks, "joined": graph.joined, "earlier": earlier}))
 }
 
 fn capped(text: &str, limit: usize) -> String {
@@ -634,6 +722,17 @@ pub fn task_graph_report(store: &Store, session_id: &str) -> Result<TaskReport> 
     }
     let rows: HashMap<String, beast_store::AgentRow> =
         store.agents_of(session_id)?.into_iter().map(|row| (row.id.clone(), row)).collect();
+    // A graph run recorded its graph first. Without that event the session is
+    // read as before: a task that ended done is done.
+    let recorded = events.iter().find(|event| event.kind == "task_graph").map(|e| &e.payload);
+    let contract_of = |id: &str| -> Option<String> {
+        let tasks = recorded?["tasks"].as_array()?;
+        let task = tasks.iter().find(|task| task["id"] == id)?;
+        task["contract"].as_str().map(str::to_string)
+    };
+    let list = |key: &str| -> Vec<Value> {
+        recorded.and_then(|payload| payload[key].as_array()).cloned().unwrap_or_default()
+    };
 
     let mut lines = Vec::with_capacity(calls.len());
     for (at, arguments) in calls.iter().enumerate() {
@@ -650,6 +749,7 @@ pub fn task_graph_report(store: &Store, session_id: &str) -> Result<TaskReport> 
             role: arguments["role"].as_str().unwrap_or("?").to_string(),
             after,
             state: "refused".into(),
+            contract: contract_of(&id),
             agent: None,
             session: None,
             status: None,
@@ -676,6 +776,16 @@ pub fn task_graph_report(store: &Store, session_id: &str) -> Result<TaskReport> 
                     })
                     .unwrap_or_default();
             }
+            // In a graph run a task that ended done counts only if a contract
+            // check passed for it.
+            if recorded.is_some() && line.state == "done" {
+                line.state = if line.status.as_deref() == Some("verified") {
+                    "verified"
+                } else {
+                    "unverified"
+                }
+                .into();
+            }
         }
         lines.push(line);
     }
@@ -685,7 +795,16 @@ pub fn task_graph_report(store: &Store, session_id: &str) -> Result<TaskReport> 
             id: line.id.clone(),
             after: line.after.clone(),
             state: match line.state.as_str() {
-                "done" => NodeState::Done,
+                "done" | "verified" => NodeState::Done,
+                "unverified" => NodeState::Unverified(format!(
+                    "status {}, verdict {}; {}",
+                    line.status.as_deref().unwrap_or("?"),
+                    line.verdict.as_deref().unwrap_or("?"),
+                    line.contract.as_ref().map_or_else(
+                        || "the task has no contract".to_string(),
+                        |id| format!("its contract `{id}` did not pass")
+                    )
+                )),
                 "failed" | "crashed" => NodeState::Failed(capped(&line.result, 200)),
                 "cancelled" | "refused" => NodeState::Refused(capped(&line.result, 200)),
                 _ => NodeState::Waiting,
@@ -693,12 +812,17 @@ pub fn task_graph_report(store: &Store, session_id: &str) -> Result<TaskReport> 
         })
         .collect();
     let stuck = diagnose(&nodes);
-    let complete = stuck.is_empty() && lines.iter().all(|line| line.state == "done");
+    let complete = stuck.is_empty()
+        && lines.iter().all(|line| matches!(line.state.as_str(), "done" | "verified"));
     Ok(TaskReport {
         session_id: session_id.to_string(),
         tasks: lines,
         finished_order,
-        joined: Vec::new(),
+        joined: list("joined").into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(),
+        earlier: list("earlier")
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect(),
         stuck,
         complete,
     })
@@ -722,6 +846,9 @@ pub struct PlannedTask {
     pub priority: i64,
     pub after: Vec<String>,
     pub files: Vec<String>,
+    /// The id of the task's contract. Without one the task ends unverified and
+    /// the tasks that wait for it are not started.
+    pub contract: Option<String>,
 }
 
 impl App {
@@ -775,6 +902,7 @@ impl App {
                             priority: task.priority,
                             after: named(&task.after),
                             files: task.files.clone(),
+                            contract: task.contract.as_ref().map(|contract| contract.id.clone()),
                         }
                     })
                     .collect()
@@ -850,10 +978,13 @@ impl App {
         ]);
         request.child_scripts =
             order.iter().map(|&at| graph.tasks()[at].script.clone().unwrap_or_default()).collect();
+        let record = graph_record(&self.store, &workspace.display().to_string(), graph)?;
+        request.task_graph = Some(crate::engine::TaskGraphRun {
+            record,
+            contracts: order.iter().map(|&at| graph.tasks()[at].contract.clone()).collect(),
+        });
         let report = self.run(request).await?;
-        let mut tasks = task_graph_report(&self.store, &report.session_id)?;
-        tasks.joined = graph.joined().to_vec();
-        Ok(tasks)
+        task_graph_report(&self.store, &report.session_id)
     }
 
     /// Read a stored task-graph session.
@@ -878,6 +1009,7 @@ mod tests {
             after: after.iter().map(|a| (*a).to_string()).collect(),
             priority,
             script: None,
+            contract: None,
         }
     }
 
@@ -1014,8 +1146,60 @@ mod tests {
         };
         let waves: Vec<Vec<&str>> = graph.waves().into_iter().map(ids).collect();
         assert_eq!(waves, vec![vec!["high", "mid", "tie", "low"], vec!["urgent"], vec!["last"]]);
+        // The hand-over order is by priority alone. The scheduler skips a task
+        // whose dependencies have not ended, so `urgent` still waits for `low`.
         let order: Vec<&str> = ids(graph.order());
-        assert_eq!(order, ["high", "mid", "tie", "low", "urgent", "last"]);
+        assert_eq!(order, ["urgent", "high", "mid", "tie", "low", "last"]);
+    }
+
+    #[test]
+    fn ready_tasks_are_ordered_by_priority_across_levels_and_a_repeat_needs_the_same_contract() {
+        let graph = build(vec![
+            spec("root", AgentRole::Reviewer, "root", &[], 1),
+            spec("child", AgentRole::Reviewer, "child", &["root"], 50),
+            spec("other", AgentRole::Reviewer, "other", &[], 7),
+        ])
+        .unwrap();
+        // `child` is a level below `root` but is handed over ahead of the
+        // lower-priority tasks: it starts the moment `root` ends.
+        let ids: Vec<&str> =
+            graph.order().into_iter().map(|at| graph.tasks()[at].id.as_str()).collect();
+        assert_eq!(ids, ["child", "other", "root"]);
+
+        let contract = |text: &str| {
+            beast_verify::load_contract(&format!(
+                "id = \"c\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"r\"\n\
+                 path = \"a\"\ntext = \"{text}\"\n"
+            ))
+            .unwrap()
+        };
+        let mut a = spec("a", AgentRole::Reviewer, "same work", &[], 0);
+        let mut b = spec("b", AgentRole::Reviewer, "SAME work", &[], 0);
+        a.contract = Some(contract("x"));
+        b.contract = Some(contract("y"));
+        let text = message(build(vec![a.clone(), b.clone()]));
+        assert!(text.contains("different contract"), "{text}");
+        b.contract = Some(contract("x"));
+        let joined = build(vec![a, b]).unwrap();
+        assert_eq!(joined.tasks().len(), 1);
+        assert_eq!(joined.tasks()[0].contract.as_ref().map(|c| c.id.as_str()), Some("c"));
+    }
+
+    #[test]
+    fn a_task_that_ended_unverified_blocks_its_dependents_and_is_named() {
+        let stuck = diagnose(&[
+            node(
+                "a",
+                &[],
+                NodeState::Unverified("status unverified; the task has no contract".into()),
+            ),
+            node("b", &["a"], NodeState::Refused("not started".into())),
+            node("c", &["b"], NodeState::Waiting),
+        ]);
+        assert_eq!(stuck.len(), 2, "{stuck:?}");
+        assert!(stuck.iter().all(|s| s.kind == "blocked"));
+        assert!(stuck[0].reason.contains("`a`, which was not verified"), "{}", stuck[0].reason);
+        assert!(stuck[1].reason.contains("`b` -> `a`"), "{}", stuck[1].reason);
     }
 
     fn node(id: &str, after: &[&str], state: NodeState) -> Node {

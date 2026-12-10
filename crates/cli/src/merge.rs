@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use beast_runtime::{MergeConflict, MergeOptions, MergeReport};
+use beast_runtime::{MergeCheck, MergeConflict, MergeOptions, MergeReport, VerifyStatus};
 
 pub(crate) struct MergeArgs {
     pub base: String,
@@ -10,14 +10,25 @@ pub(crate) struct MergeArgs {
     pub theirs: String,
     pub write_to: Option<std::path::PathBuf>,
     pub branch: Option<String>,
+    pub verify: bool,
+    pub test_command: Option<String>,
+    pub timeout_secs: u64,
     pub json: bool,
 }
 
-/// Run the merge and print it. Exits 0 when it is clean and 1 when it has a
-/// conflict, so a script can tell; nothing is written to the checkout either way.
+/// Run the merge and print it. Exits 0 when it is clean (and, with `--verify`,
+/// the merged tree passed its check) and 1 otherwise, so a script can tell;
+/// nothing is written to the checkout either way.
 pub(crate) fn merge_command(workspace: &Path, args: &MergeArgs) -> beast_kernel::Result<u8> {
+    // A plain merge needs no configuration, so it still runs in a workspace never initialized.
+    let config = args.verify.then(|| beast_runtime::BeastConfig::load(workspace)).transpose()?;
+    let verify = config.as_ref().map(|config| MergeCheck {
+        config,
+        command: args.test_command.as_deref(),
+        timeout: std::time::Duration::from_secs(args.timeout_secs.max(1)),
+    });
     let options =
-        MergeOptions { write_to: args.write_to.as_deref(), branch: args.branch.as_deref() };
+        MergeOptions { write_to: args.write_to.as_deref(), branch: args.branch.as_deref(), verify };
     let report =
         beast_runtime::merge_refs(workspace, &args.base, &args.ours, &args.theirs, &options)?;
     if args.json {
@@ -27,7 +38,7 @@ pub(crate) fn merge_command(workspace: &Path, args: &MergeArgs) -> beast_kernel:
             println!("{line}");
         }
     }
-    Ok(u8::from(!report.clean))
+    Ok(u8::from(!report.accepted()))
 }
 
 fn short(hash: &str) -> &str {
@@ -47,8 +58,31 @@ fn render(report: &MergeReport) -> Vec<String> {
     for found in &report.conflicts {
         lines.extend(render_conflict(found));
     }
-    lines.push(if report.clean {
-        format!("clean; merged tree {}", report.merged_tree)
+    if let Some(verify) = &report.verify {
+        for run in &verify.commands {
+            let state = if run.passed { "passed" } else { "did not pass" };
+            lines.push(format!(
+                "check {}: `{}` {state} (exit {}, expected {})",
+                run.source,
+                run.command,
+                run.exit_code.map_or("none".into(), |code| code.to_string()),
+                run.expect_exit
+            ));
+            if let Some(output) = &run.output_tail {
+                lines.extend(output.lines().map(|line| format!("    | {line}")));
+            }
+        }
+        lines.push(format!("merged tree check: {}: {}", verify.status, verify.reason));
+    }
+    lines.push(if report.accepted() {
+        let how = if report.verify.is_some() { "clean and verified" } else { "clean" };
+        format!("{how}; merged tree {}", report.merged_tree)
+    } else if report.clean {
+        let status = report.verify.as_ref().map_or(VerifyStatus::Unchecked, |v| v.status);
+        format!(
+            "no text conflict, but NOT clean: the merged tree is {status} (merged tree {})",
+            report.merged_tree
+        )
     } else {
         format!(
             "{} conflict(s); files with a conflict are left as ours has them (merged tree {})",

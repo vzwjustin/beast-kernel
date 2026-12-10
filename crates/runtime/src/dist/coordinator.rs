@@ -4,9 +4,10 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use beast_kernel::{now_ms, BeastError, Result};
+use beast_kernel::{now_ms, self_improvement_block_reason, BeastError, Result};
 use beast_provider::ScriptStep;
-use beast_store::{Store, WorkerRow};
+use beast_store::{RemoteJobRow, Store, WorkerRow};
+use beast_tools::{apply_unified_diff, patch_target_paths};
 use serde::Serialize;
 
 use super::snapshot::pack_snapshot;
@@ -16,6 +17,9 @@ use super::{
     check_id, missing_capabilities, required_capabilities, BlobRef, JobSpec, Request, Response,
     ResultRecord, WorkerAdvert, MAX_BLOB_BYTES, MAX_HEADER_BYTES,
 };
+use crate::agents::unsupported_shape;
+use crate::extensions::{claim_before_write, PreClaim};
+use crate::BeastConfig;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a ping or a refusal may take to come back.
@@ -69,7 +73,7 @@ pub fn ping_worker(addr: &str, secret: &Secret, allow_non_loopback: bool) -> Res
             Ok(advert)
         }
         Response::Refused { message } => Err(BeastError::Unavailable(message)),
-        Response::Done { .. } => {
+        Response::Done { .. } | Response::Cancelled { .. } => {
             Err(BeastError::Invalid("the worker answered a ping with a job".into()))
         }
     }
@@ -311,6 +315,7 @@ pub fn submit_job(store: &Store, options: &SubmitOptions<'_>) -> Result<SubmitRe
         contract: options.contract.clone(),
         snapshot: BlobRef::of(&snapshot),
     };
+    store.start_remote_job(&job_id, &worker.id, millis())?;
     let recorded_job = options
         .session
         .map(|session| store.lease_job(session, &format!("remote:{}:{job_id}", worker.id)))
@@ -319,8 +324,10 @@ pub fn submit_job(store: &Store, options: &SubmitOptions<'_>) -> Result<SubmitRe
     let (state, detail) = match &outcome {
         Ok(done) if done.record.verdict == "verified" => ("succeeded", "verified".to_string()),
         Ok(done) => ("failed", format!("the worker's verdict was {}", done.record.verdict)),
+        Err(BeastError::Interrupted) => ("cancelled", "cancelled by `beast workers cancel`".into()),
         Err(error) => ("failed", error.to_string()),
     };
+    store.finish_remote_job(&job_id, state, &detail)?;
     if let (Some(session), Some(job)) = (options.session, &recorded_job) {
         store.finish_job(job, state, &detail)?;
         store.append_event(
@@ -361,6 +368,136 @@ pub fn submit_job(store: &Store, options: &SubmitOptions<'_>) -> Result<SubmitRe
     })
 }
 
+/// Stop a job this workspace sent that is still running, on its worker, and
+/// record it as cancelled. The worker kills the processes the job started.
+///
+/// # Errors
+/// `NotFound` for an unknown job or a worker removed from the registry,
+/// `Conflict` for a job that is not running, and whatever reaching the worker
+/// reports, including its refusal when it has no such running job (the job
+/// ended, or has not reached the worker yet; try again).
+pub fn cancel_job(
+    store: &Store,
+    job_id: &str,
+    secret: &Secret,
+    allow_non_loopback: bool,
+) -> Result<RemoteJobRow> {
+    check_id("job id", job_id)?;
+    let find =
+        || -> Result<RemoteJobRow> {
+            store.remote_jobs()?.into_iter().find(|job| job.id == job_id).ok_or_else(|| {
+                BeastError::NotFound(format!("job {job_id}; see `beast workers jobs`"))
+            })
+        };
+    let job = find()?;
+    if job.state != "running" {
+        return Err(BeastError::Conflict(format!("job {job_id} is {}, not running", job.state)));
+    }
+    let worker =
+        store.workers()?.into_iter().find(|row| row.id == job.worker_id).ok_or_else(|| {
+            BeastError::NotFound(format!("worker {}, removed from the registry", job.worker_id))
+        })?;
+    let mut channel = connect(parse_addr(&worker.addr, allow_non_loopback)?, secret)?;
+    send_json(&mut channel, &Request::Cancel { job_id: job_id.to_string() })?;
+    match recv_response(&mut channel)? {
+        Response::Cancelled { job_id: stopped } if stopped == job_id => {}
+        Response::Refused { message } => return Err(BeastError::Unavailable(message)),
+        _ => {
+            return Err(BeastError::Invalid(
+                "the worker answered a cancel with something else".into(),
+            ))
+        }
+    }
+    store.finish_remote_job(job_id, "cancelled", "cancelled by `beast workers cancel`")?;
+    find()
+}
+
+/// What [`apply_job`] changed.
+#[derive(Clone, Debug, Serialize)]
+pub struct ApplyReport {
+    pub job_id: String,
+    pub files: Vec<String>,
+    pub diff_sha256: String,
+}
+
+/// Apply the diff a verified job returned to `workspace`, as an `apply_patch`
+/// call of a local run would be applied: under THIS workspace's policy and file
+/// claims, never the worker's. The diff is read from
+/// `.beast/dist/results/<job id>/`, checked against the hash in the result
+/// record, and refused whole when the job was not verified, it touches a path
+/// self-improvement may not write (`security/`, `eval/holdout`,
+/// `contracts/protected`) or one the policy protects, another run claims one of
+/// its files, it renames, deletes or creates an existing file, or a hunk does not
+/// match. A refused diff leaves no file changed.
+///
+/// # Errors
+/// `NotFound` without a stored result, `Invalid` for a record that does not
+/// match, `Verification` for an unverified job, `Protected` for a protected
+/// path, and `Conflict` for any other refusal.
+pub fn apply_job(
+    store: &Store,
+    workspace: &Path,
+    config: &BeastConfig,
+    job_id: &str,
+) -> Result<ApplyReport> {
+    check_id("job id", job_id)?;
+    let dir = workspace.join(".beast").join("dist").join("results").join(job_id);
+    let read = |name: &str| {
+        std::fs::read(dir.join(name)).map_err(|error| {
+            BeastError::NotFound(format!("{}: {error}; see `beast workers submit`", dir.display()))
+        })
+    };
+    let record: ResultRecord = serde_json::from_slice(&read("result.json")?)
+        .map_err(|error| BeastError::Invalid(format!("the result record is not valid: {error}")))?;
+    let diff = read("diff.patch")?;
+    if record.job_id != job_id {
+        return Err(BeastError::Invalid("the result record is for another job".into()));
+    }
+    // A diff changed on disk since it came back no longer matches its record.
+    record.diff.verify(&diff)?;
+    if record.verdict != "verified" {
+        return Err(BeastError::Verification(format!(
+            "the worker's verdict was {}; only a verified job's diff is applied",
+            record.verdict
+        )));
+    }
+    let text = String::from_utf8(diff)
+        .map_err(|_| BeastError::Invalid("the diff is not UTF-8 text".into()))?;
+    if text.trim().is_empty() {
+        return Err(BeastError::Invalid("the job returned an empty diff".into()));
+    }
+    for path in patch_target_paths(&text) {
+        if let Some(reason) = self_improvement_block_reason(&path) {
+            return Err(BeastError::Protected(format!("the diff writes {path}: {reason}")));
+        }
+    }
+    if let Some(reason) = unsupported_shape(&text, workspace) {
+        return Err(BeastError::Conflict(reason));
+    }
+    let session = format!("remote-apply:{job_id}");
+    store.release_stale_claims(now_ms())?;
+    let claims = store.claims()?;
+    let taken = match claim_before_write(
+        store,
+        &session,
+        workspace,
+        "apply_patch",
+        &serde_json::json!({"diff": text}),
+        &claims,
+    )? {
+        PreClaim::Refused(reason) => return Err(BeastError::Conflict(reason)),
+        PreClaim::Taken(keys) => keys,
+        PreClaim::NotNeeded => Vec::new(),
+    };
+    let applied = apply_unified_diff(&config.policy_for(workspace), &session, &claims, &text);
+    for key in &taken {
+        store.release_claim(&session, key)?;
+    }
+    let files = applied
+        .map_err(|error| BeastError::Conflict(format!("the diff was not applied: {error}")))?;
+    Ok(ApplyReport { job_id: job_id.to_string(), files, diff_sha256: record.diff.sha256 })
+}
+
 /// The outputs of a finished job, after every check.
 struct Received {
     record: ResultRecord,
@@ -397,6 +534,7 @@ fn exchange(
                 worker.id
             )))
         }
+        Response::Cancelled { .. } => return Err(BeastError::Interrupted),
         Response::Pong(_) => {
             return Err(BeastError::Invalid("the worker answered a job with a ping".into()))
         }
