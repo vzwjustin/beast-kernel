@@ -11,6 +11,9 @@
   - Linux app: a Tools section in the sidebar (20 tools in five groups plus More commands read from `beast --help`) with a form, a streamed run, a Stop button and a result card for each, and a `/` and Ctrl+Shift+P command palette; `beast app` opens the window and `scripts/install.sh` installs both binaries.
   - Linux app: chat-style layout, tool-call cards, Changes panel with git diff, plain-language status, dark and light themes checked for WCAG AA, Browse folder dialog, remembered workspace, accesskit tree. Fixed: the composer text box could not be clicked or typed in.
 
+- Batch: workers.
+  - `beast workers submit --sandbox`; workers report `timed_out` (also in `compete --worker`); Linux app: `workers serve` gets its own slot and a Stop worker button, new Cancel, Apply and Forget pages, a sandbox tick box and square tick boxes.
+
 - Batch: sandbox, intent, extensions, index and the Linux app.
   - Added a Landlock filesystem sandbox for the guarded shell (`beast-landlock-exec`, `sandbox = "auto"|"bwrap"|"landlock"`, used when bubblewrap cannot start). `beast compete` repeats run in their own worktrees, `--sandbox` can read host Rust and Node toolchains read-only, and `--worker` now honours `--timeout-secs` and `--sandbox`. The package reproducibility test reads the binary once.
   - Intent scope names the definition containing each changed line (code index, header fallback); `merge --verify` runs standing contracts' file_contains and intent requirements; `mutate`, `test` and run's test-command measurements run under the policy via the guarded shell (exec denied means blocked).
