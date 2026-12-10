@@ -209,6 +209,7 @@ fn submit(
             task: "write out.txt".into(),
             script: Some(script),
             contract: contract.map(str::to_string),
+            sandbox: false,
             secret,
             allow_non_loopback: false,
             ttl_secs: DEFAULT_HEARTBEAT_TTL_SECS,
@@ -435,6 +436,7 @@ fn raw_spec(snapshot: &[u8]) -> JobSpec {
         task: "raw".into(),
         script: None,
         contract: None,
+        sandbox: false,
         snapshot: BlobRef::of(snapshot),
     }
 }
@@ -677,4 +679,106 @@ fn a_remote_job_ends_once_and_a_second_ending_does_not_overwrite_it() {
     assert!(!app.store.finish_remote_job("j", "failed", "late").unwrap());
     let jobs = app.store.remote_jobs().unwrap();
     assert_eq!((jobs[0].state.as_str(), jobs[0].detail.as_str()), ("cancelled", "by the user"));
+}
+
+// --- `beast compete --worker` carries the time limit and the sandbox -------
+
+fn git_in_repo(repo: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git").arg("-C").arg(repo).args(args).output().unwrap();
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn compete_on_a_worker_applies_the_time_limit_and_the_sandbox_the_coordinator_asked_for() {
+    use crate::compete::{compete_on_worker, Candidate, CompeteOptions, RemoteTests};
+
+    let bubblewrap = std::process::Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "true"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !bubblewrap {
+        println!("skipped: bubblewrap cannot start here, so a worker cannot sandbox the job");
+        return;
+    }
+    let outside = tempfile::tempdir().unwrap();
+    let escaped = outside.path().join("escaped");
+    // Verified only when the write outside the job directory was refused.
+    let confined = format!(
+        "if touch '{}' 2>/dev/null; then exit 1; fi; [ \"$(cat answer.txt)\" = 42 ]",
+        escaped.display()
+    );
+    let slow = "sleep 30";
+    let worker = start_worker("w-compete", &[confined.as_str(), slow], |_| {});
+
+    // The coordinator: a git repository with one commit and two candidate diffs.
+    let repo = tempfile::tempdir().unwrap();
+    git_in_repo(repo.path(), &["init", "-q"]);
+    fs::write(repo.path().join("answer.txt"), "0\n").unwrap();
+    git_in_repo(repo.path(), &["add", "-A"]);
+    git_in_repo(
+        repo.path(),
+        &[
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ],
+    );
+    let app = App::init(repo.path()).unwrap();
+    let registered =
+        register_worker(&app.store, &worker.addr.to_string(), &secret(), false).unwrap();
+    assert_eq!(registered.id, "w-compete");
+    let diff =
+        |value: &str| format!("--- a/answer.txt\n+++ b/answer.txt\n@@ -1 +1 @@\n-0\n+{value}\n");
+    let candidates = [
+        Candidate { name: "right".into(), diff: diff("42") },
+        Candidate { name: "wrong".into(), diff: diff("41") },
+    ];
+    let secret = secret();
+    let run = |command: &str, sandbox: bool, timeout: Duration| {
+        let options = CompeteOptions { sandbox, timeout, ..CompeteOptions::default() };
+        compete_on_worker(
+            repo.path(),
+            &app.config,
+            &candidates,
+            command,
+            &options,
+            &RemoteTests {
+                store: &app.store,
+                worker: "w-compete",
+                secret: &secret,
+                allow_non_loopback: false,
+                wait: Duration::from_secs(120),
+            },
+        )
+        .unwrap()
+    };
+
+    // Not asked to sandbox: the worker runs the command on its host, so it
+    // can write outside the job, and nothing verifies.
+    let open = run(&confined, false, Duration::from_secs(60));
+    assert!(!open.sandboxed);
+    assert_eq!(open.winner, None, "{open:?}");
+    assert!(escaped.exists(), "the unsandboxed job should have written outside its directory");
+    fs::remove_file(&escaped).unwrap();
+
+    // Asked to sandbox: the same command is confined, the write is refused,
+    // and the right candidate verifies.
+    let boxed = run(&confined, true, Duration::from_secs(60));
+    assert!(boxed.sandboxed);
+    assert_eq!(boxed.winner.as_deref(), Some("right"), "{boxed:?}");
+    assert!(!escaped.exists(), "the sandboxed job wrote outside its directory");
+
+    // The per-candidate time limit goes to the worker too: a command that
+    // sleeps 30 seconds is killed at 2 and fails, instead of running to the end.
+    let began = std::time::Instant::now();
+    let limited = run(slow, false, Duration::from_secs(2));
+    assert!(began.elapsed() < Duration::from_secs(25), "the worker did not enforce the limit");
+    assert_eq!(limited.winner, None, "{limited:?}");
 }

@@ -144,6 +144,18 @@ pub struct BeastConfig {
     /// call is refused when the sandbox cannot start.
     #[serde(default)]
     pub filesystem_sandbox: bool,
+    /// Which filesystem sandbox a shell call uses: `"auto"` (the default:
+    /// bubblewrap, else Landlock when this kernel and the `beast-landlock-exec`
+    /// helper allow it), `"bwrap"`, or `"landlock"`. Naming a backend other
+    /// than `"auto"` also turns the sandbox on, as `filesystem_sandbox = true` does.
+    #[serde(default)]
+    pub sandbox: beast_tools::SandboxBackend,
+    /// With the sandbox on and bubblewrap as the backend, also expose the
+    /// host's Rust and Node toolchains read-only (`$CARGO_HOME` bin, registry
+    /// and git, `$RUSTUP_HOME`, the prefix of `cargo`, `rustc`, `node`, `npm`
+    /// on `PATH`) so a build or test command can run. Off by default.
+    #[serde(default)]
+    pub sandbox_toolchains: bool,
     /// CPU seconds one process of a shell command may use. 0, the default, sets
     /// no limit. Applied with `ulimit`; see `beast_tools::ShellLimits`.
     #[serde(default)]
@@ -342,6 +354,8 @@ impl BeastConfig {
             fail_closed: true,
             transcript_token_budget: default_transcript_budget(),
             filesystem_sandbox: false,
+            sandbox: beast_tools::SandboxBackend::default(),
+            sandbox_toolchains: false,
             shell_cpu_seconds: 0,
             shell_memory_mb: 0,
             shell_file_mb: 0,
@@ -353,6 +367,19 @@ impl BeastConfig {
             extensions: ExtensionsConfig::default(),
             allow_mock: true,
         }
+    }
+
+    /// Whether shell calls run in a filesystem sandbox: `filesystem_sandbox`, or
+    /// a `sandbox` backend named other than `auto`.
+    #[must_use]
+    pub fn sandbox_enabled(&self) -> bool {
+        self.filesystem_sandbox || self.sandbox != beast_tools::SandboxBackend::Auto
+    }
+
+    /// The sandbox settings a tool context gets from this configuration.
+    #[must_use]
+    pub fn sandbox_settings(&self) -> beast_tools::SandboxSettings {
+        beast_tools::SandboxSettings { backend: self.sandbox, toolchains: self.sandbox_toolchains }
     }
 
     /// The per-command shell limits this configuration sets.
@@ -415,7 +442,8 @@ impl BeastConfig {
             session_id: "verify".into(),
             claims: std::collections::HashMap::new(),
             network_isolation: beast_tools::network_isolation_available(),
-            filesystem_sandbox: self.filesystem_sandbox,
+            filesystem_sandbox: self.sandbox_enabled(),
+            sandbox: self.sandbox_settings(),
             shell_limits: self.shell_limits(),
             stop,
         }

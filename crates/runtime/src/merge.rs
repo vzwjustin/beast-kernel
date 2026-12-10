@@ -951,7 +951,8 @@ fn check_merged_tree(
         session_id: "merge-verify".into(),
         claims: HashMap::new(),
         network_isolation: network_isolation_available(),
-        filesystem_sandbox: check.config.filesystem_sandbox,
+        filesystem_sandbox: check.config.sandbox_enabled(),
+        sandbox: check.config.sandbox_settings(),
         shell_limits: check.config.shell_limits(),
         stop: None,
     };

@@ -123,6 +123,11 @@ pub struct JobSpec {
     pub script: Option<Vec<ScriptStep>>,
     /// Contract TOML. The worker parses it with the same loader as a local run.
     pub contract: Option<String>,
+    /// Run the contract's commands in the worker's filesystem sandbox even if its
+    /// configuration does not ask for one. A request can only add confinement:
+    /// a worker that already sandboxes keeps doing so whatever this says.
+    #[serde(default)]
+    pub sandbox: bool,
     /// The snapshot that follows this header as a blob frame.
     pub snapshot: BlobRef,
 }

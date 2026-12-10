@@ -25,9 +25,12 @@
 //! measures of quality. Test commands run in git worktrees, directly on this
 //! machine unless `sandbox` is set (or `filesystem_sandbox = true` is in the
 //! configuration): then each runs through the shell tool's guarded path inside
-//! bubblewrap, with its worktree as the only writable directory and the network
-//! cut, and the run fails closed when bubblewrap cannot start. Without it a test
-//! command can reach anything the user can. Either way a command that is still
+//! bubblewrap (or Landlock, when bubblewrap cannot start or `sandbox = "landlock"`
+//! is configured), with its worktree as the only writable directory and the
+//! network cut, and the run fails closed when neither can start. The host's Rust
+//! and Node toolchains are readable there but not writable. Every run of a
+//! candidate, a repeat included, has a worktree of its own. Without the sandbox a
+//! test command can reach anything the user can. Either way a command that is still
 //! running at `timeout` is killed with its process group and counts as a failure,
 //! and each candidate builds into its own `CARGO_TARGET_DIR` inside its worktree.
 //! The candidates run one after another unless more than one job is asked for.
@@ -154,7 +157,8 @@ pub struct CompeteReport {
     pub stop_at_first_verified: bool,
     /// How many times each verified candidate's test command was run.
     pub repeat: usize,
-    /// Whether the test commands ran inside the bubblewrap filesystem sandbox.
+    /// Whether the test commands ran (or, on a worker, were asked to run) inside the
+    /// filesystem sandbox.
     pub sandboxed: bool,
     /// Candidates whose test command was killed by `stop_at_first_verified`.
     pub cancelled: Vec<String>,
@@ -177,12 +181,14 @@ pub struct CompeteOptions {
     /// the run for a conflict between two of them: alternatives change the same
     /// code on purpose.
     pub combine: bool,
-    /// Run each test command inside the bubblewrap filesystem sandbox, as the
-    /// shell tool does with `filesystem_sandbox = true`; also on when the
-    /// configuration says so. Refused, not run unconfined, when it cannot start.
+    /// Run each test command inside the filesystem sandbox, as the shell tool
+    /// does with `filesystem_sandbox = true`; also on when the configuration says
+    /// so. Refused, not run unconfined, when it cannot start. For a worker the
+    /// job asks the worker to sandbox the contract command.
     pub sandbox: bool,
     /// The most one run of the test command may take before its process group
-    /// is killed. The run then counts as a failure.
+    /// is killed. The run then counts as a failure. For a worker it is the
+    /// contract command's `max_seconds`.
     pub timeout: Duration,
 }
 
@@ -212,7 +218,7 @@ pub struct Overlap {
 
 const NOTE: &str = "ranked by test result, then change size, then measured test duration only; \
                     maintainability, performance and security were not scored, and nothing was \
-                    applied. Test commands ran in git worktrees: inside bubblewrap when \
+                    applied. Test commands ran in git worktrees: inside a filesystem sandbox when \
                     `sandboxed` is true, otherwise directly on this machine (never in a container \
                     or VM). Touched symbols are the nearest definition above each changed line, \
                     an approximation";
@@ -492,6 +498,9 @@ fn local_runner(
             // The sandbox always unshares the network.
             network_isolation: true,
             filesystem_sandbox: true,
+            // The build and test commands here need the host's toolchains, which
+            // are mounted read-only; the worktree stays the only writable tree.
+            sandbox: beast_tools::SandboxSettings { backend: config.sandbox, toolchains: true },
             shell_limits: config.shell_limits(),
             stop: None,
         };
@@ -549,7 +558,7 @@ pub fn compete_with_options(
     test_command: &str,
     options: &CompeteOptions,
 ) -> Result<CompeteReport> {
-    let sandbox = options.sandbox || config.filesystem_sandbox;
+    let sandbox = options.sandbox || config.sandbox_enabled();
     let runner = local_runner(config, sandbox, options.timeout);
     compete_core(workspace, config, candidates, test_command, options, sandbox, &runner)
 }
@@ -591,9 +600,11 @@ pub fn compete_on_worker(
 ) -> Result<CompeteReport> {
     let contract = format!(
         "id = \"compete\"\n[[requirements]]\ntype = \"command\"\nid = \"test\"\n\
-         command = {}\nexpect_exit = 0\n",
-        toml::Value::String(test_command.to_string())
+         command = {}\nexpect_exit = 0\nmax_seconds = {}\n",
+        toml::Value::String(test_command.to_string()),
+        options.timeout.as_secs().max(1)
     );
+    let sandbox = options.sandbox || config.sandbox_enabled();
     let runner = |dir: &Path, _command: &str, _cancel: &AtomicBool| -> Result<Measured> {
         let started = Instant::now();
         let report = submit_job(
@@ -604,6 +615,7 @@ pub fn compete_on_worker(
                 task: "run the test command on this tree".into(),
                 script: Some(vec![ScriptStep::Text { text: "done".into() }]),
                 contract: Some(contract.clone()),
+                sandbox,
                 secret: remote.secret,
                 allow_non_loopback: remote.allow_non_loopback,
                 ttl_secs: DEFAULT_HEARTBEAT_TTL_SECS,
@@ -627,7 +639,7 @@ pub fn compete_on_worker(
             },
         })
     };
-    compete_core(workspace, config, candidates, test_command, options, false, &runner)
+    compete_core(workspace, config, candidates, test_command, options, sandbox, &runner)
 }
 
 /// The mean of `durations` in whole milliseconds, `None` when there are none.
@@ -726,7 +738,31 @@ fn compete_core(
         let mut durations = Vec::new();
         let mut verdicts = Vec::new();
         for attempt in 0..repeat {
-            let measured = runner(&tree.path, test_command, cancel)?;
+            // Every run after the first gets a worktree of its own, with the
+            // diff applied again, so its build directory and any file the test
+            // command left behind are not the previous run's.
+            let again;
+            let dir = if attempt == 0 {
+                tree.path.as_path()
+            } else {
+                let name = format!("compete-{run}-{index}-r{attempt}");
+                again = scratch_at(workspace, &name, &revision)?.0;
+                apply_unified_diff(
+                    &config.policy_for(&again.path),
+                    "compete",
+                    &HashMap::new(),
+                    &candidate.diff,
+                )
+                .map_err(|error| {
+                    BeastError::Other(format!(
+                        "candidate {:?} applied once but not in the worktree of repeat {}: {error}",
+                        candidate.name,
+                        attempt + 1
+                    ))
+                })?;
+                again.path.as_path()
+            };
+            let measured = runner(dir, test_command, cancel)?;
             if measured.cancelled {
                 result.status = CandidateStatus::Cancelled;
                 result.duration_ms = mean_millis(&durations);

@@ -34,7 +34,8 @@ fn run(workspace: &Path, args: &DebugScriptArgs) -> beast_kernel::Result<u8> {
         session_id: "debug-script".into(),
         claims: std::collections::HashMap::new(),
         network_isolation: network_isolation_available(),
-        filesystem_sandbox: config.filesystem_sandbox,
+        filesystem_sandbox: config.sandbox_enabled(),
+        sandbox: config.sandbox_settings(),
         shell_limits: config.shell_limits(),
         stop: None,
     };

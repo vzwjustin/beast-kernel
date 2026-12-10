@@ -3267,7 +3267,8 @@ async fn run_tool_call(
         session_id: session_id.to_string(),
         claims: if private { std::collections::HashMap::new() } else { store.claims()? },
         network_isolation: isolation,
-        filesystem_sandbox: config.filesystem_sandbox,
+        filesystem_sandbox: config.sandbox_enabled(),
+        sandbox: config.sandbox_settings(),
         shell_limits: config.shell_limits(),
         // A stop during a `pty` read ends the read and the program.
         stop: spawn.request.cancel.clone(),

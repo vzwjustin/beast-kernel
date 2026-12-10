@@ -5,10 +5,223 @@
 //! generated mount list has a single writable bind: the working directory.
 //! Anything else fails closed. There is no `sh -c` fallback.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+
+/// Which filesystem sandbox runs a shell command when one is asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxBackend {
+    /// Bubblewrap when it can start here, otherwise Landlock when the kernel
+    /// and the helper binary allow it, otherwise the command is refused.
+    #[default]
+    Auto,
+    /// Bubblewrap only.
+    Bwrap,
+    /// Landlock only, through the `beast-landlock-exec` helper.
+    Landlock,
+}
+
+/// How the shell's filesystem sandbox is built. The default is [`SandboxBackend::Auto`]
+/// with no toolchains exposed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SandboxSettings {
+    pub backend: SandboxBackend,
+    /// Bubblewrap only: also expose the host's Rust and Node toolchains
+    /// (`$CARGO_HOME` bin, registry and git, `$RUSTUP_HOME`, and the install
+    /// prefix of `cargo`, `rustc`, `node` and `npm` found on `PATH`) read-only
+    /// and put their `bin` directories on `PATH`, so a build or test command
+    /// can run. Nothing else of `$HOME` is exposed, and the workspace stays the
+    /// only writable tree.
+    pub toolchains: bool,
+}
+
+/// The sandbox a shell call runs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Chosen {
+    Bwrap,
+    Landlock,
+}
+
+/// Pick the sandbox for `preference`. `bwrap` and `landlock` report whether
+/// that one can run here; each is asked only when the choice needs it. The
+/// error says why nothing could be chosen and always contains
+/// `filesystem sandbox unavailable`.
+pub(crate) fn decide(
+    preference: SandboxBackend,
+    bwrap: &dyn Fn() -> Result<(), String>,
+    landlock: &dyn Fn() -> Result<(), String>,
+) -> Result<Chosen, String> {
+    match preference {
+        SandboxBackend::Bwrap => bwrap().map(|()| Chosen::Bwrap),
+        SandboxBackend::Landlock => landlock().map(|()| Chosen::Landlock),
+        SandboxBackend::Auto => match bwrap() {
+            Ok(()) => Ok(Chosen::Bwrap),
+            Err(bwrap_error) => match landlock() {
+                Ok(()) => Ok(Chosen::Landlock),
+                Err(landlock_error) => {
+                    Err(phrase(format!("{bwrap_error}; and landlock: {landlock_error}")))
+                }
+            },
+        },
+    }
+}
+
+/// [`decide`] with the real probes of this machine.
+pub(crate) fn choose_backend(preference: SandboxBackend) -> Result<Chosen, String> {
+    decide(preference, &bwrap_usable, &|| crate::landlock::landlock_usable().map(|_| ()))
+}
+
+/// Whether bubblewrap can start a sandbox of the kind this module builds
+/// (new network, pid and proc namespaces), found by running one. The answer is
+/// kept for the life of the process.
+fn bwrap_usable() -> Result<(), String> {
+    static CACHED: OnceLock<Result<(), String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let probe = probe_filesystem_sandbox("bwrap");
+            if !probe.available {
+                return Err(probe.detail);
+            }
+            let located = locate_executable("bwrap").map_err(phrase)?;
+            let output = Command::new(&located)
+                .args([
+                    "--unshare-net",
+                    "--unshare-pid",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--proc",
+                    "/proc",
+                    "--dev",
+                    "/dev",
+                    "true",
+                ])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|error| phrase(format!("bwrap did not start: {error}")))?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(phrase(format!(
+                    "bwrap cannot start a sandbox here: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )))
+            }
+        })
+        .clone()
+}
+
+/// Host directories a sandboxed build or test command may read, found on this
+/// machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Toolchains {
+    /// Mounted read-only at the same path.
+    pub read_only: Vec<PathBuf>,
+    /// Added to the end of the sandbox's `PATH`.
+    pub bin: Vec<PathBuf>,
+    /// Set in the sandbox (`CARGO_HOME`, `RUSTUP_HOME`).
+    pub env: Vec<(String, String)>,
+}
+
+/// The toolchains of this machine's environment, for a sandbox whose writable
+/// directory is `cwd`.
+pub(crate) fn host_toolchains(cwd: &Path) -> Toolchains {
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let home = var("HOME");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    toolchains_from(home.as_deref(), var("CARGO_HOME"), var("RUSTUP_HOME"), &path, cwd)
+}
+
+/// [`host_toolchains`] from explicit inputs. `$CARGO_HOME/config.toml` and
+/// `credentials.toml` are never mounted: only `bin`, `registry` and `git`.
+pub(crate) fn toolchains_from(
+    home: Option<&Path>,
+    cargo_home: Option<PathBuf>,
+    rustup_home: Option<PathBuf>,
+    path: &OsStr,
+    cwd: &Path,
+) -> Toolchains {
+    let mut found = Toolchains::default();
+    // A directory the sandbox can mount: real, not the root, not where the
+    // command writes, and not a parent of that.
+    let usable = |dir: &Path| -> Option<PathBuf> {
+        let real = dir.canonicalize().ok()?;
+        (real.is_dir()
+            && real.parent().is_some()
+            && !real.starts_with(cwd)
+            && !cwd.starts_with(&real)
+            && !SYSTEM_DIRS.iter().any(|system| real.starts_with(system)))
+        .then_some(real)
+    };
+    let cargo_home = cargo_home.or_else(|| home.map(|home| home.join(".cargo")));
+    if let Some(root) = cargo_home {
+        for sub in ["bin", "registry", "git"] {
+            if let Some(real) = usable(&root.join(sub)) {
+                if sub == "bin" {
+                    found.bin.push(real.clone());
+                }
+                found.read_only.push(real);
+            }
+        }
+        if !found.read_only.is_empty() {
+            found.env.push(("CARGO_HOME".into(), root.display().to_string()));
+        }
+    }
+    let rustup_home = rustup_home.or_else(|| home.map(|home| home.join(".rustup")));
+    if let Some(root) = rustup_home {
+        if let Some(real) = usable(&root) {
+            found.read_only.push(real);
+            found.env.push(("RUSTUP_HOME".into(), root.display().to_string()));
+        }
+    }
+    // The install prefix of a tool found on PATH outside the system
+    // directories, such as /opt/node22 or ~/.nvm/versions/node/v20.
+    for program in ["cargo", "rustc", "node", "npm"] {
+        let Some(bin_dir) = std::env::split_paths(path)
+            .find(|dir| dir.join(program).is_file())
+            .and_then(|dir| usable(&dir))
+        else {
+            continue;
+        };
+        if found.read_only.iter().any(|mounted| bin_dir.starts_with(mounted)) {
+            if !found.bin.contains(&bin_dir) {
+                found.bin.push(bin_dir);
+            }
+            continue;
+        }
+        let prefix = bin_dir
+            .parent()
+            .filter(|_| bin_dir.file_name().is_some_and(|name| name == "bin"))
+            .filter(|prefix| home != Some(*prefix))
+            .and_then(usable);
+        found.read_only.push(prefix.unwrap_or_else(|| bin_dir.clone()));
+        found.bin.push(bin_dir);
+    }
+    // `cc` and other tools under /usr/bin are links into /etc/alternatives, so
+    // a build that links needs it (the linker would be "not found" without it).
+    let alternatives = Path::new("/etc/alternatives");
+    if alternatives.is_dir() && !found.read_only.is_empty() {
+        found.read_only.push(alternatives.to_path_buf());
+    }
+    found.read_only.sort();
+    found.read_only.dedup();
+    found.bin.dedup();
+    // A directory under another mounted one adds nothing.
+    let all = found.read_only.clone();
+    found.read_only.retain(|dir| !all.iter().any(|other| other != dir && dir.starts_with(other)));
+    found
+}
+
+/// Directories the sandbox already mounts read-only, so a toolchain under one
+/// of them needs nothing more.
+const SYSTEM_DIRS: [&str; 5] = ["/usr", "/bin", "/lib", "/lib64", "/sbin"];
 
 /// Whether `program` can confine a command to a writable working directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +334,18 @@ pub(crate) fn sandbox_invocation(
     read_only: &[String],
     command: &str,
 ) -> Result<(PathBuf, Vec<String>), String> {
+    sandbox_invocation_with(program, cwd, read_only, None, command)
+}
+
+/// [`sandbox_invocation`] that also mounts `toolchains` read-only and puts their
+/// `bin` directories on the sandbox's `PATH`.
+pub(crate) fn sandbox_invocation_with(
+    program: &str,
+    cwd: &Path,
+    read_only: &[String],
+    toolchains: Option<&Toolchains>,
+    command: &str,
+) -> Result<(PathBuf, Vec<String>), String> {
     let probe = probe_filesystem_sandbox(program);
     if !probe.available {
         return Err(phrase(probe.detail));
@@ -134,7 +359,7 @@ pub(crate) fn sandbox_invocation(
             "filesystem sandbox unavailable: {program} is not a filesystem sandbox"
         )));
     }
-    let args = bwrap_arguments(cwd, read_only, command)?;
+    let args = bwrap_arguments_with(cwd, read_only, toolchains, command)?;
     Ok((located, args))
 }
 
@@ -144,6 +369,18 @@ pub(crate) fn sandbox_invocation(
 /// onto it all fail. A name that is missing, a directory, or a symlink is
 /// skipped: there is nothing to mount.
 fn bwrap_arguments(cwd: &Path, read_only: &[String], command: &str) -> Result<Vec<String>, String> {
+    bwrap_arguments_with(cwd, read_only, None, command)
+}
+
+/// [`bwrap_arguments`] with `toolchains` mounted read-only. They add no
+/// writable bind, which `ensure_safe_bwrap_args` still requires to be `cwd`
+/// alone.
+fn bwrap_arguments_with(
+    cwd: &Path,
+    read_only: &[String],
+    toolchains: Option<&Toolchains>,
+    command: &str,
+) -> Result<Vec<String>, String> {
     let cwd = cwd
         .canonicalize()
         .map_err(|error| format!("filesystem sandbox unavailable: cwd: {error}"))?;
@@ -181,6 +418,24 @@ fn bwrap_arguments(cwd: &Path, read_only: &[String], command: &str) -> Result<Ve
         append_readonly_host(&mut args, host, &cwd)?;
     }
     append_ld_cache(&mut args, &cwd)?;
+    let mut path_dirs = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string();
+    let mut toolchain_env: &[(String, String)] = &[];
+    if let Some(toolchains) = toolchains {
+        for dir in &toolchains.read_only {
+            if dir.starts_with(&cwd) || cwd.starts_with(dir) {
+                continue;
+            }
+            let text = path_text(dir)?;
+            args.push("--ro-bind".to_string());
+            args.push(text.clone());
+            args.push(text);
+        }
+        for dir in &toolchains.bin {
+            path_dirs.push(':');
+            path_dirs.push_str(&path_text(dir)?);
+        }
+        toolchain_env = &toolchains.env;
+    }
     let shell = sandbox_shell(&args)?;
     append_ancestor_dirs(&mut args, &cwd)?;
     // The only writable host bind. Ancestors are empty sandbox directories
@@ -227,7 +482,12 @@ fn bwrap_arguments(cwd: &Path, read_only: &[String], command: &str) -> Result<Ve
     args.push("--clearenv".to_string());
     args.push("--setenv".to_string());
     args.push("PATH".to_string());
-    args.push("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string());
+    args.push(path_dirs);
+    for (name, value) in toolchain_env {
+        args.push("--setenv".to_string());
+        args.push(name.clone());
+        args.push(value.clone());
+    }
     args.push("--setenv".to_string());
     args.push("HOME".to_string());
     args.push(cwd_text);
@@ -522,10 +782,13 @@ fn combine_output(output: Output) -> (i32, String) {
 #[cfg(test)]
 mod tests {
     use super::{
-        bwrap_arguments, probe_filesystem_sandbox, run_sandboxed, writable_binds, SandboxProbe,
+        bwrap_arguments, bwrap_arguments_with, bwrap_usable, decide, host_toolchains,
+        probe_filesystem_sandbox, run_sandboxed, toolchains_from, writable_binds, Chosen,
+        SandboxBackend, SandboxProbe,
     };
     use std::fs;
     use std::path::Path;
+    use std::process::Command;
 
     fn assert_unavailable(probe: &SandboxProbe) {
         assert!(!probe.available);
@@ -681,5 +944,129 @@ mod tests {
         assert_eq!(fs::read_to_string(cwd.join("held.txt")).unwrap(), "theirs", "{output}");
         assert_eq!(fs::read_to_string(cwd.join("free.txt")).unwrap(), "mine\n", "{output}");
         assert!(output.contains("theirs"), "the held file stays readable: {output}");
+    }
+
+    #[test]
+    fn auto_prefers_bubblewrap_falls_back_to_landlock_and_otherwise_refuses() {
+        let ok = || Ok(());
+        let no = |why: &str| -> Result<(), String> { Err(format!("{why} is not usable")) };
+        let bwrap_down = || no("bwrap");
+        let landlock_down = || no("landlock");
+        let boom = || -> Result<(), String> { panic!("must not be asked") };
+
+        assert_eq!(decide(SandboxBackend::Auto, &ok, &boom), Ok(Chosen::Bwrap));
+        assert_eq!(decide(SandboxBackend::Auto, &bwrap_down, &ok), Ok(Chosen::Landlock));
+        let both = decide(SandboxBackend::Auto, &bwrap_down, &landlock_down).unwrap_err();
+        assert!(both.contains("filesystem sandbox unavailable"), "{both}");
+        assert!(both.contains("bwrap is not usable") && both.contains("landlock is not usable"));
+        // A named backend is never swapped for the other.
+        assert_eq!(decide(SandboxBackend::Landlock, &ok, &ok), Ok(Chosen::Landlock));
+        assert!(decide(SandboxBackend::Landlock, &ok, &landlock_down).is_err());
+        assert_eq!(decide(SandboxBackend::Bwrap, &ok, &boom), Ok(Chosen::Bwrap));
+        assert!(decide(SandboxBackend::Bwrap, &bwrap_down, &ok).is_err());
+    }
+
+    #[test]
+    fn toolchains_expose_the_tools_and_never_the_cargo_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("work");
+        let node = root.path().join("opt/node22");
+        for dir in [".cargo/bin", ".cargo/registry", ".cargo/git", ".rustup/toolchains", "work"] {
+            fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(node.join("bin")).unwrap();
+        fs::write(node.join("bin/node"), "").unwrap();
+        fs::write(home.join(".cargo/bin/cargo"), "").unwrap();
+        fs::write(home.join(".cargo/credentials.toml"), "token = \"secret\"").unwrap();
+        fs::write(home.join(".cargo/config.toml"), "[net]").unwrap();
+        let path = std::env::join_paths([home.join(".cargo/bin"), node.join("bin")]).unwrap();
+
+        let found = toolchains_from(Some(&home), None, None, &path, &cwd);
+        let real = |p: &Path| p.canonicalize().unwrap();
+        for expected in [
+            home.join(".cargo/bin"),
+            home.join(".cargo/registry"),
+            home.join(".cargo/git"),
+            home.join(".rustup"),
+            node.clone(),
+        ] {
+            assert!(found.read_only.contains(&real(&expected)), "{expected:?} in {found:?}");
+        }
+        // Never the whole of CARGO_HOME, so its credentials and config stay out.
+        assert!(!found.read_only.contains(&real(&home.join(".cargo"))), "{found:?}");
+        assert!(found.read_only.iter().all(|dir| !dir.ends_with("credentials.toml")));
+        assert_eq!(found.bin, vec![real(&home.join(".cargo/bin")), real(&node.join("bin"))]);
+        assert!(found
+            .env
+            .contains(&("CARGO_HOME".into(), home.join(".cargo").display().to_string())));
+        assert!(found.env.iter().any(|(name, _)| name == "RUSTUP_HOME"));
+        // Nothing is exposed that contains the workspace.
+        let inside = toolchains_from(Some(root.path()), None, None, &path, &home);
+        assert!(inside.read_only.iter().all(|dir| !home.starts_with(dir)), "{inside:?}");
+    }
+
+    // Needs bubblewrap, which only exists on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandboxed_command_can_run_the_host_cargo_and_node_but_not_write_to_them() {
+        if let Err(why) = bwrap_usable() {
+            println!("skipped: {why}");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let toolchains = host_toolchains(&cwd);
+        let (program, args) = super::sandbox_invocation_with(
+            "bwrap",
+            &cwd,
+            &[],
+            Some(&toolchains),
+            "cargo --version; echo; rustc --version; echo; \
+             touch \"$CARGO_HOME/bin/escaped\" \"$CARGO_HOME/registry/escaped\" 2>/dev/null && echo CARGO-HOME-WRITABLE; \
+             echo probe > inside.txt && echo inside-ok; \
+             (node --version || echo no-node) 2>&1",
+        )
+        .unwrap();
+        let output = Command::new(program).args(args).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let host_has = |tool: &str| {
+            Command::new(tool).arg("--version").output().is_ok_and(|out| out.status.success())
+        };
+        if host_has("cargo") {
+            assert!(text.contains("cargo 1."), "cargo --version in the sandbox: {text}");
+            assert!(text.contains("rustc 1."), "rustc --version in the sandbox: {text}");
+        } else {
+            println!("skipped the cargo check: cargo is not installed here");
+        }
+        if host_has("node") {
+            assert!(text.contains("node v") || text.contains("v2"), "node: {text}");
+            assert!(!text.contains("no-node"), "node was not found in the sandbox: {text}");
+        } else {
+            println!("skipped the node check: node is not installed here");
+        }
+        assert!(text.contains("inside-ok"), "{text}");
+        assert!(!text.contains("CARGO-HOME-WRITABLE"), "{text}");
+        for tool_dir in ["bin", "registry"] {
+            let host = std::env::var_os("CARGO_HOME").map_or_else(
+                || Path::new(&std::env::var("HOME").unwrap_or_default()).join(".cargo"),
+                Into::into,
+            );
+            assert!(
+                !host.join(tool_dir).join("escaped").exists(),
+                "a sandbox write reached the host"
+            );
+        }
+        assert!(cwd.join("inside.txt").is_file());
+    }
+
+    #[test]
+    fn toolchains_add_no_writable_bind() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let args = bwrap_arguments_with(&cwd, &[], Some(&host_toolchains(&cwd)), "true").unwrap();
+        let cwd_text = cwd.to_str().unwrap().to_string();
+        assert_eq!(writable_binds(&args), vec![(cwd_text.clone(), cwd_text)], "{args:?}");
     }
 }
