@@ -7275,12 +7275,15 @@ fn checks(f: &mut String, value: Option<i32>) {
         assert_eq!(impact(&index, "web/libx.ts"), ["web/named.ts"]);
         assert!(impact(&index, "web/lib.ts").is_empty());
         // The edges are named imports of kind SideEffect, with no local and no name.
-        let side: Vec<_> = index
+        let mut side: Vec<_> = index
             .named_imports
             .iter()
             .filter(|import| import.kind == super::NamedKind::SideEffect)
             .map(|import| (import.file.as_str(), import.spec.as_str(), import.resolved.as_deref()))
             .collect();
+        // The order files are walked in is not defined. A stable sort by file
+        // keeps each file's imports in source order.
+        side.sort_by_key(|(file, ..)| *file);
         assert_eq!(
             side,
             [
