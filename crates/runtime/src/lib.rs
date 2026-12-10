@@ -82,7 +82,7 @@ pub use report::agents_report;
 pub use sbom::{add_licenses, sbom, sbom_from_lock, sbom_with_licenses, SbomScope};
 pub use taskgraph::{TaskGraph, TaskPlan, TaskReport};
 mod lsp;
-pub use lsp::handle_lsp_request;
+pub use lsp::serve_lsp;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -1266,7 +1266,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
         ),
         (
             "language_server",
-            "stdio documentSymbol subset. Hover, completion, and diagnostics are refused. No editor was attached",
+            "`beast lsp` speaks LSP over stdio (Content-Length framing) and answers documentSymbol, workspace/symbol, definition, references and hover from the code index, read-only and jailed to the workspace, with UTF-16 columns. Tested against the real binary with Rust, Python and TypeScript files; no editor was attached. References are call sites matched by name, not type-aware. Each request re-reads the workspace. Open buffers are not tracked, so answers follow the saved file. There are no diagnostics, completion, rename, or other requests (they return -32601)",
         ),
         ("tantivy", "full-text index is not bundled"),
         (
