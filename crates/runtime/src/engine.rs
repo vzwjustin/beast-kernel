@@ -559,33 +559,33 @@ pub async fn execute(
     let row = crate::new_session_row(&workspace, &config.provider, &config.model);
     let session_id = row.id.clone();
     let task_id = Uuid::new_v4().to_string();
-    let now = row.created_at.clone();
     // The lease is taken before the session row exists, so another process
     // that sees the new session cannot resume it ahead of this run.
     let lease_owner = Uuid::new_v4().to_string();
     store.acquire_session_lease(&session_id, &lease_owner, now_ms(), LEASE_TTL_MS)?;
-    let recorded = record_new_session(store, &request, &row, &task_id, &profile, &now, &tightened)
-        .and_then(|()| match (&baseline_run, &request.test_command) {
-            (Some(run), Some(command)) => {
-                record_test_run(store, &session_id, "baseline", command, run)
-            }
-            _ => Ok(()),
-        })
-        .and_then(|()| match decision {
-            Some(decision) => store
-                .append_event(
-                    &session_id,
-                    "model_routed",
-                    serde_json::json!({
-                        "model": decision.model_id,
-                        "provider": decision.provider,
-                        "fallbacks": decision.fallbacks,
-                        "reasons": decision.reasons,
-                    }),
-                )
-                .map(|_| ()),
-            None => Ok(()),
-        });
+    let recorded =
+        record_new_session(store, &request, &row, &task_id, &profile, &tightened, &budget)
+            .and_then(|()| match (&baseline_run, &request.test_command) {
+                (Some(run), Some(command)) => {
+                    record_test_run(store, &session_id, "baseline", command, run)
+                }
+                _ => Ok(()),
+            })
+            .and_then(|()| match decision {
+                Some(decision) => store
+                    .append_event(
+                        &session_id,
+                        "model_routed",
+                        serde_json::json!({
+                            "model": decision.model_id,
+                            "provider": decision.provider,
+                            "fallbacks": decision.fallbacks,
+                            "reasons": decision.reasons,
+                        }),
+                    )
+                    .map(|_| ()),
+                None => Ok(()),
+            });
     if let Err(error) = recorded {
         return Err(release_after(store, &session_id, &lease_owner, error));
     }
@@ -952,10 +952,11 @@ fn record_new_session(
     row: &beast_store::SessionRow,
     task_id: &str,
     profile: &ExecutionProfile,
-    now: &str,
     tightened: &[Tightened],
+    budget: &Budget,
 ) -> Result<()> {
     let session_id = row.id.as_str();
+    let now = row.created_at.as_str();
     store.create_session(row)?;
     store.put_task(&Task {
         id: task_id.to_string(),
@@ -984,7 +985,15 @@ fn record_new_session(
     if let Some(contract) = &request.contract {
         bind_contract(store, session_id, contract, now, tightened)?;
     }
-    record_verification_inputs(store, session_id, request)
+    record_verification_inputs(store, session_id, request)?;
+    record_run_budget(store, session_id, budget)
+}
+
+/// Record the limits a run is held to, after the contract lowered them, so a
+/// reader such as `beast watch` shows the real limit and not the config's.
+fn record_run_budget(store: &Store, session_id: &str, budget: &Budget) -> Result<()> {
+    store.append_event(session_id, "run_budget", serde_json::json!({"budget": budget}))?;
+    Ok(())
 }
 
 /// Give the lease back after `error` stopped a run before its loop, and
@@ -1405,6 +1414,7 @@ fn prepare_resume(
             "allowance": allowance,
         }),
     )?;
+    record_run_budget(store, session_id, &budget)?;
     let objective = task.objective.clone();
     let state = Prepared {
         workspace,

@@ -1136,6 +1136,31 @@ mod tests {
     }
 
     #[test]
+    fn in_the_bubblewrap_sandbox_the_program_has_a_terminal_and_only_the_workspace_is_writable() {
+        if !crate::sandbox::probe_filesystem_sandbox("bwrap").available {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = context(root.path(), "pty-bwrap");
+        ctx.filesystem_sandbox = true;
+        let started = pty(
+            &ctx,
+            json!({"action": "start", "command": "test -t 0 && echo on-a-tty; echo mine > inside.txt; echo escape > /usr/outside.txt; printf 'ready? '; read n; echo \"got $n\"; sleep 30", "until": "ready? ", "timeout_secs": 10}),
+        );
+        assert!(!started.is_error, "{}", started.content);
+        assert!(started.content.contains("on-a-tty"), "{}", started.content);
+        assert!(started.content.contains("Read-only file system"), "{}", started.content);
+        // The workspace is the one writable place, and the host sees the file.
+        assert_eq!(std::fs::read_to_string(root.path().join("inside.txt")).unwrap(), "mine\n");
+        let sent = pty(&ctx, json!({"action": "send", "input": "x\n", "until": "got x"}));
+        assert!(sent.content.contains("got x"), "{}", sent.content);
+        // Ctrl-C reaches the program through the terminal, as it does outside the sandbox.
+        let sent = pty(&ctx, json!({"action": "send", "input": "\u{3}", "timeout_secs": 3}));
+        assert!(sent.content.contains("Interrupt"), "{}", sent.content);
+        assert_eq!(pty_session_count("pty-bwrap"), 0);
+    }
+
+    #[test]
     fn terminal_escapes_and_line_ends_are_cleaned() {
         let raw = b"\x1b[1;32mgreen\x1b[0m text\r\nnext\x1b]0;title\x07 line\rredraw\x1b(B\x07done";
         assert_eq!(clean_terminal(raw), "green text\nnext line\nredrawdone");

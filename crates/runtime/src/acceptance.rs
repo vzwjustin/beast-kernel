@@ -4255,6 +4255,11 @@ async fn a_contract_given_on_resume_binds_its_budget_and_a_standing_one_binds_ev
         .map(|item| item["field"].as_str().unwrap())
         .collect();
     assert_eq!(fields, ["max_tool_calls", "max_loop_turns"]);
+    // The effective budget, after the contract lowered it, is recorded once at the start.
+    let recorded = events_of(&application, &stopped.session_id, "run_budget");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0]["budget"]["max_tool_calls"], 1);
+    assert_eq!(recorded[0]["budget"]["max_loop_turns"], 6);
     // The file is changed on disk. The session keeps the table it was bound to.
     fs::write(
         dir.path().join("contracts/protected/limit.toml"),
@@ -4266,6 +4271,10 @@ async fn a_contract_given_on_resume_binds_its_budget_and_a_standing_one_binds_ev
     let again = application.resume(&stopped.session_id, bare).await.unwrap();
     assert_eq!(again.status, TaskStatus::BudgetExhausted, "{again:?}");
     assert_eq!(events_of(&application, &stopped.session_id, "tool_result").len(), 1);
+    // The resume records its own budget, which still carries the bound table.
+    let recorded = events_of(&application, &stopped.session_id, "run_budget");
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[1]["budget"]["max_tool_calls"], 1);
 }
 
 #[test]
