@@ -3,8 +3,8 @@
 //! CLI and does not read subscription tokens.
 //!
 //! Layout: a top bar (workspace, branch, meters), a sidebar of sessions, a
-//! centred conversation with a composer under it, and a Changes panel on the
-//! right. `chat.rs` draws the conversation, `theme.rs` the look.
+//! centred reply_items with a composer under it, and a Changes panel on the
+//! right. `chat.rs` draws the reply_items, `theme.rs` the look.
 
 mod chat;
 mod theme;
@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use beast_gui::remember::{config_dir, load, startup_workspace};
 use beast_gui::{
-    contract_chip, conversation, describe_missing_beast, group_sessions, locate, meter_summary,
+    contract_chip, describe_missing_beast, group_sessions, locate, meter_summary, reply_items,
     status_tone, status_word, today_number, Human, Item, Model, Tone, Welcome,
 };
 use chat::{column, diff_view, reply, user_bubble, COLUMN};
@@ -82,8 +82,8 @@ fn main() -> eframe::Result {
     )
 }
 
-/// The conversation of the session on screen, rebuilt only when its events change.
-struct Conversation {
+/// The reply_items of the session on screen, rebuilt only when its events change.
+struct OpenSession {
     session: String,
     events: usize,
     items: Vec<Item>,
@@ -97,7 +97,7 @@ struct App {
     settings_open: bool,
     focus_composer: bool,
     fitted: bool,
-    conversation: Option<Conversation>,
+    reply_items: Option<OpenSession>,
 }
 
 impl App {
@@ -109,7 +109,7 @@ impl App {
             settings_open: false,
             focus_composer: false,
             fitted: false,
-            conversation: None,
+            reply_items: None,
         }
     }
 }
@@ -143,7 +143,7 @@ impl App {
         let live = self.model.tick();
         ctx.request_repaint_after(Duration::from_millis(if live { 100 } else { 500 }));
         self.shortcuts(ctx);
-        self.refresh_conversation();
+        self.refresh_open_session();
 
         let width = ctx.content_rect().width();
         let p = palette(ctx);
@@ -181,7 +181,7 @@ impl App {
             .show(ctx, |ui| column(ui, COLUMN, |ui| self.composer(ui)));
         egui::CentralPanel::default()
             .frame(page(p.window, Margin::symmetric(24, 16)))
-            .show(ctx, |ui| self.conversation_view(ui));
+            .show(ctx, |ui| self.reply_view(ui));
         self.settings(ctx);
     }
 
@@ -224,22 +224,22 @@ impl App {
         }
     }
 
-    /// Keep the conversation of the selected session up to date.
-    fn refresh_conversation(&mut self) {
+    /// Keep the reply_items of the selected session up to date.
+    fn refresh_open_session(&mut self) {
         let Some(watch) = &self.model.watch else {
-            self.conversation = None;
+            self.reply_items = None;
             return;
         };
         let session = &watch.state.session_id;
         let fresh = self
-            .conversation
+            .reply_items
             .as_ref()
             .is_some_and(|c| &c.session == session && c.events == watch.events.len());
         if !fresh {
-            self.conversation = Some(Conversation {
+            self.reply_items = Some(OpenSession {
                 session: session.clone(),
                 events: watch.events.len(),
-                items: conversation(&watch.events),
+                items: reply_items(&watch.events),
                 contract: contract_chip(&watch.events),
             });
         }
@@ -572,7 +572,7 @@ impl App {
         }
     }
 
-    fn conversation_view(&mut self, ui: &mut egui::Ui) {
+    fn reply_view(&mut self, ui: &mut egui::Ui) {
         let nothing_yet = self.model.watch.is_none()
             && self.model.pending_task.is_none()
             && self.model.run_status.is_none();
@@ -586,15 +586,15 @@ impl App {
             self.model.running() || self.model.watch.as_ref().is_some_and(|w| !w.state.ended);
         let salt = self.model.watch.as_ref().map(|w| w.state.session_id.clone());
         egui::ScrollArea::vertical()
-            .id_salt(("conversation", salt))
+            .id_salt(("reply_items", salt))
             .auto_shrink([false, false])
             .stick_to_bottom(following)
             .show(ui, |ui| {
                 column(ui, COLUMN, |ui| {
                     ui.add_space(8.0);
-                    match (&self.model.watch, &self.conversation) {
-                        (Some(_), Some(conversation)) => {
-                            for item in &conversation.items {
+                    match (&self.model.watch, &self.reply_items) {
+                        (Some(_), Some(reply_items)) => {
+                            for item in &reply_items.items {
                                 if let Item::User(text) = item {
                                     user_bubble(ui, text);
                                 }
@@ -602,8 +602,8 @@ impl App {
                             reply(
                                 ui,
                                 &self.model,
-                                &conversation.items,
-                                conversation.contract.as_ref(),
+                                &reply_items.items,
+                                reply_items.contract.as_ref(),
                             );
                         }
                         _ => self.waiting_reply(ui),
@@ -671,7 +671,7 @@ impl App {
         let p = palette(&ctx);
         let id = composer_id();
         let focused = ctx.memory(|memory| memory.has_focus(id));
-        // A short window gets a one-line box and no hint, so the conversation keeps room.
+        // A short window gets a one-line box and no hint, so the reply_items keeps room.
         let short = ctx.content_rect().height() < 560.0;
         // Enter sends and Shift+Enter adds a line. The key is taken before the
         // text box sees it, so it does not also type a newline.

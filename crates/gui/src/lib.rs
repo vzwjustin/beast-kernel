@@ -18,8 +18,8 @@ pub mod subscriptions;
 
 pub use locate::{locate, Located};
 pub use model::{
-    changed_files, contract_chip, contrast_ratio, conversation, describe_exit,
-    describe_missing_beast, describe_session, group_sessions, meter_summary, status_tone,
-    status_word, today_number, Card, CardKind, CardStatus, ChangeState, Changes, Day, Diff,
-    DiffKind, Human, Item, Model, Tab, Tone, Welcome,
+    changed_files, contract_chip, contrast_ratio, describe_exit, describe_missing_beast,
+    describe_session, group_sessions, meter_summary, reply_items, status_tone, status_word,
+    today_number, Card, CardKind, CardStatus, ChangeState, Changes, Day, Diff, DiffKind, Human,
+    Item, Model, Tab, Tone, Welcome,
 };

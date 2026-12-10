@@ -840,10 +840,13 @@ async fn reusable(parent: &Parent<'_>, child: &Child) -> Result<Option<Reusable>
         return Ok(None);
     };
     let dir = parent.workspace.to_path_buf();
+    // The re-check runs commands as the `shell` tool does, under the parent's policy.
+    let runner = parent.config.command_runner(parent.policy.clone());
     let checking = tokio::task::spawn_blocking(move || {
         let standing = beast_verify::load_standing_contracts(&dir).ok()?;
         let contract = beast_verify::with_standing(Some(contract), standing)?;
         let outcome = beast_verify::verify(beast_verify::VerifyRequest {
+            commands: Some(&runner),
             contract: &contract,
             workspace: &dir,
             baseline_failures: &[],

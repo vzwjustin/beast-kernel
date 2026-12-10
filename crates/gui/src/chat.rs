@@ -1,4 +1,4 @@
-//! The conversation column: the task as a bubble, the reply as readable
+//! The reply_items column: the task as a bubble, the reply as readable
 //! blocks, tool calls as cards, and the diff view of the Changes panel.
 
 use beast_gui::{
@@ -10,7 +10,7 @@ use egui::{Align, Layout, Margin, RichText};
 
 use crate::theme::{chip, code_block, col, dot, palette, status_card, tone_color};
 
-/// The widest the conversation and the composer get.
+/// The widest the reply_items and the composer get.
 pub const COLUMN: f32 = 760.0;
 
 /// A centred column of at most `width`, with its content laid out from the top left.

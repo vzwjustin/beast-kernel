@@ -42,14 +42,14 @@ pub fn instructions(workspace: &Path, ids: &[String]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Events kept for the conversation view. A longer session shows its first ones.
+/// Events kept for the reply_items view. A longer session shows its first ones.
 const EVENT_CAP: usize = 5000;
 
 /// A session being followed.
 pub struct Watch {
     follower: Follower,
     pub state: WatchState,
-    /// The stored events, in order, for the conversation and the Changes panel.
+    /// The stored events, in order, for the reply_items and the Changes panel.
     pub events: Vec<Event>,
 }
 

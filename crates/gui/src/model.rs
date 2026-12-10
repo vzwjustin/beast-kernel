@@ -593,7 +593,7 @@ impl Model {
         matches!(self.job, Some((Kind::Run, _)))
     }
 
-    /// Start from an empty conversation. The sessions stay in the list.
+    /// Start from an empty reply_items. The sessions stay in the list.
     pub fn new_task(&mut self) {
         self.selected_session = None;
         self.watch = None;
@@ -922,7 +922,7 @@ impl Model {
     }
 }
 
-// ---- Conversation: what the reply shows, from the stored events -------------
+// ---- OpenSession: what the reply shows, from the stored events -------------
 
 /// What a tool call was, for its label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -976,7 +976,7 @@ pub struct Card {
     pub tests: Option<TestCounts>,
 }
 
-/// One block of the conversation, in the order it happened.
+/// One block of the reply_items, in the order it happened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     User(String),
@@ -1073,10 +1073,10 @@ fn card_from_call(id: &str, name: &str, arguments: &serde_json::Value) -> Card {
     }
 }
 
-/// The conversation the stored events tell: the task, what the assistant said,
+/// The reply_items the stored events tell: the task, what the assistant said,
 /// and each tool call with its result.
 #[must_use]
-pub fn conversation(events: &[beast_kernel::Event]) -> Vec<Item> {
+pub fn reply_items(events: &[beast_kernel::Event]) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
     for event in events {
         let payload = &event.payload;
@@ -1922,7 +1922,7 @@ mod tests {
             call("c5", "shell", serde_json::json!({"command": "sleep 9"})),
             ("model_response", serde_json::json!({"text": "I changed it, but one test fails."})),
         ]);
-        let items = conversation(&events);
+        let items = reply_items(&events);
         assert_eq!(items[0], Item::User("fix the test".into()));
         let cards: Vec<&Card> = items
             .iter()
