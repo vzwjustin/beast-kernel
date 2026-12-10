@@ -52,8 +52,9 @@ mod taskgraph;
 mod test_failures;
 pub use agents::reap_crashed_agents;
 pub use compete::{
-    compete, compete_with_jobs, compete_with_options, conflicts, Candidate as CompeteCandidate,
-    CandidateResult, CandidateStatus, CompeteOptions, CompeteReport, ConflictReport, MergeStep,
+    compete, compete_on_worker, compete_with_jobs, compete_with_options, conflicts,
+    Candidate as CompeteCandidate, CandidateResult, CandidateStatus, CompeteOptions, CompeteReport,
+    ConflictReport, MergeStep, RemoteTests,
 };
 pub use experiment::{commit_experiment_result, run_checked_experiment};
 pub use fingerprint::{
