@@ -37,6 +37,17 @@
 //! `module.exports =`, a macro). Shadowing of the bound name and path aliases
 //! are not followed.
 //!
+//! A Go import is mapped to files through the `go.mod` `module` line (the
+//! longest module path that prefixes the import path; `replace` and `go.work`
+//! are not read): the package directory's non-test `.go` files. A call
+//! `pkg.F()` is followed to the one of them that defines `F`, and [`impact`]
+//! and [`tests_affected`] judge a Go file by its resolved imports. A Python or
+//! TypeScript import line whose module resolved to an indexed file is judged
+//! by that edge rather than by the stem text. A Rust `use` or `mod x;` under
+//! `#[cfg(feature = "x")]` is left out when `x` is not a default feature of the
+//! crate's own `Cargo.toml`; any other `#[cfg]` is kept as active and noted in
+//! [`CodeIndex::notes`].
+//!
 //! [`search_content`] is a separate literal line scan of the same source files.
 //! A comment or a string can match there without becoming a symbol.
 
@@ -51,6 +62,7 @@ use walkdir::WalkDir;
 
 mod mutation;
 mod npm_graph;
+mod rust_cfg;
 mod rust_path;
 mod rust_use;
 mod workspace_glob;
@@ -289,6 +301,28 @@ pub struct PythonAll {
     pub complete: bool,
 }
 
+/// A Go `import` and the indexed package it names. `local` is the name the
+/// import binds (its alias, else the last segment of `path`), [`None`] for a
+/// blank, dot or oddly named import. `files` are the non-test `.go` files of the
+/// package directory the import path maps to under a [`GoModule`], set when the
+/// index is built and empty when no module covers the path (the standard
+/// library, an external module, a package that is not indexed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoImport {
+    pub file: String,
+    pub local: Option<String>,
+    pub path: String,
+    pub files: Vec<String>,
+}
+
+/// A `go.mod` found while indexing: the directory it is in (relative to the
+/// root, `""` for the root) and the module path of its `module` line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoModule {
+    pub dir: String,
+    pub path: String,
+}
+
 /// A Rust `mod name { ... }` with a body, so the module is the file it is
 /// written in. A `mod name;` declaration is not recorded: its module is the
 /// file `name.rs` or `name/mod.rs`.
@@ -318,6 +352,12 @@ pub struct CodeIndex {
     pub rust_mod_decls: Vec<RustModDecl>,
     /// Python `__all__` lists. See [`PythonAll`].
     pub python_all: Vec<PythonAll>,
+    /// Go imports and the `go.mod` files that map them to directories.
+    pub go_imports: Vec<GoImport>,
+    pub go_modules: Vec<GoModule>,
+    /// Decisions the index made that a reader should know about, one line
+    /// each: a Rust item skipped or kept under `#[cfg]`.
+    pub notes: Vec<String>,
     /// Every source file the index read, as the symbols store its path.
     pub files: Vec<String>,
 }
@@ -340,14 +380,20 @@ pub fn index_path(root: &Path) -> Result<CodeIndex, String> {
         if skipped(root, path) {
             continue;
         }
+        let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+        if path.file_name().is_some_and(|name| name == "go.mod") {
+            let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+            index.go_modules.extend(go_module(&relative, &text));
+            continue;
+        }
         let Some(kind) = language(path) else {
             continue;
         };
         let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
-        let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
         parse_file(&relative, kind, &text, &mut index);
         files.push(relative);
     }
+    rust_cfg::apply(root, &mut index);
     link_bindings(&mut index, &files);
     Ok(index)
 }
@@ -384,6 +430,7 @@ struct CachedFile {
     rust_uses: Vec<RustUse>,
     rust_mod_decls: Vec<RustModDecl>,
     python_all: Vec<PythonAll>,
+    go_imports: Vec<GoImport>,
 }
 
 /// Parsed files kept between calls of [`index_path_cached`], so a file whose
@@ -431,11 +478,16 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
         if skipped(root, path) {
             continue;
         }
+        let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+        if path.file_name().is_some_and(|name| name == "go.mod") {
+            let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+            index.go_modules.extend(go_module(&relative, &text));
+            continue;
+        }
         let Some(kind) = language(path) else {
             continue;
         };
         let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
-        let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
         let hash = text_hash(&text);
         if cache.files.get(&relative).is_none_or(|cached| cached.hash != hash) {
             let mut fresh = CodeIndex::default();
@@ -454,6 +506,7 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
                     rust_uses: fresh.rust_uses,
                     rust_mod_decls: fresh.rust_mod_decls,
                     python_all: fresh.python_all,
+                    go_imports: fresh.go_imports,
                 },
             );
             parsed += 1;
@@ -471,11 +524,13 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
             index.rust_uses.extend(file.rust_uses.iter().cloned());
             index.rust_mod_decls.extend(file.rust_mod_decls.iter().cloned());
             index.python_all.extend(file.python_all.iter().cloned());
+            index.go_imports.extend(file.go_imports.iter().cloned());
         }
         files.push(relative.clone());
         seen.insert(relative);
     }
     cache.files.retain(|path, _| seen.contains(path));
+    rust_cfg::apply(root, &mut index);
     link_bindings(&mut index, &files);
     Ok(CachedIndex { index, parsed, reused })
 }
@@ -668,6 +723,16 @@ fn parse_go(path: &str, text: &str, index: &mut CodeIndex) {
     if let Some(tree) = syntax_tree(text, tree_sitter_go::LANGUAGE.into()) {
         let source = text.as_bytes();
         let packages = imported_names(tree.root_node(), source, &go_package_bindings);
+        visit_nodes(tree.root_node(), &mut |node| {
+            if let Some((local, import_path)) = go_import_spec(node, source) {
+                index.go_imports.push(GoImport {
+                    file: path.to_string(),
+                    local,
+                    path: import_path,
+                    files: Vec::new(),
+                });
+            }
+        });
         collect_definitions_and_calls(
             path,
             source,
@@ -1371,36 +1436,89 @@ fn typescript_import_scan(path: &str, root: Node<'_>, source: &[u8]) -> Typescri
 /// declared name differs from its path (such as `go-sqlite3`) is not bound,
 /// so its calls stay [`CallForm::Method`].
 fn go_package_bindings(node: Node<'_>, source: &[u8], names: &mut BTreeSet<String>) {
+    if let Some((Some(name), _)) = go_import_spec(node, source) {
+        names.insert(name);
+    }
+}
+
+/// An `import_spec` as the name it binds (see [`go_package_bindings`]) and its
+/// import path without the quotes.
+fn go_import_spec(node: Node<'_>, source: &[u8]) -> Option<(Option<String>, String)> {
     if node.kind() != "import_spec" {
-        return;
+        return None;
     }
+    let path = field_text(node, source, "path")?;
+    let path = path.trim_matches(|ch| ch == '"' || ch == '`').to_string();
     if let Some(alias) = node.child_by_field_name("name") {
-        if alias.kind() == "package_identifier" {
-            names.extend(node_text(alias, source));
-        }
-        return;
+        let name = (alias.kind() == "package_identifier").then(|| node_text(alias, source));
+        return Some((name.flatten(), path));
     }
-    let Some(import_path) = field_text(node, source, "path") else {
-        return;
-    };
-    let import_path = import_path.trim_matches(|ch| ch == '"' || ch == '`');
     let major_version = |segment: &str| {
         segment
             .strip_prefix('v')
             .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()))
     };
-    let Some(segment) = import_path.rsplit('/').find(|segment| !major_version(segment)) else {
+    let segment = path.rsplit('/').find(|segment| !major_version(segment)).map(|segment| {
+        match segment.rsplit_once('.') {
+            Some((stem, suffix)) if major_version(suffix) => stem,
+            _ => segment,
+        }
+    });
+    let identifier = segment.filter(|segment| {
+        !segment.is_empty()
+            && !segment.starts_with(|ch: char| ch.is_ascii_digit())
+            && segment.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+    });
+    let name = identifier.map(str::to_string);
+    Some((name, path))
+}
+
+/// The module path of a `go.mod`'s `module` line, with the directory the file
+/// is in. `replace` and `go.work` are not read.
+fn go_module(file: &str, text: &str) -> Option<GoModule> {
+    let line =
+        text.lines().map(|line| line.split("//").next().unwrap_or("").trim()).find_map(|line| {
+            line.strip_prefix("module").filter(|rest| rest.starts_with([' ', '\t']))
+        })?;
+    let path = line.trim().trim_matches(|ch| ch == '"' || ch == '`').to_string();
+    (!path.is_empty()).then(|| GoModule { dir: directory_of(file).to_string(), path })
+}
+
+/// Maps each Go import path to the non-test `.go` files of its package
+/// directory, through the longest `go.mod` module path that prefixes it.
+fn resolve_go_imports(index: &mut CodeIndex) {
+    if index.go_modules.is_empty() {
         return;
-    };
-    let segment = match segment.rsplit_once('.') {
-        Some((stem, suffix)) if major_version(suffix) => stem,
-        _ => segment,
-    };
-    let identifier = !segment.is_empty()
-        && !segment.starts_with(|ch: char| ch.is_ascii_digit())
-        && segment.chars().all(|ch| ch.is_alphanumeric() || ch == '_');
-    if identifier {
-        names.insert(segment.to_string());
+    }
+    for import in &mut index.go_imports {
+        let module = index
+            .go_modules
+            .iter()
+            .filter(|module| {
+                import.path == module.path
+                    || import
+                        .path
+                        .strip_prefix(module.path.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .max_by_key(|module| module.path.len());
+        let Some(module) = module else {
+            continue;
+        };
+        let rest = import.path[module.path.len()..].trim_start_matches('/');
+        let Some(directory) = normalized_path(module.dir.split('/').chain(rest.split('/'))) else {
+            continue;
+        };
+        import.files = index
+            .files
+            .iter()
+            .filter(|file| {
+                file.ends_with(".go")
+                    && !file.ends_with("_test.go")
+                    && directory_of(file) == directory
+            })
+            .cloned()
+            .collect();
     }
 }
 
@@ -2045,6 +2163,7 @@ fn resolve_python(
 /// `import * as` stays a path call, as it always did.
 fn link_bindings(index: &mut CodeIndex, files: &[String]) {
     index.files = files.to_vec();
+    resolve_go_imports(index);
     if index.bindings.is_empty() && index.named_imports.is_empty() && index.rust_uses.is_empty() {
         return;
     }
@@ -2233,6 +2352,8 @@ struct Linker<'a> {
     all: HashMap<&'a str, &'a PythonAll>,
     defaults: HashMap<&'a str, Option<&'a str>>,
     defs: HashSet<(&'a str, &'a str)>,
+    /// Go imports that map to indexed package files, by importing file.
+    go: HashMap<&'a str, Vec<&'a GoImport>>,
     rust: rust_path::RustPaths<'a>,
 }
 
@@ -2258,6 +2379,10 @@ impl<'a> Linker<'a> {
                 exports.entry(import.file.as_str()).or_default().push(import);
             }
         }
+        let mut go: HashMap<&str, Vec<&GoImport>> = HashMap::new();
+        for import in index.go_imports.iter().filter(|import| !import.files.is_empty()) {
+            go.entry(import.file.as_str()).or_default().push(import);
+        }
         Self {
             bindings,
             named,
@@ -2275,6 +2400,7 @@ impl<'a> Linker<'a> {
                 .filter(|symbol| symbol.kind != "call")
                 .map(|symbol| (symbol.path.as_str(), symbol.name.as_str()))
                 .collect(),
+            go,
             rust: rust_path::RustPaths::new(index),
         }
     }
@@ -2299,6 +2425,19 @@ impl<'a> Linker<'a> {
                     kind: LinkKind::Path,
                     via: (origin.file != module).then_some(module),
                 })
+            }
+            CallForm::Path { qualifier: Some(qualifier) } if call.path.ends_with(".go") => {
+                // `pkg.F()` reaches the one file of the imported package that
+                // defines `F`; none or several leave the call unresolved.
+                let import = self
+                    .go
+                    .get(call.path.as_str())?
+                    .iter()
+                    .find(|import| import.local.as_deref() == Some(qualifier.as_str()))?;
+                let mut definers =
+                    import.files.iter().filter(|file| self.defs.contains(&(file.as_str(), name)));
+                let file = definers.next().filter(|_| definers.next().is_none())?;
+                Some(Link { file, name: Some(name), kind: LinkKind::Path, via: None })
             }
             CallForm::Path { qualifier: Some(qualifier) } => {
                 let bindings = self.bindings.get(call.path.as_str())?;
@@ -2623,9 +2762,45 @@ pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
             hits.push(from.to_string());
         }
     };
-    for edge in index.imports.iter().filter(|edge| !read_rust.contains(edge.from.as_str())) {
+    // A Go file whose imports were read is judged by them below. A Python or
+    // TypeScript import line whose module resolved to an indexed file is judged
+    // by the resolved edge, not by its text.
+    let read_go: HashSet<&str> = index.go_imports.iter().map(|item| item.file.as_str()).collect();
+    let resolved_specs: HashSet<(&str, &str)> = index
+        .bindings
+        .iter()
+        .filter(|binding| binding.resolved.is_some())
+        .map(|binding| (binding.file.as_str(), binding.spec.as_str()))
+        .chain(
+            index
+                .named_imports
+                .iter()
+                .filter(|import| import.resolved.is_some())
+                .map(|import| (import.file.as_str(), import.spec.as_str())),
+        )
+        .collect();
+    for edge in index
+        .imports
+        .iter()
+        .filter(|edge| {
+            !read_rust.contains(edge.from.as_str()) && !read_go.contains(edge.from.as_str())
+        })
+        .filter(|edge| !edge_is_resolved(&resolved_specs, edge))
+    {
         if edge.target.contains(stem) || edge.target.contains(file) {
             add(edge.from.as_str());
+        }
+    }
+    // Without a `go.mod` a Go import path cannot be mapped, so its text is
+    // matched; with one, an import that maps to no indexed package is external.
+    for import in &index.go_imports {
+        let reaches = if index.go_modules.is_empty() {
+            import.path.contains(stem) || import.path.contains(file)
+        } else {
+            import.files.iter().any(|candidate| candidate == wanted)
+        };
+        if reaches {
+            add(import.file.as_str());
         }
     }
     // A Rust `use` whose module path names no indexed file keeps the text
@@ -2666,6 +2841,37 @@ pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
         }
     }
     hits
+}
+
+/// Whether every module the import line names was resolved to an indexed file,
+/// as a binding or a named import of the same file with that module text.
+/// Python `from m import x` and `import a.b as c, d` give their module texts; a
+/// TypeScript or JavaScript line gives its quoted specifier. Any other file, or
+/// a line that gives none, is not resolved.
+fn edge_is_resolved(resolved: &HashSet<(&str, &str)>, edge: &ImportEdge) -> bool {
+    let modules: Vec<&str> = if edge.from.ends_with(".py") {
+        match edge.target.split_once(" import ") {
+            Some((module, _)) => vec![module.trim()],
+            None => edge
+                .target
+                .split(',')
+                .map(|name| name.split(" as ").next().unwrap_or("").trim())
+                .collect(),
+        }
+    } else if [".ts", ".tsx", ".js", ".jsx"].iter().any(|ext| edge.from.ends_with(ext)) {
+        let Some(quote) = edge.target.rfind(['"', '\'']) else {
+            return false;
+        };
+        let before = &edge.target[..quote];
+        let Some(open) = before.rfind(&edge.target[quote..=quote]) else {
+            return false;
+        };
+        vec![&before[open + 1..]]
+    } else {
+        return false;
+    };
+    !modules.is_empty()
+        && modules.iter().all(|module| resolved.contains(&(edge.from.as_str(), *module)))
 }
 
 /// Which rule selected an [`AffectedTest`]. The order is the ranking: a test

@@ -26,6 +26,8 @@ pub struct RustUse {
     pub glob: bool,
     pub public: bool,
     pub nested: bool,
+    /// The predicate of each `#[cfg(...)]` directly above the declaration.
+    pub cfg: Vec<String>,
 }
 
 /// A `mod name;` declaration (no body), with the `#[path = "..."]` attribute
@@ -35,6 +37,8 @@ pub struct RustModDecl {
     pub file: String,
     pub name: String,
     pub path_attr: Option<String>,
+    pub line: u32,
+    pub cfg: Vec<String>,
 }
 
 pub(crate) fn collect(path: &str, source: &[u8], node: Node<'_>, index: &mut CodeIndex) {
@@ -76,6 +80,7 @@ pub(crate) fn collect(path: &str, source: &[u8], node: Node<'_>, index: &mut Cod
                     glob,
                     public,
                     nested,
+                    cfg: cfg_predicates(node, source),
                 });
             }
         }
@@ -95,10 +100,40 @@ pub(crate) fn collect(path: &str, source: &[u8], node: Node<'_>, index: &mut Cod
                 }
                 sibling = previous.prev_named_sibling();
             }
-            index.rust_mod_decls.push(RustModDecl { file: path.to_string(), name, path_attr });
+            index.rust_mod_decls.push(RustModDecl {
+                file: path.to_string(),
+                name,
+                path_attr,
+                line: node_line(node),
+                cfg: cfg_predicates(node, source),
+            });
         }
         _ => {}
     }
+}
+
+/// The predicate of each `#[cfg(...)]` attribute directly above `node`
+/// (comments and other attributes between them are skipped).
+fn cfg_predicates(node: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut sibling = node.prev_named_sibling();
+    while let Some(previous) = sibling {
+        if !matches!(previous.kind(), "attribute_item" | "line_comment" | "block_comment") {
+            break;
+        }
+        if let Some(text) = node_text(previous, source) {
+            found.extend(cfg_attribute(&text));
+        }
+        sibling = previous.prev_named_sibling();
+    }
+    found
+}
+
+/// The predicate of `#[cfg(pred)]`, else [`None`].
+fn cfg_attribute(text: &str) -> Option<String> {
+    let inner = text.trim().strip_prefix("#[")?.strip_suffix(']')?.trim();
+    let rest = inner.strip_prefix("cfg")?.trim_start();
+    Some(rest.strip_prefix('(')?.strip_suffix(')')?.trim().to_string())
 }
 
 /// The string of `#[path = "x.rs"]`, else [`None`].
@@ -218,5 +253,7 @@ mod tests {
         );
         assert_eq!(path_attribute("#[path = \"deep/x.rs\"]"), Some("deep/x.rs".to_string()));
         assert_eq!(path_attribute("#[cfg(test)]"), None);
+        assert_eq!(cfg_attribute("#[cfg(feature = \"a\")]"), Some("feature = \"a\"".to_string()));
+        assert_eq!(cfg_attribute("#[cfg_attr(test, x)]"), None);
     }
 }

@@ -4,7 +4,7 @@
 //! files, or change a `Policy`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use beast_kernel::{Capability, Policy};
 use serde::Deserialize;
@@ -29,6 +29,24 @@ pub struct Skill {
 /// Returns an error when `dir` or a skill file cannot be read, or a `*.toml`
 /// file is not a skill document.
 pub fn load_skills(dir: &Path) -> Result<Vec<Skill>, String> {
+    Ok(load_skills_where(dir, &|_| Ok(()))?.0)
+}
+
+/// The skills loaded and the files `admit` refused, each with its reason.
+pub type SkillsLoaded = (Vec<Skill>, Vec<(PathBuf, String)>);
+
+/// [`load_skills`] that asks `admit` about each file before it is read. A file
+/// `admit` refuses is not read or parsed; the refusal text is returned with it
+/// and the other files are still loaded. `admit` is how a caller applies
+/// signature checks, which this crate does not know about.
+///
+/// # Errors
+///
+/// As [`load_skills`], for the files that were admitted.
+pub fn load_skills_where(
+    dir: &Path,
+    admit: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<SkillsLoaded, String> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))? {
         let entry = entry.map_err(|error| format!("{}: {error}", dir.display()))?;
@@ -40,7 +58,12 @@ pub fn load_skills(dir: &Path) -> Result<Vec<Skill>, String> {
     paths.sort_unstable();
 
     let mut skills = Vec::new();
+    let mut refused = Vec::new();
     for path in paths {
+        if let Err(reason) = admit(&path) {
+            refused.push((path, reason));
+            continue;
+        }
         let text =
             fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         let skill: Skill =
@@ -50,7 +73,7 @@ pub fn load_skills(dir: &Path) -> Result<Vec<Skill>, String> {
         }
         skills.push(skill);
     }
-    Ok(skills)
+    Ok((skills, refused))
 }
 
 /// Capabilities `skill` requested that `policy` allows, in request order.

@@ -1063,6 +1063,147 @@ fn tests_for_follows_import_bindings_to_the_file_a_call_reaches() {
     assert!(unrelated.iter().all(|line| !line.contains("app.test.ts")), "{unrelated:?}");
 }
 
+/// A Go module with a package imported by path, an alias, and a decoy package
+/// whose directory name is a substring of the first.
+fn write_go_workspace(root: &std::path::Path) {
+    let files: [(&str, &str); 7] = [
+        ("go.mod", "module example.com/app // comment\n\ngo 1.22\n"),
+        ("calc/add.go", "package calc\n\nfunc Add(a, b int) int { return a + b }\n"),
+        ("calc/sub.go", "package calc\n\nfunc Sub(a, b int) int { return a - b }\n"),
+        ("calcium/add.go", "package calcium\n\nfunc Add(a, b int) int { return a + b }\n"),
+        (
+            "cmd/main.go",
+            "package main\n\nimport (\n\t\"fmt\"\n\tmath \"example.com/app/calc\"\n)\n\nfunc main() { fmt.Println(math.Add(1, 2)) }\n",
+        ),
+        (
+            "cmd/main_test.go",
+            "package main\n\nimport \"testing\"\nimport \"example.com/app/calc\"\n\nfunc TestSub(t *testing.T) { _ = calc.Sub(3, 1) }\n",
+        ),
+        ("cmd/other.go", "package main\n\nimport \"example.com/app/calcium\"\n\nfunc other() { _ = calcium.Add(1, 2) }\n"),
+    ];
+    for (path, text) in files {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+}
+
+#[test]
+fn go_imports_resolve_through_go_mod_for_callers_impact_and_tests_for() {
+    let dir = tempfile::tempdir().unwrap();
+    write_go_workspace(dir.path());
+
+    // `math.Add` reaches `calc/add.go` through the alias, not `calcium/add.go`.
+    let callers = stdout_lines(&beast(dir.path(), &["callers", "Add"]));
+    assert!(
+        callers
+            .iter()
+            .any(|line| line
+                .starts_with("cmd/main.go:8 Add (path math.Add, resolved to calc/add.go")),
+        "{callers:?}"
+    );
+    assert!(
+        callers.iter().any(|line| line
+            .starts_with("cmd/other.go:5 Add (path calcium.Add, resolved to calcium/add.go")),
+        "{callers:?}"
+    );
+
+    let impact = |file: &str| {
+        let mut files: Vec<String> =
+            json_of(&beast(dir.path(), &["graph", "--impact", file, "--json"]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_string())
+                .collect();
+        files.sort();
+        files
+    };
+    // Every file of the imported package is reached, a longer directory name is not.
+    assert_eq!(impact("calc/add.go"), vec!["cmd/main.go", "cmd/main_test.go"]);
+    assert_eq!(impact("calc/sub.go"), vec!["cmd/main.go", "cmd/main_test.go"]);
+    assert_eq!(impact("calcium/add.go"), vec!["cmd/other.go"]);
+
+    // A change to `calc/sub.go` selects the test that calls `calc.Sub`.
+    let tests = stdout_lines(&beast(dir.path(), &["tests-for", "calc/sub.go"]));
+    assert!(
+        tests.iter().any(|line| line.starts_with(
+            "cmd/main_test.go:6 TestSub  [direct] calls Sub (path calc.Sub) defined in calc/sub.go"
+        )),
+        "{tests:?}"
+    );
+}
+
+#[test]
+fn graph_impact_ignores_a_python_import_that_only_contains_the_stem_in_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, text) in [
+        ("pkg/__init__.py", ""),
+        ("pkg/mod.py", "def f():\n    pass\n"),
+        ("pkg/modern.py", "def g():\n    pass\n"),
+        ("user.py", "from pkg import modern\n\nmodern.g()\n"),
+        ("web/lib.ts", "export function a() {}\n"),
+        ("web/lib2.ts", "export function b() {}\n"),
+        ("web/app.ts", "import { b } from \"./lib2\";\nb();\n"),
+    ] {
+        let full = dir.path().join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    let impact = |file: &str| {
+        json_of(&beast(dir.path(), &["graph", "--impact", file, "--json"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    // The text of `from pkg import modern` contains `mod`; the resolved import
+    // names `pkg/modern.py` only. Likewise `"./lib2"` contains `lib`.
+    assert_eq!(impact("pkg/mod.py"), Vec::<String>::new());
+    assert_eq!(impact("pkg/modern.py"), vec!["user.py"]);
+    assert_eq!(impact("web/lib.ts"), Vec::<String>::new());
+    assert_eq!(impact("web/lib2.ts"), vec!["web/app.ts"]);
+}
+
+#[test]
+fn rust_cfg_gated_use_and_mod_are_skipped_only_when_a_default_feature_decides_it() {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, text) in [
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[features]\ndefault = [\"fast\"]\nfast = []\nslow = []\n"),
+        (
+            "src/lib.rs",
+            "#[cfg(feature = \"fast\")]\nmod on;\n#[cfg(feature = \"slow\")]\nmod off;\n#[cfg(unix)]\nmod platform;\n",
+        ),
+        ("src/on.rs", "pub fn f() {}\n"),
+        ("src/off.rs", "pub fn f() {}\n"),
+        ("src/platform.rs", "pub fn p() {}\n"),
+        (
+            "src/user.rs",
+            "#[cfg(feature = \"slow\")]\nuse crate::off::f;\n#[cfg(feature = \"fast\")]\nuse crate::on::f as g;\n\npub fn run() { g(); }\n",
+        ),
+    ] {
+        let full = dir.path().join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    let out = beast(dir.path(), &["graph", "--impact", "src/off.rs", "--json"]);
+    assert_eq!(json_of(&out), serde_json::json!([]));
+    let notes = stderr_of(&out);
+    assert!(
+        notes.contains("src/user.rs:2: skipped use under #[cfg(feature = \"slow\")]"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("src/lib.rs:4: skipped mod under #[cfg(feature = \"slow\")]"),
+        "{notes}"
+    );
+    assert!(notes.contains("src/lib.rs:6: kept mod under #[cfg(unix)]"), "{notes}");
+    // The enabled variant is still followed.
+    let on = beast(dir.path(), &["graph", "--impact", "src/on.rs", "--json"]);
+    assert_eq!(json_of(&on), serde_json::json!(["src/user.rs"]));
+}
+
 /// A workspace with a Python package, a TypeScript directory and a Rust crate
 /// that forward names from the files that define them, and a decoy file in
 /// each that defines the same names.
@@ -5976,6 +6117,57 @@ fn ext_signs_verifies_trusts_and_require_signature_refuses_the_unsigned() {
         json_of(&beast(dir.path(), &["ext", "list", "--json"]))["trusted_keys"],
         serde_json::json!([])
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn require_signature_refuses_one_skill_alone_and_a_revoked_key_refuses_its_skills() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let skills = dir.path().join(".beast/skills");
+    std::fs::create_dir_all(&skills).unwrap();
+    for name in ["signed", "unsigned"] {
+        std::fs::write(
+            skills.join(format!("{name}.toml")),
+            format!("name = \"{name}\"\ninstructions = \"x\"\nrequested = [\"read_file\"]\n"),
+        )
+        .unwrap();
+    }
+    let key = dir.path().join("k.key");
+    let keygen = beast(dir.path(), &["ext", "keygen", "--out", key.to_str().unwrap(), "--json"]);
+    let public = json_of(&keygen)["public_key"].as_str().unwrap().to_string();
+    let signed = skills.join("signed.toml");
+    assert!(beast(
+        dir.path(),
+        &["ext", "sign", signed.to_str().unwrap(), "--key-file", key.to_str().unwrap()]
+    )
+    .status
+    .success());
+    assert!(beast(dir.path(), &["ext", "trust", &public]).status.success());
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("require_signature = false", "require_signature = true"))
+        .unwrap();
+
+    // The unsigned skill is refused alone; the signed one is still listed.
+    let listed = json_of(&beast(dir.path(), &["skills", "--json"]));
+    assert_eq!(listed[0]["name"], "signed", "{listed}");
+    assert_eq!(listed[0]["granted"][0], "read_file");
+    assert_eq!(listed[1]["file"], "unsigned.toml");
+    assert!(listed[1]["refused"].as_str().unwrap().contains("unsigned"), "{listed}");
+
+    // Revoking the key refuses its skill too, and `ext verify` says why.
+    let revoke = beast(dir.path(), &["ext", "revoke", &public, "--reason", "leaked", "--json"]);
+    assert!(revoke.status.success(), "{}", String::from_utf8_lossy(&revoke.stderr));
+    let (ok, body) = ext_state(dir.path(), &signed, &[]);
+    assert!(!ok && body.contains("revoked") && body.contains("leaked"), "{body}");
+    let listed = json_of(&beast(dir.path(), &["skills", "--json"]));
+    assert!(listed.as_array().unwrap().iter().all(|item| item.get("name").is_none()), "{listed}");
+    assert!(listed.to_string().contains("revoked (leaked)"), "{listed}");
+    // A revoked key cannot be trusted again, and the list shows it.
+    assert!(!beast(dir.path(), &["ext", "trust", &public]).status.success());
+    let state = json_of(&beast(dir.path(), &["ext", "list", "--json"]));
+    assert_eq!(state["revoked_keys"][0]["reason"], "leaked");
 }
 
 #[cfg(unix)]
