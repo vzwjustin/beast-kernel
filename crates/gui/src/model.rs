@@ -3476,7 +3476,7 @@ mod tests {
         settle_git(&mut model);
         assert_eq!(model.branch.as_deref(), Some("main"));
 
-        let reply = |model: &Model, generation: u64, workspace: PathBuf, branch: &str| GitReply {
+        let reply = |generation: u64, workspace: PathBuf, branch: &str| GitReply {
             generation,
             workspace,
             body: GitBody::Refresh {
@@ -3491,7 +3491,7 @@ mod tests {
         model.git_stale();
         model.git_inflight += 1;
         model.git_refreshing = true;
-        let stale = reply(&model, old, model.workspace.clone(), "stale");
+        let stale = reply(old, model.workspace.clone(), "stale");
         model.git_tx.send(stale).unwrap();
         model.poll_git();
         assert_ne!(model.branch.as_deref(), Some("stale"));
@@ -3499,13 +3499,13 @@ mod tests {
         assert_eq!(model.branch.as_deref(), Some("main"), "the dropped refresh was run again");
         // So is an answer for another workspace.
         model.git_inflight += 1;
-        let elsewhere = reply(&model, model.git_generation, PathBuf::from("/elsewhere"), "other");
+        let elsewhere = reply(model.git_generation, PathBuf::from("/elsewhere"), "other");
         model.git_tx.send(elsewhere).unwrap();
         model.poll_git();
         assert_eq!(model.branch.as_deref(), Some("main"));
         // A current one is applied.
         model.git_inflight += 1;
-        let fresh = reply(&model, model.git_generation, model.workspace.clone(), "fresh");
+        let fresh = reply(model.git_generation, model.workspace.clone(), "fresh");
         model.git_tx.send(fresh).unwrap();
         model.poll_git();
         assert_eq!(model.branch.as_deref(), Some("fresh"));
