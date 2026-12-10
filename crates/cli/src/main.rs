@@ -1614,6 +1614,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         }
         Commands::Graph { importers, impact, cycles, definitions } => {
             let index = beast_runtime::index_workspace(&workspace)?;
+            print_index_notes(&index);
             if let Some(target) = importers {
                 print_value(cli.json, &beast_index::importers_of(&index, &target));
             } else if let Some(file) = impact {
@@ -2076,11 +2077,20 @@ fn fingerprint_command(
     Ok(u8::from(report.diverged()))
 }
 
+/// Print what the index decided on its own (a Rust `use` or `mod` skipped or
+/// kept under `#[cfg]`) to stderr, one line each, so stdout stays the answer.
+fn print_index_notes(index: &beast_index::CodeIndex) {
+    for note in &index.notes {
+        eprintln!("note: {note}");
+    }
+}
+
 fn callers_command(workspace: &Path, name: &str) -> beast_kernel::Result<u8> {
     if name.is_empty() {
         return Err(beast_kernel::BeastError::Invalid("callers name must not be empty".into()));
     }
     let index = beast_runtime::index_workspace(workspace)?;
+    print_index_notes(&index);
     let hits = beast_index::callers_of(&index, name);
     if hits.is_empty() {
         println!("(none)");
@@ -2134,6 +2144,7 @@ fn tests_for_command(workspace: &Path, files: &[PathBuf], json: bool) -> beast_k
         relative
     };
     let index = beast_runtime::index_workspace(workspace)?;
+    print_index_notes(&index);
     let hits = beast_index::tests_affected(&index, &changed);
     if json {
         eprintln!("{TESTS_FOR_CAVEAT}");
@@ -2426,6 +2437,13 @@ enum ExtAction {
     },
     /// Remove a key from the trust list by id or public key.
     Untrust { key: String },
+    /// Revoke a key by id or public key: a signature by it is refused from now
+    /// on, even if the key is in the trust list. Recorded in `.beast/trust/revoked.json`.
+    Revoke {
+        key: String,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
     /// List trusted keys and the signature state of each manifest.
     List,
     /// Convert a `.mcp.json` file to `.beast/mcp.toml` entries. Shows a preview
@@ -2480,6 +2498,10 @@ fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel:
             print_value(json, &serde_json::json!({"removed": removed}));
             return Ok(u8::from(!removed));
         }
+        ExtAction::Revoke { key, reason } => {
+            let id = beast_runtime::revoke_key(workspace, &key, &reason)?;
+            print_value(json, &serde_json::json!({"revoked": id}));
+        }
         ExtAction::List => {
             let require = BeastConfig::load(workspace)
                 .map(|config| config.extensions.require_signature)
@@ -2493,6 +2515,7 @@ fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel:
                 &serde_json::json!({
                     "require_signature": require,
                     "trusted_keys": keys,
+                    "revoked_keys": beast_runtime::revoked_keys(workspace)?,
                     "manifests": beast_runtime::list_manifests(workspace),
                 }),
             );

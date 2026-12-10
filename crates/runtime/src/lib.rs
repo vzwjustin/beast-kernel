@@ -109,8 +109,9 @@ pub use engine::{
 };
 pub use ext::{
     enforce_signature, generate_key, import_mcp_json, list_manifests, load_mcp_servers,
-    load_signing_key_env, load_signing_key_file, mcp_server_for, sign_manifest, signature_state,
-    trust_key, trusted_keys, untrust_key, write_imported, ManifestKind, McpServerEntry,
+    load_signing_key_env, load_signing_key_file, mcp_server_for, revoke_key, revoked_keys,
+    sign_manifest, signature_state, trust_key, trusted_keys, untrust_key, write_imported,
+    ManifestKind, McpServerEntry,
 };
 pub use mcp::{
     mcp_call_tool, mcp_call_tool_with_env, mcp_list_tools, mcp_list_tools_with_env, McpCall,

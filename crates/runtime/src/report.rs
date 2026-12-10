@@ -315,40 +315,36 @@ impl App {
             return Ok(json!([]));
         }
         let policy = self.config.policy_for(workspace);
-        // shortcut: one unsigned skill refuses the whole listing, because
-        // `load_skills` reads the directory as one unit; split it per file
-        // when skills are loaded into runs.
-        if self.config.extensions.require_signature {
-            for entry in std::fs::read_dir(&dir)?.flatten() {
-                let path = entry.path();
-                if path.extension().is_some_and(|extension| extension == "toml") {
-                    crate::ext::enforce_signature(
-                        workspace,
-                        &path,
-                        crate::ext::ManifestKind::Skills,
-                        true,
-                    )
-                    .map_err(BeastError::PermissionDenied)?;
-                }
-            }
-        }
-        let skills = beast_context::load_skills(&dir).map_err(BeastError::Invalid)?;
-        Ok(skills
-            .iter()
-            .map(|skill| {
-                let granted = beast_context::grant_skill(skill, &policy);
-                json!({
-                    "name": skill.name,
-                    "requested": skill.requested,
-                    "granted": granted,
-                    "denied": skill
-                        .requested
-                        .iter()
-                        .filter(|capability| !granted.contains(capability))
-                        .collect::<Vec<_>>(),
-                })
+        // Each file is checked on its own, as the loader reads it: an unsigned,
+        // untrusted or revoked skill is refused alone and the rest still load.
+        let require = self.config.extensions.require_signature;
+        let (skills, refused) = beast_context::load_skills_where(&dir, &|path| {
+            crate::ext::enforce_signature(
+                workspace,
+                path,
+                crate::ext::ManifestKind::Skills,
+                require,
+            )
+        })
+        .map_err(BeastError::Invalid)?;
+        let listed = skills.iter().map(|skill| {
+            let granted = beast_context::grant_skill(skill, &policy);
+            json!({
+                "name": skill.name,
+                "requested": skill.requested,
+                "granted": granted,
+                "denied": skill
+                    .requested
+                    .iter()
+                    .filter(|capability| !granted.contains(capability))
+                    .collect::<Vec<_>>(),
             })
-            .collect())
+        });
+        let refused = refused.iter().map(|(path, reason)| {
+            let file = path.file_name().map(|name| name.to_string_lossy().to_string());
+            json!({"file": file, "refused": reason, "granted": []})
+        });
+        Ok(listed.chain(refused).collect())
     }
 
     /// The built-in model cards with `.beast/models.toml` laid over them.
