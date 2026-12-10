@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use beast_store::SessionRow;
 
 use crate::locate::Located;
+use crate::picker::{Pick, Picker};
 use crate::process::{Job, Output};
+use crate::remember;
 use crate::sessions::{self, Watch};
 use crate::subscriptions::{self, Record, Row, CATALOG, MOCK, UNAVAILABLE_STATUS};
 
@@ -51,6 +53,11 @@ pub struct Model {
     pub selected_session: Option<String>,
     pub watch: Option<Watch>,
     pub watch_note: Option<String>,
+    /// What the folder picker or the remembered workspace last had to say.
+    pub workspace_message: Option<String>,
+    picker: Picker,
+    /// Where the last workspace is kept, or `None` to remember nothing.
+    config_dir: Option<PathBuf>,
     job: Option<(Kind, Job)>,
     /// Session ids that existed when a run started, so the run's own session can be found.
     before_run: Option<Vec<String>>,
@@ -81,12 +88,22 @@ impl Model {
             selected_session: None,
             watch: None,
             watch_note: None,
+            workspace_message: None,
+            picker: Picker::default(),
+            config_dir: None,
             job: None,
             before_run: None,
             auto_selected: false,
             last_refresh: None,
             started: false,
         }
+    }
+
+    /// Remember each workspace that is opened in `dir` (see [`remember`]).
+    #[must_use]
+    pub fn remembering(mut self, dir: Option<PathBuf>) -> Self {
+        self.config_dir = dir;
+        self
     }
 
     #[must_use]
@@ -103,6 +120,19 @@ impl Model {
             self.load_subscriptions();
         }
         self.refresh_sessions();
+        self.remember();
+    }
+
+    /// Keep the current workspace for the next launch, when it is a directory.
+    fn remember(&mut self) {
+        let Some(dir) = &self.config_dir else { return };
+        let Ok(workspace) = self.workspace.canonicalize() else { return };
+        if !workspace.is_dir() {
+            return;
+        }
+        if let Err(error) = remember::save(dir, &workspace) {
+            self.workspace_message = Some(format!("The workspace was not remembered: {error}"));
+        }
     }
 
     /// Look for `beast` again. Reads the filesystem and `PATH` the app was started with.
@@ -131,12 +161,44 @@ impl Model {
         self.auto_selected = false;
         self.sessions.clear();
         self.refresh_sessions();
+        self.remember();
         if self.beast().is_some() {
             self.load_subscriptions();
         } else {
             self.subscription_status =
                 "Workspace set. Subscriptions wait until the beast binary is available.".into();
         }
+    }
+
+    /// Open the folder dialog, starting in the current workspace.
+    pub fn browse(&mut self) {
+        self.workspace_message = None;
+        self.picker.open(&self.workspace);
+    }
+
+    #[must_use]
+    pub fn browsing(&self) -> bool {
+        self.picker.is_open()
+    }
+
+    fn poll_picker(&mut self) {
+        match self.picker.poll() {
+            Pick::Waiting => {}
+            Pick::Nothing => {
+                self.workspace_message = Some(
+                    "No folder was chosen. Either the dialog was cancelled, or this desktop has \
+                     no file-chooser portal and no zenity to show it. Type the path instead."
+                        .into(),
+                );
+            }
+            Pick::Folder(path) => self.use_folder(path),
+        }
+    }
+
+    /// Make `path` the workspace, as if it had been typed and applied.
+    pub fn use_folder(&mut self, path: PathBuf) {
+        self.workspace_text = path.display().to_string();
+        self.apply_workspace();
     }
 
     /// The text that says what the process is doing, or `None` when idle.
@@ -390,11 +452,12 @@ impl Model {
     /// Advance the model: read process output, the session list, and the followed session.
     /// Returns whether anything is still changing, so the window knows to repaint soon.
     pub fn tick(&mut self) -> bool {
+        self.poll_picker();
         self.poll_job();
         if self.last_refresh.is_none_or(|at| at.elapsed() >= SESSION_REFRESH) {
             self.refresh_sessions();
         }
-        let mut live = self.job.is_some();
+        let mut live = self.job.is_some() || self.picker.is_open();
         if let Some(watch) = &mut self.watch {
             if !watch.state.ended {
                 match watch.poll() {
@@ -594,6 +657,53 @@ mod tests {
         assert_eq!(model.run_block_reason(), None);
         model.provider = "claude".into();
         assert!(model.run_block_reason().unwrap().contains("can_run"));
+    }
+
+    #[test]
+    fn an_opened_workspace_is_remembered_and_a_missing_one_is_not() {
+        let config = tempfile::tempdir().unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let mut model = Model::new(first.path().to_path_buf(), Located::default())
+            .remembering(Some(config.path().to_path_buf()));
+        assert_eq!(remember::load(config.path()), None);
+        model.start();
+        assert_eq!(remember::load(config.path()), first.path().canonicalize().ok());
+        // A folder chosen in the picker is applied and remembered like a typed one.
+        model.use_folder(second.path().to_path_buf());
+        assert_eq!(model.workspace, second.path());
+        assert_eq!(model.workspace_text, second.path().display().to_string());
+        assert_eq!(remember::load(config.path()), second.path().canonicalize().ok());
+        // A path that is not a directory is used (beast reports the error) but not remembered.
+        model.workspace_text = "/no/such/dir".into();
+        model.apply_workspace();
+        assert_eq!(remember::load(config.path()), second.path().canonicalize().ok());
+        assert!(model.workspace_note().is_some());
+    }
+
+    #[test]
+    fn nothing_is_written_without_a_config_dir() {
+        let mut model = Model::new(std::env::temp_dir(), Located::default());
+        model.start();
+        assert!(model.workspace_message.is_none());
+    }
+
+    #[test]
+    fn a_cancelled_picker_says_what_may_be_missing() {
+        let mut model = Model::new(PathBuf::from("/w"), Located::default());
+        model.picker.open_with(|| None);
+        for _ in 0..200 {
+            model.tick();
+            if model.workspace_message.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let message = model.workspace_message.unwrap();
+        assert!(
+            message.contains("No folder was chosen") && message.contains("zenity"),
+            "{message}"
+        );
     }
 
     #[test]

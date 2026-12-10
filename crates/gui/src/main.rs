@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use beast_gui::remember::{config_dir, startup_workspace};
 use beast_gui::{locate, Model, Tab};
 use eframe::egui;
 
@@ -20,8 +21,10 @@ fn main() -> eframe::Result {
         }
         workspace = Some(PathBuf::from(arg));
     }
-    let workspace = workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let model = Model::new(workspace, locate());
+    // The command line wins, then the last workspace, then the current directory.
+    let config = config_dir();
+    let workspace = startup_workspace(workspace, config.as_deref());
+    let model = Model::new(workspace, locate()).remembering(config);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("BEAST")
@@ -39,17 +42,7 @@ struct App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.model.start();
-        let live = self.model.tick();
-        ctx.request_repaint_after(Duration::from_millis(if live { 100 } else { 500 }));
-
-        egui::TopBottomPanel::top("workspace").show(ctx, |ui| self.workspace_bar(ui));
-        if self.model.beast().is_none() {
-            egui::CentralPanel::default().show(ctx, |ui| self.missing_beast(ui));
-            return;
-        }
-        egui::SidePanel::left("sidebar").default_width(340.0).show(ctx, |ui| self.sidebar(ui));
-        egui::CentralPanel::default().show(ctx, |ui| self.detail(ui));
+        self.show(ctx);
     }
 }
 
@@ -65,15 +58,39 @@ fn read_only(ui: &mut egui::Ui, text: &str, rows: usize) {
 }
 
 impl App {
+    /// One frame. Separate from `eframe::App::update` so a test can run it.
+    fn show(&mut self, ctx: &egui::Context) {
+        self.model.start();
+        let live = self.model.tick();
+        ctx.request_repaint_after(Duration::from_millis(if live { 100 } else { 500 }));
+
+        egui::TopBottomPanel::top("workspace").show(ctx, |ui| self.workspace_bar(ui));
+        if self.model.beast().is_none() {
+            egui::CentralPanel::default().show(ctx, |ui| self.missing_beast(ui));
+            return;
+        }
+        egui::SidePanel::left("sidebar").default_width(340.0).show(ctx, |ui| self.sidebar(ui));
+        egui::CentralPanel::default().show(ctx, |ui| self.detail(ui));
+    }
+
     fn workspace_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("Workspace");
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.model.workspace_text).desired_width(460.0),
-            );
+            let label = ui.label("Workspace");
+            let edit = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.model.workspace_text).desired_width(380.0),
+                )
+                .labelled_by(label.id);
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.button("Open").clicked() || enter {
                 self.model.apply_workspace();
+            }
+            if ui
+                .add_enabled(!self.model.browsing(), egui::Button::new("Browse…"))
+                .on_hover_text("Choose the workspace folder in a file dialog.")
+                .clicked()
+            {
+                self.model.browse();
             }
             match self.model.beast() {
                 Some(path) => {
@@ -84,6 +101,9 @@ impl App {
         });
         if let Some(note) = self.model.workspace_note() {
             ui.small(note);
+        }
+        if let Some(message) = &self.model.workspace_message {
+            ui.small(message);
         }
     }
 
@@ -181,12 +201,14 @@ impl App {
         ui.separator();
         let mut run = false;
         ui.horizontal(|ui| {
-            ui.label("Task");
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.model.task_text)
-                    .hint_text("Task passed to beast run --task")
-                    .desired_width(520.0),
-            );
+            let label = ui.label("Task");
+            let edit = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.model.task_text)
+                        .hint_text("Task passed to beast run --task")
+                        .desired_width(520.0),
+                )
+                .labelled_by(label.id);
             run |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             egui::ComboBox::from_id_salt("provider")
                 .selected_text(self.model.provider.clone())
@@ -287,4 +309,78 @@ impl App {
 /// The first eight characters of a session id.
 fn short(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
+}
+
+/// The accessibility tree egui builds for the window, read without a screen
+/// reader: egui hands the same `TreeUpdate` to AT-SPI that this test inspects.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beast_gui::Located;
+    use egui::accesskit::{Node, NodeId, Role, TreeUpdate};
+
+    fn app(beast: Option<&str>) -> App {
+        let workspace = tempfile::tempdir().unwrap().keep();
+        let located = Located { path: beast.map(PathBuf::from), ..Located::default() };
+        App { model: Model::new(workspace, located) }
+    }
+
+    /// Run frames with accessibility on and return the last full tree update.
+    fn tree(app: &mut App) -> TreeUpdate {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut last = None;
+        for _ in 0..3 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+            last = output.platform_output.accesskit_update.or(last);
+        }
+        last.expect("egui produced no accessibility update")
+    }
+
+    fn text(node: &Node) -> &str {
+        node.label().or_else(|| node.value()).unwrap_or("")
+    }
+
+    fn find<'a>(update: &'a TreeUpdate, role: Role, name: &str) -> Option<&'a (NodeId, Node)> {
+        update.nodes.iter().find(|(_, node)| node.role() == role && text(node) == name)
+    }
+
+    #[test]
+    fn the_workspace_bar_is_in_the_tree_with_a_named_text_box_and_buttons() {
+        let update = tree(&mut app(None));
+        assert!(update.tree.is_some(), "no tree root: accesskit is not on");
+        let (label_id, _) = find(&update, Role::Label, "Workspace").expect("Workspace label");
+        for name in ["Open", "Browse…", "Check again"] {
+            let (_, node) = find(&update, Role::Button, name)
+                .unwrap_or_else(|| panic!("no button named {name}"));
+            assert!(!node.is_disabled(), "{name}");
+        }
+        let (_, edit) = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::TextInput)
+            .expect("a text box");
+        assert_eq!(edit.labelled_by(), [*label_id], "the box is named by its label");
+    }
+
+    #[test]
+    fn the_main_window_names_the_task_box_and_run_and_says_why_run_is_off() {
+        let update = tree(&mut app(Some("/bin/true")));
+        let (task_label, _) = find(&update, Role::Label, "Task").expect("Task label");
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::TextInput
+                    && node.labelled_by() == [*task_label]),
+            "the task box is not named by its label"
+        );
+        let (_, run) = find(&update, Role::Button, "Run").expect("Run button");
+        assert!(run.is_disabled(), "Run is off with no task");
+        assert!(
+            update.nodes.iter().any(|(_, node)| text(node).starts_with("Enter a task")),
+            "the reason Run is off is not in the tree"
+        );
+        assert!(find(&update, Role::Button, "Refresh Subscriptions").is_some());
+    }
 }

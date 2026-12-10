@@ -14,7 +14,13 @@ export BEAST_BIN="$PWD/target/release/beast"
 target/release/beast-gui [WORKSPACE]
 ```
 
-`WORKSPACE` defaults to the current directory. The window has a text box for another path; there is no folder picker, because a portable one would pull in GTK or a desktop portal. The workspace path is not remembered between launches, so the app writes nothing outside the workspace.
+`WORKSPACE` is the workspace to open. Without it the app opens the last workspace it remembers, and without that the current directory. The window has a text box for another path and a **Browse…** button that opens a folder dialog.
+
+The dialog is `rfd` with its xdg-desktop-portal backend, so no GTK is linked. `rfd` talks to the portal through `libdbus` loaded at run time, and falls back to the `zenity` program. With neither, Browse shows "No folder was chosen" and you type the path.
+
+The last workspace is stored as one absolute path in `$XDG_CONFIG_HOME/beast-gui/last-workspace` (`~/.config/beast-gui/last-workspace` when that is unset). It is written only for a path that is a directory, never inside a workspace, and holds nothing else. Delete the file to forget it. The app writes nothing else outside the workspace.
+
+The `accesskit` feature of `eframe` is on, so the window offers an accessibility tree to AT-SPI. The text boxes are labelled by their captions.
 
 Building needs no GTK, X11 or Wayland development packages: `winit`, `glutin` and `xkbcommon` load their libraries at run time. Running needs, on the machine, an OpenGL driver (Mesa is enough, including software rendering), `libxkbcommon-x11.so` for an X11 session, and `libxkbcommon.so` plus the Wayland client libraries for a Wayland session. On Debian or Ubuntu the X11 one is `libxkbcommon-x11-0`. Without it `winit` panics at start-up; this was seen on the machine this was built on, before installing it.
 
@@ -50,6 +56,6 @@ The second one starts the real `beast` on a temporary workspace: it makes a sess
 
 Run for real: the tests above, and the built `beast-gui` under `Xvfb` (Mesa software GL) against a temporary workspace with a real session, screenshotted with ImageMagick `import`. With `xdotool` a task was typed into the Task box and Return pressed; `beast run` ran and the window followed the new session.
 
-Not tested: other distributions or library versions, Wayland, a real window manager (focus, title, `StartupWMClass` in `beast-gui.desktop`), HiDPI scaling, accessibility (`eframe`'s `accesskit` feature is off, so screen readers see nothing), IME input, a real GPU, a subscription that is installed and signed in (Connect was never run here), and any provider other than `mock`. Not packaged: there is no `.deb`, AppImage or Flatpak. `beast-gui.desktop` passes `desktop-file-validate` and is not installed by anything; the app has no icon.
+Not tested: other distributions or library versions, Wayland, a real window manager (focus, title, `StartupWMClass` in `beast-gui.desktop`), HiDPI on a real HiDPI output (scale 1.5 and 2 were forced with `WINIT_X11_SCALE_FACTOR` under Xvfb and drew correctly), a screen reader (the tree is checked by a test that reads egui's accessibility update, and no screen reader such as Orca was run, so what one speaks, focus order and key handling are unknown), the folder dialog under a real portal (only the `zenity` fallback was run), IME input, a real GPU, a subscription that is installed and signed in (Connect was never run here), and any provider other than `mock`. Not packaged: there is no `.deb`, AppImage or Flatpak. `beast-gui.desktop` passes `desktop-file-validate` and is not installed by anything; the app has no icon.
 
 `beast sbom` and `beast package --licenses` read the whole `Cargo.lock`, so the GUI's dependencies appear in them even though the `beast` binary does not contain them.

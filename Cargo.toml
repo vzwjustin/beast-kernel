@@ -67,7 +67,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 futures = "0.3"
 # The Linux desktop app only. The `beast` binary does not depend on it. X11 and
 # Wayland are loaded at run time, so no dev packages are needed to build.
-eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+eframe = { version = "0.33", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
+# Folder picker for the Linux app: the xdg-desktop-portal backend (no GTK). It
+# talks to the portal through libdbus loaded at run time, or runs zenity.
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 
 # `beast package` compresses the whole binary, and the CLI test does so with a
 # debug build of about 200 MB. Without this the compression takes minutes.
