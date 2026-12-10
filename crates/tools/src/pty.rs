@@ -816,6 +816,7 @@ mod tests {
             claims: Default::default(),
             network_isolation: false,
             filesystem_sandbox: false,
+            sandbox: Default::default(),
             shell_limits: ShellLimits::default(),
             stop: None,
         }

@@ -4220,12 +4220,26 @@ fn package_writes_a_reproducible_archive_and_verify_catches_a_tampered_file() {
     std::fs::write(root.join("README.md"), "# demo\n").unwrap();
     std::fs::write(root.join("LICENSE"), "terms\n").unwrap();
 
+    // The shared `target/debug/beast` can be rebuilt by another process while
+    // this test runs, so the binary is read once and every check below is made
+    // against that snapshot. The bytes go to a private copy, which is the
+    // executable that runs `package` (its default is the running binary).
+    let snapshot = std::fs::read(env!("CARGO_BIN_EXE_beast")).unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let exe = private.path().join("beast");
+    std::fs::write(&exe, &snapshot).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let package = |args: &[&str]| {
+        Command::new(&exe).arg("--workspace").arg(root).args(args).output().expect("beast copy")
+    };
+
     let out1 = root.join("out1");
     let out2 = root.join("out2");
-    let first = beast(
-        root,
-        &["package", "--out", out1.to_str().unwrap(), "--target", "demo-target", "--json"],
-    );
+    let first =
+        package(&["package", "--out", out1.to_str().unwrap(), "--target", "demo-target", "--json"]);
     assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
     let report = json_of(&first);
     let version = env!("CARGO_PKG_VERSION");
@@ -4235,18 +4249,15 @@ fn package_writes_a_reproducible_archive_and_verify_catches_a_tampered_file() {
     assert!(out1.join("SHA256SUMS").exists(), "{out1:?}");
     // The first run packed this very executable (the default). Naming it
     // explicitly the second time must give the same bytes.
-    let second = beast(
-        root,
-        &[
-            "package",
-            "--out",
-            out2.to_str().unwrap(),
-            "--target",
-            "demo-target",
-            "--binary",
-            env!("CARGO_BIN_EXE_beast"),
-        ],
-    );
+    let second = package(&[
+        "package",
+        "--out",
+        out2.to_str().unwrap(),
+        "--target",
+        "demo-target",
+        "--binary",
+        exe.to_str().unwrap(),
+    ]);
     assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
     for file in [archive_name.as_str(), "sbom.cdx.json", "SHA256SUMS"] {
         assert_eq!(
@@ -4264,7 +4275,7 @@ fn package_writes_a_reproducible_archive_and_verify_catches_a_tampered_file() {
         .output()
     {
         assert!(extracted.status.success());
-        assert_eq!(extracted.stdout, std::fs::read(env!("CARGO_BIN_EXE_beast")).unwrap());
+        assert_eq!(extracted.stdout, snapshot);
     }
     // The checksum file is the format `sha256sum -c` reads.
     if let Ok(checked) =
@@ -4273,21 +4284,21 @@ fn package_writes_a_reproducible_archive_and_verify_catches_a_tampered_file() {
         assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
     }
 
-    let ok = beast(root, &["package", "--verify", out1.to_str().unwrap()]);
+    let ok = package(&["package", "--verify", out1.to_str().unwrap()]);
     assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
     // One changed byte in the SBOM fails the check and names the file.
     let mut bytes = std::fs::read(out1.join("sbom.cdx.json")).unwrap();
     bytes[0] ^= 1;
     std::fs::write(out1.join("sbom.cdx.json"), bytes).unwrap();
-    let bad = beast(root, &["package", "--verify", out1.to_str().unwrap()]);
+    let bad = package(&["package", "--verify", out1.to_str().unwrap()]);
     assert!(!bad.status.success());
     let stderr = String::from_utf8_lossy(&bad.stderr);
     assert!(stderr.contains("sbom.cdx.json") && stderr.contains("failed verification"), "{stderr}");
     // Packaging and verifying in one call is refused.
-    assert!(!beast(root, &["package", "--verify", "x", "--out", "y"]).status.success());
+    assert!(!package(&["package", "--verify", "x", "--out", "y"]).status.success());
     // Without a README the package is not built.
     std::fs::remove_file(root.join("README.md")).unwrap();
-    let no_readme = beast(root, &["package", "--out", out2.to_str().unwrap()]);
+    let no_readme = package(&["package", "--out", out2.to_str().unwrap()]);
     assert!(!no_readme.status.success());
     assert!(String::from_utf8_lossy(&no_readme.stderr).contains("README.md"));
 }
@@ -4697,14 +4708,19 @@ fn compete_can_run_each_test_command_in_bubblewrap_with_its_own_build_directory(
         ],
     );
     assert!(String::from_utf8_lossy(&text.stdout).contains("killed at the time limit"), "{text:?}");
-    // A worker runs the command on its own terms: these flags do not go with `--worker`.
+    // `--sandbox` and `--timeout-secs` go with `--worker` now (the job carries them); a worker
+    // that is not registered is still refused, and says so.
     let refused = beast(
         dir.path(),
         &[
             "compete",
             "--sandbox",
+            "--timeout-secs",
+            "5",
             "--worker",
             "w",
+            "--secret-env",
+            "BEAST_NO_SUCH_SECRET",
             "--test-command",
             "true",
             "right.diff",
@@ -4712,6 +4728,191 @@ fn compete_can_run_each_test_command_in_bubblewrap_with_its_own_build_directory(
         ],
     );
     assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!stderr.contains("cannot be used with"), "{stderr}");
+}
+
+#[test]
+fn compete_repeats_each_get_their_own_worktree_and_build_directory() {
+    let dir = compete_repo();
+    let outside = tempfile::tempdir().unwrap();
+    write_candidate(dir.path(), "right", "42");
+    write_candidate(dir.path(), "wrong", "41");
+    let command = format!(
+        "echo \"$PWD $CARGO_TARGET_DIR\" >> '{}/runs'; [ \"$(cat answer.txt)\" = 42 ]",
+        outside.path().display()
+    );
+    let output = beast(
+        dir.path(),
+        &[
+            "--json",
+            "compete",
+            "--repeat",
+            "3",
+            "--test-command",
+            &command,
+            "right.diff",
+            "wrong.diff",
+        ],
+    );
+    let report = json_of(&output);
+    assert_eq!(report["winner"], "right", "{report}");
+    let right =
+        report["ranking"].as_array().unwrap().iter().find(|r| r["name"] == "right").unwrap();
+    assert_eq!(right["runs"], 3, "{right}");
+    // The base, the right candidate three times, and the wrong one once: each in a worktree of its own.
+    let runs = std::fs::read_to_string(outside.path().join("runs")).unwrap();
+    let places: Vec<&str> = runs.lines().collect();
+    let worktrees: std::collections::BTreeSet<&str> =
+        places.iter().filter_map(|line| line.split(' ').next()).collect();
+    let builds: std::collections::BTreeSet<&str> =
+        places.iter().filter_map(|line| line.split(' ').nth(1)).collect();
+    assert_eq!((places.len(), worktrees.len(), builds.len()), (5, 5, 5), "{runs}");
+    for line in &places {
+        let (tree, build) = line.split_once(' ').unwrap();
+        assert_eq!(build, format!("{tree}/.compete-build"), "{runs}");
+    }
+}
+
+#[test]
+fn compete_in_landlock_refuses_a_write_outside_the_worktree_when_the_configuration_names_it() {
+    let helper = std::path::Path::new(env!("CARGO_BIN_EXE_beast"))
+        .parent()
+        .unwrap()
+        .join("beast-landlock-exec");
+    let usable = Command::new(&helper)
+        .args(["--check", "--write", "/tmp"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !usable {
+        println!(
+            "skipped: {} is missing or this kernel does not enforce Landlock",
+            helper.display()
+        );
+        return;
+    }
+    let dir = compete_repo();
+    let outside = tempfile::tempdir().unwrap();
+    write_candidate(dir.path(), "right", "42");
+    write_candidate(dir.path(), "wrong", "41");
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("sandbox = \"auto\""), "{text}");
+    std::fs::write(&config, text.replace("sandbox = \"auto\"", "sandbox = \"landlock\"")).unwrap();
+    // Reading /etc/passwd works only without bubblewrap's private root, so a
+    // verified candidate shows that this ran under Landlock; the write outside is refused.
+    let command = format!(
+        "[ -r /etc/passwd ] || exit 2; touch '{o}/escaped' 2>/dev/null && exit 3; \
+         echo built > made-here.txt; [ \"$(cat answer.txt)\" = 42 ]",
+        o = outside.path().display()
+    );
+    let output = beast(
+        dir.path(),
+        &[
+            "--json",
+            "compete",
+            "--repeat",
+            "2",
+            "--test-command",
+            &command,
+            "right.diff",
+            "wrong.diff",
+        ],
+    );
+    let report = json_of(&output);
+    assert_eq!(report["sandboxed"], true, "{report}");
+    assert_eq!(report["winner"], "right", "{report}");
+    assert!(!outside.path().join("escaped").exists(), "Landlock let a write escape");
+    // A write inside the worktree went to that worktree, not the primary checkout.
+    assert!(!dir.path().join("made-here.txt").exists());
+}
+
+#[test]
+fn compete_in_the_sandbox_can_run_the_host_cargo_and_node_and_build_a_crate() {
+    if !bubblewrap_works() {
+        return;
+    }
+    let installed = |tool: &str| {
+        Command::new(tool).arg("--version").output().is_ok_and(|output| output.status.success())
+    };
+    let (cargo, node) = (installed("cargo"), installed("node"));
+    if !cargo {
+        println!("skipped the cargo part: cargo is not installed here");
+    }
+    if !node {
+        println!("skipped the node part: node is not installed here");
+    }
+    if !cargo && !node {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"sandboxed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        "pub fn answer() -> i32 {\n    0\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn is_42() {\n        assert_eq!(super::answer(), 42);\n    }\n}\n",
+    )
+    .unwrap();
+    commit_all(dir.path(), "base");
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let patch = |name: &str, value: &str| {
+        std::fs::write(
+            dir.path().join(format!("{name}.diff")),
+            format!("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n pub fn answer() -> i32 {{\n-    0\n+    {value}\n }}\n"),
+        )
+        .unwrap();
+    };
+    patch("right", "42");
+    patch("wrong", "41");
+    let mut steps =
+        vec![format!("touch '{}/escaped' 2>/dev/null && exit 3", outside.path().display())];
+    if node {
+        steps.push("node --version > /dev/null || exit 4".into());
+    }
+    if cargo {
+        // A real build and test run, offline, writing only to the candidate's build directory.
+        steps.push("cargo --version > /dev/null || exit 5".into());
+        steps.push("cargo test --offline".into());
+    }
+    let command = steps.join("; ");
+    let output = beast(
+        dir.path(),
+        &[
+            "--json",
+            "compete",
+            "--sandbox",
+            "--repeat",
+            "2",
+            "--test-command",
+            &command,
+            "right.diff",
+            "wrong.diff",
+        ],
+    );
+    let report = json_of(&output);
+    assert_eq!(report["sandboxed"], true, "{report}");
+    if cargo {
+        assert_eq!(report["winner"], "right", "{report}");
+        let wrong =
+            report["ranking"].as_array().unwrap().iter().find(|r| r["name"] == "wrong").unwrap();
+        assert_eq!(wrong["exit_code"], 101, "the failing test fails the build: {wrong}");
+    } else {
+        // `node --version` is all that runs, so both candidates pass it.
+        assert!(
+            report["ranking"].as_array().unwrap().iter().all(|r| r["verified"] == true),
+            "{report}"
+        );
+    }
+    assert!(!outside.path().join("escaped").exists(), "the sandbox let a write escape");
+    // The primary checkout has no build output: it all went to the candidates' own directories.
+    assert!(!dir.path().join("target").exists());
+    assert!(!dir.path().join(".compete-build").exists());
 }
 
 #[test]

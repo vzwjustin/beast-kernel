@@ -197,6 +197,8 @@ pub struct SubmitOptions<'a> {
     pub task: String,
     pub script: Option<Vec<ScriptStep>>,
     pub contract: Option<String>,
+    /// Ask the worker to run the contract's commands in its filesystem sandbox.
+    pub sandbox: bool,
     pub secret: &'a Secret,
     pub allow_non_loopback: bool,
     pub ttl_secs: u64,
@@ -313,6 +315,7 @@ pub fn submit_job(store: &Store, options: &SubmitOptions<'_>) -> Result<SubmitRe
         task: options.task.clone(),
         script: options.script.clone(),
         contract: options.contract.clone(),
+        sandbox: options.sandbox,
         snapshot: BlobRef::of(&snapshot),
     };
     store.start_remote_job(&job_id, &worker.id, millis())?;

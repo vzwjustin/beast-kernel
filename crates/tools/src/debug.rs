@@ -1091,6 +1091,7 @@ int main(void) {\n\
             claims: HashMap::new(),
             network_isolation: network_isolation_available(),
             filesystem_sandbox: sandbox,
+            sandbox: Default::default(),
             shell_limits: ShellLimits::default(),
             stop: None,
         }

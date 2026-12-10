@@ -570,13 +570,18 @@ enum Commands {
         #[arg(long)]
         combine: bool,
         /// Run each test command inside the bubblewrap filesystem sandbox (the shell tool's
-        /// guarded path): only its worktree is writable and the network is cut. Refused, not run
-        /// unconfined, when bubblewrap cannot start. Not used with `--worker`.
-        #[arg(long, conflicts_with = "worker")]
+        /// guarded path): only its worktree is writable (plus its build directory inside it) and the
+        /// network is cut; the host's Rust and Node toolchains (`$CARGO_HOME` bin, registry and git,
+        /// `$RUSTUP_HOME`, the install prefix of `cargo`, `rustc`, `node`, `npm` on `PATH`) are readable
+        /// but not writable. Bubblewrap is used, or Landlock (through `beast-landlock-exec`) when
+        /// bubblewrap cannot start or `sandbox = "landlock"` is set in `.beast/config.toml`. Refused, not
+        /// run unconfined, when neither can. With `--worker` the worker is asked to sandbox the job.
+        #[arg(long)]
         sandbox: bool,
         /// Seconds one run of the test command may take before its process group is killed; the
-        /// run then counts as a failure. Not used with `--worker`.
-        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..), conflicts_with = "worker")]
+        /// run then counts as a failure. With `--worker` it is the contract command's `max_seconds`, which
+        /// the worker enforces.
+        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_secs: u64,
         /// Run the test command on this registered worker (see `beast workers`) instead of here.
         /// Each candidate is still applied here; its tree is sent to the worker as a job whose
@@ -2068,7 +2073,8 @@ fn compete_command(
                     worker: &worker,
                     secret: &secret,
                     allow_non_loopback,
-                    wait: std::time::Duration::from_secs(600),
+                    wait: std::time::Duration::from_secs(600)
+                        .max(options.timeout + std::time::Duration::from_secs(60)),
                 },
             )?
         }

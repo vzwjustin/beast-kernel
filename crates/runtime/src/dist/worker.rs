@@ -407,6 +407,13 @@ fn run_job(
     // The provider, model, budget and policy are the worker's.
     let mut config = shared.app.config.clone();
     config.workspace = work.display().to_string();
+    if spec.sandbox {
+        // The coordinator asked for confinement: only ever more than the
+        // worker's own setting. The contract's build and test commands need the
+        // toolchains, which the sandbox then mounts read-only.
+        config.filesystem_sandbox = true;
+        config.sandbox_toolchains = true;
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
