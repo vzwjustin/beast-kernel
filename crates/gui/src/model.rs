@@ -17,6 +17,7 @@ use crate::process::{Job, Output};
 use crate::remember;
 use crate::sessions::{self, Watch};
 use crate::subscriptions::{self, Record, Row, CATALOG, MOCK, UNAVAILABLE_STATUS};
+use crate::tools::{self, Command, Mode, Open};
 
 /// Characters kept in a text view. A longer output is cut and says so.
 const OUTPUT_LIMIT: usize = 512 * 1024;
@@ -178,6 +179,536 @@ pub fn describe_missing_beast() -> Human {
     )
 }
 
+/// `text` without terminal colour codes, which `beast`'s log lines carry on stderr.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+        } else if chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The message `beast` printed for a failure: its last `beast: ...` line, or the
+/// last line there is.
+fn first_error(err: &str) -> Option<String> {
+    let line = err
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("beast: "))
+        .or_else(|| err.lines().rev().find(|line| !line.trim().is_empty()))?;
+    let line = ["invalid input: ", "permission denied: ", "conflict: "]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(prefix))
+        .unwrap_or(line);
+    Some(line.chars().take(240).collect())
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn json_of(out: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(out.trim()).ok()
+}
+
+/// The length of the JSON array `out` is, or of `key` inside the JSON object it is.
+fn json_len(out: &str, key: Option<&str>) -> Option<usize> {
+    let value = json_of(out)?;
+    let value = match key {
+        Some(key) => value.get(key)?.clone(),
+        None => value,
+    };
+    value.as_array().map(Vec::len)
+}
+
+fn line_with<'a>(out: &'a str, start: &str) -> Option<&'a str> {
+    out.lines().find_map(|line| line.strip_prefix(start))
+}
+
+/// How a `beast` process that ran a tool ended, in a sentence for the person.
+/// `key` is the id of the mode that ran (see `tools`), or `more:<command>` for a
+/// command without a page. The exit code is what decides: 0 is the command's
+/// good answer, 1 is its "not clean" answer where it has one, and anything else
+/// is a refusal whose message is quoted. The raw output stays under Show details.
+#[must_use]
+pub fn describe_tool(key: &str, output: &Output) -> Human {
+    if output.launch_error.is_some() {
+        return Human::new(
+            Tone::Problem,
+            "Couldn't start beast",
+            Some("Show details has the reason. Check that the file still exists and can run."),
+        );
+    }
+    if output.cancelled() {
+        return Human::new(
+            Tone::Caution,
+            "Stopped: you cancelled it",
+            Some("Nothing more will happen. Run it again when you are ready."),
+        );
+    }
+    let (out, err) = (strip_ansi(&output.stdout), strip_ansi(&output.stderr));
+    let (out, err) = (out.trim(), err.trim());
+    match (output.status, output.signal) {
+        (Some(0), None) => tool_done(key, out),
+        (Some(1), None) => tool_exit_one(key, out, err),
+        (Some(code), None) => tool_refused(key, code, err),
+        _ => Human::new(
+            Tone::Problem,
+            "beast stopped unexpectedly",
+            Some("Show details has what it printed."),
+        ),
+    }
+}
+
+fn good(headline: &str, hint: Option<&str>) -> Human {
+    Human::new(Tone::Good, headline, hint)
+}
+
+fn caution(headline: &str, hint: Option<&str>) -> Human {
+    Human::new(Tone::Caution, headline, hint)
+}
+
+fn problem(headline: &str, hint: Option<&str>) -> Human {
+    Human::new(Tone::Problem, headline, hint)
+}
+
+/// A list that was printed as lines, with `skip` marking the lines that are notes.
+fn listed(out: &str, skip: impl Fn(&str) -> bool) -> Vec<&str> {
+    out.lines().map(str::trim).filter(|line| !line.is_empty() && !skip(line)).collect()
+}
+
+/// Exit 0.
+fn tool_done(key: &str, out: &str) -> Human {
+    let first = |line: &str| line.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    match key {
+        "code-search" => {
+            // A result starts with `path:line`; the line above them explains the ranking.
+            let hits = listed(out, |line| {
+                !line
+                    .split_whitespace()
+                    .next()
+                    .and_then(|place| place.rsplit_once(':'))
+                    .is_some_and(|(_, number)| number.parse::<u32>().is_ok())
+            });
+            match hits.first() {
+                None => caution(
+                    "Nothing matched those words",
+                    Some("Try other words from names or comments."),
+                ),
+                Some(best) => good(
+                    &format!("Found {}", count(hits.len(), "likely place", "likely places")),
+                    Some(&format!("Best match: {}", first(best))),
+                ),
+            }
+        }
+        "impact" => match json_len(out, None) {
+            Some(0) => good(
+                "No other file is affected",
+                Some("Nothing imports that file, as far as the index can tell."),
+            ),
+            Some(n) => {
+                good(&format!("A change there can affect {}", count(n, "file", "files")), None)
+            }
+            None => unreadable(),
+        },
+        "importers" => match json_len(out, None) {
+            Some(0) => good("No file imports it", None),
+            Some(n) => good(&format!("{} import it", count(n, "file", "files")), None),
+            None => unreadable(),
+        },
+        "definitions" => match json_len(out, None) {
+            Some(0) => caution("No definition has that name", Some("Names are matched exactly.")),
+            Some(n) => good(&format!("Defined in {}", count(n, "place", "places")), None),
+            None => unreadable(),
+        },
+        "cycles" => match json_len(out, None) {
+            Some(0) => good("No import cycles", None),
+            Some(n) => {
+                caution(&format!("Found {}", count(n, "import cycle", "import cycles")), None)
+            }
+            None => unreadable(),
+        },
+        "tests-for" => {
+            let tests = listed(out, |line| line.starts_with("note:"));
+            if tests.is_empty() {
+                caution(
+                    "No test is known to be affected",
+                    Some("The index goes by names. Run the whole suite to be sure."),
+                )
+            } else {
+                good(&format!("{} may be affected", count(tests.len(), "test", "tests")), None)
+            }
+        }
+        "callers" => {
+            let calls = listed(out, |_| false);
+            if calls.is_empty() {
+                caution("No call to that name is recorded", Some("The match is by name only."))
+            } else {
+                good(&format!("Called from {}", count(calls.len(), "place", "places")), None)
+            }
+        }
+        "genome-snapshot" => {
+            let value = json_of(out).unwrap_or_default();
+            let number =
+                |key: &str| value.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0);
+            good(
+                &format!(
+                    "Baseline saved: {}, {}",
+                    count(number("crates") as usize, "crate", "crates"),
+                    count(number("edges") as usize, "dependency", "dependencies")
+                ),
+                Some("Written to .beast/genome.json. Check for drift to compare against it later."),
+            )
+        }
+        "genome-drift" => good("No drift: the crates depend on each other as before", None),
+        "merge" if out.contains("clean and verified") => {
+            good("Clean merge, and the merged files passed the check", Some(MERGE_NOTE))
+        }
+        "merge" => good("Clean merge: no conflicts", Some(MERGE_NOTE)),
+        "conflicts" => {
+            let applied = out.lines().filter(|line| line.contains(": applies")).count();
+            good(
+                &format!("The {} apply together", count(applied, "diff", "diffs")),
+                Some("They touch different code. Applying cleanly is a text check, not a build."),
+            )
+        }
+        "intent" => {
+            let value = json_of(out).unwrap_or_default();
+            let versions = value.get("versions").and_then(|v| v.as_array()).map_or(0, Vec::len);
+            let outside = value
+                .pointer("/drift/outside_the_instructions")
+                .and_then(|v| v.as_array())
+                .map_or(0, Vec::len);
+            let headline = format!(
+                "The task has {}",
+                count(versions, "requirement version", "requirement versions")
+            );
+            if outside > 0 {
+                caution(
+                    &format!(
+                        "{headline}; {} no instruction points at",
+                        count(outside, "changed file", "changed files")
+                    ),
+                    Some("Show details lists them. This is advice, not a check."),
+                )
+            } else {
+                good(&headline, Some("No changed file lies outside what the instructions name."))
+            }
+        }
+        "intent-diff" => {
+            good("Compared the two versions", Some("Show details lists what was added or removed."))
+        }
+        "review" => {
+            let value = json_of(out).unwrap_or_default();
+            let files = value.get("files").and_then(|v| v.as_array()).map_or(0, Vec::len);
+            if files == 0 {
+                good("Nothing to review", Some("There is no change to look at."))
+            } else {
+                good(
+                    &format!(
+                        "No problem found in {}",
+                        count(files, "changed file", "changed files")
+                    ),
+                    None,
+                )
+            }
+        }
+        "compete" => {
+            let verified = out.lines().filter(|line| line.contains(": verified")).count();
+            let total = out.lines().filter(|line| line.starts_with("- ")).count();
+            match line_with(out, "winner: ") {
+                Some(name) => good(
+                    &format!("{name} came out on top"),
+                    Some(&format!("{verified} of {total} passed the test command. Nothing was applied to your files.")),
+                ),
+                None => caution("Finished, with no winner", Some("Show details has each candidate.")),
+            }
+        }
+        "bisect" => match line_with(out, "first bad commit: ") {
+            Some(commit) => good(
+                &format!("The first bad commit is {commit}"),
+                Some("Show details lists every commit that was tested."),
+            ),
+            None => caution(
+                "Finished, with no single commit named",
+                Some("Show details has what was tested."),
+            ),
+        },
+        "tasks-plan" => {
+            let summary = out.lines().next().unwrap_or("The graph is valid");
+            match line_with(out, "cannot run here: ") {
+                Some(reason) => caution(
+                    "The graph is valid but cannot run here",
+                    Some(&reason.chars().take(200).collect::<String>()),
+                ),
+                None => good("The graph is valid", Some(summary)),
+            }
+        }
+        "tasks-run" => good("Every task ended done", None),
+        "tasks-status" => good("Read the task graph's status", out.lines().next()),
+        "tasks-list" => match json_len(out, None) {
+            Some(0) => good("No tasks recorded yet", None),
+            Some(n) => good(&format!("{} recorded", count(n, "task", "tasks")), None),
+            None => unreadable(),
+        },
+        "workers-list" => match json_len(out, Some("workers")) {
+            Some(0) => good("No workers registered", Some("Register one from More commands.")),
+            Some(n) => good(&format!("{} registered", count(n, "worker", "workers")), None),
+            None => unreadable(),
+        },
+        "workers-jobs" => match json_len(out, Some("jobs")) {
+            Some(0) => good("No jobs were sent to workers", None),
+            Some(n) => good(&format!("{} sent to workers", count(n, "job was", "jobs were")), None),
+            None => unreadable(),
+        },
+        "bench-run" | "bench-compare" => {
+            match out.lines().find(|line| line.starts_with("pass rate")) {
+                Some(rate) => {
+                    let failed = key == "bench-run" && !rate.contains(" 0 failed");
+                    let headline = rate.split(';').next().unwrap_or(rate);
+                    let headline = format!("P{}", &headline[1..]);
+                    if failed {
+                        caution(&headline, Some("A suite can include a task that is meant to fail. Show details has each task."))
+                    } else {
+                        good(
+                            &headline,
+                            Some("Local suites only: this is not an outside benchmark score."),
+                        )
+                    }
+                }
+                None => caution(
+                    "Finished, with no pass rate printed",
+                    Some("Show details has the output."),
+                ),
+            }
+        }
+        "debug-script" => good("The script ran to the end", None),
+        "debug" => {
+            let value = json_of(out).unwrap_or_default();
+            let length = |key: &str| value.get(key).and_then(|v| v.as_array()).map_or(0, Vec::len);
+            let (unmet, errors) = (length("unmet_checks"), length("last_tool_errors"));
+            let verdict = value.get("verdict").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let headline = format!("The session ended with the verdict {verdict}");
+            let hint = format!(
+                "{}, {}.",
+                count(unmet, "check was not met", "checks were not met"),
+                count(errors, "tool error", "tool errors")
+            );
+            if unmet + errors > 0 {
+                caution(&headline, Some(&hint))
+            } else {
+                good(&headline, Some(&hint))
+            }
+        }
+        "sbom" => match json_len(out, Some("components")) {
+            Some(n) => good(
+                &format!("The bill of materials lists {}", count(n, "package", "packages")),
+                None,
+            ),
+            None => unreadable(),
+        },
+        "package" => {
+            let value = json_of(out).unwrap_or_default();
+            let files = value.get("files").and_then(|v| v.as_array()).map_or(0, Vec::len);
+            let hint = value.get("directory").and_then(|v| v.as_str()).map(|d| format!("In {d}"));
+            good(&format!("Wrote {}", count(files, "file", "files")), hint.as_deref())
+        }
+        "package-verify" => match json_len(out, Some("verified")) {
+            Some(n) => {
+                good(&format!("All {} match their checksums", count(n, "file", "files")), None)
+            }
+            None => unreadable(),
+        },
+        "ext-list" => {
+            let manifests = json_len(out, Some("manifests")).unwrap_or(0);
+            let keys = json_len(out, Some("trusted_keys")).unwrap_or(0);
+            good(
+                &format!(
+                    "{}, {}",
+                    count(manifests, "manifest", "manifests"),
+                    count(keys, "trusted key", "trusted keys")
+                ),
+                None,
+            )
+        }
+        "ext-verify" => good("The signature is good and trusted", None),
+        "lessons-list" | "lessons-find" => match json_len(out, None) {
+            Some(0) => good("No lessons", None),
+            Some(n) => good(&count(n, "lesson", "lessons"), None),
+            None => unreadable(),
+        },
+        "lessons-add" => {
+            let value = json_of(out).unwrap_or_default();
+            let word = value.get("signature").and_then(|v| v.as_str()).unwrap_or("its key word");
+            good(
+                "Lesson saved",
+                Some(&format!("Tasks that mention \"{word}\" will get it in their context.")),
+            )
+        }
+        other => {
+            let command = other.strip_prefix("more:").unwrap_or(other);
+            good(&format!("beast {command} finished"), Some("Show details has what it printed."))
+        }
+    }
+}
+
+const MERGE_NOTE: &str =
+    "Your checkout was not touched. The diff to apply is under Show details. A clean merge is not proof the code builds.";
+
+fn unreadable() -> Human {
+    caution(
+        "Finished, but the answer was not in the form expected",
+        Some("Show details has what beast printed."),
+    )
+}
+
+/// Exit 1: for these commands it is an answer, not a crash.
+fn tool_exit_one(key: &str, out: &str, err: &str) -> Human {
+    match key {
+        "merge" => {
+            if let Some(conflicts) = out.lines().find_map(|line| {
+                line.split_once(" conflict(s)")
+                    .and_then(|(head, _)| head.rsplit(' ').next())
+                    .filter(|n| n.parse::<u32>().is_ok())
+            }) {
+                problem(
+                    &format!("{conflicts} conflict(s): both sides changed the same code"),
+                    Some("Show details names each file and function. Nothing was changed in your checkout."),
+                )
+            } else if out.contains("merged tree check: failed") {
+                problem(
+                    "No conflicts, but the merged files failed the check",
+                    Some("Show details has the command's output."),
+                )
+            } else if out.contains("merged tree check: unchecked") {
+                caution(
+                    "No conflicts, but nothing could check the merged files",
+                    Some("Give a test command, or add contracts under contracts/protected."),
+                )
+            } else {
+                problem(
+                    "The merge did not finish clean",
+                    Some("Show details has what beast printed."),
+                )
+            }
+        }
+        "conflicts" => {
+            if let Some(line) = out.lines().find(|line| line.contains("does not apply")) {
+                problem(
+                    "A diff does not apply after the earlier ones",
+                    Some(line.trim_start_matches("- ")),
+                )
+            } else if let Some(line) = line_with(out, "overlap: ") {
+                problem("Two diffs change the same code", Some(line))
+            } else {
+                problem("The diffs do not combine cleanly", Some("Show details says why."))
+            }
+        }
+        "review" => {
+            let value = json_of(out).unwrap_or_default();
+            let found: Vec<&str> = [
+                ("protected_paths", "protected paths"),
+                ("weakened_tests", "weakened tests"),
+                ("boundary_violations", "crate boundaries"),
+                ("added_stubs", "stubs"),
+                ("hardcoded_test_values", "hard-coded test values"),
+            ]
+            .iter()
+            .filter(|(key, _)| {
+                value.get(key).and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty())
+            })
+            .map(|(_, name)| *name)
+            .collect();
+            problem(
+                "The change has a blocking problem",
+                Some(&if found.is_empty() {
+                    "Show details says which.".to_string()
+                } else {
+                    format!("It touches: {}.", found.join(", "))
+                }),
+            )
+        }
+        "compete" => problem(
+            "No candidate passed the test command",
+            Some("Show details has each candidate's result. Nothing was applied to your files."),
+        ),
+        "bisect" => caution(
+            "No single breaking commit was found",
+            Some(
+                out.lines()
+                    .find(|line| line.starts_with("the "))
+                    .unwrap_or("Show details says why."),
+            ),
+        ),
+        "genome-drift" => problem(
+            &format!(
+                "Drift: {}",
+                line_with(out, "genome: drift, ").unwrap_or("the crate graph changed")
+            ),
+            Some("Show details lists each added or removed dependency."),
+        ),
+        "tasks-run" => {
+            problem("Not every task ended done", Some("Show details has each task's state."))
+        }
+        "debug-script" => problem(
+            "The script stopped at a failing line",
+            Some(
+                out.lines()
+                    .find(|line| line.starts_with("[FAILED]"))
+                    .unwrap_or("Show details says which."),
+            ),
+        ),
+        "ext-verify" => {
+            let state = json_of(out)
+                .and_then(|v| v.get("state").and_then(|s| s.as_str().map(String::from)));
+            problem(
+                &format!(
+                    "Not trusted: the manifest is {}",
+                    state.as_deref().unwrap_or("not verified")
+                ),
+                Some("A manifest needs a good signature from a key in the trust list."),
+            )
+        }
+        "package-verify" => {
+            problem("A file does not match its checksum", Some("Show details names it."))
+        }
+        "bench-run" => {
+            caution("A run failed, as you asked to be told", Some("Show details has each task."))
+        }
+        _ => problem(
+            "beast reported a problem",
+            Some(&first_error(err).unwrap_or_else(|| "Show details has what it printed.".into())),
+        ),
+    }
+}
+
+/// Exit 2 and up: beast refused or could not do it. Its own message is the hint.
+fn tool_refused(key: &str, code: i32, err: &str) -> Human {
+    let message = first_error(err);
+    if key == "genome-snapshot" && err.contains("already holds a baseline") {
+        return caution(
+            "A baseline already exists",
+            Some("Tick \"Replace the existing baseline\" to overwrite it, or check for drift instead."),
+        );
+    }
+    let headline = match code {
+        2 => "beast could not use what was entered".to_string(),
+        3 => "A safety rule refused it".to_string(),
+        _ => format!("beast stopped with exit {code}"),
+    };
+    problem(&headline, Some(&message.unwrap_or_else(|| "Show details has what it printed.".into())))
+}
+
 /// One or two words for a session's stored status, for the list.
 #[must_use]
 pub fn status_word(status: &str) -> &str {
@@ -238,6 +769,27 @@ enum Kind {
     Subscriptions,
     Connect,
     Run,
+    /// A page of the sidebar's tools, or a command from More commands.
+    Tool,
+}
+
+/// What one run of a tool shows: the command, its output so far, and, once it
+/// ended, the sentence for it.
+#[derive(Clone, Debug)]
+pub struct ToolRun {
+    /// The mode id, or `more:<command>`.
+    pub key: String,
+    /// The command line, for the details.
+    pub command: String,
+    pub text: String,
+    pub human: Option<Human>,
+}
+
+impl ToolRun {
+    #[must_use]
+    pub fn running(&self) -> bool {
+        self.human.is_none()
+    }
 }
 
 pub struct Model {
@@ -270,6 +822,21 @@ pub struct Model {
     pub pending_task: Option<String>,
     /// What the last finished run's process says in plain words, when its exit was not ordinary.
     pub run_status: Option<Human>,
+    /// The tool page that replaces the conversation, when one is open.
+    pub open: Option<Open>,
+    /// Which mode of the open tool is selected.
+    pub tool_mode: usize,
+    /// Why the last Run was refused, or what the file dialog said.
+    pub tool_note: Option<String>,
+    /// The free-text arguments line of a command from More commands.
+    pub more_args: String,
+    /// `beast <command> --help`, by command, once read.
+    pub more_help: HashMap<String, String>,
+    /// Every command `beast --help` lists, once read.
+    pub commands: Vec<Command>,
+    pub commands_note: Option<String>,
+    /// The latest tool run, shown on the page of the tool that ran it.
+    pub tool_run: Option<ToolRun>,
     /// False while the folder is only the current directory, which nobody picked.
     folder_chosen: bool,
     /// Whether a task has been run from this window.
@@ -277,6 +844,12 @@ pub struct Model {
     /// How many events the Changes panel last looked at, or `usize::MAX` to look again.
     git_seen: usize,
     git_checked: Option<Instant>,
+    /// What was typed into each tool form, by mode id.
+    forms: HashMap<&'static str, Vec<String>>,
+    /// The field a file dialog was opened for: its mode id and index.
+    field_target: Option<(&'static str, usize)>,
+    commands_job: Option<Job>,
+    help_job: Option<(String, Job)>,
     picker: Picker,
     /// Where the last workspace is kept, or `None` to remember nothing.
     config_dir: Option<PathBuf>,
@@ -318,6 +891,18 @@ impl Model {
             git_seen: usize::MAX,
             git_checked: None,
             run_status: None,
+            open: None,
+            tool_mode: 0,
+            tool_note: None,
+            more_args: String::new(),
+            more_help: HashMap::new(),
+            commands: Vec::new(),
+            commands_note: None,
+            tool_run: None,
+            forms: HashMap::new(),
+            field_target: None,
+            commands_job: None,
+            help_job: None,
             folder_chosen: true,
             ran: false,
             picker: Picker::default(),
@@ -369,6 +954,7 @@ impl Model {
         }
         if self.beast().is_some() {
             self.load_subscriptions();
+            self.load_commands();
         }
         self.refresh_sessions();
         if self.folder_chosen {
@@ -399,6 +985,7 @@ impl Model {
             self.subscription_output.clear();
         } else {
             self.load_subscriptions();
+            self.load_commands();
         }
     }
 
@@ -420,6 +1007,7 @@ impl Model {
         self.sessions.clear();
         self.titles.clear();
         self.pending_task = None;
+        self.tool_run = None;
         self.changes = Changes::default();
         self.git_seen = usize::MAX;
         self.refresh_sessions();
@@ -443,9 +1031,174 @@ impl Model {
         self.picker.is_open()
     }
 
+    /// Show a tool's page in place of the conversation.
+    pub fn open_tool(&mut self, open: Open) {
+        self.tool_mode = 0;
+        self.tool_note = None;
+        if let Open::More(name) = &open {
+            self.load_help(name);
+        }
+        self.open = Some(open);
+    }
+
+    /// Read `beast --help` for the list of commands. The reads of `--help` run
+    /// beside the main job, so a task that is running is not stopped by them.
+    pub fn load_commands(&mut self) {
+        let Some(binary) = self.located.path.clone() else { return };
+        self.commands_note = None;
+        self.commands_job = Some(Job::spawn(&binary, &["--help".to_string()], &self.workspace));
+    }
+
+    /// Read `beast <command> --help` unless it is read already.
+    fn load_help(&mut self, name: &str) {
+        let Some(binary) = self.located.path.clone() else { return };
+        if self.more_help.contains_key(name) {
+            return;
+        }
+        let args = [name.to_string(), "--help".to_string()];
+        self.help_job = Some((name.to_string(), Job::spawn(&binary, &args, &self.workspace)));
+    }
+
+    fn poll_probes(&mut self) {
+        if self.commands_job.as_ref().is_some_and(Job::is_finished) {
+            if let Some(job) = self.commands_job.take() {
+                let output = job.snapshot();
+                self.commands = tools::parse_commands(&output.stdout);
+                if self.commands.is_empty() {
+                    self.commands_note = Some(
+                        "beast --help did not list any commands, so More commands is empty.".into(),
+                    );
+                }
+            }
+        }
+        if self.help_job.as_ref().is_some_and(|(_, job)| job.is_finished()) {
+            if let Some((name, job)) = self.help_job.take() {
+                let output = job.snapshot();
+                let text = strip_ansi(&format!("{}\n{}", output.stdout, output.stderr));
+                self.more_help.insert(name, text.trim().to_string());
+            }
+        }
+    }
+
+    /// The commands with no curated page, for the More commands group.
+    #[must_use]
+    pub fn more_commands(&self) -> Vec<Command> {
+        tools::fallback_commands(&self.commands)
+    }
+
+    /// What is typed into the form of `mode`, created with its defaults.
+    pub fn form(&mut self, mode: &'static Mode) -> &mut Vec<String> {
+        let open_session = self.selected_session.clone();
+        self.forms.entry(mode.id).or_insert_with(|| tools::defaults(mode, open_session.as_deref()))
+    }
+
+    /// Why Run is off for a tool, or `None` when it may run.
+    #[must_use]
+    pub fn tool_block_reason(&self) -> Option<String> {
+        if self.beast().is_none() {
+            return Some("This needs the beast binary.".into());
+        }
+        self.job.is_some().then(|| "BEAST is busy. Wait for it to finish, or press Stop.".into())
+    }
+
+    /// Run the command a tool form builds. A form that is not filled in is not run.
+    pub fn run_tool(&mut self, mode: &'static Mode) {
+        if self.tool_block_reason().is_some() {
+            return;
+        }
+        let values = self.form(mode).clone();
+        match tools::argv(&self.workspace, mode, &values) {
+            Ok(args) => self.start_tool(mode.id.to_string(), &args),
+            Err(note) => self.tool_note = Some(note),
+        }
+    }
+
+    /// The command a tool form would run now, or `None` while the form is not complete.
+    pub fn tool_command(&mut self, mode: &'static Mode) -> Option<String> {
+        let values = self.form(mode).clone();
+        let args = tools::argv(&self.workspace, mode, &values).ok()?;
+        Some(preview(&self.located, &args))
+    }
+
+    /// The command the open More commands page would run now.
+    #[must_use]
+    pub fn more_command(&self) -> Option<String> {
+        let Some(Open::More(name)) = &self.open else { return None };
+        let words = tools::split_words(&self.more_args).ok()?;
+        let mut args = self.global();
+        args.push(name.clone());
+        args.extend(words);
+        Some(preview(&self.located, &args))
+    }
+
+    /// Run the open More commands page: the command, then the arguments line.
+    pub fn run_more(&mut self) {
+        let Some(Open::More(name)) = self.open.clone() else { return };
+        if self.tool_block_reason().is_some() {
+            return;
+        }
+        match tools::split_words(&self.more_args) {
+            Ok(words) => {
+                let mut args = self.global();
+                args.push(name.clone());
+                args.extend(words);
+                self.start_tool(format!("more:{name}"), &args);
+            }
+            Err(note) => self.tool_note = Some(note),
+        }
+    }
+
+    fn start_tool(&mut self, key: String, args: &[String]) {
+        self.tool_note = None;
+        self.tool_run = Some(ToolRun {
+            key,
+            command: preview(&self.located, args),
+            text: "Waiting for beast output…".into(),
+            human: None,
+        });
+        self.begin(Kind::Tool, args);
+    }
+
+    /// Open a dialog for a field of a form. Its answer is written into the field.
+    pub fn browse_field(&mut self, mode: &'static Mode, index: usize) {
+        if self.picker.is_open() {
+            return;
+        }
+        self.tool_note = None;
+        self.field_target = Some((mode.id, index));
+        match mode.fields.get(index).map(|field| field.kind) {
+            Some(tools::Kind::Dir) => self.picker.open(&self.workspace),
+            _ => self.picker.open_file(&self.workspace),
+        }
+    }
+
+    fn fill_field(&mut self, path: &std::path::Path) {
+        let Some((id, index)) = self.field_target.take() else { return };
+        let Some(mode) = tools::mode_by_id(id) else { return };
+        let shown = tools::display_path(&self.workspace, path);
+        let kind = mode.fields.get(index).map(|field| field.kind);
+        let values = self.form(mode);
+        if let Some(value) = values.get_mut(index) {
+            if matches!(kind, Some(tools::Kind::Files(_))) && !value.trim().is_empty() {
+                value.truncate(value.trim_end().len());
+                value.push('\n');
+                value.push_str(&shown);
+            } else {
+                *value = shown;
+            }
+        }
+    }
+
     fn poll_picker(&mut self) {
         match self.picker.poll() {
             Pick::Waiting => {}
+            Pick::Nothing if self.field_target.is_some() => {
+                self.tool_note = Some(
+                    "No file was chosen. Either the dialog was cancelled, or this desktop has no \
+                     file-chooser portal and no zenity to show it. Type the path instead."
+                        .into(),
+                );
+            }
             Pick::Nothing => {
                 self.workspace_message = Some(
                     "No folder was chosen. Either the dialog was cancelled, or this desktop has \
@@ -453,7 +1206,15 @@ impl Model {
                         .into(),
                 );
             }
+            Pick::File(path) | Pick::Folder(path) if self.field_target.is_some() => {
+                self.fill_field(&path);
+            }
             Pick::Folder(path) => self.use_folder(path),
+            Pick::File(_) => {}
+        }
+        // A dialog that answered nothing for a form field says so on the form.
+        if self.field_target.is_some() && !self.picker.is_open() {
+            self.field_target = None;
         }
     }
 
@@ -470,6 +1231,7 @@ impl Model {
             Kind::Subscriptions => "Reading subscriptions…",
             Kind::Connect => "Running beast connect…",
             Kind::Run => "Running beast run…",
+            Kind::Tool => "Running a tool…",
         })
     }
 
@@ -595,6 +1357,7 @@ impl Model {
 
     /// Start from an empty reply_items. The sessions stay in the list.
     pub fn new_task(&mut self) {
+        self.open = None;
         self.selected_session = None;
         self.watch = None;
         self.watch_note = None;
@@ -794,6 +1557,7 @@ impl Model {
 
     /// Follow `id` read-only. A session that has ended shows all its events at once.
     pub fn select_session(&mut self, id: &str) {
+        self.open = None;
         self.selected_session = Some(id.to_string());
         self.watch_note = None;
         self.pending_task = None;
@@ -820,7 +1584,11 @@ impl Model {
         if self.last_refresh.is_none_or(|at| at.elapsed() >= SESSION_REFRESH) {
             self.refresh_sessions();
         }
-        let mut live = self.job.is_some() || self.picker.is_open();
+        self.poll_probes();
+        let mut live = self.job.is_some()
+            || self.picker.is_open()
+            || self.commands_job.is_some()
+            || self.help_job.is_some();
         if let Some(watch) = &mut self.watch {
             if !watch.state.ended {
                 match watch.poll() {
@@ -863,6 +1631,21 @@ impl Model {
             Kind::Subscriptions => {
                 if finished {
                     self.apply_subscriptions(&output);
+                }
+            }
+            Kind::Tool => {
+                if let Some(run) = &mut self.tool_run {
+                    let clean = Output {
+                        stdout: strip_ansi(&output.stdout),
+                        stderr: strip_ansi(&output.stderr),
+                        ..output.clone()
+                    };
+                    if finished {
+                        run.text = final_text(&clean);
+                        run.human = Some(describe_tool(&run.key, &clean));
+                    } else {
+                        run.text = live_text(&clean);
+                    }
                 }
             }
         }
@@ -1762,6 +2545,237 @@ mod tests {
         ] {
             assert_eq!(status_word(status), word);
         }
+    }
+
+    fn finished(status: i32, stdout: &str, stderr: &str) -> Output {
+        Output {
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            status: Some(status),
+            ..Output::default()
+        }
+    }
+
+    /// Output as the real `beast` printed it on a small repository: one row per tool and outcome.
+    #[allow(clippy::type_complexity)]
+    fn tool_cases() -> Vec<(&'static str, i32, &'static str, &'static str, Tone, &'static str)> {
+        const REFUSED: &str = "\u{1b}[2m2026-12-10T03:16Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m beast: invalid input: nope\nbeast: invalid input: no such file\n";
+        let ok = Tone::Good;
+        let hmm = Tone::Caution;
+        let bad = Tone::Problem;
+        let mut rows = vec![
+            ("code-search", 0, "lexical word match over symbol names (not semantic search); each line shows its score parts\nsrc/lib.rs:5 retry_with_backoff (fn) score 5.13 = name 5.13\nsrc/lib.rs:1 add (fn) score 0.7 = x\n", "", ok, "Found 2 likely places"),
+            ("code-search", 0, "lexical word match over symbol names (not semantic search); each line shows its score parts\n", "", hmm, "Nothing matched"),
+            ("code-search", 2, "", "beast: invalid input: empty task\n", bad, "could not use"),
+            ("impact", 0, "[\n  \"a.rs\",\n  \"b.rs\"\n]", "", ok, "can affect 2 files"),
+            ("impact", 0, "[]", "", ok, "No other file is affected"),
+            ("impact", 2, "", REFUSED, bad, "could not use"),
+            ("importers", 0, "[\"a.rs\"]", "", ok, "1 file import it"),
+            ("importers", 0, "[]", "", ok, "No file imports it"),
+            ("definitions", 0, "[\"src/lib.rs:1 add\"]", "", ok, "Defined in 1 place"),
+            ("definitions", 0, "[]", "", hmm, "No definition"),
+            ("cycles", 0, "[]", "", ok, "No import cycles"),
+            ("cycles", 0, "[[\"a\",\"b\"]]", "", hmm, "Found 1 import cycle"),
+            ("tests-for", 0, "note: static, name-based\nsrc/lib.rs:17 adds  [direct] in changed file src/lib.rs\n", "", ok, "1 test may be affected"),
+            ("tests-for", 0, "note: static, name-based\n", "", hmm, "No test is known"),
+            ("callers", 0, "src/lib.rs:6 add\nsrc/lib.rs:18 add\n", "", ok, "Called from 2 places"),
+            ("callers", 0, "", "", hmm, "No call"),
+            ("genome-snapshot", 0, "{\"crates\": 2, \"edges\": 1}", "", ok, "Baseline saved: 2 crates, 1 dependency"),
+            ("genome-snapshot", 8, "", "beast: conflict: .beast/genome.json already holds a baseline; keep it, or pass --overwrite\n", hmm, "baseline already exists"),
+            ("genome-snapshot", 2, "", "beast: invalid input: no crate with a [package] name\n", bad, "could not use"),
+            ("genome-drift", 0, "genome: no drift\n", "", ok, "No drift"),
+            ("genome-drift", 1, "genome: drift, 1 added edge(s) (0 forbidden), 0 removed edge(s)\nedge added: b -> a (normal)\n", "", bad, "Drift: 1 added edge(s)"),
+            ("merge", 0, "- src/lib.rs: merged\nclean; merged tree abc\n", "", ok, "Clean merge: no conflicts"),
+            ("merge", 0, "- src/lib.rs: merged\nmerged tree check: verified: ok\nclean and verified; merged tree abc\n", "", ok, "passed the check"),
+            ("merge", 1, "- src/lib.rs: conflict\n1 conflict(s); files with a conflict are left as ours has them\n", "", bad, "1 conflict(s)"),
+            ("merge", 1, "merged tree check: failed: exit 1\n", "", bad, "failed the check"),
+            ("merge", 1, "merged tree check: unchecked: nothing to run\n", "", hmm, "nothing could check"),
+            ("merge", 2, "", "beast: invalid input: bad revision 'nope'\n", bad, "could not use"),
+            ("conflicts", 0, "- left: applies (src/lib.rs:sub)\n- right: applies (src/lib.rs:add)\nclean\n", "", ok, "2 diffs apply together"),
+            ("conflicts", 1, "- right: applies\n- clash: does not apply after the earlier ones: hunk context\noverlap: right and clash both touch src/lib.rs:add\nnot clean\n", "", bad, "does not apply"),
+            ("conflicts", 1, "- a: applies\n- b: applies\noverlap: a and b both touch x.rs:f\nnot clean\n", "", bad, "same code"),
+            ("intent", 0, "{\"versions\": [{\"version\": 1}], \"drift\": {\"outside_the_instructions\": []}}", "", ok, "1 requirement version"),
+            ("intent", 0, "{\"versions\": [{}, {}], \"drift\": {\"outside_the_instructions\": [\"a.rs\"]}}", "", hmm, "1 changed file no instruction"),
+            ("intent", 2, "", "beast: invalid input: intent needs a session id\n", bad, "could not use"),
+            ("intent-diff", 0, "{}", "", ok, "Compared the two versions"),
+            ("review", 0, "{\"files\": [\"a.rs\"], \"blocking\": false}", "", ok, "No problem found in 1 changed file"),
+            ("review", 0, "{\"files\": [], \"blocking\": false}", "", ok, "Nothing to review"),
+            ("review", 1, "{\"files\": [\"a.rs\"], \"blocking\": true, \"weakened_tests\": [\"t\"]}", "", bad, "blocking problem"),
+            ("compete", 0, "- left: verified (+1 -1)\n- right: verified (+1 -1)\nwinner: left\n", "", ok, "left came out on top"),
+            ("compete", 1, "- left: exit Some(1)\nno candidate was verified\n", "", bad, "No candidate passed"),
+            ("bisect", 0, "range: 5 commit(s)\nfirst bad commit: 12c251cdc3b0 breaks\n", "", ok, "first bad commit is 12c251cdc3b0 breaks"),
+            ("bisect", 1, "range: 1 commit\nthe test command does not fail at the bad revision\n", "", hmm, "No single breaking commit"),
+            ("tasks-plan", 0, "2 tasks on 2 levels\nlevel 0:\n", "", ok, "The graph is valid"),
+            ("tasks-plan", 0, "2 tasks on 2 levels\ncannot run here: spawn_agent is not available\n", "", hmm, "cannot run here"),
+            ("tasks-plan", 2, "", "beast: invalid input: task graph: TOML parse error\n", bad, "could not use"),
+            ("tasks-run", 0, "done\n", "", ok, "Every task ended done"),
+            ("tasks-run", 1, "a: failed\n", "", bad, "Not every task"),
+            ("tasks-run", 3, "", "beast: permission denied: spawn_agent is not available\n", bad, "safety rule"),
+            ("tasks-status", 0, "a: done\n", "", ok, "task graph's status"),
+            ("tasks-list", 0, "[]", "", ok, "No tasks recorded"),
+            ("tasks-list", 0, "[{}, {}]", "", ok, "2 tasks recorded"),
+            ("workers-list", 0, "{\"workers\": []}", "", ok, "No workers registered"),
+            ("workers-list", 0, "{\"workers\": [{}]}", "", ok, "1 worker registered"),
+            ("workers-jobs", 0, "{\"jobs\": []}", "", ok, "No jobs"),
+            ("workers-jobs", 0, "{\"jobs\": [{}, {}]}", "", ok, "2 jobs were sent"),
+            ("bench-run", 0, "pass rate 100.0% (3 passed, 0 failed, 0 errored of 3); a pass is the verified verdict only\n", "", ok, "Pass rate 100.0% (3 passed, 0 failed"),
+            ("bench-run", 0, "pass rate 66.7% (2 passed, 1 failed, 0 errored of 3); a pass is\n", "", hmm, "Pass rate 66.7%"),
+            ("bench-run", 1, "pass rate 66.7%\n", "", hmm, "A run failed"),
+            ("bench-compare", 0, "pass rate 66.7% -> 66.7% (+0.0 points)\n", "", ok, "Pass rate 66.7% -> 66.7%"),
+            ("debug-script", 0, "debug script passed\n", "", ok, "ran to the end"),
+            ("debug-script", 1, "[FAILED] line 1: launch ./nope\n    debug start: not a file\ndebug script failed\n", "", bad, "failing line"),
+            ("debug", 0, "{\"verdict\": \"incomplete\", \"unmet_checks\": [], \"last_tool_errors\": []}", "", ok, "verdict incomplete"),
+            ("debug", 0, "{\"verdict\": \"rejected\", \"unmet_checks\": [\"a\"], \"last_tool_errors\": []}", "", hmm, "verdict rejected"),
+            ("sbom", 0, "{\"components\": [{}, {}, {}]}", "", ok, "lists 3 packages"),
+            ("sbom", 2, "", "beast: invalid input: no Cargo.lock\n", bad, "could not use"),
+            ("package", 0, "{\"directory\": \"/w/dist\", \"files\": [{}, {}, {}]}", "", ok, "Wrote 3 files"),
+            ("package-verify", 0, "{\"verified\": [{}, {}]}", "", ok, "All 2 files match"),
+            ("package-verify", 1, "mismatch", "", bad, "does not match"),
+            ("ext-list", 0, "{\"manifests\": [], \"trusted_keys\": [{}]}", "", ok, "0 manifests, 1 trusted key"),
+            ("ext-verify", 0, "{\"state\": \"trusted\"}", "", ok, "good and trusted"),
+            ("ext-verify", 1, "{\"state\": \"unsigned\"}", "", bad, "manifest is unsigned"),
+            ("lessons-list", 0, "[]", "", ok, "No lessons"),
+            ("lessons-find", 0, "[{}]", "", ok, "1 lesson"),
+            ("lessons-add", 0, "{\"signature\": \"backoff\"}", "", ok, "Lesson saved"),
+            ("more:search", 0, "src/lib.rs:1:pub fn add\n", "", ok, "beast search finished"),
+            ("more:search", 2, "", "beast: invalid input: an empty query is rejected\n", bad, "could not use"),
+            ("more:graph", 9, "", "", bad, "exit 9"),
+        ];
+        // Every tool can also be refused with exit 2 and its own message.
+        for key in [
+            "importers",
+            "definitions",
+            "cycles",
+            "tests-for",
+            "callers",
+            "genome-drift",
+            "conflicts",
+            "review",
+            "compete",
+            "bisect",
+            "tasks-status",
+            "tasks-list",
+            "workers-list",
+            "workers-jobs",
+            "bench-run",
+            "bench-compare",
+            "debug-script",
+            "debug",
+            "package",
+            "package-verify",
+            "ext-list",
+            "ext-verify",
+            "lessons-list",
+            "lessons-find",
+            "lessons-add",
+            "intent-diff",
+            "tasks-run",
+        ] {
+            rows.push((key, 2, "", REFUSED, bad, "could not use"));
+        }
+        rows
+    }
+
+    #[test]
+    fn every_tool_says_what_each_outcome_means() {
+        for (key, status, out, err, tone, headline) in tool_cases() {
+            let human = describe_tool(key, &finished(status, out, err));
+            assert!(
+                human.headline.contains(headline),
+                "{key} exit {status}: wanted \"{headline}\", got \"{}\"",
+                human.headline
+            );
+            assert_eq!(human.tone, tone, "{key} exit {status}: {}", human.headline);
+        }
+    }
+
+    #[test]
+    fn every_tool_mode_has_a_success_row_and_a_failure_row() {
+        let cases = tool_cases();
+        for tool in crate::tools::all_tools() {
+            for mode in tool.modes {
+                let rows: Vec<_> = cases.iter().filter(|case| case.0 == mode.id).collect();
+                assert!(rows.iter().any(|c| c.1 == 0), "{} has no success row", mode.id);
+                // A failure row is one that is not a plain good answer: exit 1 or more, or a caution.
+                assert!(
+                    rows.iter().any(|c| c.1 != 0 || c.4 != Tone::Good),
+                    "{} has no failure row",
+                    mode.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_quotes_beasts_own_message_without_colour_codes() {
+        let human = describe_tool(
+            "sbom",
+            &finished(
+                2,
+                "",
+                "\u{1b}[2m2026\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m beast: invalid input: x\nbeast: invalid input: no Cargo.lock in /w\n",
+            ),
+        );
+        assert_eq!(human.hint.as_deref(), Some("no Cargo.lock in /w"));
+        assert_eq!(strip_ansi("\u{1b}[2mdim\u{1b}[0m text"), "dim text");
+    }
+
+    #[test]
+    fn a_tool_that_did_not_start_was_cancelled_or_crashed_is_not_read_as_an_answer() {
+        let launch = Output { launch_error: Some("No such file".into()), ..Output::default() };
+        assert_eq!(describe_tool("sbom", &launch).headline, "Couldn't start beast");
+        let cancelled = Output { signal: Some(15), ..Output::default() };
+        let human = describe_tool("sbom", &cancelled);
+        assert_eq!(
+            (human.tone, human.headline.as_str()),
+            (Tone::Caution, "Stopped: you cancelled it")
+        );
+        let crashed = Output { signal: Some(11), ..Output::default() };
+        assert_eq!(describe_tool("merge", &crashed).headline, "beast stopped unexpectedly");
+        // A non-zero exit is never read as success, whatever the tool prints.
+        let human = describe_tool("sbom", &finished(1, "{\"components\": []}", ""));
+        assert_eq!(human.tone, Tone::Problem);
+    }
+
+    #[test]
+    fn a_tool_streams_runs_and_stops_through_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("beast");
+        std::fs::write(&script, "#!/bin/sh\necho started\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let located = Located { path: Some(script), ..Located::default() };
+        let mut model = Model::new(dir.path().to_path_buf(), located);
+        let mode = crate::tools::mode_by_id("sbom").unwrap();
+        // A form that is not filled in is not run, and says what is missing.
+        let callers = crate::tools::mode_by_id("callers").unwrap();
+        model.run_tool(callers);
+        assert_eq!(model.tool_note.as_deref(), Some("Name is needed."));
+        assert!(model.tool_run.is_none());
+        model.run_tool(mode);
+        assert!(model.tool_block_reason().is_some(), "a second run waits for the first");
+        let start = Instant::now();
+        while !model.tool_run.as_ref().is_some_and(|run| run.text.contains("started")) {
+            assert!(start.elapsed() < Duration::from_secs(20), "no output streamed");
+            model.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(model.tool_run.as_ref().unwrap().running());
+        model.cancel();
+        while model.tool_run.as_ref().unwrap().running() {
+            assert!(start.elapsed() < Duration::from_secs(20), "Stop did not end it");
+            model.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let run = model.tool_run.as_ref().unwrap();
+        assert_eq!(run.human.as_ref().unwrap().headline, "Stopped: you cancelled it");
+        assert!(run.command.contains("sbom"), "{}", run.command);
+        assert!(model.tool_block_reason().is_none());
+        // Opening a session or a new task leaves the tool page.
+        model.open_tool(crate::tools::Open::Tool(&crate::tools::GROUPS[4].tools[0]));
+        assert!(model.open.is_some());
+        model.new_task();
+        assert!(model.open.is_none());
     }
 
     #[test]
