@@ -86,6 +86,17 @@
 //! first place) and 3.0 (+.027); a doc boost of 4.0 (MRR +.002 over 2.5, and
 //! the comment then outweighs the name).
 //!
+//! Tried later and not kept (train split only, both corpora, measured with the
+//! scorer otherwise unchanged): joining adjacent name or path words into one
+//! term (`file_system` also gives `filesystem`) lowered train MRR by .009 on
+//! `semver` and .012 here; splitting an unknown query word into two known words,
+//! and joining two adjacent query words, moved nothing here and lowered `semver`
+//! train MRR by .003; a half-weight synonym list of 13 groups lifted this
+//! repository's train hit@10 by one query (.611 to .667) and MRR by .005, all of
+//! it from the `secret`/`credential`/`password`/`token` group, which was written
+//! after reading those queries (without it nothing moved), so it was not kept.
+//! The validation split was not read for any of them.
+//!
 //! What this shows and does not show. It is 27 self-labelled queries on one
 //! repository, so it is a smoke test, not a benchmark: one query moves train
 //! hit@k by .056 and validation hit@k by .111. The gain on `train` is clear
