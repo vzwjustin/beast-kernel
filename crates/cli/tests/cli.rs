@@ -497,6 +497,82 @@ fn mission_interactive_on_a_pty_quits_on_q() {
 }
 
 #[test]
+fn watch_on_a_pty_draws_the_session_quits_on_q_and_restores_the_terminal() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let init = beast(dir.path(), &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    // The run is still going while the view is open: its one tool call sleeps.
+    let script = dir.path().join("script.json");
+    std::fs::write(
+        &script,
+        r#"[{"type":"tool","name":"shell","arguments":{"command":"sleep 30"}},
+            {"type":"text","text":"done"}]"#,
+    )
+    .unwrap();
+    let mut run = Command::new(env!("CARGO_BIN_EXE_beast"))
+        .arg("--workspace")
+        .arg(dir.path())
+        .args(["run", "--task", "paintwatchframe", "--script", script.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("background run");
+    let store = beast_store::Store::open_read_only(&beast_store::db_path(dir.path())).unwrap();
+    let started = std::time::Instant::now();
+    let session = loop {
+        let ids = beast_tui::session_ids(&store).unwrap_or_default();
+        let ready = ids.first().filter(|id| {
+            store.events(id).is_ok_and(|events| {
+                events.iter().any(|event| event.kind == "run_budget")
+                    && events.iter().any(|event| event.kind == "model_response")
+            })
+        });
+        if let Some(id) = ready {
+            break id.clone();
+        }
+        assert!(started.elapsed().as_secs() < 30, "the background run never started");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+
+    let helper = dir.path().join("mission_interactive_pty.py");
+    std::fs::write(&helper, include_str!("mission_interactive_pty.py")).unwrap();
+    let child = Command::new("python3")
+        .arg(&helper)
+        .arg(env!("CARGO_BIN_EXE_beast"))
+        .arg(dir.path())
+        .arg(&session)
+        .arg("watch")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("python pty helper");
+    let output = wait_for_child(child, std::time::Duration::from_secs(15));
+    let _ = run.kill();
+    let _ = run.wait();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let seen: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|_| {
+        panic!("no report from the pty helper\nstdout {stdout}\nstderr {stderr}")
+    });
+
+    let frame = seen["frame"].as_str().unwrap();
+    for word in [session.as_str(), "following", "paintwatchframe", "shell", "running"] {
+        assert!(frame.contains(word), "{word} missing from the frame {frame}");
+    }
+    // The meter reads the run's recorded budget, not only the config.
+    // Ratatui does not send the spaces of a line, so the words run together.
+    assert!(frame.contains("toolcalls0of40"), "{frame}");
+    assert_eq!(seen["raw_while_running"], true, "{seen}");
+    assert_eq!(seen["exit"], 0, "q must end the view cleanly: {seen}");
+    assert_eq!(seen["entered_alt_screen"], true, "{seen}");
+    assert_eq!(seen["left_alt_screen"], true, "{seen}");
+    assert_eq!(seen["cursor_shown"], true, "{seen}");
+    assert_eq!(seen["cooked_after"], true, "{seen}");
+}
+
+#[test]
 fn session_list_prints_sessions_in_the_command_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();

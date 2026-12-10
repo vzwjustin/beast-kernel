@@ -25,6 +25,9 @@ walkdir.workspace = true
 landlock = "0.4.8"
 
 [dev-dependencies]
+# A throwaway TLS server for the https tests. The certificate is made in the test.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 tempfile.workspace = true
 
 [lints]

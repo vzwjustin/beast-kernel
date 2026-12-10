@@ -212,10 +212,22 @@ fn describe(error: &reqwest::Error, timeout: Duration) -> String {
     if error.is_timeout() {
         format!("http_request: timed out after {}s", timeout.as_secs())
     } else if error.is_connect() {
-        format!("http_request: connect failed: {error}")
+        format!("http_request: connect failed: {}", with_causes(error))
     } else {
-        format!("http_request: request failed: {error}")
+        format!("http_request: request failed: {}", with_causes(error))
     }
+}
+
+/// `error` and the errors under it, so a TLS failure names the certificate
+/// problem and not only "error sending request".
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    text
 }
 
 fn render(
@@ -253,7 +265,7 @@ fn render(
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -264,7 +276,7 @@ mod tests {
     use crate::{execute_tool, ShellLimits, ToolContext};
 
     /// What a test server answers one request with.
-    type Handler = Box<dyn Fn(&str, &mut TcpStream) + Send + Sync>;
+    type Handler = Box<dyn Fn(&str, &mut dyn Write) + Send + Sync>;
 
     /// A server on 127.0.0.1 with a free port. Each connection is handled on
     /// its own thread with the request line (`GET /path HTTP/1.1`).
@@ -274,6 +286,12 @@ mod tests {
     }
 
     fn serve(handler: Handler) -> Server {
+        serve_with(handler, None)
+    }
+
+    /// Like `serve`, over TLS when `tls` is given. A client that refuses the
+    /// certificate ends the handshake, so that connection is not counted.
+    fn serve_with(handler: Handler, tls: Option<Arc<rustls::ServerConfig>>) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let requests = Arc::new(AtomicUsize::new(0));
@@ -282,8 +300,15 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let (handler, counted) = (Arc::clone(&handler), Arc::clone(&counted));
+                let tls = tls.clone();
                 std::thread::spawn(move || {
-                    let mut stream = stream;
+                    let mut stream: Box<dyn ReadWrite> = match tls {
+                        Some(config) => {
+                            let conn = rustls::ServerConnection::new(config).unwrap();
+                            Box::new(rustls::StreamOwned::new(conn, stream))
+                        }
+                        None => Box::new(stream),
+                    };
                     let mut head = Vec::new();
                     let mut byte = [0u8; 1];
                     while !head.ends_with(b"\r\n\r\n") {
@@ -301,7 +326,10 @@ mod tests {
         Server { port, requests }
     }
 
-    fn reply(stream: &mut TcpStream, status: &str, headers: &[&str], body: &str) {
+    trait ReadWrite: Read + Write + Send {}
+    impl<T: Read + Write + Send> ReadWrite for T {}
+
+    fn reply(stream: &mut dyn Write, status: &str, headers: &[&str], body: &str) {
         let mut text = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
         for header in headers {
             text.push_str(header);
@@ -615,21 +643,129 @@ mod tests {
         assert!(!output.is_error, "{}", output.content);
     }
 
+    /// A TLS config whose self-signed certificate is valid for `names`, and
+    /// that certificate as PEM.
+    fn self_signed(names: &[&str]) -> (Arc<rustls::ServerConfig>, String) {
+        let made = rcgen::generate_simple_self_signed(
+            names.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key.into())
+            .unwrap();
+        (Arc::new(config), made.cert.pem())
+    }
+
+    fn secure_ok() -> Handler {
+        Box::new(|_, stream| reply(stream, "200 OK", &["Content-Type: text/plain"], "over tls"))
+    }
+
     #[test]
-    fn https_goes_through_the_same_host_check_and_a_listed_host_is_tried_over_tls() {
-        // No TLS server is available here, so this proves the policy side only:
-        // an unlisted https host is refused, and a listed one is attempted
-        // (the plain-text server cannot complete a handshake, so the call
-        // fails with a transport error, not a policy one).
-        let server = serve(Box::new(|_, stream| reply(stream, "200 OK", &[], "x")));
+    fn https_needs_a_trusted_certificate_for_the_name_and_keeps_the_host_checks() {
         let root = tempfile::tempdir().unwrap();
-        let refused = fetch(&context(root.path(), &[]), json!({"url": "https://example.com/"}));
-        assert!(refused.is_error && refused.content.contains("denied"), "{}", refused.content);
-        let attempted = fetch(
-            &context(root.path(), &["127.0.0.1"]),
-            json!({"url": format!("https://127.0.0.1:{}/", server.port), "timeout_secs": 2}),
+        let ctx = context(root.path(), &["127.0.0.1"]);
+        let (trusted_config, trusted_pem) = self_signed(&["127.0.0.1"]);
+        let (other_config, other_pem) = self_signed(&["not-this-host.invalid"]);
+        let (unknown_config, _) = self_signed(&["127.0.0.1"]);
+        let trusted = serve_with(secure_ok(), Some(trusted_config));
+        let wrong_name = serve_with(secure_ok(), Some(other_config));
+        let unknown = serve_with(secure_ok(), Some(unknown_config));
+        let (redirect_config, redirect_pem) = self_signed(&["127.0.0.1", "localhost"]);
+        let redirecting = serve_with(redirects(), Some(redirect_config));
+
+        // The client reads its trust roots from SSL_CERT_FILE when it is set. It is
+        // process-wide, so every https check lives in this one test. The file holds
+        // the certificates of three servers, never the one `unknown` presents.
+        let bundle = root.path().join("roots.pem");
+        std::fs::write(&bundle, format!("{trusted_pem}{other_pem}{redirect_pem}")).unwrap();
+        std::env::set_var("SSL_CERT_FILE", &bundle);
+        std::env::remove_var("SSL_CERT_DIR");
+
+        let url = |server: &Server| json!({"url": format!("https://127.0.0.1:{}/", server.port)});
+        let fetched = fetch(&ctx, url(&trusted));
+        assert!(!fetched.is_error, "{}", fetched.content);
+        assert!(fetched.content.contains("status: 200 OK"), "{}", fetched.content);
+        assert!(fetched.content.ends_with("over tls"), "{}", fetched.content);
+        assert_eq!(trusted.requests.load(Ordering::SeqCst), 1);
+
+        // A certificate no root vouches for is reported, and no request is sent.
+        let refused = fetch(&ctx, url(&unknown));
+        assert!(refused.is_error && refused.exit_code == Some(1), "{}", refused.content);
+        assert!(
+            refused.content.to_lowercase().contains("certificate"),
+            "the failure must say it is the certificate: {}",
+            refused.content
         );
-        assert!(attempted.is_error, "{}", attempted.content);
-        assert!(!attempted.content.contains("denied"), "{}", attempted.content);
+        assert!(!refused.content.contains("over tls"), "{}", refused.content);
+        assert_eq!(unknown.requests.load(Ordering::SeqCst), 0, "a request was sent anyway");
+
+        // A trusted certificate for another name is refused too.
+        let mismatch = fetch(&ctx, url(&wrong_name));
+        assert!(mismatch.is_error, "{}", mismatch.content);
+        assert!(mismatch.content.to_lowercase().contains("certificate"), "{}", mismatch.content);
+        assert_eq!(wrong_name.requests.load(Ordering::SeqCst), 0);
+
+        host_checks_hold_over_tls(root.path(), &redirecting);
+        std::env::remove_var("SSL_CERT_FILE");
+    }
+
+    /// A server that redirects `/other` to `localhost` over https and `/plain` to http.
+    fn redirects() -> Handler {
+        Box::new(|head, stream| {
+            let port = head.to_lowercase();
+            let port = port
+                .split("host: 127.0.0.1:")
+                .nth(1)
+                .and_then(|rest| rest.split("\r\n").next())
+                .unwrap_or("0")
+                .to_string();
+            if head.starts_with("GET /plain ") {
+                reply(stream, "302 Found", &[&format!("Location: http://127.0.0.1:{port}/")], "");
+            } else if head.starts_with("GET /other ") {
+                reply(
+                    stream,
+                    "302 Found",
+                    &[&format!("Location: https://localhost:{port}/final")],
+                    "",
+                );
+            } else {
+                reply(stream, "200 OK", &[], "final");
+            }
+        })
+    }
+
+    /// The host list still decides over https, on the first hop and on each redirect.
+    fn host_checks_hold_over_tls(root: &std::path::Path, server: &Server) {
+        let base = format!("https://127.0.0.1:{}", server.port);
+
+        // An unlisted https host is refused before any connection.
+        let refused = fetch(&context(root, &[]), json!({"url": format!("{base}/")}));
+        assert!(refused.is_error && refused.content.contains("denied"), "{}", refused.content);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 0);
+
+        // A listed host is fetched; a redirect to a host that is not listed is not followed.
+        let ctx = context(root, &["127.0.0.1"]);
+        let before = server.requests.load(Ordering::SeqCst);
+        let blocked = fetch(&ctx, json!({"url": format!("{base}/other")}));
+        assert!(blocked.is_error, "{}", blocked.content);
+        assert!(
+            blocked.content.contains("localhost") && blocked.content.contains("denied"),
+            "{}",
+            blocked.content
+        );
+        assert_eq!(server.requests.load(Ordering::SeqCst), before + 1, "the target was contacted");
+
+        // Listing the name allows that hop, still over TLS.
+        let both = context(root, &["127.0.0.1", "localhost"]);
+        let followed = fetch(&both, json!({"url": format!("{base}/other")}));
+        assert!(!followed.is_error, "{}", followed.content);
+        assert!(followed.content.ends_with("final"), "{}", followed.content);
+
+        // A redirect from https down to http is refused, even to a listed host.
+        let downgrade = fetch(&ctx, json!({"url": format!("{base}/plain")}));
+        assert!(downgrade.is_error, "{}", downgrade.content);
+        assert!(downgrade.content.contains("https to http"), "{}", downgrade.content);
     }
 }

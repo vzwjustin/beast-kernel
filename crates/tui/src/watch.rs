@@ -28,9 +28,10 @@ pub fn session_over(status: &str) -> bool {
     !matches!(status, "running" | "pending")
 }
 
-/// Limits the meter compares usage with. The event stream does not record the
-/// run's budget, so these come from the workspace config, and a contract's
-/// `budget_tightened` event lowers them. A limit that is `None` is not shown.
+/// Limits the meter compares usage with. A `run_budget` event holds the run's
+/// effective budget and replaces them. A session from before that event has
+/// none, so these start from the workspace config and a contract's
+/// `budget_tightened` lowers them. A limit that is `None` is not shown.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WatchLimits {
     pub cost_micros: Option<u64>,
@@ -90,6 +91,7 @@ impl WatchState {
                 self.push(format!("you: {}", one_line(text, 200)));
             }
             "contract_bound" => self.lower_limits(payload),
+            "run_budget" => self.set_limits(payload),
             "model_response" => self.apply_response(payload),
             "tool_result" => {
                 self.tool_calls += 1;
@@ -150,6 +152,16 @@ impl WatchState {
             self.push(format!("call: {shown}"));
             self.pending.push((str_of(block, "id").to_string(), shown));
         }
+    }
+
+    fn set_limits(&mut self, payload: &Value) {
+        let limit = |key: &str| payload.pointer(&format!("/budget/{key}")).and_then(Value::as_u64);
+        let small = |key: &str| limit(key).and_then(|value| u32::try_from(value).ok());
+        self.limits = WatchLimits {
+            cost_micros: limit("max_cost_micros"),
+            tool_calls: small("max_tool_calls"),
+            requests: small("max_requests"),
+        };
     }
 
     fn lower_limits(&mut self, payload: &Value) {
@@ -267,7 +279,7 @@ pub fn meter_lines(state: &WatchState) -> Vec<String> {
 /// The transcript pane shows the newest lines that fit.
 pub fn draw_watch(frame: &mut Frame, state: &WatchState) {
     let chunks =
-        Layout::vertical([Constraint::Length(7), Constraint::Min(3), Constraint::Length(1)])
+        Layout::vertical([Constraint::Length(8), Constraint::Min(3), Constraint::Length(1)])
             .split(frame.area());
     let live = if state.ended { "ended" } else { "following" };
     let mut header = vec![
@@ -600,6 +612,22 @@ mod tests {
     }
 
     #[test]
+    fn the_run_budget_event_sets_the_limits_and_old_sessions_keep_the_config() {
+        let config = WatchLimits { cost_micros: Some(9), tool_calls: Some(40), requests: Some(40) };
+        let mut old = WatchState::new("s1", config.clone());
+        old.apply_event(&event(1, "user_instruction", json!({"text": "t"})));
+        assert_eq!(old.limits, config);
+        let mut state = WatchState::new("s2", config);
+        state.apply_event(&event(
+            1,
+            "run_budget",
+            json!({"budget": {"max_cost_micros": 700, "max_tool_calls": 3, "max_requests": 5}}),
+        ));
+        let want = WatchLimits { cost_micros: Some(700), tool_calls: Some(3), requests: Some(5) };
+        assert_eq!(state.limits, want);
+    }
+
+    #[test]
     fn rendering_shows_the_tool_meter_stop_and_verdict_without_a_terminal() {
         let limits =
             WatchLimits { cost_micros: Some(5_000_000), tool_calls: Some(40), requests: Some(40) };
@@ -611,6 +639,8 @@ mod tests {
         assert!(text.contains("tool: read_file"), "{text}");
         assert!(text.contains("$2.500000 of $5.000000 [#####-----]"), "{text}");
         assert!(text.contains("verdict pending"), "{text}");
+        // The request and tool-call meters were once cut off by a short header.
+        assert!(text.contains("tool calls 0 of 40 [----------]"), "{text}");
         state.apply_event(&event(
             2,
             "tool_result",
