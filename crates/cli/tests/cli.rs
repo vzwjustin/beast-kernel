@@ -6991,4 +6991,22 @@ fn init_can_write_a_real_provider_and_turn_the_mock_off_in_one_step() {
     );
     assert!(!bad.status.success());
     assert!(!beast(other.path(), &["init", "--provider", "openai"]).status.success());
+    // Blank values are refused, and the mock check ignores case and spacing.
+    for args in [
+        ["init", "--provider", " ", "--model", "m"],
+        ["init", "--provider", "openai", "--model", "  "],
+    ] {
+        assert!(!beast(other.path(), &args).status.success(), "{args:?}");
+    }
+    let shouted = beast(
+        other.path(),
+        &["init", "--provider", " Mock ", "--model", "mock-fast", "--disable-mock"],
+    );
+    assert!(!shouted.status.success());
+    assert!(
+        !other.path().join(".beast/config.toml").exists() || {
+            let saved = std::fs::read_to_string(other.path().join(".beast/config.toml")).unwrap();
+            saved.contains("allow_mock = true")
+        }
+    );
 }

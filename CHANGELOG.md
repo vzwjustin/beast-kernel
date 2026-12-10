@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Review follow-ups: the Rust `#[cfg]` evaluator stops at a nesting depth of 64 (unknown past it) instead of overflowing the stack; a failed job lease or a lost cancel race no longer leaves a remote job `running` or reports it as a success; `beast init` rejects blank `--provider` and `--model` and matches `mock` ignoring case and spacing; timestamp casts in the remote-job rows no longer wrap; `beast verify --session` refuses a malformed `tests_measured` payload instead of using other failures.
 - `beast-gui`, a native Linux desktop app (egui, no web view) that spawns the local `beast` CLI for subscriptions, connect and run, and lists and follows sessions read-only. It is a workspace member but not a default member, and `beast` does not link it. See `apps/linux/README.md`.
 - Provider loop: a failover rebuilds the provider from the new card's adapter. `beast run` takes `--image`, `--schema` and `--schema-name`, sent only to cards that declare vision or structured output, with recorded notes, one repair, and a failing run on a bad final answer.
 - `beast workers apply|jobs|cancel` apply a returned diff under the coordinator's own policy, claims and protected-path checks, list remote jobs and stop one (the worker kills the command's process group). `beast compete --worker NAME` runs each candidate's test command on a registered worker.

@@ -1353,7 +1353,8 @@ impl Store {
         conn.execute(
             "INSERT INTO remote_jobs (id, worker_id, state, detail, created_ms)
              VALUES (?1, ?2, 'running', '', ?3)",
-            params![id, worker_id, now_ms as i64],
+            // shortcut: a time past i64::MAX saturates; no clock reaches it.
+            params![id, worker_id, i64::try_from(now_ms).unwrap_or(i64::MAX)],
         )
         .map_err(storage)?;
         Ok(())
@@ -1389,7 +1390,8 @@ impl Store {
                     worker_id: row.get(1)?,
                     state: row.get(2)?,
                     detail: row.get(3)?,
-                    created_ms: row.get::<_, i64>(4)? as u64,
+                    // shortcut: a negative stored time reads as 0, not a wrapped huge value.
+                    created_ms: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
                 })
             })
             .map_err(storage)?

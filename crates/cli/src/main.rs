@@ -1025,6 +1025,13 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         Commands::Init { contract, provider, model, disable_mock } => {
             let mut application = App::init(&workspace)?;
             if let (Some(provider), Some(model)) = (provider, model) {
+                let provider = provider.trim().to_ascii_lowercase();
+                let model = model.trim().to_string();
+                if provider.is_empty() || model.is_empty() {
+                    return Err(beast_kernel::BeastError::Invalid(
+                        "--provider and --model must not be empty".into(),
+                    ));
+                }
                 if disable_mock && provider == "mock" {
                     return Err(beast_kernel::BeastError::Invalid(
                         "--disable-mock needs a real provider, not `mock`".into(),

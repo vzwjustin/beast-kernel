@@ -459,6 +459,26 @@ async fn an_intent_requirement_rejects_an_out_of_scope_edit_and_verifies_an_in_s
 }
 
 #[tokio::test]
+async fn verifying_a_session_refuses_a_malformed_tests_measured_payload() {
+    let dir = workspace();
+    let application = app(dir.path());
+    let mut request = RunRequest::task("say done");
+    request.script = Some(vec![done()]);
+    let report = application.run(request).await.unwrap();
+    assert!(application.session_verification(&report.session_id).is_ok());
+    application
+        .store
+        .append_event(
+            &report.session_id,
+            "tests_measured",
+            serde_json::json!({"phase": "current", "failures": "not a list"}),
+        )
+        .unwrap();
+    let error = application.session_verification(&report.session_id).err().unwrap();
+    assert!(error.to_string().contains("malformed failures list"), "{error}");
+}
+
+#[tokio::test]
 async fn skills_enter_a_run_as_optional_context_and_an_unsigned_one_is_left_out_when_signatures_are_required(
 ) {
     let dir = workspace();
