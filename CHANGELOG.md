@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Linux app: `beast connect` runs in its own slot beside a task, with a **Running: connect <id>** chip and **Stop connect**; the Changes panel's `git` calls have a 20 second deadline and are killed (process group and all) when they become stale or overdue, with a note in the panel on a timeout; Stop is clicked in tests (egui pointer events, and a real X11 click on Stop task in the real window under Xvfb).
 - Linux app: the subscriptions read has its own slot, so changing the workspace while a task runs no longer stops the task. The task keeps running in its old folder and its chip names that folder; a workspace change drops the old folder's session snapshot so the task's session is not looked for in the new one.
 - Fix: a cancelled worker job stops its running command at once. The shell tool, the end-of-run contract command runner and the measured test commands now honour the run's stop flag; before, a cancel waited for the command or the shell tool's 20 second limit.
 - Batch: merge, compete, bisect, extensions, imports, debugging and the Linux app.

@@ -388,13 +388,14 @@ impl App {
         }
     }
 
-    /// One chip for the task, one for the tool and one for the worker that are running,
-    /// each with its own Stop.
+    /// One chip for the task, one for a connect, one for the tool and one for the
+    /// worker that are running, each with its own Stop.
     fn running_chips(&mut self, ui: &mut egui::Ui) {
         let task = self.model.running();
+        let connect = self.model.running_connect().map(str::to_string);
         let tool = self.model.running_tool().map(str::to_string);
         let serve = self.model.running_serve().map(str::to_string);
-        if !task && tool.is_none() && serve.is_none() {
+        if !task && connect.is_none() && tool.is_none() && serve.is_none() {
             return;
         }
         ui.horizontal_wrapped(|ui| {
@@ -412,10 +413,28 @@ impl App {
                 let human = Human { tone: Tone::Working, headline, hint: None };
                 theme::chip(ui, &human);
                 if secondary(ui, true, "Stop task", None)
-                    .on_hover_text("Ask the running task to stop. A tool that is running goes on.")
+                    .on_hover_text(
+                        "Ask the running task to stop. A connect or tool that is running goes on.",
+                    )
                     .clicked()
                 {
                     self.model.cancel();
+                }
+            }
+            if let Some(id) = connect {
+                let human = Human {
+                    tone: Tone::Working,
+                    headline: format!("Running: connect {id}"),
+                    hint: None,
+                };
+                theme::chip(ui, &human);
+                if secondary(ui, true, "Stop connect", None)
+                    .on_hover_text(
+                        "Ask the running connect to stop. A task that is running goes on.",
+                    )
+                    .clicked()
+                {
+                    self.model.cancel_connect();
                 }
             }
             if let Some(name) = tool {
@@ -944,6 +963,7 @@ fn short(id: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use beast_gui::subscriptions::Record;
     use beast_gui::{contrast_ratio, Located};
     use egui::accesskit::{Node, NodeId, Role, TreeUpdate};
     use theme::{Palette, DARK, LIGHT};
@@ -1458,7 +1478,7 @@ mod tests {
         // Only a run or a tool sleeps; the reads at start-up end at once.
         std::fs::write(
             &script,
-            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in run|sbom|serve) exec sleep 30;; esac; done\n",
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in run|sbom|serve|connect) exec sleep 30;; esac; done\n",
         )
         .unwrap();
         std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
@@ -1505,6 +1525,147 @@ mod tests {
             frames(&ctx, &mut app, egui::RawInput::default(), 1);
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Click the button named exactly `name`, the way a person does: the pointer
+    /// moves onto it, then is pressed, then released, each in its own frame. The
+    /// place comes from the button's bounds in the accessibility tree.
+    fn click(ctx: &egui::Context, app: &mut App, name: &str) {
+        let update = frames(ctx, app, egui::RawInput::default(), 2);
+        let (_, node) = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && text(node) == name)
+            .unwrap_or_else(|| panic!("no button named {name}: {:?}", texts(&update)));
+        assert!(!node.is_disabled(), "{name} is off");
+        let bounds = node.bounds().expect("a button has bounds");
+        let pos = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let input = |event| egui::RawInput { events: vec![event], ..egui::RawInput::default() };
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frames(ctx, app, input(egui::Event::PointerMoved(pos)), 1);
+        frames(ctx, app, input(button(true)), 1);
+        frames(ctx, app, input(button(false)), 1);
+    }
+
+    fn frames_until(ctx: &egui::Context, app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+        let start = std::time::Instant::now();
+        while !done(app) {
+            assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+            frames(ctx, app, egui::RawInput::default(), 1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_click_on_stop_ends_the_task_and_the_window_shows_it_stopped() {
+        let (ctx, mut app) = sleeping_app();
+        // The top bar's Stop and the composer's Stop each end the task.
+        for stop in ["Stop task", "Stop"] {
+            app.model.task_text = "keep going".into();
+            app.model.run_task();
+            let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+            let all = texts(&update);
+            assert!(app.model.running(), "{stop}: the task did not start");
+            assert!(all.contains(&"Running: task"), "{all:?}");
+            assert!(find(&update, Role::Button, "Send").is_none(), "Send is replaced by Stop");
+
+            click(&ctx, &mut app, stop);
+            frames_until(&ctx, &mut app, "the task did not stop", |app| !app.model.running());
+
+            let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+            let all = texts(&update);
+            assert!(all.contains(&"Stopped: you cancelled the run"), "{stop}: {all:?}");
+            assert!(!all.contains(&"Running: task"), "{stop}: {all:?}");
+            assert!(find(&update, Role::Button, "Stop task").is_none(), "{all:?}");
+            assert!(find(&update, Role::Button, "Send").is_some(), "Send comes back: {all:?}");
+        }
+    }
+
+    /// Where `tests/stop_click_x11.rs` presses in the real window: that test cannot
+    /// read this window's layout, so these points are kept here, in step with it.
+    #[test]
+    fn the_stop_task_button_is_under_the_point_the_x11_click_test_presses() {
+        const WINDOW: egui::Vec2 = egui::vec2(1180.0, 740.0);
+        const STOP_TASK: egui::Pos2 = egui::pos2(197.0, 75.0);
+        let (ctx, mut app) = sleeping_app();
+        app.model.task_text = "keep going".into();
+        app.model.run_task();
+        let mut last = None;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW)),
+                ..egui::RawInput::default()
+            };
+            let output = ctx.run(input, |ctx| app.show(ctx));
+            last = output.platform_output.accesskit_update.or(last);
+        }
+        let update = last.expect("no accessibility update");
+        let (_, stop) = find(&update, Role::Button, "Stop task").expect("Stop task");
+        let bounds = stop.bounds().expect("bounds");
+        let inside = (bounds.x0..bounds.x1).contains(&f64::from(STOP_TASK.x))
+            && (bounds.y0..bounds.y1).contains(&f64::from(STOP_TASK.y));
+        assert!(inside, "Stop task is at {bounds:?}; update the point in tests/stop_click_x11.rs");
+        app.model.cancel();
+        frames_until(&ctx, &mut app, "the task did not stop", |app| !app.model.running());
+    }
+
+    #[test]
+    fn a_connect_has_its_own_chip_and_stop_beside_the_task() {
+        let (ctx, mut app) = sleeping_app();
+        app.model.records = vec![Record {
+            id: "claude".into(),
+            name: "Claude".into(),
+            installed: true,
+            signed_in: None,
+            detail: String::new(),
+            login_command: vec!["claude".into(), "login".into()],
+            can_run: true,
+            reads_token_files: false,
+            docs_url: None,
+            binary: None,
+        }];
+        app.model.task_text = "keep going".into();
+        app.model.run_task();
+        app.model.connect("claude");
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        let all = texts(&update);
+        assert!(all.contains(&"Running: task"), "{all:?}");
+        assert!(all.contains(&"Running: connect claude"), "{all:?}");
+        assert!(find(&update, Role::Button, "Stop task").is_some(), "{all:?}");
+        assert!(find(&update, Role::Button, "Stop connect").is_some(), "{all:?}");
+
+        // Stop on the connect: its chip goes, the task's stays.
+        click(&ctx, &mut app, "Stop connect");
+        frames_until(&ctx, &mut app, "the connect did not stop", |app| {
+            app.model.running_connect().is_none()
+        });
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        let all = texts(&update);
+        assert!(all.contains(&"Running: task"), "{all:?}");
+        assert!(!all.iter().any(|t| t.starts_with("Running: connect")), "{all:?}");
+        assert!(find(&update, Role::Button, "Stop connect").is_none(), "{all:?}");
+        assert!(app.model.running());
+
+        // Stop on the task, with a connect running again: the connect's chip stays.
+        app.model.connect("claude");
+        click(&ctx, &mut app, "Stop task");
+        frames_until(&ctx, &mut app, "the task did not stop", |app| !app.model.running());
+        let update = frames(&ctx, &mut app, egui::RawInput::default(), 2);
+        let all = texts(&update);
+        assert!(all.contains(&"Running: connect claude"), "{all:?}");
+        assert!(!all.contains(&"Running: task"), "{all:?}");
+        click(&ctx, &mut app, "Stop connect");
+        frames_until(&ctx, &mut app, "the connect did not stop", |app| {
+            app.model.running_connect().is_none()
+        });
     }
 
     #[test]

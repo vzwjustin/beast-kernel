@@ -5,13 +5,15 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use beast_store::SessionRow;
 use beast_tui::WatchState;
 
-use crate::git;
+use crate::git::{self, Failure, Git};
 use crate::locate::Located;
 use crate::picker::{Pick, Picker};
 use crate::process::{Job, Output};
@@ -833,12 +835,6 @@ pub struct Changes {
     pub note: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Connect,
-    Run,
-}
-
 /// What one run of a tool shows: the command, its output so far, and, once it
 /// ended, the sentence for it.
 #[derive(Clone, Debug)]
@@ -896,14 +892,14 @@ struct GitReply {
 }
 
 /// The diff of `path`, read with `git`.
-fn read_diff(workspace: &Path, path: &str, state: ChangeState) -> Shown {
+fn read_diff(git: &Git, workspace: &Path, path: &str, state: ChangeState) -> Shown {
     let mut shown = Shown { diff: None, raw: String::new(), note: None };
     match state {
         ChangeState::Unknown => {}
         ChangeState::Unchanged => {
             shown.note = Some("Git sees no difference from the last commit.".into());
         }
-        state => match git::diff(workspace, path, state == ChangeState::Untracked) {
+        state => match git.diff(workspace, path, state == ChangeState::Untracked) {
             Ok(text) if !text.trim().is_empty() => {
                 shown.diff = Some(parse_diff(&text));
                 shown.raw = text;
@@ -916,19 +912,22 @@ fn read_diff(workspace: &Path, path: &str, state: ChangeState) -> Shown {
 }
 
 /// Everything the Changes panel needs from `git`. Runs on a thread, never on the window's.
-fn run_git(workspace: &Path, work: GitWork) -> GitBody {
+fn run_git(git: &Git, workspace: &Path, work: GitWork) -> GitBody {
     match work {
         GitWork::Diff { path, state } => {
-            let shown = read_diff(workspace, &path, state);
+            let shown = read_diff(git, workspace, &path, state);
             GitBody::Diff { path, shown }
         }
         GitWork::Refresh { edited, wanted } => {
-            let branch = git::branch(workspace);
+            let branch = git.branch(workspace);
             let status =
-                git::status(workspace).map(|text| parse_status(&text, &git::prefix(workspace)));
+                git.status(workspace).map(|text| parse_status(&text, &git.prefix(workspace)));
             let files = changed_files(&edited, status.as_deref().ok());
-            let note = status.err().map(|_| {
-                "This folder is not a git repository, so there is no diff to show.".to_string()
+            let note = status.err().map(|failure| match failure {
+                Failure::Other(_) => {
+                    "This folder is not a git repository, so there is no diff to show.".to_string()
+                }
+                stopped => format!("There is no diff to show: {stopped}."),
             });
             let kept = wanted.filter(|path| files.iter().any(|file| &file.path == path));
             // With nothing picked, show the first file git sees a difference in.
@@ -938,7 +937,7 @@ fn run_git(workspace: &Path, work: GitWork) -> GitBody {
                 .map(|file| file.path.clone());
             let picked = kept.or(first).and_then(|path| {
                 let state = files.iter().find(|file| file.path == path)?.state;
-                let shown = read_diff(workspace, &path, state);
+                let shown = read_diff(git, workspace, &path, state);
                 Some((path, shown))
             });
             GitBody::Refresh { branch, files, note, picked }
@@ -1015,6 +1014,13 @@ pub struct Model {
     git_rx: Receiver<GitReply>,
     /// Bumped when what `git` was asked is no longer what is on screen; an older answer is dropped.
     git_generation: u64,
+    /// Raised, with the generation, when the `git` calls in flight are no longer
+    /// wanted: they are killed instead of running on. Each call holds the flag
+    /// that was current when it was asked.
+    git_cancel: Arc<AtomicBool>,
+    /// Where a test puts a stand-in `git` first on the commands' `PATH`.
+    #[cfg(test)]
+    git_path: Option<PathBuf>,
     git_inflight: usize,
     git_refreshing: bool,
     /// A refresh was asked for while one ran: run it when that one is back.
@@ -1028,7 +1034,10 @@ pub struct Model {
     picker: Picker,
     /// Where the last workspace is kept, or `None` to remember nothing.
     config_dir: Option<PathBuf>,
-    job: Option<(Kind, Job)>,
+    /// The task (`beast run`). Stop ends it and nothing else but the subscriptions read.
+    job: Option<Job>,
+    /// `beast connect`, in a slot of its own beside the task, with the id it signs in.
+    connect_job: Option<(String, Job)>,
     /// The subscriptions read, in a slot of its own: a workspace change starts a
     /// new read and must not stop the task that is running.
     subscriptions_job: Option<Job>,
@@ -1074,6 +1083,9 @@ impl Model {
             git_tx,
             git_rx,
             git_generation: 0,
+            git_cancel: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            git_path: None,
             git_inflight: 0,
             git_refreshing: false,
             git_pending: false,
@@ -1100,6 +1112,7 @@ impl Model {
             picker: Picker::default(),
             config_dir: None,
             job: None,
+            connect_job: None,
             before_run: None,
             subscriptions_job: None,
             task_workspace: None,
@@ -1511,11 +1524,22 @@ impl Model {
     pub fn activity(&self) -> Option<&'static str> {
         self.job
             .as_ref()
-            .map(|(kind, _)| match kind {
-                Kind::Connect => "Running beast connect…",
-                Kind::Run => "Running beast run…",
-            })
+            .map(|_| "Running beast run…")
+            .or_else(|| self.connect_job.as_ref().map(|_| "Running beast connect…"))
             .or_else(|| self.subscriptions_job.as_ref().map(|_| "Reading subscriptions…"))
+    }
+
+    /// The provider `beast connect` is signing in, while it runs, for the top bar.
+    #[must_use]
+    pub fn running_connect(&self) -> Option<&str> {
+        self.connect_job.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    /// Ask the running `beast connect` to stop. The task and a tool that are running are left alone.
+    pub fn cancel_connect(&self) {
+        if let Some((_, job)) = &self.connect_job {
+            job.cancel();
+        }
     }
 
     /// The folder a running task works in, when that is no longer the workspace shown.
@@ -1524,14 +1548,6 @@ impl Model {
         self.task_workspace
             .as_deref()
             .filter(|folder| self.running() && *folder != self.workspace.as_path())
-    }
-
-    fn begin(&mut self, kind: Kind, args: &[String]) {
-        let Some(binary) = self.located.path.clone() else { return };
-        if let Some((_, old)) = self.job.take() {
-            old.cancel();
-        }
-        self.job = Some((kind, Job::spawn(&binary, args, &self.workspace)));
     }
 
     fn global(&self) -> Vec<String> {
@@ -1558,13 +1574,15 @@ impl Model {
     #[must_use]
     pub fn can_connect(&self, id: &str) -> bool {
         self.beast().is_some()
-            && self.job.is_none()
+            && self.connect_job.is_none()
             && subscriptions::can_connect(&self.records, id)
     }
 
-    /// Run `beast connect <id>`. Only when beast reports the CLI installed with a login command.
+    /// Run `beast connect <id>` in its own slot, beside a task that may be
+    /// running. Only when beast reports the CLI installed with a login command,
+    /// and one connect at a time.
     pub fn connect(&mut self, id: &str) {
-        if self.job.is_some() {
+        if self.connect_job.is_some() {
             return;
         }
         if !self.can_connect(id) {
@@ -1576,9 +1594,12 @@ impl Model {
         }
         self.connect_output = "Waiting for beast output…".into();
         self.tab = Tab::Connect;
+        let Some(binary) = self.located.path.clone() else { return };
+        let cli_id = self.cli_id(id);
         let mut args = self.global();
-        args.extend(["connect".into(), self.cli_id(id)]);
-        self.begin(Kind::Connect, &args);
+        args.extend(["connect".into(), cli_id.clone()]);
+        let job = Job::spawn(&binary, &args, &self.workspace);
+        self.connect_job = Some((cli_id, job));
     }
 
     /// Why Run is off, or `None` when it may run.
@@ -1588,7 +1609,7 @@ impl Model {
             return Some("Run needs the beast binary.".into());
         }
         if self.job.is_some() {
-            return Some("BEAST is busy. Wait for it to finish, or press Cancel.".into());
+            return Some("A task is running. Wait for it to finish, or press Stop.".into());
         }
         if self.task_text.trim().is_empty() {
             return Some("Enter a task to send it.".into());
@@ -1636,7 +1657,9 @@ impl Model {
         self.watch = None;
         self.run_output = "Waiting for beast output…".into();
         self.tab = Tab::Run;
-        self.begin(Kind::Run, &args);
+        if let Some(binary) = self.located.path.clone() {
+            self.job = Some(Job::spawn(&binary, &args, &self.workspace));
+        }
     }
 
     /// Whether a task has been sent from this window.
@@ -1648,7 +1671,7 @@ impl Model {
     /// Whether a `beast run` is going, so the composer shows Stop.
     #[must_use]
     pub fn running(&self) -> bool {
-        matches!(self.job, Some((Kind::Run, _)))
+        self.job.is_some()
     }
 
     /// Start from an empty reply_items. The sessions stay in the list.
@@ -1668,8 +1691,17 @@ impl Model {
     /// What is on screen no longer matches what `git` was asked: drop any answer
     /// still on its way, and read again at the next tick.
     fn git_stale(&mut self) {
-        self.git_generation += 1;
+        self.drop_git_calls();
         self.git_seen = usize::MAX;
+    }
+
+    /// The `git` calls in flight are no longer wanted. Their answers are dropped
+    /// and the commands they run are killed, so a slow one on a huge repository
+    /// does not keep the next call waiting. Calls asked after this are not touched.
+    fn drop_git_calls(&mut self) {
+        self.git_generation += 1;
+        let old = std::mem::replace(&mut self.git_cancel, Arc::new(AtomicBool::new(false)));
+        old.store(true, Ordering::SeqCst);
     }
 
     /// Ask for the branch, `git status` and the selected diff. `git` runs on its
@@ -1692,9 +1724,16 @@ impl Model {
         }
         self.git_inflight += 1;
         let (workspace, generation) = (self.workspace.clone(), self.git_generation);
+        // One deadline for all the commands of this call, and the flag that ends it early.
+        let git = Git::new(Arc::clone(&self.git_cancel), git::TIMEOUT);
+        #[cfg(test)]
+        let git = match &self.git_path {
+            Some(dir) => git.first_on_path(dir),
+            None => git,
+        };
         let tx = self.git_tx.clone();
         std::thread::spawn(move || {
-            let body = run_git(&workspace, work);
+            let body = run_git(&git, &workspace, work);
             // The model may be gone by now; then nobody wants the answer.
             let _ = tx.send(GitReply { generation, workspace, body });
         });
@@ -1765,7 +1804,7 @@ impl Model {
         self.changes.diff = None;
         self.changes.raw.clear();
         // An answer for the file shown before is no longer wanted.
-        self.git_generation += 1;
+        self.drop_git_calls();
         match state {
             Some(ChangeState::Unknown) | None => {}
             Some(state) => {
@@ -1775,9 +1814,10 @@ impl Model {
         }
     }
 
-    /// Ask the running task (or subscriptions read) to stop. A tool is left alone; see [`Model::cancel_tool`].
+    /// Ask the running task (or subscriptions read) to stop. A tool and a connect
+    /// are left alone; see [`Model::cancel_tool`] and [`Model::cancel_connect`].
     pub fn cancel(&self) {
-        if let Some((_, job)) = &self.job {
+        if let Some(job) = &self.job {
             job.cancel();
         }
         if let Some(job) = &self.subscriptions_job {
@@ -1943,6 +1983,7 @@ impl Model {
         }
         self.poll_probes();
         let mut live = self.job.is_some()
+            || self.connect_job.is_some()
             || self.subscriptions_job.is_some()
             || self.tool_job.is_some()
             || self.serve_job.is_some()
@@ -1967,30 +2008,29 @@ impl Model {
         live
     }
 
+    /// Read the task's output so far, or its end, and the connect's, each from its own slot.
     fn poll_job(&mut self) {
-        let Some((kind, job)) = &self.job else { return };
-        let kind = *kind;
-        let output = job.snapshot();
-        let finished = job.is_finished();
-        match kind {
-            Kind::Run => {
-                self.run_output = if finished { final_text(&output) } else { live_text(&output) };
-                if finished {
-                    self.run_status = describe_exit(&output);
-                }
-            }
-            Kind::Connect => {
-                self.connect_output = if finished {
-                    bound(&format!(
-                        "{}\n\nConnect does not read credential files.",
-                        final_text(&output)
-                    ))
-                } else {
-                    live_text(&output)
-                };
+        if let Some((_, job)) = &self.connect_job {
+            let output = job.snapshot();
+            let finished = job.is_finished();
+            self.connect_output = if finished {
+                bound(&format!(
+                    "{}\n\nConnect does not read credential files.",
+                    final_text(&output)
+                ))
+            } else {
+                live_text(&output)
+            };
+            if finished {
+                self.connect_job = None;
             }
         }
+        let Some(job) = &self.job else { return };
+        let output = job.snapshot();
+        let finished = job.is_finished();
+        self.run_output = if finished { final_text(&output) } else { live_text(&output) };
         if finished {
+            self.run_status = describe_exit(&output);
             self.job = None;
             // Read the list before forgetting the run, so a fast run's session is still found.
             self.refresh_sessions();
@@ -3492,13 +3532,145 @@ mod tests {
         dir
     }
 
+    /// Real `git` with a deadline that does not matter to a test.
+    fn patient_git() -> Git {
+        Git::new(Arc::new(AtomicBool::new(false)), Duration::from_secs(60))
+    }
+
+    /// A folder with a stand-in `git` that records its pid, one line a call,
+    /// in `git.pids` beside it, and then sleeps for 30 seconds.
+    fn slow_git() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("git");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho $$ >> \"$(dirname \"$0\")/git.pids\"\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        dir
+    }
+
+    /// The pids the stand-in `git` in `dir` was started with.
+    fn slow_git_pids(dir: &std::path::Path) -> Vec<i32> {
+        std::fs::read_to_string(dir.join("git.pids"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect()
+    }
+
+    #[test]
+    fn a_git_that_does_not_answer_is_killed_at_the_deadline_and_the_panel_says_so() {
+        let repo = repo();
+        let slow = slow_git();
+        let limit = Duration::from_millis(300);
+        let slow_one =
+            || Git::new(Arc::new(AtomicBool::new(false)), limit).first_on_path(slow.path());
+        let start = Instant::now();
+        assert_eq!(slow_one().status(repo.path()), Err(Failure::TimedOut(limit)));
+        assert!(start.elapsed() < Duration::from_secs(10), "the stand-in sleeps for 30 seconds");
+        let pids = slow_git_pids(slow.path());
+        assert_eq!(pids.len(), 1, "the stand-in ran");
+        assert!(!alive(pids[0]), "the timed-out git was not killed");
+        // A timeout is not retried as if `HEAD` were missing: one call, one process.
+        assert_eq!(slow_one().diff(repo.path(), "a.txt", false), Err(Failure::TimedOut(limit)));
+        assert_eq!(slow_git_pids(slow.path()).len(), 2);
+        assert_eq!(slow_one().branch(repo.path()), None);
+        // The panel's note names the timeout, not a missing repository.
+        let GitBody::Refresh { note, files, .. } = run_git(
+            &slow_one(),
+            repo.path(),
+            GitWork::Refresh { edited: Vec::new(), wanted: None },
+        ) else {
+            panic!("a refresh answers with a refresh");
+        };
+        let note = note.expect("a note");
+        assert!(note.contains("git did not answer in 0.3s"), "{note}");
+        assert!(!note.contains("not a git repository"), "{note}");
+        assert!(files.is_empty());
+        slow_git_pids(slow.path()).iter().for_each(|pid| assert!(!alive(*pid), "{pid}"));
+        // The same repository with the real git answers.
+        assert!(patient_git().status(repo.path()).is_ok());
+    }
+
+    #[test]
+    fn a_raised_flag_kills_a_running_git_and_stops_one_not_yet_started() {
+        let repo = repo();
+        let slow = slow_git();
+        let flag = Arc::new(AtomicBool::new(false));
+        let git = Git::new(Arc::clone(&flag), Duration::from_secs(60)).first_on_path(slow.path());
+        let raise = Arc::clone(&flag);
+        let raiser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            raise.store(true, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        assert_eq!(git.status(repo.path()), Err(Failure::Cancelled));
+        raiser.join().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the 60 second deadline was not the end"
+        );
+        let pids = slow_git_pids(slow.path());
+        assert_eq!(pids.len(), 1);
+        assert!(!alive(pids[0]), "the cancelled git was not killed");
+        // With the flag up, no process starts at all.
+        assert_eq!(git.diff(repo.path(), "a.txt", true), Err(Failure::Cancelled));
+        assert_eq!(slow_git_pids(slow.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_stale_git_call_is_killed_when_a_newer_one_starts_and_the_newer_one_answers() {
+        let repo = repo();
+        let slow = slow_git();
+        let mut model = Model::new(repo.path().to_path_buf(), Located::default());
+        model.git_path = Some(slow.path().to_path_buf());
+        model.refresh_git();
+        let start = Instant::now();
+        while slow_git_pids(slow.path()).is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(10), "the slow git never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let older = slow_git_pids(slow.path())[0];
+        assert!(alive(older) && model.git_busy());
+        // The view changes: the old call is stale. The next one runs the real git.
+        model.git_path = None;
+        model.new_task();
+        settle_git(&mut model);
+        assert!(start.elapsed() < Duration::from_secs(15), "the new call waited for the old one");
+        assert!(!alive(older), "the stale git was left running");
+        assert_eq!(model.branch.as_deref(), Some("main"), "the newer call was answered");
+        assert_eq!(slow_git_pids(slow.path()).len(), 1, "the real git did the second call");
+        // A diff replaced by another choice is killed too, not only a refresh.
+        model.git_path = Some(slow.path().to_path_buf());
+        model.changes.files = vec![
+            Changed { path: "a.txt".into(), state: ChangeState::Modified },
+            Changed { path: "sub/deep.txt".into(), state: ChangeState::Modified },
+        ];
+        model.select_change("a.txt");
+        while slow_git_pids(slow.path()).len() < 2 {
+            assert!(start.elapsed() < Duration::from_secs(25), "the slow diff never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let slow_diff = slow_git_pids(slow.path())[1];
+        model.git_path = None;
+        model.select_change("sub/deep.txt");
+        settle_git(&mut model);
+        assert!(!alive(slow_diff), "the replaced diff was left running");
+        let diff = model.changes.diff.as_ref().expect("the second file's diff");
+        assert_eq!((diff.added, diff.removed), (1, 1));
+    }
+
     #[test]
     fn git_status_and_a_diff_are_parsed_from_real_git_output() {
         let dir = repo();
         let root = dir.path();
-        assert_eq!(crate::git::branch(root), Some("main".to_string()));
-        assert_eq!(crate::git::prefix(root), "");
-        let status = parse_status(&crate::git::status(root).unwrap(), "");
+        let git = patient_git();
+        assert_eq!(git.branch(root), Some("main".to_string()));
+        assert_eq!(git.prefix(root), "");
+        let status = parse_status(&git.status(root).unwrap(), "");
         let code = |path: &str| status.iter().find(|f| f.path == path).map(|f| f.code.as_str());
         assert_eq!(code("a.txt"), Some(" M"));
         assert_eq!(code("new.txt"), Some("??"));
@@ -3519,7 +3691,7 @@ mod tests {
         );
         assert!(changed_files(&edited, None).iter().all(|f| f.state == ChangeState::Unknown));
 
-        let text = crate::git::diff(root, "a.txt", false).unwrap();
+        let text = git.diff(root, "a.txt", false).unwrap();
         let diff = parse_diff(&text);
         assert_eq!((diff.added, diff.removed), (2, 1));
         assert_eq!(diff.lines[0].kind, DiffKind::Header);
@@ -3540,7 +3712,7 @@ mod tests {
         assert_eq!(last.new, Some(5));
 
         // A file git does not track yet is all new.
-        let untracked = parse_diff(&crate::git::diff(root, "new.txt", true).unwrap());
+        let untracked = parse_diff(&git.diff(root, "new.txt", true).unwrap());
         assert_eq!((untracked.added, untracked.removed), (2, 0));
         assert!(untracked
             .lines
@@ -3553,18 +3725,20 @@ mod tests {
     fn a_workspace_inside_a_repository_sees_paths_relative_to_itself() {
         let dir = repo();
         let sub = dir.path().join("sub");
-        assert_eq!(crate::git::prefix(&sub), "sub/");
-        let status = parse_status(&crate::git::status(&sub).unwrap(), "sub/");
+        let git = patient_git();
+        assert_eq!(git.prefix(&sub), "sub/");
+        let status = parse_status(&git.status(&sub).unwrap(), "sub/");
         assert_eq!(status, vec![GitFile { code: " M".into(), path: "deep.txt".into() }]);
-        let text = crate::git::diff(&sub, "deep.txt", false).unwrap();
+        let text = git.diff(&sub, "deep.txt", false).unwrap();
         assert_eq!(parse_diff(&text).added, 1);
     }
 
     #[test]
     fn a_folder_that_is_not_a_repository_has_no_status_and_no_branch() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(crate::git::status(dir.path()).is_err());
-        assert_eq!(crate::git::branch(dir.path()), None);
+        let git = patient_git();
+        assert!(matches!(git.status(dir.path()), Err(Failure::Other(_))));
+        assert_eq!(git.branch(dir.path()), None);
     }
 
     #[test]
@@ -3689,7 +3863,7 @@ mod tests {
         let script = dir.join("beast");
         std::fs::write(
             &script,
-            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in run|sbom) name=$a;; esac; done\n\
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in run|sbom|connect) name=$a;; esac; done\n\
              echo $$ > \"$(dirname \"$0\")/$name.pid\"\necho \"started $name\"\nexec sleep 30\n",
         )
         .unwrap();
@@ -3770,6 +3944,95 @@ mod tests {
         model.cancel_tool();
         tick_until(&mut model, "the tool did not stop", |m| m.running_tool().is_none());
         assert!(!alive(tool_pid));
+    }
+
+    /// What `beast subscriptions --json` reports for a CLI that is installed and can sign in.
+    fn claude_can_sign_in() -> Record {
+        Record {
+            id: "claude".into(),
+            name: "Claude".into(),
+            installed: true,
+            signed_in: None,
+            detail: String::new(),
+            login_command: vec!["claude".into(), "login".into()],
+            can_run: true,
+            reads_token_files: false,
+            docs_url: None,
+            binary: None,
+        }
+    }
+
+    #[test]
+    fn a_connect_runs_in_its_own_slot_beside_a_task_and_each_stop_ends_only_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut model = Model::new(dir.path().to_path_buf(), sleeping_beast(dir.path()));
+        model.records = vec![claude_can_sign_in()];
+        model.task_text = "keep going".into();
+        model.run_task();
+        let task_pid = pid_of(&mut model, dir.path(), "run");
+        // A task does not turn Connect off, and Connect starts beside it.
+        assert!(model.can_connect("claude"));
+        model.connect("claude");
+        assert_eq!(model.running_connect(), Some("claude"));
+        let connect_pid = pid_of(&mut model, dir.path(), "connect");
+        assert_ne!(task_pid, connect_pid);
+        tick_until(&mut model, "no output from the connect", |m| {
+            m.connect_output.contains("started connect")
+        });
+        assert!(alive(task_pid) && alive(connect_pid), "both run at the same time");
+        assert!(model.running(), "starting the connect did not stop the task");
+        assert_eq!(model.activity(), Some("Running beast run…"));
+        // One connect at a time, and the running task still blocks a second task.
+        assert!(!model.can_connect("claude"));
+        assert!(model.run_block_reason().is_some_and(|reason| reason.contains("task is running")));
+        model.connect("claude");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(pid_of(&mut model, dir.path(), "connect"), connect_pid, "a second connect ran");
+
+        // Stop the connect: the task goes on, and the connect's output is final.
+        model.cancel_connect();
+        tick_until(&mut model, "the connect did not stop", |m| m.running_connect().is_none());
+        assert!(!alive(connect_pid) && alive(task_pid), "Stop on the connect ended the task");
+        assert!(model.running());
+        assert!(
+            model.connect_output.ends_with("Connect does not read credential files."),
+            "{}",
+            model.connect_output
+        );
+        assert!(model.can_connect("claude"), "the slot is free again");
+
+        // Connect again, then Stop the task: the connect goes on.
+        std::fs::remove_file(dir.path().join("connect.pid")).unwrap();
+        model.connect("claude");
+        let connect_pid = pid_of(&mut model, dir.path(), "connect");
+        model.cancel();
+        tick_until(&mut model, "the task did not stop", |m| !m.running());
+        assert!(!alive(task_pid) && alive(connect_pid), "Stop on the task ended the connect");
+        assert_eq!(model.running_connect(), Some("claude"));
+        assert_eq!(model.activity(), Some("Running beast connect…"));
+        assert_eq!(model.run_status.as_ref().unwrap().headline, "Stopped: you cancelled the run");
+
+        // A new task starts beside the connect, and a workspace change stops neither.
+        std::fs::remove_file(dir.path().join("run.pid")).unwrap();
+        model.task_text = "again".into();
+        assert_eq!(model.run_block_reason(), None, "a connect does not block a task");
+        model.run_task();
+        let task_pid = pid_of(&mut model, dir.path(), "run");
+        model.workspace_text = other.path().display().to_string();
+        model.apply_workspace();
+        assert!(alive(task_pid) && alive(connect_pid), "the workspace change stopped something");
+        assert!(model.running() && model.running_connect().is_some());
+        assert_eq!(model.task_elsewhere(), Some(dir.path()));
+
+        // Stop ends the task and the subscriptions read of the new folder, not the connect.
+        model.cancel();
+        tick_until(&mut model, "the task did not stop", |m| !m.running());
+        tick_until(&mut model, "the read did not stop", |m| m.subscriptions_job.is_none());
+        assert!(!alive(task_pid) && alive(connect_pid));
+        model.cancel_connect();
+        tick_until(&mut model, "the connect did not stop", |m| m.activity().is_none());
+        assert!(!alive(connect_pid));
     }
 
     #[test]
