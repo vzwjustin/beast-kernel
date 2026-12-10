@@ -149,6 +149,7 @@ pub(crate) fn toolchains_from(
     cwd: &Path,
 ) -> Toolchains {
     let mut found = Toolchains::default();
+    let home_real = home.and_then(|home| home.canonicalize().ok());
     // A directory the sandbox can mount: real, not the root, not where the
     // command writes, and not a parent of that.
     let usable = |dir: &Path| -> Option<PathBuf> {
@@ -199,7 +200,13 @@ pub(crate) fn toolchains_from(
         let prefix = bin_dir
             .parent()
             .filter(|_| bin_dir.file_name().is_some_and(|name| name == "bin"))
-            .filter(|prefix| home != Some(*prefix))
+            // Not $HOME, and not a direct child of it such as ~/.local, which
+            // also holds share/ and state/: those tools get only their bin dir.
+            .filter(|prefix| {
+                home_real
+                    .as_deref()
+                    .is_none_or(|home| *prefix != home && prefix.parent() != Some(home))
+            })
             .and_then(usable);
         found.read_only.push(prefix.unwrap_or_else(|| bin_dir.clone()));
         found.bin.push(bin_dir);
@@ -1002,6 +1009,20 @@ mod tests {
             .env
             .contains(&("CARGO_HOME".into(), home.join(".cargo").display().to_string())));
         assert!(found.env.iter().any(|(name, _)| name == "RUSTUP_HOME"));
+        // A tool in ~/.local/bin gets its bin directory only, never all of ~/.local.
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        fs::create_dir_all(home.join(".local/share/private")).unwrap();
+        fs::create_dir_all(home.join(".nvm/versions/node/v20/bin")).unwrap();
+        fs::write(home.join(".local/bin/npm"), "").unwrap();
+        fs::write(home.join(".nvm/versions/node/v20/bin/node"), "").unwrap();
+        let local_path = std::env::join_paths([home.join(".local/bin")]).unwrap();
+        let local = toolchains_from(Some(&home), None, None, &local_path, &cwd);
+        assert!(local.read_only.contains(&real(&home.join(".local/bin"))), "{local:?}");
+        assert!(local.read_only.iter().all(|dir| !dir.ends_with(".local")), "{local:?}");
+        // A deeper prefix is still mounted whole, so its lib/ comes with it.
+        let nvm_path = std::env::join_paths([home.join(".nvm/versions/node/v20/bin")]).unwrap();
+        let nvm = toolchains_from(Some(&home), None, None, &nvm_path, &cwd);
+        assert!(nvm.read_only.contains(&real(&home.join(".nvm/versions/node/v20"))), "{nvm:?}");
         // Nothing is exposed that contains the workspace.
         let inside = toolchains_from(Some(root.path()), None, None, &path, &home);
         assert!(inside.read_only.iter().all(|dir| !home.starts_with(dir)), "{inside:?}");
