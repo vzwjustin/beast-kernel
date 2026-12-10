@@ -19,6 +19,13 @@
 //! that is still running at the time limit is killed and counted as a failure
 //! (the shell tool's exit status 124), and the report marks it.
 //!
+//! A culprit that is a merge commit only says that the merged branch broke the
+//! test (or that the two sides do not work together). With `descend_merges` the
+//! search goes on inside the merge's second parent: it bisects the branch's own
+//! first-parent commits, from the merge base to the second parent, and names the
+//! commit there. If the second parent passes by itself the merge stays the
+//! culprit and the message says the failure comes from combining the sides.
+//!
 //! The search assumes the test passes up to some commit and fails from then on.
 //! If history is not like that (a flaky test, a fix followed by a regression),
 //! the commit found is still one where a pass was followed directly by a fail
@@ -146,8 +153,13 @@ pub struct BisectReport {
     /// First-parent commits in `good..bad`, the bad one included.
     pub range_commits: usize,
     pub outcome: Outcome,
-    /// The first bad commit, for `Culprit`.
+    /// The first bad commit, for `Culprit`. With `descend_merges` and a merge as
+    /// the first bad commit, the commit found inside the merged branch.
     pub culprit: Option<CommitInfo>,
+    /// The merge commits `descend_merges` went through, outermost first: the
+    /// culprit is on the second parent's branch of the last one. Empty when the
+    /// first bad commit was not a merge or the mode was off.
+    pub merge_path: Vec<CommitInfo>,
     /// The commits the first bad one is among, for `Ambiguous`, oldest first.
     pub candidates: Vec<CommitInfo>,
     /// Every commit the command was run on, in the order it was run.
@@ -181,6 +193,9 @@ pub struct BisectOptions<'a> {
     pub test_command: &'a str,
     /// The most one run of the command may take before it is killed.
     pub timeout: Duration,
+    /// When the first bad commit is a merge, keep searching inside its second
+    /// parent's branch for the commit that broke the test.
+    pub descend_merges: bool,
 }
 
 pub(crate) fn git_text(repo: &Path, args: &[&str]) -> Result<String> {
@@ -298,6 +313,73 @@ pub fn bisect(
     options: &BisectOptions<'_>,
     stop: &AtomicBool,
 ) -> Result<BisectReport> {
+    let mut report = bisect_range(workspace, config, options, stop)?;
+    while options.descend_merges && report.outcome == Outcome::Culprit {
+        let Some(merge) = report.culprit.clone() else { break };
+        let Some(second) = second_parent(workspace, &merge.commit)? else { break };
+        let base = git_text(workspace, &["merge-base", &format!("{}^1", merge.commit), &second])?;
+        let base = base.trim().to_string();
+        let inner = bisect_range(
+            workspace,
+            config,
+            &BisectOptions { good: &base, bad: &second, ..*options },
+            stop,
+        )?;
+        report.tested.extend(inner.tested);
+        report.commits_tested = report.tested.len();
+        if inner.outcome != Outcome::Culprit {
+            report.message = format!(
+                "first bad commit: {} {}, a merge. Its second parent {} was searched too and did                  not name one commit ({}): {}",
+                short(&merge.commit),
+                merge.subject,
+                short(&second),
+                outcome_word(inner.outcome),
+                inner.message
+            );
+            break;
+        }
+        report.merge_path.push(merge);
+        report.culprit = inner.culprit;
+        let found = report.culprit.as_ref().map(|c| format!("{} {}", short(&c.commit), c.subject));
+        report.message = format!(
+            "first bad commit: {} (inside the branch merged by {})",
+            found.unwrap_or_default(),
+            report.merge_path.iter().map(|m| short(&m.commit)).collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(report)
+}
+
+fn outcome_word(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Culprit => "culprit",
+        Outcome::Ambiguous => "ambiguous",
+        Outcome::GoodFails => "the merge base fails",
+        Outcome::BadPasses => {
+            "the second parent passes by itself, so the merge itself breaks the test"
+        }
+        Outcome::EndpointUntestable => "an endpoint cannot be tested",
+        Outcome::EmptyRange => "the branch holds no commit of its own",
+    }
+}
+
+/// The second parent of `commit`, `None` when it is not a merge.
+fn second_parent(repo: &Path, commit: &str) -> Result<Option<String>> {
+    let output = git_in(repo)
+        .args(["rev-parse", "--verify", "--quiet", &format!("{commit}^2^{{commit}}")])
+        .output()
+        .map_err(|error| BeastError::Other(format!("git failed to start: {error}")))?;
+    let hash = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((output.status.success() && !hash.is_empty()).then_some(hash))
+}
+
+/// One bisection of `options.good..options.bad`; see [`bisect`].
+fn bisect_range(
+    workspace: &Path,
+    config: &BeastConfig,
+    options: &BisectOptions<'_>,
+    stop: &AtomicBool,
+) -> Result<BisectReport> {
     if options.test_command.trim().is_empty() {
         return Err(BeastError::Invalid("bisect needs a test command".into()));
     }
@@ -328,6 +410,7 @@ pub fn bisect(
         range_commits: commits.len(),
         outcome: Outcome::EmptyRange,
         culprit: None,
+        merge_path: Vec::new(),
         candidates: Vec::new(),
         tested: Vec::new(),
         commits_tested: 0,
@@ -610,7 +693,13 @@ mod tests {
     }
 
     fn options<'a>(good: &'a str, bad: &'a str, command: &'a str) -> BisectOptions<'a> {
-        BisectOptions { good, bad, test_command: command, timeout: Duration::from_secs(30) }
+        BisectOptions {
+            good,
+            bad,
+            test_command: command,
+            timeout: Duration::from_secs(30),
+            descend_merges: false,
+        }
     }
 
     #[test]
@@ -676,6 +765,7 @@ mod tests {
             bad: "HEAD",
             test_command: "sleep 5",
             timeout: Duration::from_secs(1),
+            descend_merges: false,
         };
         let report = bisect(dir.path(), &config, &slow, &stop).unwrap();
         assert_eq!(report.outcome, Outcome::GoodFails);
@@ -701,6 +791,7 @@ mod tests {
             bad: "HEAD",
             test_command: "true",
             timeout: Duration::ZERO,
+            descend_merges: false,
         };
         assert!(matches!(bisect(dir.path(), &config, &zero, &stop), Err(BeastError::Invalid(_))));
         assert!(!dir.path().join(".beast/worktrees").exists());
@@ -729,5 +820,135 @@ mod tests {
         assert!(matches!(result, Err(BeastError::Interrupted)), "{result:?}");
         let left = fs::read_dir(dir.path().join(".beast/worktrees")).map_or(0, Iterator::count);
         assert_eq!(left, 0);
+    }
+
+    /// A history with a merge: `c0` (fine); on `side`, `b1` (fine), `b2` (state
+    /// BROKEN) and `b3`; on the main line `m1` and the merge `M` of `side`,
+    /// then `after`. The first bad commit on the first-parent line is `M`; the
+    /// one that broke the test is `b2`. Returns the hashes keyed by subject.
+    fn merge_history() -> (tempfile::TempDir, std::collections::HashMap<String, String>) {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        fs::write(dir.path().join(".git/info/exclude"), ".beast/\n").unwrap();
+        fs::write(
+            dir.path().join("check.sh"),
+            "grep -q BROKEN state.txt && { echo 'FAILED state'; exit 1; }; exit 0\n",
+        )
+        .unwrap();
+        let mut hashes = std::collections::HashMap::new();
+        let commit = |name: &str,
+                      file: &str,
+                      text: &str,
+                      hashes: &mut std::collections::HashMap<String, String>| {
+            fs::write(dir.path().join(file), text).unwrap();
+            git(dir.path(), &["add", "-A"]);
+            git(dir.path(), &["commit", "-q", "-m", name]);
+            hashes.insert(name.to_string(), git(dir.path(), &["rev-parse", "HEAD"]));
+        };
+        commit("c0", "state.txt", "fine\n", &mut hashes);
+        let main = git(dir.path(), &["rev-parse", "--abbrev-ref", "HEAD"]);
+        git(dir.path(), &["checkout", "-q", "-b", "side"]);
+        commit("b1", "side.txt", "one\n", &mut hashes);
+        commit("b2", "state.txt", "BROKEN\n", &mut hashes);
+        commit("b3", "side.txt", "three\n", &mut hashes);
+        git(dir.path(), &["checkout", "-q", &main]);
+        commit("m1", "main.txt", "one\n", &mut hashes);
+        git(dir.path(), &["merge", "-q", "--no-ff", "-m", "M", "side"]);
+        hashes.insert("M".into(), git(dir.path(), &["rev-parse", "HEAD"]));
+        commit("after", "main.txt", "two\n", &mut hashes);
+        (dir, hashes)
+    }
+
+    #[test]
+    fn descending_into_a_merge_names_the_commit_on_the_merged_branch() {
+        let (dir, hashes) = merge_history();
+        let config = BeastConfig::for_workspace(dir.path());
+        let stop = AtomicBool::new(false);
+        let mut options = options(&hashes["c0"], "HEAD", "sh check.sh");
+        // Without the mode the answer is the merge, as before.
+        let report = bisect(dir.path(), &config, &options, &stop).unwrap();
+        assert_eq!(report.culprit.as_ref().unwrap().commit, hashes["M"], "{report:?}");
+        assert!(report.merge_path.is_empty());
+        let plain_runs = report.commits_tested;
+
+        options.descend_merges = true;
+        let report = bisect(dir.path(), &config, &options, &stop).unwrap();
+        assert_eq!(report.outcome, Outcome::Culprit, "{report:?}");
+        let culprit = report.culprit.as_ref().unwrap();
+        assert_eq!((culprit.commit.as_str(), culprit.subject.as_str()), (&*hashes["b2"], "b2"));
+        assert_eq!(culprit.files, ["state.txt"]);
+        let path: Vec<&str> = report.merge_path.iter().map(|m| m.commit.as_str()).collect();
+        assert_eq!(path, [hashes["M"].as_str()], "{report:?}");
+        assert!(report.message.contains("inside the branch merged by"), "{}", report.message);
+        // The branch's own commits were run too, and the checkout is untouched.
+        assert!(report.commits_tested > plain_runs, "{:?}", report.tested);
+        assert!(report.tested.iter().any(|t| t.commit == hashes["b3"]), "{:?}", report.tested);
+        assert_eq!(git(dir.path(), &["rev-parse", "HEAD"]), hashes["after"]);
+        assert!(fs::read_dir(dir.path().join(".beast/worktrees")).map_or(0, Iterator::count) == 0);
+    }
+
+    #[test]
+    fn a_merge_whose_second_parent_passes_alone_stays_the_culprit() {
+        // `a.txt` and `b.txt` break the test only together: main sets one, the
+        // side sets the other, and the merge has both.
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        fs::write(dir.path().join(".git/info/exclude"), ".beast/\n").unwrap();
+        fs::write(
+            dir.path().join("check.sh"),
+            "grep -q A a.txt && grep -q B b.txt && { echo 'FAILED pair'; exit 1; }; exit 0\n",
+        )
+        .unwrap();
+        let commit = |name: &str, file: &str, text: &str| {
+            fs::write(dir.path().join(file), text).unwrap();
+            git(dir.path(), &["add", "-A"]);
+            git(dir.path(), &["commit", "-q", "-m", name]);
+            git(dir.path(), &["rev-parse", "HEAD"])
+        };
+        fs::write(dir.path().join("a.txt"), "x\n").unwrap();
+        fs::write(dir.path().join("b.txt"), "y\n").unwrap();
+        let base = commit("base", "c.txt", "c\n");
+        let main = git(dir.path(), &["rev-parse", "--abbrev-ref", "HEAD"]);
+        git(dir.path(), &["checkout", "-q", "-b", "side"]);
+        commit("side", "b.txt", "B\n");
+        git(dir.path(), &["checkout", "-q", &main]);
+        commit("main", "a.txt", "A\n");
+        git(dir.path(), &["merge", "-q", "--no-ff", "-m", "M", "side"]);
+        let merge = git(dir.path(), &["rev-parse", "HEAD"]);
+
+        let config = BeastConfig::for_workspace(dir.path());
+        let stop = AtomicBool::new(false);
+        let mut options = options(&base, "HEAD", "sh check.sh");
+        options.descend_merges = true;
+        let report = bisect(dir.path(), &config, &options, &stop).unwrap();
+        assert_eq!(report.outcome, Outcome::Culprit, "{report:?}");
+        assert_eq!(report.culprit.as_ref().unwrap().commit, merge);
+        assert!(report.merge_path.is_empty());
+        assert!(report.message.contains("passes by itself"), "{}", report.message);
+    }
+
+    #[test]
+    fn a_stop_request_kills_a_command_running_under_bubblewrap() {
+        if !beast_tools::probe_filesystem_sandbox("bwrap").available {
+            eprintln!("skipping: bubblewrap is not available");
+            return;
+        }
+        let (dir, hashes) = repo(6, 4);
+        let mut config = BeastConfig::for_workspace(dir.path());
+        config.filesystem_sandbox = true;
+        let stop = AtomicBool::new(false);
+        let began = std::time::Instant::now();
+        let result = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                bisect(dir.path(), &config, &options(&hashes[0], "HEAD", "sleep 60"), &stop)
+            });
+            std::thread::sleep(Duration::from_secs(2));
+            stop.store(true, Ordering::SeqCst);
+            handle.join().unwrap()
+        });
+        assert!(matches!(result, Err(BeastError::Interrupted)), "{result:?}");
+        // Without the fix the call ran to the 30 second limit of `options`.
+        assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
+        assert_eq!(fs::read_dir(dir.path().join(".beast/worktrees")).map_or(0, Iterator::count), 0);
     }
 }

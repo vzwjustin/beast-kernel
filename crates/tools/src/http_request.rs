@@ -11,8 +11,15 @@
 //! pass on any environment variable (the client is built with no proxy, so the
 //! `HTTP_PROXY` family is not read), or read more than the byte cap of a body.
 //! A body is passed through [`beast_kernel::redact`] before the model sees it.
+//!
+//! A host whose certificate a private authority signed needs that authority's
+//! root. A call may add one with `extra_root`, but only by naming an entry of
+//! the policy's `network_roots` exactly; the file is read by the harness, must
+//! lie outside the workspace (the model can write there), and is trusted for
+//! that call alone. It adds to the system roots and replaces none.
 
 use std::io::Read;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use beast_kernel::{authorize, redact, AuthRequest, Capability, Decision};
@@ -65,10 +72,59 @@ pub(crate) fn http_request(context: &ToolContext, arguments: &Value) -> ToolOutp
         Ok(url) => url,
         Err(refusal) => return ToolOutput::error(refusal),
     };
-    match fetch(context, start, &method, timeout, max_bytes, max_redirects) {
+    let roots = match extra_roots(context, arguments) {
+        Ok(roots) => roots,
+        Err(refusal) => return ToolOutput::error(redact(&refusal)),
+    };
+    match fetch(context, start, &method, timeout, max_bytes, max_redirects, roots) {
         Ok(output) => output,
         Err(problem) => ToolOutput::error(redact(&problem)),
     }
+}
+
+/// The most bytes read from a root certificate file.
+const MAX_ROOT_BYTES: u64 = 256 * 1024;
+
+/// The certificates of the `extra_root` the call names, or none when it names
+/// none. The name must be an entry of the policy's `network_roots`.
+fn extra_roots(
+    context: &ToolContext,
+    arguments: &Value,
+) -> Result<Vec<reqwest::Certificate>, String> {
+    let Some(value) = arguments.get("extra_root") else {
+        return Ok(Vec::new());
+    };
+    let Some(name) = value.as_str() else {
+        return Err("http_request: extra_root must be text".into());
+    };
+    if !context.policy.allows_root(name) {
+        return Err(format!(
+            "network access denied: root {name} is not in the policy's network_roots ([policy] network_roots in .beast/config.toml)"
+        ));
+    }
+    let path = Path::new(name);
+    let fail = |what: &str| format!("http_request: root {name}: {what}");
+    if !path.is_absolute() {
+        return Err(fail("a network_roots entry must be an absolute path"));
+    }
+    let real = path.canonicalize().map_err(|error| fail(&error.to_string()))?;
+    let workspace = &context.policy.workspace;
+    if real.starts_with(workspace.canonicalize().as_ref().unwrap_or(workspace)) {
+        return Err(fail("a file inside the workspace is refused: the model can write there"));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&real)
+        .and_then(|file| file.take(MAX_ROOT_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|error| fail(&error.to_string()))?;
+    if bytes.len() as u64 > MAX_ROOT_BYTES {
+        return Err(fail("the file is larger than 256 KiB"));
+    }
+    let roots = reqwest::Certificate::from_pem_bundle(&bytes)
+        .map_err(|error| fail(&format!("not a PEM certificate: {error}")))?;
+    if roots.is_empty() {
+        return Err(fail("the file holds no certificate"));
+    }
+    Ok(roots)
 }
 
 /// `text` as a URL that may be fetched: http or https, no credentials, and a
@@ -116,6 +172,7 @@ fn fetch(
     timeout: Duration,
     max_bytes: u64,
     max_redirects: u64,
+    roots: Vec<reqwest::Certificate>,
 ) -> Result<ToolOutput, String> {
     // No proxy (the environment is not read), no redirect (each hop is checked
     // here), no cookie store (the feature is off), no credential.
@@ -124,6 +181,7 @@ fn fetch(
         .redirect(RedirectPolicy::none())
         .connect_timeout(CONNECT_TIMEOUT.min(timeout))
         .user_agent("beast-http-fetch/1")
+        .tls_certs_merge(roots)
         .build()
         .map_err(|error| format!("http_request: client: {error}"))?;
     let deadline = Instant::now() + timeout;
@@ -767,5 +825,184 @@ mod tests {
         let downgrade = fetch(&ctx, json!({"url": format!("{base}/plain")}));
         assert!(downgrade.is_error, "{}", downgrade.content);
         assert!(downgrade.content.contains("https to http"), "{}", downgrade.content);
+    }
+
+    /// A TLS server config and the PEM of its self-signed certificate, valid
+    /// for `names` between `from` and `to` (year, month, day). Because it is
+    /// its own authority, trusting that PEM as a root makes only the dates and
+    /// the names matter.
+    fn dated_certificate(
+        names: &[&str],
+        from: (i32, u8, u8),
+        to: (i32, u8, u8),
+    ) -> (Arc<rustls::ServerConfig>, String) {
+        let mut params = rcgen::CertificateParams::new(
+            names.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        params.not_before = rcgen::date_time_ymd(from.0, from.1, from.2);
+        params.not_after = rcgen::date_time_ymd(to.0, to.1, to.2);
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der());
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key.into())
+            .unwrap();
+        (Arc::new(config), cert.pem())
+    }
+
+    /// A context whose policy lists `roots` and a workspace that is not where
+    /// they are kept.
+    fn context_with_roots(workspace: &std::path::Path, roots: &[&std::path::Path]) -> ToolContext {
+        let mut ctx = context(workspace, &["127.0.0.1"]);
+        ctx.policy.network_roots = roots.iter().map(|path| path.display().to_string()).collect();
+        ctx
+    }
+
+    fn with_root(server: &Server, root: &std::path::Path) -> serde_json::Value {
+        json!({"url": format!("https://127.0.0.1:{}/", server.port), "extra_root": root.display().to_string()})
+    }
+
+    #[test]
+    fn an_expired_certificate_is_refused_even_when_its_root_is_trusted() {
+        let workspace = tempfile::tempdir().unwrap();
+        let certs = tempfile::tempdir().unwrap();
+        let (valid_config, valid_pem) =
+            dated_certificate(&["127.0.0.1"], (2020, 1, 1), (2999, 1, 1));
+        let (expired_config, expired_pem) =
+            dated_certificate(&["127.0.0.1"], (2020, 1, 1), (2021, 1, 1));
+        let valid_root = certs.path().join("valid.pem");
+        let expired_root = certs.path().join("expired.pem");
+        std::fs::write(&valid_root, valid_pem).unwrap();
+        std::fs::write(&expired_root, expired_pem).unwrap();
+        let valid = serve_with(secure_ok(), Some(valid_config));
+        let expired = serve_with(secure_ok(), Some(expired_config));
+        let ctx = context_with_roots(workspace.path(), &[&valid_root, &expired_root]);
+
+        // The same kind of certificate, trusted the same way, differs only in its dates.
+        let fetched = fetch(&ctx, with_root(&valid, &valid_root));
+        assert!(!fetched.is_error, "{}", fetched.content);
+        assert!(fetched.content.ends_with("over tls"), "{}", fetched.content);
+
+        let refused = fetch(&ctx, with_root(&expired, &expired_root));
+        assert!(refused.is_error && refused.exit_code == Some(1), "{}", refused.content);
+        assert!(refused.content.to_lowercase().contains("expired"), "{}", refused.content);
+        assert!(!refused.content.contains("over tls"), "{}", refused.content);
+        assert_eq!(expired.requests.load(Ordering::SeqCst), 0, "a request was sent anyway");
+    }
+
+    #[test]
+    fn a_certificate_for_another_name_is_refused_even_when_its_root_is_trusted() {
+        let workspace = tempfile::tempdir().unwrap();
+        let certs = tempfile::tempdir().unwrap();
+        let (config, pem) =
+            dated_certificate(&["not-this-host.invalid"], (2020, 1, 1), (2999, 1, 1));
+        let root = certs.path().join("other-name.pem");
+        std::fs::write(&root, pem).unwrap();
+        let server = serve_with(secure_ok(), Some(config));
+        let ctx = context_with_roots(workspace.path(), &[&root]);
+        let refused = fetch(&ctx, with_root(&server, &root));
+        assert!(refused.is_error, "{}", refused.content);
+        let said = refused.content.to_lowercase();
+        assert!(said.contains("certificate") && said.contains("name"), "{}", refused.content);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 0, "a request was sent anyway");
+    }
+
+    #[test]
+    fn an_extra_root_is_trusted_only_when_the_policy_lists_it_and_only_for_that_call() {
+        let workspace = tempfile::tempdir().unwrap();
+        let certs = tempfile::tempdir().unwrap();
+        let (config, pem) = dated_certificate(&["127.0.0.1"], (2020, 1, 1), (2999, 1, 1));
+        let root = certs.path().join("internal-ca.pem");
+        std::fs::write(&root, &pem).unwrap();
+        let server = serve_with(secure_ok(), Some(config));
+        let url = json!({"url": format!("https://127.0.0.1:{}/", server.port)});
+        let ctx = context_with_roots(workspace.path(), &[&root]);
+
+        // Without the option the private authority is unknown.
+        let unknown = fetch(&ctx, url.clone());
+        assert!(unknown.is_error, "{}", unknown.content);
+        assert!(unknown.content.to_lowercase().contains("certificate"), "{}", unknown.content);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 0);
+        // With it, the listed root vouches for the server.
+        let fetched = fetch(&ctx, with_root(&server, &root));
+        assert!(!fetched.is_error, "{}", fetched.content);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        // The next call without the option is as before: the trust did not stay.
+        let again = fetch(&ctx, url);
+        assert!(again.is_error, "{}", again.content);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+
+        // A policy that lists nothing refuses the name, whatever the file holds.
+        let none = context_with_roots(workspace.path(), &[]);
+        let denied = fetch(&none, with_root(&server, &root));
+        assert!(denied.is_error && denied.content.contains("denied"), "{}", denied.content);
+        assert!(denied.content.contains("network_roots"), "{}", denied.content);
+        // A file that exists but is not listed is refused the same way, and so is
+        // a spelling of the listed path that is not the entry itself.
+        let other = certs.path().join("other.pem");
+        std::fs::write(&other, &pem).unwrap();
+        let unlisted = fetch(&ctx, with_root(&server, &other));
+        assert!(unlisted.is_error && unlisted.content.contains("denied"), "{}", unlisted.content);
+        let spelled = certs.path().join(".").join("internal-ca.pem");
+        let spelled = fetch(&ctx, with_root(&server, &spelled));
+        assert!(spelled.is_error && spelled.content.contains("denied"), "{}", spelled.content);
+        let not_text = fetch(
+            &ctx,
+            json!({"url": format!("https://127.0.0.1:{}/", server.port), "extra_root": 7}),
+        );
+        assert!(
+            not_text.is_error && not_text.content.contains("extra_root must be"),
+            "{}",
+            not_text.content
+        );
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1, "a refused call reached the server");
+    }
+
+    #[test]
+    fn a_listed_root_that_the_model_could_write_or_that_is_not_a_certificate_is_refused() {
+        let workspace = tempfile::tempdir().unwrap();
+        let certs = tempfile::tempdir().unwrap();
+        let (config, pem) = dated_certificate(&["127.0.0.1"], (2020, 1, 1), (2999, 1, 1));
+        let server = serve_with(secure_ok(), Some(config));
+
+        // Inside the workspace the model could have written the file itself.
+        let inside = workspace.path().join("ca.pem");
+        std::fs::write(&inside, &pem).unwrap();
+        let ctx = context_with_roots(workspace.path(), &[&inside]);
+        let refused = fetch(&ctx, with_root(&server, &inside));
+        assert!(refused.is_error && refused.content.contains("inside the workspace"));
+        // Reached through a symlink from outside, it is still inside.
+        #[cfg(unix)]
+        {
+            let link = certs.path().join("link.pem");
+            std::os::unix::fs::symlink(&inside, &link).unwrap();
+            let ctx = context_with_roots(workspace.path(), &[&link]);
+            let refused = fetch(&ctx, with_root(&server, &link));
+            assert!(refused.is_error && refused.content.contains("inside the workspace"));
+        }
+
+        let text = certs.path().join("notes.pem");
+        std::fs::write(&text, "this is not a certificate").unwrap();
+        let empty = certs.path().join("empty.pem");
+        std::fs::write(&empty, "").unwrap();
+        let missing = certs.path().join("missing.pem");
+        for (path, expect) in
+            [(&text, "no certificate"), (&empty, "no certificate"), (&missing, "No such file")]
+        {
+            let ctx = context_with_roots(workspace.path(), &[path]);
+            let refused = fetch(&ctx, with_root(&server, path));
+            assert!(refused.is_error && refused.content.contains(expect), "{}", refused.content);
+        }
+        let relative = context_with_roots(workspace.path(), &[std::path::Path::new("ca.pem")]);
+        let refused =
+            fetch(&relative, json!({"url": "https://127.0.0.1:1/", "extra_root": "ca.pem"}));
+        assert!(
+            refused.is_error && refused.content.contains("absolute path"),
+            "{}",
+            refused.content
+        );
+        assert_eq!(server.requests.load(Ordering::SeqCst), 0);
     }
 }

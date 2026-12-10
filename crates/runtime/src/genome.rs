@@ -7,9 +7,11 @@
 //! - Cargo: [`beast_index::workspace_dependency_graph`] reads each member's
 //!   `Cargo.toml`: the crates, the edges between them (normal, dev and build
 //!   kept apart), each crate's declared feature names, and, for each edge,
-//!   whether it is optional and which features of the dependency it enables.
+//!   whether it is optional and which features of the dependency it enables,
+//!   including those a `[features]` entry `"dep/feat"` turns on.
 //! - npm: [`beast_index::npm_workspace_graph`] reads a root `package.json` with
-//!   `workspaces`: the packages and the edges between them (`dependencies`,
+//!   `workspaces`, or a `pnpm-workspace.yaml` when there is one: the packages and
+//!   the edges between them (`dependencies`,
 //!   `devDependencies`, `peerDependencies` and `optionalDependencies` kept
 //!   apart). It is part of the genome when the root declares workspaces. A
 //!   repository with both snapshots both; one with only npm workspaces has an

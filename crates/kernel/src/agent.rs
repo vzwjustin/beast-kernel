@@ -220,6 +220,7 @@ mod tests {
             require_os_network_isolation: true,
             fail_closed: true,
             network_hosts: vec![],
+            network_roots: vec![],
         }
     }
 

@@ -64,6 +64,19 @@ Claude is driven by BEAST's loop and has no tools of its own, so every action it
 
 The OpenAI-compatible and Anthropic Messages calls above stay on the HTTP path. Those requests still read `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` from this process.
 
+## Two ways in: terminal or desktop
+
+Both drive the same engine and the same `.beast/` state in your workspace.
+
+```bash
+cargo build --release -p beast-cli -p beast-gui
+scripts/install.sh            # beast and beast-gui into ~/.local/bin, plus an app-menu entry
+beast run "fix the failing test"   # the terminal
+beast app                          # the desktop window, on this folder
+```
+
+`beast app` starts `beast-gui` (found beside `beast`, then on `PATH`) and the window runs this same `beast`. With no display it exits 1 and tells you to use the terminal commands. The app lists every feature as a tool in its sidebar, and the terminal has the same ones through `beast --help`.
+
 ## macOS app
 
 `apps/macos` is a native SwiftUI app. It does not use a web view. On a Mac, `apps/macos/build-app.sh` builds it. Linux cannot compile it. The checks recorded for this tree have not compiled or launched it, and they have not produced a `.app`.

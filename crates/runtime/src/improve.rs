@@ -5,7 +5,8 @@
 //! checks the best ones on a separate VALIDATE suite. It proposes a change only
 //! when a combination beats the baseline on TRAIN by a stated margin and does
 //! not do worse than the baseline on VALIDATE. `--apply` writes the winning
-//! values to the workspace's `.beast/config.toml` and nowhere else.
+//! values to the workspace's `.beast/config.toml` and nowhere else. `beast
+//! improve revert` puts the config back from the event that `--apply` recorded.
 //!
 //! This is exhaustive grid search over a few numeric or named settings that
 //! `beast bench` already allows to be ablated. It does not change prompts,
@@ -20,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use beast_kernel::{now_rfc3339, sha256_hex, BeastError, Result};
 use beast_store::{db_path, SessionRow, Store};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::bench::{
     load_suite, parse_ablation, resolve_for_write, results_path_refusal, run_suite, Ablation,
@@ -273,7 +274,7 @@ pub struct CandidateRow {
 }
 
 /// One setting a proposal changes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change {
     pub key: String,
     pub from: String,
@@ -911,6 +912,8 @@ pub fn apply_sweep_winner(workspace: &Path, report: &SweepReport) -> Result<Appl
                 "changes": proposal.changes,
                 "config_sha256_before": before,
                 "config_sha256_after": after,
+                // The old file, so `revert_config_improvement` can restore it.
+                "config_before": old_text,
                 "train": {
                     "suite": report.train.id,
                     "content_sha256": report.train.content_sha256,
@@ -940,6 +943,125 @@ pub fn apply_sweep_winner(workspace: &Path, report: &SweepReport) -> Result<Appl
         session_id,
         config_sha256_before: before,
         config_sha256_after: after,
+    })
+}
+
+// ------------------------------------------------------------------- revert
+
+/// What `revert_config_improvement` did.
+#[derive(Clone, Debug, Serialize)]
+pub struct RevertedImprovement {
+    pub path: String,
+    /// The improvement session whose change was undone.
+    pub reverted_session_id: String,
+    /// The changes of that improvement, which are now back at their `from` values.
+    pub changes: Vec<Change>,
+    pub session_id: String,
+    pub config_sha256_before: String,
+    pub config_sha256_after: String,
+}
+
+/// Put `.beast/config.toml` back as it was before the improvement recorded in
+/// `improvement_session` (the id `--apply` printed), and record the revert as a
+/// `config_revert` event in a new session.
+///
+/// Refused, with nothing written, when the session has no `config_improvement`
+/// event; when that event did not keep the old file (it was written before
+/// `--apply` began to keep it) or the kept text does not hash to the recorded
+/// before-hash; when the session already has a revert; or when the config is no
+/// longer the file the improvement wrote, so a later edit is never overwritten
+/// (revert the later improvement first). The write goes through
+/// [`apply_config_improvement`], like the apply, so it cannot reach any other
+/// file; if the event cannot be recorded the config is put back as it was.
+pub fn revert_config_improvement(
+    workspace: &Path,
+    improvement_session: &str,
+) -> Result<RevertedImprovement> {
+    let store = Store::open(&db_path(workspace))?;
+    let events = store.events(improvement_session)?;
+    let Some(event) = events.iter().find(|event| event.kind == "config_improvement") else {
+        return Err(invalid(format!(
+            "session {improvement_session} has no config_improvement event; use the session id `beast improve sweep --apply` printed"
+        )));
+    };
+    if events.iter().any(|event| event.kind == "config_revert") {
+        return Err(invalid(format!("{improvement_session} was already reverted")));
+    }
+    let payload = &event.payload;
+    let text_of = |key: &str| payload.get(key).and_then(|value| value.as_str());
+    let (Some(old_text), Some(before), Some(after)) =
+        (text_of("config_before"), text_of("config_sha256_before"), text_of("config_sha256_after"))
+    else {
+        return Err(invalid(format!(
+            "the event of {improvement_session} did not keep the old config text, so it cannot be restored"
+        )));
+    };
+    if sha256_hex(old_text.as_bytes()) != before {
+        return Err(invalid(format!(
+            "the old config text kept in {improvement_session} does not match its recorded hash; not restoring it"
+        )));
+    }
+    let config_path = workspace.join(IMPROVABLE_CONFIG);
+    if !fs::symlink_metadata(&config_path).is_ok_and(|meta| meta.file_type().is_file()) {
+        return Err(BeastError::Protected(format!(
+            "{IMPROVABLE_CONFIG} must be an existing regular file; run `beast init` first"
+        )));
+    }
+    let current_text = fs::read_to_string(&config_path)?;
+    let current = sha256_hex(current_text.as_bytes());
+    if current != after {
+        return Err(invalid(format!(
+            "{IMPROVABLE_CONFIG} has changed since {improvement_session} wrote it (hash {current}, it wrote {after}); revert the later change first or restore it by hand"
+        )));
+    }
+    let changes: Vec<Change> =
+        serde_json::from_value(payload.get("changes").cloned().unwrap_or_default())
+            .map_err(|error| invalid(format!("the recorded changes cannot be read: {error}")))?;
+    apply_config_improvement(workspace, old_text.as_bytes())?;
+
+    let session_id = format!("revert-{}", uuid::Uuid::new_v4());
+    let record = (|| -> Result<()> {
+        let now = now_rfc3339();
+        store.create_session(&SessionRow {
+            id: session_id.clone(),
+            created_at: now.clone(),
+            updated_at: now,
+            provider: "improve".into(),
+            model: "none".into(),
+            status: "reverted".into(),
+            workspace: workspace.display().to_string(),
+            parent_id: Some(improvement_session.to_string()),
+        })?;
+        store.append_event(
+            &session_id,
+            "config_revert",
+            serde_json::json!({
+                "file": IMPROVABLE_CONFIG,
+                "reverts": improvement_session,
+                "changes": changes,
+                "config_sha256_before": current,
+                "config_sha256_after": before,
+            }),
+        )?;
+        // The marker that keeps the same improvement from being reverted twice.
+        store.append_event(
+            improvement_session,
+            "config_revert",
+            serde_json::json!({ "reverted_by": session_id }),
+        )?;
+        Ok(())
+    })();
+    if let Err(error) = record {
+        apply_config_improvement(workspace, current_text.as_bytes())?;
+        return Err(error);
+    }
+    Ok(RevertedImprovement {
+        path: IMPROVABLE_CONFIG.into(),
+        reverted_session_id: improvement_session.to_string(),
+        changes,
+        session_id,
+        config_sha256_before: current,
+        config_sha256_after: before.to_string(),
     })
 }
 
@@ -1179,6 +1301,112 @@ mod tests {
         assert_eq!(events[0].payload["changes"][0]["from"], "2");
         assert_eq!(events[0].payload["changes"][0]["to"], "4");
         store.verify_chain(&applied.session_id).unwrap();
+    }
+
+    #[test]
+    fn revert_restores_the_old_config_text_once_and_never_over_a_later_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::App::init(dir.path()).unwrap();
+        let path = dir.path().join(".beast/config.toml");
+        let mut config = BeastConfig::load(dir.path()).unwrap();
+        config.budget.max_requests = 2;
+        config.save(dir.path()).unwrap();
+        // A comment the sweep's rewrite drops, so a revert that rebuilt the file from
+        // values would not give back these bytes.
+        let before = format!("# my notes\n{}", fs::read_to_string(&path).unwrap());
+        fs::write(&path, &before).unwrap();
+        fs::write(dir.path().join("other.txt"), "keep\n").unwrap();
+
+        let applied = apply_sweep_winner(dir.path(), &report((2, 2), (2, 2), 2)).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert_ne!(written, before);
+
+        // Nothing to revert in a session that applied nothing, or that does not exist.
+        for session in ["no-such-session", "revert-nothing"] {
+            let error = revert_config_improvement(dir.path(), session).unwrap_err().to_string();
+            assert!(error.contains("no config_improvement event"), "{session}: {error}");
+        }
+        // A later edit is not overwritten.
+        fs::write(&path, format!("{written}# edited later\n")).unwrap();
+        let error =
+            revert_config_improvement(dir.path(), &applied.session_id).unwrap_err().to_string();
+        assert!(error.contains("has changed since"), "{error}");
+        assert!(fs::read_to_string(&path).unwrap().ends_with("# edited later\n"));
+        fs::write(&path, &written).unwrap();
+
+        let reverted = revert_config_improvement(dir.path(), &applied.session_id).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(BeastConfig::load(dir.path()).unwrap().budget.max_requests, 2);
+        assert_eq!(fs::read_to_string(dir.path().join("other.txt")).unwrap(), "keep\n");
+        assert_eq!(reverted.reverted_session_id, applied.session_id);
+        assert_eq!(reverted.config_sha256_before, applied.config_sha256_after);
+        assert_eq!(reverted.config_sha256_after, applied.config_sha256_before);
+        assert_eq!(reverted.changes, applied.changes);
+
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let events = store.events(&reverted.session_id).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "config_revert");
+        assert_eq!(events[0].payload["reverts"], applied.session_id.as_str());
+        store.verify_chain(&reverted.session_id).unwrap();
+        store.verify_chain(&applied.session_id).unwrap();
+
+        // The same improvement is not reverted twice, even if the config is put back by hand.
+        fs::write(&path, &written).unwrap();
+        let error =
+            revert_config_improvement(dir.path(), &applied.session_id).unwrap_err().to_string();
+        assert!(error.contains("already reverted"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), written);
+    }
+
+    #[test]
+    fn revert_refuses_an_event_that_did_not_keep_the_old_text_or_whose_text_is_not_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::App::init(dir.path()).unwrap();
+        let path = dir.path().join(".beast/config.toml");
+        let current = fs::read_to_string(&path).unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        let record = |id: &str, payload: serde_json::Value| {
+            let now = now_rfc3339();
+            store
+                .create_session(&SessionRow {
+                    id: id.into(),
+                    created_at: now.clone(),
+                    updated_at: now,
+                    provider: "improve".into(),
+                    model: "none".into(),
+                    status: "applied".into(),
+                    workspace: dir.path().display().to_string(),
+                    parent_id: None,
+                })
+                .unwrap();
+            store.append_event(id, "config_improvement", payload).unwrap();
+        };
+        // Written before the old text was kept.
+        record(
+            "improve-old",
+            serde_json::json!({
+                "changes": [], "config_sha256_before": "0", "config_sha256_after": sha256_hex(current.as_bytes()),
+            }),
+        );
+        // Text that is not what the before-hash names.
+        record(
+            "improve-forged",
+            serde_json::json!({
+                "changes": [],
+                "config_before": "fail_closed = false\n",
+                "config_sha256_before": sha256_hex(b"something else"),
+                "config_sha256_after": sha256_hex(current.as_bytes()),
+            }),
+        );
+        for (session, wanted) in [
+            ("improve-old", "did not keep the old config text"),
+            ("improve-forged", "does not match its recorded hash"),
+        ] {
+            let error = revert_config_improvement(dir.path(), session).unwrap_err().to_string();
+            assert!(error.contains(wanted), "{session}: {error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), current);
+        }
     }
 
     #[test]

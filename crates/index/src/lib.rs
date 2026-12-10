@@ -38,14 +38,25 @@
 //! are not followed.
 //!
 //! A Go import is mapped to files through the `go.mod` `module` line (the
-//! longest module path that prefixes the import path; `replace` and `go.work`
-//! are not read): the package directory's non-test `.go` files. A call
+//! longest module path that prefixes the import path; a `replace` in the
+//! importer's `go.mod` or in a `go.work`, and the `use` list of a `go.work`
+//! that holds the importer's module, are read too; a file whose `//go:build` is
+//! off with no build tags set is left out; see `go_resolve`): the package
+//! directory's non-test `.go` files. A call
 //! `pkg.F()` is followed to the one of them that defines `F`, and [`impact`]
-//! and [`tests_affected`] judge a Go file by its resolved imports. A Python or
+//! and [`tests_affected`] judge a Go file by its resolved imports. A Rust path
+//! that starts with the name of a library crate whose `Cargo.toml` was found
+//! (see [`RustCrate`]) resolves into that crate's files. A Python or
 //! TypeScript import line whose module resolved to an indexed file is judged
-//! by that edge rather than by the stem text. A Rust `use` or `mod x;` under
-//! `#[cfg(feature = "x")]` is left out when `x` is not a default feature of the
-//! crate's own `Cargo.toml`; any other `#[cfg]` is kept as active and noted in
+//! by that edge rather than by the stem text. [`impact`] judges an import the
+//! syntax tree read as a binding or named import by its resolved edge only:
+//! one that resolves nowhere is external and reaches nothing. A stem-or-path
+//! text match is kept only for an import line that was not read that way (a
+//! file the parser could not read, a side-effect import) and for Go without a
+//! `go.mod`. A Rust `use` or `mod x;` under `#[cfg(feature = "x")]` (or inside
+//! an inline `mod` with one) is left out when `x` is neither a default feature
+//! of the crate's own `Cargo.toml` nor turned on by a crate of the repository
+//! that depends on it; any other `#[cfg]` is kept as active and noted in
 //! [`CodeIndex::notes`].
 //!
 //! [`search_content`] is a separate literal line scan of the same source files.
@@ -60,6 +71,7 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 use walkdir::WalkDir;
 
+mod go_resolve;
 mod mutation;
 mod npm_graph;
 mod rust_cfg;
@@ -67,6 +79,7 @@ mod rust_path;
 mod rust_use;
 mod workspace_glob;
 
+pub use go_resolve::{GoBuild, GoModule, GoReplace, GoWork};
 pub use mutation::{mutation_sites, sample_sites, MutationSite};
 pub use rust_use::{RustModDecl, RustUse};
 mod rank;
@@ -315,12 +328,13 @@ pub struct GoImport {
     pub files: Vec<String>,
 }
 
-/// A `go.mod` found while indexing: the directory it is in (relative to the
-/// root, `""` for the root) and the module path of its `module` line.
+/// A Cargo package with a library: the name other crates write in a path (`-`
+/// is `_`; a `[lib] name` wins) and the file its library starts in (`src/lib.rs`
+/// or the `[lib] path`), read from a `Cargo.toml` the index walked past.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GoModule {
-    pub dir: String,
-    pub path: String,
+pub struct RustCrate {
+    pub name: String,
+    pub root: String,
 }
 
 /// A Rust `mod name { ... }` with a body, so the module is the file it is
@@ -355,6 +369,12 @@ pub struct CodeIndex {
     /// Go imports and the `go.mod` files that map them to directories.
     pub go_imports: Vec<GoImport>,
     pub go_modules: Vec<GoModule>,
+    /// `go.work` files, and the `//go:build` line of each Go file that has one.
+    pub go_works: Vec<GoWork>,
+    pub go_builds: Vec<GoBuild>,
+    /// The library crates of the `Cargo.toml` files found, so a `use` that
+    /// starts with a crate's name reaches that crate's files. See [`RustCrate`].
+    pub rust_crates: Vec<RustCrate>,
     /// Decisions the index made that a reader should know about, one line
     /// each: a Rust item skipped or kept under `#[cfg]`.
     pub notes: Vec<String>,
@@ -383,7 +403,17 @@ pub fn index_path(root: &Path) -> Result<CodeIndex, String> {
         let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
         if path.file_name().is_some_and(|name| name == "go.mod") {
             let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
-            index.go_modules.extend(go_module(&relative, &text));
+            index.go_modules.extend(go_resolve::go_module(&relative, &text));
+            continue;
+        }
+        if path.file_name().is_some_and(|name| name == "go.work") {
+            let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+            index.go_works.push(go_resolve::go_work(&relative, &text));
+            continue;
+        }
+        if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+            let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+            index.rust_crates.extend(rust_crate(&relative, &text));
             continue;
         }
         let Some(kind) = language(path) else {
@@ -431,6 +461,7 @@ struct CachedFile {
     rust_mod_decls: Vec<RustModDecl>,
     python_all: Vec<PythonAll>,
     go_imports: Vec<GoImport>,
+    go_builds: Vec<GoBuild>,
 }
 
 /// Parsed files kept between calls of [`index_path_cached`], so a file whose
@@ -481,7 +512,17 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
         let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
         if path.file_name().is_some_and(|name| name == "go.mod") {
             let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
-            index.go_modules.extend(go_module(&relative, &text));
+            index.go_modules.extend(go_resolve::go_module(&relative, &text));
+            continue;
+        }
+        if path.file_name().is_some_and(|name| name == "go.work") {
+            let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+            index.go_works.push(go_resolve::go_work(&relative, &text));
+            continue;
+        }
+        if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+            let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+            index.rust_crates.extend(rust_crate(&relative, &text));
             continue;
         }
         let Some(kind) = language(path) else {
@@ -507,6 +548,7 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
                     rust_mod_decls: fresh.rust_mod_decls,
                     python_all: fresh.python_all,
                     go_imports: fresh.go_imports,
+                    go_builds: fresh.go_builds,
                 },
             );
             parsed += 1;
@@ -525,6 +567,7 @@ pub fn index_path_cached(root: &Path, cache: &mut IndexCache) -> Result<CachedIn
             index.rust_mod_decls.extend(file.rust_mod_decls.iter().cloned());
             index.python_all.extend(file.python_all.iter().cloned());
             index.go_imports.extend(file.go_imports.iter().cloned());
+            index.go_builds.extend(file.go_builds.iter().cloned());
         }
         files.push(relative.clone());
         seen.insert(relative);
@@ -720,6 +763,7 @@ fn parse_typescript_with(
 /// [`ParserKind::TreeSitter`]. If Tree-sitter returns no tree,
 /// [`parse_go_lines`] records definitions only and does not invent calls.
 fn parse_go(path: &str, text: &str, index: &mut CodeIndex) {
+    index.go_builds.extend(go_resolve::go_build(path, text));
     if let Some(tree) = syntax_tree(text, tree_sitter_go::LANGUAGE.into()) {
         let source = text.as_bytes();
         let packages = imported_names(tree.root_node(), source, &go_package_bindings);
@@ -1473,53 +1517,17 @@ fn go_import_spec(node: Node<'_>, source: &[u8]) -> Option<(Option<String>, Stri
     Some((name, path))
 }
 
-/// The module path of a `go.mod`'s `module` line, with the directory the file
-/// is in. `replace` and `go.work` are not read.
-fn go_module(file: &str, text: &str) -> Option<GoModule> {
-    let line =
-        text.lines().map(|line| line.split("//").next().unwrap_or("").trim()).find_map(|line| {
-            line.strip_prefix("module").filter(|rest| rest.starts_with([' ', '\t']))
-        })?;
-    let path = line.trim().trim_matches(|ch| ch == '"' || ch == '`').to_string();
-    (!path.is_empty()).then(|| GoModule { dir: directory_of(file).to_string(), path })
-}
-
-/// Maps each Go import path to the non-test `.go` files of its package
-/// directory, through the longest `go.mod` module path that prefixes it.
-fn resolve_go_imports(index: &mut CodeIndex) {
-    if index.go_modules.is_empty() {
-        return;
+/// The library crate a `Cargo.toml` declares, or none for a virtual manifest, a
+/// manifest that is not valid TOML, or a package with no library target path.
+fn rust_crate(manifest: &str, text: &str) -> Option<RustCrate> {
+    let value = toml::from_str::<toml::Value>(text).ok()?;
+    let library = value.get("lib");
+    fn field<'a>(table: Option<&'a toml::Value>, key: &str) -> Option<&'a str> {
+        table.and_then(|table| table.get(key)).and_then(|value| value.as_str())
     }
-    for import in &mut index.go_imports {
-        let module = index
-            .go_modules
-            .iter()
-            .filter(|module| {
-                import.path == module.path
-                    || import
-                        .path
-                        .strip_prefix(module.path.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-            })
-            .max_by_key(|module| module.path.len());
-        let Some(module) = module else {
-            continue;
-        };
-        let rest = import.path[module.path.len()..].trim_start_matches('/');
-        let Some(directory) = normalized_path(module.dir.split('/').chain(rest.split('/'))) else {
-            continue;
-        };
-        import.files = index
-            .files
-            .iter()
-            .filter(|file| {
-                file.ends_with(".go")
-                    && !file.ends_with("_test.go")
-                    && directory_of(file) == directory
-            })
-            .cloned()
-            .collect();
-    }
+    let name = field(library, "name").or_else(|| field(value.get("package"), "name"))?;
+    let root = in_directory(directory_of(manifest), field(library, "path").unwrap_or("src/lib.rs"));
+    Some(RustCrate { name: name.replace('-', "_"), root })
 }
 
 /// The segments of `node` when it is a plain dotted name: an `identifier`,
@@ -2163,7 +2171,7 @@ fn resolve_python(
 /// `import * as` stays a path call, as it always did.
 fn link_bindings(index: &mut CodeIndex, files: &[String]) {
     index.files = files.to_vec();
-    resolve_go_imports(index);
+    go_resolve::resolve_go_imports(index);
     if index.bindings.is_empty() && index.named_imports.is_empty() && index.rust_uses.is_empty() {
         return;
     }
@@ -2729,16 +2737,7 @@ impl<'a> Linker<'a> {
 
 /// Files that import `file`.
 ///
-/// The first rule is textual and inferred: an import line whose text names the
-/// file's stem or path. A target that merely contains the stem matches, so a
-/// stem such as `lib` or `util` over-selects. It is applied to every import
-/// line except those of a Rust file whose `use` declarations were read from the
-/// syntax tree; for those, a `use` whose module path resolves to an indexed
-/// file is judged by that file (and the files that supply the imported name
-/// through `pub use`), and only a `use` that resolves to no indexed file keeps
-/// the text match, on the path as written.
-///
-/// The second rule reads the resolved imports. A module import (Python
+/// This reads resolved imports. A module import (Python
 /// `import pkg.mod`, a TypeScript or JavaScript default, namespace or `require`
 /// binding, a glob) reaches the module and every file it forwards names from,
 /// through at most [`MAX_REEXPORT_HOPS`] re-exports: when `pkg/__init__.py` has
@@ -2747,6 +2746,14 @@ impl<'a> Linker<'a> {
 /// (`from pkg import f`, `import { f } from "./dir"`, `use crate::m::f;`)
 /// reaches the module and only the files that supply that name. A Python
 /// `from .m import f` forwards only in `__init__.py` for the whole-module case.
+///
+/// An import whose module resolves to no indexed file (an external package, a
+/// Rust path outside the workspace, a Go package no `go.mod` module covers)
+/// reaches nothing. The one textual fallback guesses by the file's stem or
+/// path, and applies only to an import line the index did not read as a module
+/// edge: a file the syntax parser could not read, a side-effect `import "./x"`,
+/// and Go imports in a repository with no `go.mod`. A stem such as `lib` or
+/// `util` over-selects there.
 #[must_use]
 pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
     let stem = Path::new(file).file_stem().and_then(|stem| stem.to_str()).unwrap_or(file);
@@ -2763,57 +2770,46 @@ pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
         }
     };
     // A Go file whose imports were read is judged by them below. A Python or
-    // TypeScript import line whose module resolved to an indexed file is judged
-    // by the resolved edge, not by its text.
+    // TypeScript import line whose module the syntax tree gave as a binding or a
+    // named import is judged by the resolved edge below; if the module resolved
+    // to no indexed file it is external and reaches nothing.
     let read_go: HashSet<&str> = index.go_imports.iter().map(|item| item.file.as_str()).collect();
-    let resolved_specs: HashSet<(&str, &str)> = index
+    let read_specs: HashSet<(&str, &str)> = index
         .bindings
         .iter()
-        .filter(|binding| binding.resolved.is_some())
         .map(|binding| (binding.file.as_str(), binding.spec.as_str()))
         .chain(
-            index
-                .named_imports
-                .iter()
-                .filter(|import| import.resolved.is_some())
-                .map(|import| (import.file.as_str(), import.spec.as_str())),
+            index.named_imports.iter().map(|import| (import.file.as_str(), import.spec.as_str())),
         )
         .collect();
+    // Fallback, text only: an import line the index did not read as an edge to
+    // a module (a file the parser could not read as a syntax tree, a
+    // side-effect `import "./x"`) is matched by the file's stem or path. A
+    // target that merely contains the stem matches, so a stem such as `lib` or
+    // `util` over-selects. It is the only place `impact` guesses.
     for edge in index
         .imports
         .iter()
         .filter(|edge| {
             !read_rust.contains(edge.from.as_str()) && !read_go.contains(edge.from.as_str())
         })
-        .filter(|edge| !edge_is_resolved(&resolved_specs, edge))
+        .filter(|edge| !edge_is_read(&read_specs, edge))
     {
         if edge.target.contains(stem) || edge.target.contains(file) {
             add(edge.from.as_str());
         }
     }
-    // Without a `go.mod` a Go import path cannot be mapped, so its text is
-    // matched; with one, an import that maps to no indexed package is external.
+    // Without a `go.mod` a Go import path cannot be mapped, so the same text
+    // fallback applies; with one, an import that maps to no indexed package is
+    // external.
     for import in &index.go_imports {
-        let reaches = if index.go_modules.is_empty() {
+        let reaches = if index.go_modules.is_empty() && index.go_works.is_empty() {
             import.path.contains(stem) || import.path.contains(file)
         } else {
             import.files.iter().any(|candidate| candidate == wanted)
         };
         if reaches {
             add(import.file.as_str());
-        }
-    }
-    // A Rust `use` whose module path names no indexed file keeps the text
-    // match, on the path as written: an external crate, a type-level path or a
-    // name the index cannot place may still name this file by its stem.
-    for import in
-        index.named_imports.iter().filter(|import| read_rust.contains(import.file.as_str()))
-    {
-        if import.resolved.is_none() {
-            let written = format!("{}::{}", import.spec, import.name);
-            if written.contains(stem) || written.contains(file) {
-                add(import.file.as_str());
-            }
         }
     }
     // A module import depends on everything the module forwards. A named
@@ -2823,6 +2819,15 @@ pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
             if linker.closure(module).contains(wanted) {
                 add(binding.file.as_str());
             }
+        }
+    }
+    // A Rust `use` whose whole path is a module (`use crate::util;`,
+    // `use other_crate::shapes;`) imports that module like a binding does.
+    for item in index.rust_uses.iter().filter(|item| !item.glob) {
+        let path: Vec<&str> = item.path.iter().map(String::as_str).collect();
+        let module = linker.rust.path_file(item.file.as_str(), item.nested, &path);
+        if module.is_some_and(|module| linker.closure(module).contains(wanted)) {
+            add(item.file.as_str());
         }
     }
     for import in &index.named_imports {
@@ -2843,12 +2848,12 @@ pub fn impact(index: &CodeIndex, file: &str) -> Vec<String> {
     hits
 }
 
-/// Whether every module the import line names was resolved to an indexed file,
-/// as a binding or a named import of the same file with that module text.
+/// Whether every module the import line names was read as a binding or a named
+/// import of the same file with that module text, resolved or not.
 /// Python `from m import x` and `import a.b as c, d` give their module texts; a
 /// TypeScript or JavaScript line gives its quoted specifier. Any other file, or
 /// a line that gives none, is not resolved.
-fn edge_is_resolved(resolved: &HashSet<(&str, &str)>, edge: &ImportEdge) -> bool {
+fn edge_is_read(read: &HashSet<(&str, &str)>, edge: &ImportEdge) -> bool {
     let modules: Vec<&str> = if edge.from.ends_with(".py") {
         match edge.target.split_once(" import ") {
             Some((module, _)) => vec![module.trim()],
@@ -2871,7 +2876,7 @@ fn edge_is_resolved(resolved: &HashSet<(&str, &str)>, edge: &ImportEdge) -> bool
         return false;
     };
     !modules.is_empty()
-        && modules.iter().all(|module| resolved.contains(&(edge.from.as_str(), *module)))
+        && modules.iter().all(|module| read.contains(&(edge.from.as_str(), *module)))
 }
 
 /// Which rule selected an [`AffectedTest`]. The order is the ranking: a test
@@ -3651,6 +3656,24 @@ fn dependency_features(
     }
 }
 
+/// The features of dependencies that the manifest's `[features]` table turns on,
+/// by dependency key: `"dep/feat"` and `"dep?/feat"` entries, wherever they sit
+/// (an entry under one feature that another feature lists is found too, as no
+/// feature is resolved). `"dep:dep"` and plain feature names add none.
+fn features_enabled_by_features(manifest: &toml::Value) -> BTreeMap<&str, BTreeSet<String>> {
+    let mut enabled = BTreeMap::<&str, BTreeSet<String>>::new();
+    let entries = manifest.get("features").and_then(|value| value.as_table());
+    for item in entries.into_iter().flat_map(|table| table.values()).filter_map(|v| v.as_array()) {
+        for (dependency, feature) in item.iter().filter_map(|item| item.as_str()?.split_once('/')) {
+            enabled
+                .entry(dependency.strip_suffix('?').unwrap_or(dependency))
+                .or_default()
+                .insert(feature.to_string());
+        }
+    }
+    enabled
+}
+
 /// The dependency graph between the crates of a Cargo workspace.
 ///
 /// Members are the directories the root `Cargo.toml`'s `[workspace] members`
@@ -3665,8 +3688,10 @@ fn dependency_features(
 /// `[dependencies]`, `[dev-dependencies]` and `[build-dependencies]` stay apart
 /// as [`DependencyKind`], including under `[target.<cfg>.*]`. Each member's
 /// declared feature names and each edge's optional flag and enabled features
-/// are recorded too (see [`EdgeFeatures`]). Nothing is run, and no lock file is
-/// read. Path dependencies outside `members` that Cargo would add as implicit
+/// are recorded too (see [`EdgeFeatures`]); an edge's features include the ones
+/// a `[features]` entry `"dep/feat"` or `"dep?/feat"` enables, for a normal or
+/// build dependency (Cargo does not allow it for a dev-dependency). Nothing is
+/// run, and no lock file is read. Path dependencies outside `members` that Cargo would add as implicit
 /// members are not followed.
 ///
 /// # Errors
@@ -3719,12 +3744,18 @@ pub fn workspace_dependency_graph(workspace: &Path) -> Result<DependencyGraph, S
     let mut edge_details = BTreeMap::<DependencyEdge, EdgeFeatures>::new();
     for (name, manifest) in &members {
         features.entry(name.clone()).or_default().extend(declared_features(manifest));
+        let through_features = features_enabled_by_features(manifest);
         for (kind, table) in dependency_tables(manifest) {
             for (key, spec) in table {
                 let target = dependency_package(key, spec, &workspace_deps);
                 if target != name && crates.contains(target) {
                     let edge = DependencyEdge { from: name.clone(), to: target.to_string(), kind };
-                    let details = dependency_features(key, spec, &workspace_deps);
+                    let mut details = dependency_features(key, spec, &workspace_deps);
+                    if kind != DependencyKind::Dev {
+                        details.features.extend(
+                            through_features.get(key.as_str()).cloned().unwrap_or_default(),
+                        );
+                    }
                     edge_details
                         .entry(edge.clone())
                         .and_modify(|known| known.merge(details.clone()))
@@ -3813,17 +3844,18 @@ mod tests {
         fs::create_dir(dir.path().join("src")).unwrap();
         fs::write(
             dir.path().join("src/lib.rs"),
-            "pub fn add(a: i32, b: i32) -> i32 { a + b }\nstruct Point {}\nuse crate::other;\n",
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\nstruct Point {}\nmod other;\n",
         )
         .unwrap();
-        fs::write(dir.path().join("src/main.rs"), "use crate::lib;\nfn main() {}\n").unwrap();
+        fs::write(dir.path().join("src/other.rs"), "pub fn helper() {}\n").unwrap();
+        fs::write(dir.path().join("src/main.rs"), "use crate::other;\nfn main() {}\n").unwrap();
         let index = index_path(dir.path()).unwrap();
         assert!(index
             .symbols
             .iter()
             .any(|symbol| { symbol.name == "add" && symbol.relationship == Relationship::Parsed }));
         assert!(index.imports.iter().all(|edge| edge.relationship == Relationship::Inferred));
-        let hits = impact(&index, "src/lib.rs");
+        let hits = impact(&index, "src/other.rs");
         assert!(hits.iter().any(|path| path.ends_with("main.rs")), "{hits:?}");
     }
 
@@ -4103,6 +4135,43 @@ mod tests {
         assert!(optional.optional && optional.default_features);
         assert_eq!(optional.features, features(&["extra"]));
         assert_eq!(graph.edges.len(), graph.edge_details.len());
+    }
+
+    #[test]
+    fn a_feature_that_enables_a_dependency_feature_adds_it_to_the_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n")
+            .unwrap();
+        write_member(
+            dir.path(),
+            "util",
+            "[package]\nname = \"util\"\n[features]\nserde = []\nlog = []\nfmt = []\nasync = []\n",
+        );
+        write_member(
+            dir.path(),
+            "core",
+            "[package]\nname = \"core\"\n\
+             [features]\nall = [\"full\"]\nfull = [\"u/serde\", \"u?/log\", \"dep:u\", \"other\"]\n\
+             other = [\"dev-only/fmt\", \"registry/anything\"]\n\
+             [dependencies]\nu = { package = \"util\", path = \"../util\", optional = true, features = [\"fmt\"] }\n\
+             registry = \"1\"\n\
+             [build-dependencies]\nutil = { path = \"../util\" }\n\
+             [dev-dependencies]\ndev-only = { package = \"util\", path = \"../util\" }\n",
+        );
+        let graph = workspace_dependency_graph(dir.path()).unwrap();
+        let features = |kind| -> Vec<&str> {
+            graph.edge_details[&edge("core", "util", kind)]
+                .features
+                .iter()
+                .map(String::as_str)
+                .collect()
+        };
+        // The entry is keyed by the dependency's name in this manifest (`u`), found
+        // through another feature, with or without `?`; the edge keeps its own list too.
+        assert_eq!(features(DependencyKind::Normal), ["fmt", "log", "serde"]);
+        // A build dependency under another key is not touched; a dev-dependency never is.
+        assert!(features(DependencyKind::Build).is_empty());
+        assert!(features(DependencyKind::Dev).is_empty());
     }
 
     #[test]
@@ -5520,6 +5589,8 @@ func (c Crate) Method() {}
     #[test]
     fn tests_affected_selects_a_test_whose_file_imports_a_changed_file_and_ranks_it_last() {
         let dir = workspace(&[
+            ("Cargo.toml", "[package]\nname = \"mycrate\"\n"),
+            ("src/lib.rs", "pub mod math;\n"),
             ("src/math.rs", RUST_MATH),
             (
                 "tests/integration.rs",
@@ -6908,7 +6979,7 @@ fn checks(f: &mut String, value: Option<i32>) {
     }
 
     #[test]
-    fn impact_follows_only_the_name_an_import_takes_and_keeps_the_text_match_for_unresolved_uses() {
+    fn impact_follows_only_the_name_an_import_takes_and_an_unresolved_import_reaches_nothing() {
         let dir = workspace(&[
             ("pkg/__init__.py", "from .mod import f\nfrom .other import g\n"),
             ("pkg/mod.py", "def f():\n    pass\n"),
@@ -6936,11 +7007,66 @@ fn checks(f: &mut String, value: Option<i32>) {
         let index = index_path(dir.path()).unwrap();
         let mut importers = impact(&index, "src/util.rs");
         importers.sort();
-        // `near.rs` names `util` in its text but resolves to `other.rs`, so the
-        // stem match no longer selects it. `ext.rs` names no indexed file, so
-        // the text match still does.
-        assert_eq!(importers, ["src/app.rs", "src/ext.rs", "src/facade.rs"]);
+        // `near.rs` names `util` in its text but resolves to `other.rs`, and
+        // `ext.rs` names a crate outside the workspace, so neither is selected.
+        assert_eq!(importers, ["src/app.rs", "src/facade.rs"]);
         assert_eq!(impact(&index, "src/facade.rs"), ["src/app.rs"]);
         assert_eq!(impact(&index, "src/other.rs"), ["src/near.rs"]);
+    }
+
+    #[test]
+    fn a_use_that_starts_with_a_workspace_crate_name_reaches_that_crates_files() {
+        let dir = workspace(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("crates/my-lib/Cargo.toml", "[package]\nname = \"my-lib\"\n"),
+            ("crates/my-lib/src/lib.rs", "pub mod shapes;\npub mod extra;\n"),
+            ("crates/my-lib/src/shapes.rs", "pub fn area() {}\n"),
+            ("crates/my-lib/src/extra.rs", "pub fn other() {}\n"),
+            ("crates/app/Cargo.toml", "[package]\nname = \"app\"\n"),
+            ("crates/app/src/main.rs", "use my_lib::shapes::area;\nfn main() { area(); }\n"),
+            ("crates/app/src/own.rs", "use my_lib::extra;\n"),
+            // Names the crate `serde`, which is not in the workspace.
+            ("crates/app/src/ext.rs", "use serde::shapes::Thing;\n"),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(impact(&index, "crates/my-lib/src/shapes.rs"), ["crates/app/src/main.rs"]);
+        assert_eq!(impact(&index, "crates/my-lib/src/extra.rs"), ["crates/app/src/own.rs"]);
+        // `use my_lib::...` names no module of `lib.rs` itself, only the crate.
+        assert!(impact(&index, "crates/my-lib/src/lib.rs")
+            .iter()
+            .all(|from| from.ends_with(".rs")));
+        // A `mod my_lib;` of the file shadows the crate, and a name two manifests
+        // share is not a crate.
+        let shadowed = workspace(&[
+            ("Cargo.toml", "[package]\nname = \"one\"\n[lib]\nname = \"dup\"\n"),
+            ("src/lib.rs", "mod dup;\nmod user;\n"),
+            ("src/dup.rs", "pub fn f() {}\n"),
+            ("src/user.rs", "use dup::f;\n"),
+            ("two/Cargo.toml", "[package]\nname = \"dup\"\n"),
+            ("two/src/lib.rs", "pub fn f() {}\n"),
+        ]);
+        let index = index_path(shadowed.path()).unwrap();
+        assert!(impact(&index, "two/src/lib.rs").is_empty());
+    }
+
+    #[test]
+    fn only_an_import_the_index_did_not_read_as_a_module_edge_falls_back_to_the_stem() {
+        let dir = workspace(&[
+            ("web/util.ts", "export const x = 1;\n"),
+            ("web/libx.ts", "export const y = 1;\n"),
+            ("web/lib.ts", "export const z = 1;\n"),
+            // A side-effect import binds nothing, so only its text names the file.
+            ("web/side.ts", "import \"./util\";\n"),
+            // The module resolves to `web/libx.ts`, not `web/lib.ts`, and a
+            // package that resolves to nothing is external.
+            (
+                "web/named.ts",
+                "import { y } from \"./libx\";\nimport { q } from \"lib-external\";\n",
+            ),
+        ]);
+        let index = index_path(dir.path()).unwrap();
+        assert_eq!(impact(&index, "web/util.ts"), ["web/side.ts"]);
+        assert_eq!(impact(&index, "web/libx.ts"), ["web/named.ts"]);
+        assert!(impact(&index, "web/lib.ts").is_empty());
     }
 }

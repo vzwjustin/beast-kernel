@@ -77,6 +77,7 @@ mod tests {
         ));
 
         let outcome = verify(VerifyRequest {
+            commands: None,
             intent: None,
             contract: &contract,
             workspace: Path::new("."),

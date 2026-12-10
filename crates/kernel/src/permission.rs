@@ -32,6 +32,12 @@ pub struct Policy {
     /// reachable only when the capability is allowed and the name is listed.
     #[serde(default)]
     pub network_hosts: Vec<String>,
+    /// Root certificate files (PEM) a single `http_request` call may add to its
+    /// trust, named by `extra_root`. A call can name only an entry of this
+    /// list, exactly as written, so the model never supplies a path or a
+    /// certificate. Empty, the default, allows none.
+    #[serde(default)]
+    pub network_roots: Vec<String>,
 }
 
 /// A hostname as it is compared: ASCII lower case, without a trailing dot.
@@ -45,6 +51,7 @@ impl Policy {
         Self {
             workspace,
             network_hosts: Vec::new(),
+            network_roots: Vec::new(),
             allow: vec![
                 Capability::ReadFile,
                 Capability::WriteFile,
@@ -66,6 +73,12 @@ impl Policy {
     #[must_use]
     pub fn allows(&self, capability: &Capability) -> bool {
         !self.deny.contains(capability) && self.allow.contains(capability)
+    }
+
+    /// Whether `name` is an entry of `network_roots`, compared exactly.
+    #[must_use]
+    pub fn allows_root(&self, name: &str) -> bool {
+        !name.is_empty() && self.network_roots.iter().any(|entry| entry == name)
     }
 
     /// Whether `host` may be contacted: `Network` is allowed and the exact
@@ -286,6 +299,18 @@ mod tests {
         policy.network_hosts.push("example.com".into());
         policy.deny.push(Capability::Network);
         assert!(!policy.allows_host("example.com"));
+    }
+
+    #[test]
+    fn a_root_file_is_allowed_only_by_its_exact_listed_text() {
+        let mut policy = Policy::workspace_default(std::path::PathBuf::from("/w"));
+        assert!(!policy.allows_root("/etc/ssl/ca.pem"));
+        policy.network_roots = vec!["/etc/ssl/ca.pem".into(), String::new()];
+        assert!(policy.allows_root("/etc/ssl/ca.pem"));
+        assert!(!policy.allows_root(""));
+        assert!(!policy.allows_root("/etc/ssl/./ca.pem"));
+        assert!(!policy.allows_root("/etc/ssl/CA.pem"));
+        assert!(!policy.allows_root("/etc/ssl/ca.pem "));
     }
 
     #[test]

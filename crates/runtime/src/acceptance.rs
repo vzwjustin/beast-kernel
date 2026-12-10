@@ -6573,6 +6573,7 @@ after = ["unchecked"]
 type = "text"
 text = "never runs"
 "#,
+        dir.path(),
     )
     .unwrap();
     let report = application.run_task_graph(&graph).await.unwrap();
@@ -6601,4 +6602,84 @@ text = "never runs"
     assert!(why.contains("the task has no contract"), "{why}");
     let told = &report.tasks.iter().find(|task| task.id == "dependent").unwrap().result;
     assert!(told.contains("no contract check passed for it"), "{told}");
+}
+
+#[tokio::test]
+async fn a_task_identical_to_a_verified_earlier_one_is_reused_only_while_its_contract_still_holds()
+{
+    let dir = git_workspace();
+    let application = delegating_app(dir.path(), 4);
+    // One contract for the whole graph: no task names its own.
+    let graph = |extra: &str| {
+        crate::TaskGraph::from_file(
+            "g.toml",
+            &format!(
+                r#"
+[contract]
+id = "holds-one"
+[[contract.requirements]]
+type = "file_contains"
+id = "one"
+path = "a.txt"
+text = "one"
+
+[[task]]
+id = "checked"
+role = "reviewer"
+task = "read a.txt"
+[[task.script]]
+type = "text"
+text = "checked says one"
+{extra}"#
+            ),
+            dir.path(),
+        )
+        .unwrap()
+    };
+    let first = application.run_task_graph(&graph("")).await.unwrap();
+    let line = |report: &crate::TaskReport, id: &str| {
+        report.tasks.iter().find(|task| task.id == id).unwrap().clone()
+    };
+    assert_eq!(line(&first, "checked").state, "verified", "{first:?}");
+    assert!(line(&first, "checked").reused_from.is_none());
+    assert!(line(&first, "checked").session.is_some());
+
+    // The same task again, and a new one that waits for it.
+    let more = r#"
+[[task]]
+id = "fresh"
+role = "reviewer"
+task = "summarise what the first task read"
+after = ["checked"]
+[[task.script]]
+type = "text"
+text = "fresh done"
+"#;
+    let second = application.run_task_graph(&graph(more)).await.unwrap();
+    assert!(second.complete, "{second:?}");
+    let reused = line(&second, "checked");
+    assert_eq!(reused.state, "verified");
+    assert_eq!(reused.reused_from, Some(format!("{}:checked", first.session_id)), "{reused:?}");
+    assert!(reused.session.is_none(), "no sub-agent ran for it: {reused:?}");
+    let finished = events_of(&application, &second.session_id, "agent_finished");
+    assert_eq!(finished[0]["reused_from"]["task"], "checked", "{finished:?}");
+    // The task that was not run before did run, and was told what the reused one said.
+    let fresh = line(&second, "fresh");
+    assert_eq!(fresh.state, "verified", "{fresh:?}");
+    let session = fresh.session.expect("fresh ran a sub-agent");
+    let seen: String = application
+        .store
+        .events(&session)
+        .unwrap()
+        .iter()
+        .map(|event| event.payload.to_string())
+        .collect();
+    assert!(seen.contains("checked says one"), "the reused result was not passed on");
+
+    // The contract no longer holds in the workspace: the result is not trusted,
+    // and the task runs again.
+    fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
+    let third = application.run_task_graph(&graph("")).await.unwrap();
+    let again = line(&third, "checked");
+    assert!(again.reused_from.is_none() && again.session.is_some(), "{again:?}");
 }

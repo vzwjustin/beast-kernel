@@ -112,6 +112,7 @@ text = "required-by-contract"
         let dir = tempfile::tempdir().unwrap();
         let contract = passing_contract();
         let plain = verify(VerifyRequest {
+            commands: None,
             intent: None,
             contract: &contract,
             workspace: dir.path(),
@@ -124,6 +125,7 @@ text = "required-by-contract"
 
         let outcome = verify_with_counterfactual(
             VerifyRequest {
+                commands: None,
                 intent: None,
                 contract: &contract,
                 workspace: dir.path(),
@@ -154,6 +156,7 @@ text = "required-by-contract"
         let contract = failing_contract();
         let outcome = verify_with_counterfactual(
             VerifyRequest {
+                commands: None,
                 intent: None,
                 contract: &contract,
                 workspace: dir.path(),
@@ -187,6 +190,7 @@ diff --git a/tests/test_add.rs b/tests/test_add.rs
         let dir = tempfile::tempdir().unwrap();
         let contract = passing_contract();
         let plain = verify(VerifyRequest {
+            commands: None,
             intent: None,
             contract: &contract,
             workspace: dir.path(),
@@ -199,6 +203,7 @@ diff --git a/tests/test_add.rs b/tests/test_add.rs
 
         let outcome = verify_with_counterfactual(
             VerifyRequest {
+                commands: None,
                 intent: None,
                 contract: &contract,
                 workspace: dir.path(),
@@ -225,6 +230,7 @@ diff --git a/tests/test_add.rs b/tests/test_add.rs
         let dir = tempfile::tempdir().unwrap();
         let contract = passing_contract();
         let plain = verify(VerifyRequest {
+            commands: None,
             intent: None,
             contract: &contract,
             workspace: dir.path(),
@@ -234,6 +240,7 @@ diff --git a/tests/test_add.rs b/tests/test_add.rs
         });
         let outcome = verify_with_counterfactual(
             VerifyRequest {
+                commands: None,
                 intent: None,
                 contract: &contract,
                 workspace: dir.path(),
@@ -262,6 +269,7 @@ diff --git a/tests/test_add.rs b/tests/test_add.rs
         let dir = tempfile::tempdir().unwrap();
         let contract = passing_contract();
         let plain = verify(VerifyRequest {
+            commands: None,
             intent: None,
             contract: &contract,
             workspace: dir.path(),
@@ -272,6 +280,7 @@ diff --git a/tests/test_add.rs b/tests/test_add.rs
         assert!(plain.cheating.iter().any(|line| line.contains("src/scorer.rs")));
         let outcome = verify_with_counterfactual(
             VerifyRequest {
+                commands: None,
                 intent: None,
                 contract: &contract,
                 workspace: dir.path(),
@@ -299,6 +308,7 @@ diff --git a/tests/test_add.rs b/tests/test_add.rs
         let dir = tempfile::tempdir().unwrap();
         let contract = passing_contract();
         let plain = verify(VerifyRequest {
+            commands: None,
             intent: None,
             contract: &contract,
             workspace: dir.path(),
@@ -308,6 +318,7 @@ diff --git a/tests/test_add.rs b/tests/test_add.rs
         });
         let outcome = verify_with_counterfactual(
             VerifyRequest {
+                commands: None,
                 intent: None,
                 contract: &contract,
                 workspace: dir.path(),

@@ -25,8 +25,10 @@ fn emit(line: std::fmt::Arguments<'_>) {
     }
 }
 
+mod app_launch;
 mod bisect;
 mod chat_tui;
+mod debug_script;
 mod mcp_serve;
 mod merge;
 mod mission;
@@ -224,6 +226,17 @@ enum Commands {
     Inspect { session: String },
     /// Explain how a session ended: the events that stopped or redirected it, the unmet checks, the last tool errors.
     Debug { session: String },
+    /// Run a debug script under gdb with no model: launch, break (with `if COND`), watch,
+    /// continue, next, step, finish, stack, locals, print, expect, stop; one command per line.
+    ///
+    /// Each line is one call of the `debug` tool, under the workspace policy (it needs the
+    /// exec capability) and the same confinement as `shell`. The program must be a compiled
+    /// build with debug info. The first failing line, or an `expect TEXT` that the last
+    /// output does not contain, ends the run with exit 1; the debugger is always ended.
+    DebugScript {
+        /// Script file, one command per line; `#` starts a comment.
+        file: PathBuf,
+    },
     /// List a session's requirement versions (the task and each follow-up) and the files changed that no instruction points at. Advisory; text only.
     #[command(args_conflicts_with_subcommands = true)]
     Intent {
@@ -233,6 +246,8 @@ enum Commands {
     },
     /// Show two sessions side by side and name the fields that differ.
     Compare { left: String, right: String },
+    /// Open the desktop app (`beast-gui`) on the workspace. It drives this same `beast` binary.
+    App,
     /// List skills in .beast/skills and the capabilities the policy grants each one.
     Skills,
     /// List manifests in .beast/plugins and the capabilities each would be granted. No plugin is run.
@@ -302,7 +317,11 @@ enum Commands {
     /// the session was bound to (or `--contract`), the failure sets and the change it was
     /// verified with, and its intent record, so an `intent` requirement can be judged outside
     /// the run. The change is the workspace against the revision the run started at, read now.
-    /// Nothing is written to the session. Contract commands run directly in the workspace.
+    /// Nothing is written to the session. Contract commands run through the same guarded shell
+    /// as the `shell` tool (the Exec check under `.beast/config.toml`, network isolation, limits,
+    /// sandbox): a policy that denies Exec makes them blocked. With an `intent` requirement and
+    /// an instruction that names a backticked identifier or `name()`, a diff hunk whose header
+    /// names another definition is flagged as `file::symbol`.
     Verify {
         /// The contract file. Required unless `--session` names a session bound to a contract.
         #[arg(long, required_unless_present = "session")]
@@ -523,8 +542,10 @@ enum Commands {
     /// ranked by change size, then by measured test duration. Nothing is applied to the workspace.
     /// For each pair of candidates that changed a common file it also runs a three-way merge of
     /// the two diffs and reports whether they conflict in a definition or in the same lines
-    /// (`merge_check`), without running `beast conflicts`. Exits 1 when none is verified, or when `[agents] block_on_merge_conflict = true` is set in `.beast/config.toml` and two candidates conflict. Test commands run directly on this machine, not in a
-    /// container or VM.
+    /// (`merge_check`), without running `beast conflicts`. Exits 1 when none is verified, or when `[agents] block_on_merge_conflict = true` is set in `.beast/config.toml`, `--combine` is given, and two candidates conflict. Test commands run directly on this machine, not in a
+    /// container or VM, unless `--sandbox` (or `filesystem_sandbox = true`) runs each inside bubblewrap
+    /// with only its worktree writable and the network cut. Each candidate builds into its own
+    /// `CARGO_TARGET_DIR` inside its worktree, and a command still running at `--timeout-secs` is killed.
     Compete {
         /// Shell command run in each worktree, as `beast run --test-command` runs one.
         #[arg(long)]
@@ -543,6 +564,20 @@ enum Commands {
         /// whose runs disagree is `flaky`: it ranks below verified candidates and is not a winner.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         repeat: u32,
+        /// The candidates are parts of one change to be combined, not alternatives. Only with
+        /// this can `[agents] block_on_merge_conflict` block the run for two candidates that
+        /// conflict; without it a conflict is only reported, since alternatives edit the same code.
+        #[arg(long)]
+        combine: bool,
+        /// Run each test command inside the bubblewrap filesystem sandbox (the shell tool's
+        /// guarded path): only its worktree is writable and the network is cut. Refused, not run
+        /// unconfined, when bubblewrap cannot start. Not used with `--worker`.
+        #[arg(long, conflicts_with = "worker")]
+        sandbox: bool,
+        /// Seconds one run of the test command may take before its process group is killed; the
+        /// run then counts as a failure. Not used with `--worker`.
+        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..), conflicts_with = "worker")]
+        timeout_secs: u64,
         /// Run the test command on this registered worker (see `beast workers`) instead of here.
         /// Each candidate is still applied here; its tree is sent to the worker as a job whose
         /// contract is the test command, so the worker needs `--allow-command` for exactly that
@@ -579,8 +614,9 @@ enum Commands {
     /// touched. Prints the files, the conflicts (file, symbol, both hunks) and a diff to apply
     /// to OURS. A file with a conflict is left as OURS has it. `--write-to` and `--branch` write
     /// the merged tree only to a new directory or a new branch you name, and only without
-    /// conflicts. Renames are read as a delete and an add; a binary file, symlink or submodule
-    /// both sides changed is a conflict; a clean merge is not proof the code builds (`--verify` builds or tests it). Exits 1
+    /// conflicts. A file one side renamed (as git detects it) and the other edited is merged at
+    /// its new path; two insertions at one point outside any definition are both kept, ordered
+    /// by text; a binary file, symlink or submodule both sides changed is a conflict; a clean merge is not proof the code builds (`--verify` builds or tests it). Exits 1
     /// when there is a conflict.
     Merge {
         /// The common ancestor (any revision `git` resolves).
@@ -612,6 +648,11 @@ enum Commands {
         /// With `--verify`: seconds one command may run before it is killed (default 600).
         #[arg(long, requires = "verify")]
         timeout_secs: Option<u64>,
+        /// With `--verify`: a task contract file. Its command requirements run with the others
+        /// and its `file_contains` requirements are checked against the merged tree's files. Its
+        /// `intent` requirement needs a recorded session, so it leaves the check unchecked.
+        #[arg(long, requires = "verify", value_name = "FILE")]
+        contract: Option<PathBuf>,
     },
     /// Find the first commit in `good..bad` where a test command starts failing.
     ///
@@ -639,6 +680,14 @@ enum Commands {
         /// A run that is killed counts as a failure.
         #[arg(long, default_value_t = 60)]
         timeout_secs: u64,
+        /// When the first bad commit is a merge, search the merged branch (the merge's second
+        /// parent, from its merge base) for the commit that broke the test. If that parent
+        /// passes by itself the merge stays the answer: the sides fail only together.
+        #[arg(long)]
+        descend_merges: bool,
+        /// Store the result as an `experiment_result` event of this session (see `beast replay`).
+        #[arg(long, value_name = "SESSION")]
+        record_session: Option<String>,
     },
     /// Change one file in small ways and report whether a test command notices each change.
     ///
@@ -825,6 +874,18 @@ enum ImproveAction {
         /// Also write the full report as JSON to this path.
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Put `.beast/config.toml` back as it was before an applied sweep.
+    ///
+    /// SESSION is the id `beast improve sweep --apply` printed ("recorded as event
+    /// config_improvement in session ..."). The old file text is read from that event and
+    /// written back through the same guarded path, and the revert is recorded as a
+    /// `config_revert` event. Refused if the config has changed since the sweep wrote it (revert
+    /// the later change first), if the event did not keep the old text (sweeps applied before
+    /// this command existed), or if the sweep was already reverted.
+    Revert {
+        /// The improvement session id.
+        session: String,
     },
 }
 
@@ -1139,7 +1200,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         }
         Commands::Tasks { action: Some(TasksAction::Plan { file }) } => {
             let application = App::open(&workspace)?;
-            let graph = read_task_graph(&file)?;
+            let graph = read_task_graph(&file, &workspace)?;
             let plan = application.plan_task_graph(&graph);
             if cli.json {
                 print_value(true, &plan);
@@ -1150,7 +1211,7 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
         }
         Commands::Tasks { action: Some(TasksAction::Run { file }) } => {
             let application = App::open(&workspace)?;
-            let graph = read_task_graph(&file)?;
+            let graph = read_task_graph(&file, &workspace)?;
             let report = application.run_task_graph(&graph).await?;
             if cli.json {
                 print_value(true, &report);
@@ -1200,6 +1261,13 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &application.debug_report(&session)?);
             Ok(0)
         }
+        Commands::DebugScript { file } => {
+            debug_script::debug_script_command(
+                &workspace,
+                debug_script::DebugScriptArgs { file, json: cli.json },
+            )
+            .await
+        }
         Commands::Intent { action: Some(IntentAction::Diff { session, from, to }), .. } => {
             let application = App::open(&workspace)?;
             print_value(cli.json, &application.intent_diff(&session, from, to)?);
@@ -1231,6 +1299,13 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             print_value(cli.json, &application.plugins(&workspace)?);
             Ok(0)
         }
+        Commands::App => match app_launch::launch(&workspace) {
+            Ok(()) => Ok(0),
+            Err(message) => {
+                eprintln!("beast app: {message}");
+                Ok(1)
+            }
+        },
         Commands::Skills => {
             let application = App::open(&workspace)?;
             print_value(cli.json, &application.skills(&workspace)?);
@@ -1506,7 +1581,17 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 if baseline_failures.is_empty() { stored_baseline } else { baseline_failures };
             let current_failures =
                 if current_failures.is_empty() { stored_current } else { current_failures };
+            // Command requirements run through the guarded shell path under the
+            // workspace's policy, as `beast run` runs a command.
+            // A workspace that was never initialized has the default policy.
+            let config = if workspace.join(".beast/config.toml").exists() {
+                beast_runtime::BeastConfig::load(&workspace)?
+            } else {
+                beast_runtime::BeastConfig::for_workspace(&workspace)
+            };
+            let runner = config.command_runner(config.policy_for(&workspace));
             let request = beast_verify::VerifyRequest {
+                commands: Some(&runner),
                 contract: &loaded,
                 workspace: &workspace,
                 baseline_failures: &baseline_failures,
@@ -1718,6 +1803,9 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             jobs,
             stop_at_first_verified,
             repeat,
+            combine,
+            sandbox,
+            timeout_secs,
             worker,
             secret,
             allow_non_loopback,
@@ -1727,6 +1815,9 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 jobs,
                 stop_at_first_verified,
                 repeat: repeat as usize,
+                combine,
+                sandbox,
+                timeout: std::time::Duration::from_secs(timeout_secs),
             };
             let remote = match worker {
                 Some(id) => Some((id, secret.load()?, allow_non_loopback)),
@@ -1750,9 +1841,11 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             verify,
             test_command,
             timeout_secs,
+            contract,
         } => {
             let timeout_secs = timeout_secs.unwrap_or(600);
             let args = merge::MergeArgs {
+                contract,
                 base,
                 ours,
                 theirs,
@@ -1765,8 +1858,23 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             };
             merge::merge_command(&workspace, &args)
         }
-        Commands::Bisect { good, bad, test_command, timeout_secs } => {
-            let args = bisect::BisectArgs { good, bad, test_command, timeout_secs, json: cli.json };
+        Commands::Bisect {
+            good,
+            bad,
+            test_command,
+            timeout_secs,
+            descend_merges,
+            record_session,
+        } => {
+            let args = bisect::BisectArgs {
+                good,
+                bad,
+                test_command,
+                timeout_secs,
+                descend_merges,
+                record_session,
+                json: cli.json,
+            };
             bisect::bisect_command(&workspace, args).await
         }
         Commands::Mutate { file, test_command, max, timeout_secs } => {
@@ -1985,6 +2093,9 @@ fn compete_command(
                 }
                 CandidateStatus::Skipped => {
                     "skipped: another candidate verified first (not run)".to_string()
+                }
+                CandidateStatus::Failed if result.timed_out => {
+                    "failed: the test command was killed at the time limit".to_string()
                 }
                 CandidateStatus::Failed => format!(
                     "exit {:?}, {} new failure(s)",
@@ -2355,7 +2466,26 @@ async fn improve_command(
     json: bool,
     action: ImproveAction,
 ) -> beast_kernel::Result<u8> {
-    let ImproveAction::Sweep { train, validate, param, repeat, min_gain, apply, out } = action;
+    let (train, validate, param, repeat, min_gain, apply, out) = match action {
+        ImproveAction::Sweep { train, validate, param, repeat, min_gain, apply, out } => {
+            (train, validate, param, repeat, min_gain, apply, out)
+        }
+        ImproveAction::Revert { session } => {
+            let reverted = beast_runtime::revert_config_improvement(workspace, &session)?;
+            if json {
+                print_value(true, &reverted);
+            } else {
+                for change in &reverted.changes {
+                    println!(
+                        "restored in {}: {} {} -> {}",
+                        reverted.path, change.key, change.to, change.from
+                    );
+                }
+                println!("recorded as event config_revert in session {}", reverted.session_id);
+            }
+            return Ok(0);
+        }
+    };
     let params = beast_runtime::parse_sweep_params(&param)?;
     // `--apply` needs a config to improve; say so before spending any run.
     if apply && !workspace.join(beast_runtime::IMPROVABLE_CONFIG).is_file() {
@@ -2465,6 +2595,21 @@ enum ExtAction {
         key: String,
         #[arg(long, default_value = "")]
         label: String,
+        /// Trust the key through this day (YYYY-MM-DD, UTC); after it a manifest it signed is refused.
+        #[arg(long)]
+        expires: Option<String>,
+    },
+    /// Trust a new key and mark a trusted one as rotated out: a manifest the old
+    /// key signed is refused, and the reason names the new key.
+    Rotate {
+        /// The key being replaced: its id or public key.
+        old: String,
+        /// The new public key (hex, or a file holding it).
+        new: String,
+        #[arg(long, default_value = "")]
+        label: String,
+        #[arg(long)]
+        expires: Option<String>,
     },
     /// Remove a key from the trust list by id or public key.
     Untrust { key: String },
@@ -2472,6 +2617,15 @@ enum ExtAction {
     /// on, even if the key is in the trust list. Recorded in `.beast/trust/revoked.json`.
     Revoke {
         key: String,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Revoke one manifest, signed or not: it is refused from now on, even with
+    /// `require_signature` off. Editing it makes it a different manifest.
+    RevokeManifest {
+        manifest: PathBuf,
+        #[arg(long)]
+        kind: Option<String>,
         #[arg(long, default_value = "")]
         reason: String,
     },
@@ -2519,10 +2673,21 @@ fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel:
             print_value(json, &state);
             return Ok(u8::from(!state.is_trusted()));
         }
-        ExtAction::Trust { key, label } => {
+        ExtAction::Trust { key, label, expires } => {
             let key = std::fs::read_to_string(&key).unwrap_or(key);
-            let id = beast_runtime::trust_key(workspace, &key, &label)?;
-            print_value(json, &serde_json::json!({"trusted": id}));
+            let id = beast_runtime::trust_key(workspace, &key, &label, expires.as_deref())?;
+            print_value(json, &serde_json::json!({"trusted": id, "expires": expires}));
+        }
+        ExtAction::Rotate { old, new, label, expires } => {
+            let new = std::fs::read_to_string(&new).unwrap_or(new);
+            let (rotated_out, trusted) =
+                beast_runtime::rotate_key(workspace, &old, &new, &label, expires.as_deref())?;
+            print_value(json, &serde_json::json!({"rotated_out": rotated_out, "trusted": trusted}));
+        }
+        ExtAction::RevokeManifest { manifest, kind, reason } => {
+            let digest =
+                beast_runtime::revoke_manifest(workspace, &manifest, kind_of(kind)?, &reason)?;
+            print_value(json, &serde_json::json!({"revoked_manifest": digest}));
         }
         ExtAction::Untrust { key } => {
             let removed = beast_runtime::untrust_key(workspace, &key)?;
@@ -2539,7 +2704,14 @@ fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel:
                 .unwrap_or(false);
             let keys: Vec<_> = beast_runtime::trusted_keys(workspace)
                 .into_iter()
-                .map(|key| serde_json::json!({"id": key.id(), "label": key.label}))
+                .map(|key| {
+                    serde_json::json!({
+                        "id": key.id(),
+                        "label": key.label,
+                        "expires": key.expires,
+                        "rotated_to": key.rotated_to,
+                    })
+                })
                 .collect();
             print_value(
                 json,
@@ -2547,6 +2719,7 @@ fn ext_command(workspace: &Path, json: bool, action: ExtAction) -> beast_kernel:
                     "require_signature": require,
                     "trusted_keys": keys,
                     "revoked_keys": beast_runtime::revoked_keys(workspace)?,
+                    "revoked_manifests": beast_runtime::revoked_manifests(workspace)?,
                     "manifests": beast_runtime::list_manifests(workspace),
                 }),
             );
@@ -2987,10 +3160,14 @@ fn print_agents_text(report: &serde_json::Value) {
     }
 }
 
-/// Read and check a task graph file. The path is as given, like `--script`.
-fn read_task_graph(file: &Path) -> beast_kernel::Result<beast_runtime::TaskGraph> {
+/// Read and check a task graph file. The path is as given, like `--script`; a
+/// `contract_file` in it is read from the workspace.
+fn read_task_graph(
+    file: &Path,
+    workspace: &Path,
+) -> beast_kernel::Result<beast_runtime::TaskGraph> {
     let text = fs::read_to_string(file)?;
-    beast_runtime::TaskGraph::from_file(&file.display().to_string(), &text)
+    beast_runtime::TaskGraph::from_file(&file.display().to_string(), &text, workspace)
 }
 
 fn print_task_plan_text(plan: &beast_runtime::TaskPlan) {
@@ -3041,6 +3218,9 @@ fn print_task_report_text(report: &beast_runtime::TaskReport) {
             String::new()
         };
         println!("  {:<16} {:<13} {}{how}{change}", task.id, task.role, task.state);
+        if let Some(earlier) = &task.reused_from {
+            println!("    not run again: reused the verified result of {earlier}");
+        }
     }
     if !report.finished_order.is_empty() {
         println!("ended in this order: {}", report.finished_order.join(", "));
@@ -3050,7 +3230,7 @@ fn print_task_report_text(report: &beast_runtime::TaskReport) {
     }
     for same in &report.earlier {
         println!(
-            "same work as before: {} repeats {} of session {} (it is run again)",
+            "same work as before: {} repeats {} of session {}",
             same.task, same.earlier_task, same.session
         );
     }

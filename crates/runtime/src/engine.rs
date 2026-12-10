@@ -2411,8 +2411,12 @@ async fn drive_leased(
                 Some((failures, diff)) => (failures.clone(), diff.clone().or(request.diff.clone())),
                 None => (request.current_failures.clone(), request.diff.clone()),
             };
+            // Command requirements run as the `shell` tool runs commands: under the run's
+            // policy, with network isolation, limits and the sandbox.
+            let runner = config.command_runner(policy.clone());
             let checking = tokio::task::spawn_blocking(move || {
                 let verify_request = VerifyRequest {
+                    commands: Some(&runner),
                     contract: &contract,
                     workspace: &dir,
                     baseline_failures: &baseline,

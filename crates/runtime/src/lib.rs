@@ -36,8 +36,9 @@ mod genome;
 mod hypotheses;
 mod improve;
 pub use improve::{
-    apply_sweep_winner, parse_sweep_params, render_sweep, run_sweep, AppliedImprovement,
-    CandidateVerdict, SweepOptions, SweepParam, SweepReport, MAX_SWEEP_GRID,
+    apply_sweep_winner, parse_sweep_params, render_sweep, revert_config_improvement, run_sweep,
+    AppliedImprovement, CandidateVerdict, RevertedImprovement, SweepOptions, SweepParam,
+    SweepReport, MAX_SWEEP_GRID,
 };
 mod ext;
 mod intent;
@@ -57,7 +58,7 @@ pub use compete::{
     Candidate as CompeteCandidate, CandidateResult, CandidateStatus, CompeteOptions, CompeteReport,
     ConflictReport, MergeStep, RemoteTests,
 };
-pub use experiment::{commit_experiment_result, run_checked_experiment};
+pub use experiment::{commit_experiment_result, record_bisect_result, run_checked_experiment};
 pub use fingerprint::{
     check as fingerprint_check, compare_commands as fingerprint_compare, load as fingerprint_load,
     observe_reference as fingerprint_observe_reference, record as fingerprint_record,
@@ -109,9 +110,9 @@ pub use engine::{
 };
 pub use ext::{
     enforce_signature, generate_key, import_mcp_json, list_manifests, load_mcp_servers,
-    load_signing_key_env, load_signing_key_file, mcp_server_for, revoke_key, revoked_keys,
-    sign_manifest, signature_state, trust_key, trusted_keys, untrust_key, write_imported,
-    ManifestKind, McpServerEntry,
+    load_signing_key_env, load_signing_key_file, mcp_server_for, revoke_key, revoke_manifest,
+    revoked_keys, revoked_manifests, rotate_key, sign_manifest, signature_state, trust_key,
+    trusted_keys, untrust_key, write_imported, ManifestKind, McpServerEntry,
 };
 pub use mcp::{
     mcp_call_tool, mcp_call_tool_with_env, mcp_list_tools, mcp_list_tools_with_env, McpCall,
@@ -194,8 +195,10 @@ pub struct BeastConfig {
 ///
 /// With it set, the loaders refuse a hook set, MCP server file, filter pack,
 /// plugin manifest, or skill that is unsigned or signed by a key that is not
-/// in `.beast/trust/`. A signature proves origin, not safety: a loaded
-/// manifest is still held to the policy. Off by default.
+/// in `.beast/trust/`, or by a key whose trust has expired or been rotated out.
+/// A signature proves origin, not safety: a loaded manifest is still held to
+/// the policy. Off by default. A revoked key or a revoked manifest
+/// (`beast ext revoke`, `beast ext revoke-manifest`) is refused either way.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionsConfig {
@@ -226,6 +229,17 @@ pub struct ExtensionsConfig {
 /// allow = ["network"]
 /// network_hosts = ["docs.example.com"]
 /// ```
+///
+/// `network_roots` lists absolute paths of PEM files holding root certificates
+/// that one `http_request` call may add to its trust with `extra_root`, for a
+/// host whose certificate a private authority signed. The call must give the
+/// entry exactly as listed; the model cannot name any other file, and a file
+/// inside the workspace is refused because the model could write it.
+///
+/// ```toml
+/// [policy]
+/// network_roots = ["/etc/ssl/internal-ca.pem"]
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
@@ -235,6 +249,8 @@ pub struct PolicyConfig {
     pub deny: Vec<Capability>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_roots: Vec<String>,
 }
 
 /// Sub-agent settings in `.beast/config.toml`:
@@ -361,6 +377,7 @@ impl BeastConfig {
             }
         }
         policy.network_hosts = self.policy.network_hosts.clone();
+        policy.network_roots = self.policy.network_roots.clone();
         // A denial is applied last, so it wins over a grant of the same name.
         for capability in &self.policy.deny {
             policy.allow.retain(|allowed| allowed != capability);
@@ -369,6 +386,39 @@ impl BeastConfig {
             }
         }
         policy
+    }
+
+    /// A runner for a contract's command requirements that goes through the same
+    /// guarded shell as the `shell` tool: the Exec check under `policy`, network
+    /// isolation, this configuration's limits and filesystem sandbox, and the
+    /// undo of changes to protected files. A refusal is the `Err` of the call.
+    /// `limit` is the longest the command may run; with none the guarded shell
+    /// still needs one, so it is an hour.
+    pub fn command_runner(
+        &self,
+        policy: Policy,
+    ) -> impl Fn(&str, Option<std::time::Duration>) -> std::result::Result<Option<i32>, String>
+    {
+        const NO_LIMIT: std::time::Duration = std::time::Duration::from_secs(3600);
+        let context = beast_tools::ToolContext {
+            policy,
+            session_id: "verify".into(),
+            claims: std::collections::HashMap::new(),
+            network_isolation: beast_tools::network_isolation_available(),
+            filesystem_sandbox: self.filesystem_sandbox,
+            shell_limits: self.shell_limits(),
+            stop: None,
+        };
+        move |command, limit| {
+            let limit = limit.unwrap_or(NO_LIMIT);
+            let started = std::time::Instant::now();
+            let output = beast_tools::run_guarded_shell(&context, command, limit, None)?;
+            // The guarded shell reports a command it killed at the limit as exit 124.
+            Ok(match output.exit_code {
+                Some(124) if started.elapsed() >= limit => None,
+                code => Some(code.unwrap_or(1)),
+            })
+        }
     }
 
     /// Why a run may not use the mock provider, when `allow_mock` is off and the
@@ -834,7 +884,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "architecture_genome",
         true,
-        "beast genome snapshot records a deterministic baseline of the workspace's dependency graphs in .beast/genome.json, and beast genome drift reports what changed since (exit 1 on any drift). Cargo: crates, normal/dev/build edges, each crate's declared features and each edge's optional flag and enabled features, with added edges checked against declared boundary rules; [workspace] members accept glob syntax (**, prefix-*, *-suffix, ?, [..]) and exclude is a literal path as Cargo reads it. npm: a root package.json with workspaces (array or {packages}) is snapshotted with package edges in dependencies, dev, peer and optional kept apart; mixed repos record both. Manifests only: no lock files or resolved versions, features switched on through other features are not followed, implicit Cargo path-dependency members are not added, pnpm-workspace.yaml and other ecosystems are not read, boundary rules apply to Cargo edges only, and there is no symbol-level graph. A baseline written by an older build reads as features and npm not recorded: only crate and edge drift is reported until it is replaced with --overwrite. A manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
+        "beast genome snapshot records a deterministic baseline of the workspace's dependency graphs in .beast/genome.json, and beast genome drift reports what changed since (exit 1 on any drift). Cargo: crates, normal/dev/build edges, each crate's declared features and each edge's optional flag and enabled features, with added edges checked against declared boundary rules; [workspace] members accept glob syntax (**, prefix-*, *-suffix, ?, [..]) and exclude is a literal path as Cargo reads it. npm: a root package.json with workspaces (array or {packages}) is snapshotted with package edges in dependencies, dev, peer and optional kept apart; mixed repos record both. Manifests only: no lock files or resolved versions, Cargo features switched on through other features (`dep/feat`, `dep?/feat`) are followed; npm workspace negation follows npm's own order and `pnpm-workspace.yaml` is read (hand-parsed: anchors and multi-line flow lists are errors), implicit Cargo path-dependency members are not added, other ecosystems are not read, boundary rules apply to Cargo edges only, and there is no symbol-level graph. A baseline written by an older build reads as features and npm not recorded: only crate and edge drift is reported until it is replaced with --overwrite. A manual command, not a gate. A shell command cannot rewrite the baseline (the write guard watches it)",
     ));
     reports.push(report(
         "symbol_search",
@@ -849,22 +899,22 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "code_index_reexports",
         true,
-        "Re-exports are followed from the file an import names to the file that defines the name: Python `from .mod import f [as g]` and `from .mod import *` (honouring `__all__`), TS/JS `export { f [as g] } from`, `export { default as X } from` and `export * from`, and Rust `pub use path::Item [as Alias];`, `pub use path::*;`, `use a::b as c;` and `mod x;` with `#[path]`, at most four hops, loop-safe, for the name actually imported. `impact` follows a named import through the chain for that name only and uses a resolved Rust `use` instead of the stem match. Go imports resolve through `go.mod`'s module line to the package directory's non-test files for callers, impact and tests-for (`replace`, `go.work`, vendoring and build tags are not read), and Rust `#[cfg(feature = \"x\")]` on `use` and `mod x;` is skipped only when the feature is off in the crate's own default features (other `#[cfg]` is read as active and noted; a feature enabled by a dependent crate is not seen). Not followed: macro-generated re-exports, glob conflicts, type-level paths, assignment re-exports, `export * as`, `module.exports =`, path aliases, Cargo crate names. An unresolved or ambiguous name stays a name-based match; `impact` judges a Python or TS import line by its resolved edge only when every module on it resolved, and a `use` that names no indexed file keeps the stem-substring match",
+        "Re-exports are followed from the file an import names to the file that defines the name: Python `from .mod import f [as g]` and `from .mod import *` (honouring `__all__`), TS/JS `export { f [as g] } from`, `export { default as X } from` and `export * from`, and Rust `pub use path::Item [as Alias];`, `pub use path::*;`, `use a::b as c;` and `mod x;` with `#[path]`, at most four hops, loop-safe, for the name actually imported. `impact` follows a named import through the chain for that name only and uses a resolved Rust `use` instead of the stem match. Go imports resolve through `go.mod`'s module line to the package directory's non-test files for callers, impact and tests-for (`replace` and `go.work` `use` are read; a file whose `//go:build` is certainly off is left out; vendoring, `// +build`, file-name suffixes and `-tags` are not read), and Rust `#[cfg(feature = \"x\")]` on `use` and `mod x;` is skipped only when the feature is off in the crate's default features and no other crate of the repository turns it on, read as if all were built together (a dependent's `default-features = false` and command-line features are not seen; a `#[cfg]` on an enclosing inline `mod` gates what is inside; other `#[cfg]` is read as active and noted). Not followed: macro-generated re-exports, glob conflicts, type-level paths, assignment re-exports, `export * as`, `module.exports =`, path aliases, Cargo `package =` renames. An unresolved or ambiguous name stays a name-based match; `graph --impact` judges an import the syntax tree read by its resolved edge only (one that resolves nowhere is external and reaches nothing); a Rust path starting with a library crate's name resolves by `Cargo.toml`; a text match stays only for unread import lines and Go without a `go.mod`",
     ));
     reports.push(report(
         "git_bisect",
         true,
-        "beast bisect --good REV --bad REV --test-command CMD searches the first-parent commits of good..bad with a command you supply, in a scratch worktree under .beast/worktrees that is removed afterwards; your checkout, index, HEAD and branches are not touched. The command runs through the shell tool's guarded path (Exec check, network isolation, configured limits, sandbox if enabled); exit 0 passes, 125 skips, anything else fails, and a run killed at --timeout-secs counts as a failure. It is git-history bisection, not checkpoint or session time travel. It assumes the test passes up to one commit and fails from then on, searches first-parent history only (a culprit in a merged branch shows as the merge commit), does not update submodules, does not reuse build caches between commits, does not record its result, and was only run on Linux (the bubblewrap path was not exercised for it)",
+        "beast bisect --good REV --bad REV --test-command CMD searches the first-parent commits of good..bad with a command you supply, in a scratch worktree under .beast/worktrees that is removed afterwards; your checkout, index, HEAD and branches are not touched. The command runs through the shell tool's guarded path (Exec check, network isolation, configured limits, sandbox if enabled); exit 0 passes, 125 skips, anything else fails, and a run killed at --timeout-secs counts as a failure. It is git-history bisection, not checkpoint or session time travel. It assumes the test passes up to one commit and fails from then on, searches first-parent history (`--descend-merges` bisects a merge's second parent to name the real culprit: one level, second parent only), does not update submodules, does not reuse build caches between commits, and was only run on Linux; `--record-session S` stores its result as an experiment event, a stop request kills a command running under bubblewrap, and a SIGKILLed run leaves its worktree",
     ));
     reports.push(report(
         "compete_early_stop_and_flakiness",
         true,
-        "beast compete --stop-at-first-verified cancels the test commands of candidates still running (SIGKILL to the process group) once one verifies and skips candidates not yet started, reporting both as cancelled or skipped, not failed; the winner is the first verified candidate in input order among those that finished, which with --jobs can differ from the wall-clock order. --repeat K runs each verified candidate K times in the same worktree and marks it flaky if the runs disagree; a flaky candidate ranks below verified ones and is never the winner. Each candidate's test wall time is measured and used only as a tiebreak after verified status and change size. Limits: test commands run directly on the host (no container, VM or network cut-off); a descendant that left the process group survives a cancel; repeats share one worktree; durations are noisy under --jobs; maintainability, performance and security are not scored; nothing is applied to the workspace",
+        "beast compete --stop-at-first-verified cancels the test commands of candidates still running (SIGKILL to the process group) once one verifies and skips candidates not yet started, reporting both as cancelled or skipped, not failed; the winner is the first verified candidate in input order among those that finished, which with --jobs can differ from the wall-clock order. --repeat K runs each verified candidate K times in the same worktree and marks it flaky if the runs disagree; a flaky candidate ranks below verified ones and is never the winner. Each candidate's test wall time is measured and used only as a tiebreak after verified status and change size. Limits: test commands run directly on the host (no container or VM; `--sandbox` runs each under bubblewrap with the network cut, a per-candidate `--timeout-secs` and its own `CARGO_TARGET_DIR`, tested with bubblewrap 0.9.0 only, landlock not used, and `--worker` ignores it; the sandbox sees only /usr, /bin, /lib and /sbin read-only, so a command needing toolchains in $HOME fails there); a descendant that left the process group survives a cancel; repeats share one worktree; durations are noisy under --jobs; maintainability, performance and security are not scored; nothing is applied to the workspace",
     ));
     reports.push(report(
         "task_graph",
         true,
-        "beast tasks run FILE runs a TOML or JSON task graph through the sub-agent machinery (worktrees, role policy, budget split, depth one) when `[policy] allow` has `spawn_agent` and `budget.max_delegations` covers the tasks. Cycles, unknown dependencies, oversized queues (at most 64) and capability keys are refused at submit; repeated work is joined after normalising case, spacing and file order. A task starts as soon as the tasks it waits for are settled, highest priority first among ready tasks within `max_parallel`; the graph, joined duplicates and duplicates of earlier sessions' graphs are stored as a `task_graph` event before the run. A task is verified only when its own `[task.contract]` check passes, otherwise it is unverified and its dependents are cancelled with a stated reason. Limits: scripted sub-agents only, nothing is preempted, the parent turn is generated from the file rather than by a model, no graph-wide contract, a duplicate of earlier work is reported but still runs, and changes land in end order so breach attribution is coarser than for waves",
+        "beast tasks run FILE runs a TOML or JSON task graph through the sub-agent machinery (worktrees, role policy, budget split, depth one) when `[policy] allow` has `spawn_agent` and `budget.max_delegations` covers the tasks. Cycles, unknown dependencies, oversized queues (at most 64) and capability keys are refused at submit; repeated work is joined after normalising case, spacing and file order. A task starts as soon as the tasks it waits for are settled, highest priority first among ready tasks within `max_parallel`; the graph, joined duplicates and duplicates of earlier sessions' graphs are stored as a `task_graph` event before the run. A task is verified only when its own `[task.contract]` check passes, otherwise it is unverified and its dependents are cancelled with a stated reason. Limits: scripted sub-agents only, nothing is preempted, the parent turn is generated from the file rather than by a model, a graph-wide `[contract]` and a per-task `contract_file` exist, an earlier verified identical task whose contract still passes is reused (the re-check runs on the parent workspace, not the original task's tree), and changes land in end order so breach attribution is coarser than for waves",
     ));
     reports.push(report(
         "distributed_workers",
@@ -879,17 +929,17 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "pty_http_tools",
         true,
-        "`pty` runs a program on a terminal under the shell tool's exec rules (workspace, no network, resource limits, protected files restored, scrubbed environment) and ends with the run or a stop. `http_request` does GET and HEAD of http and https URLs only when `network` is allowed and the exact host is listed in `[policy] network_hosts`; redirects are re-checked, no credential or environment is sent, and the body is capped and redacted. Limits: no browser, no database tool, no cookies or client certificate, no proxy; https was tested only against a local TLS server with generated certificates (unknown and wrong-name certificates are refused with the certificate error; expiry, revocation and public servers are untested and there is no per-call extra root); `pty` is Linux-tested only, its bubblewrap path on one host (bwrap 0.9.0), and a secret split across two reads can escape redaction",
+        "`pty` runs a program on a terminal under the shell tool's exec rules (workspace, no network, resource limits, protected files restored, scrubbed environment) and ends with the run or a stop. `http_request` does GET and HEAD of http and https URLs only when `network` is allowed and the exact host is listed in `[policy] network_hosts`; redirects are re-checked, no credential or environment is sent, and the body is capped and redacted. Limits: no browser, no database tool, no cookies or client certificate, no proxy; https was tested only against a local TLS server with generated certificates (unknown, expired and wrong-name certificates are refused with the certificate error; a call may add one root listed in `[policy] network_roots` as `extra_root`; revocation and public servers are untested); `pty` is Linux-tested only, its bubblewrap path on one host (bwrap 0.9.0), and a secret split across two reads can escape redaction",
     ));
     reports.push(report(
         "semantic_merge",
         true,
-        "`beast merge` and the compete and sub-agent merge check do a line-level three-way merge with Tree-sitter definition extents: edits to different definitions merge, edits to the same one conflict. `beast merge --verify` runs your command (or the standing contracts' commands) on the merged tree through the guarded shell path and reports verified, failed or unchecked; only a verified tree is called clean or written. `[agents] block_on_merge_conflict` is off by default and, when on, blocks a found conflict in the sub-agent and compete paths. Limits: without `--verify` the merged tree is not compiled or tested, renames are delete plus add, binary, symlink and submodule changes on both sides conflict, files parsed by the line fallback have no extent, `--verify` runs only command requirements, and an unchecked sub-agent change is noted, not blocked",
+        "`beast merge` and the compete and sub-agent merge check do a line-level three-way merge with Tree-sitter definition extents: edits to different definitions merge, edits to the same one conflict. `beast merge --verify` runs your command (or the standing contracts' commands) on the merged tree through the guarded shell path and reports verified, failed or unchecked; only a verified tree is called clean or written. `[agents] block_on_merge_conflict` is off by default and, when on, blocks a found conflict in sub-agent batches and in `compete --combine`. Limits: without `--verify` the merged tree is not compiled or tested, a rename git detects is followed when the other side edited the file (not in compete or sub-agent diffs), two insertions at one point outside a shared definition are kept in a fixed order, binary, symlink and submodule changes on both sides conflict, a line-fallback definition extent runs to the next definition (no CLI path reaches it), `--verify` runs command and `file_contains` requirements from a `--contract` file (an `intent` requirement stays unchecked), intent scope names a symbol from git's hunk-header context, which reads a method edit as its `impl` or class, and an unchecked sub-agent change is noted, not blocked",
     ));
     reports.push(report(
         "signed_extensions",
         true,
-        "Hook sets, `mcp.toml`, filter packs, plugin manifests and skills can carry a detached Ed25519 signature checked against `.beast/trust/`. With `[extensions] require_signature = true` the loaders refuse unsigned or untrusted manifests; the default is off. A signature proves which key vouched for the bytes, not that the manifest is safe, and the policy still decides what it may do. The signature is checked per skill file, so one bad skill is refused alone, and skills are loaded into a run as optional repository-trust context through the same check (a `skills_in_context` event names what was loaded and what was left out). Keys can be revoked (`.beast/trust/revoked.json`, `beast ext revoke`; a revoked key beats the trust list, and an unreadable revocation file refuses), but only while `require_signature` is on. No key rotation or timestamps; key files need Unix; the WASM runtime is not built",
+        "Hook sets, `mcp.toml`, filter packs, plugin manifests and skills can carry a detached Ed25519 signature checked against `.beast/trust/`. With `[extensions] require_signature = true` the loaders refuse unsigned or untrusted manifests; the default is off. A signature proves which key vouched for the bytes, not that the manifest is safe, and the policy still decides what it may do. The signature is checked per skill file, so one bad skill is refused alone, and skills are loaded into a run as optional repository-trust context through the same check (a `skills_in_context` event names what was loaded and what was left out). Keys can be revoked (`.beast/trust/revoked.json`, `beast ext revoke`; a revoked key beats the trust list, and an unreadable revocation file refuses), even with `require_signature` off, and one manifest can be revoked by the digest of its signed bytes (`beast ext revoke-manifest`). `trust --expires` and `ext rotate` expire and rotate keys; those are judged at load time by the system clock and only with `require_signature` on, since signatures carry no timestamp. Key files need Unix; the WASM runtime is not built",
     ));
     reports.push(report(
         "live_session_watch",
@@ -899,7 +949,17 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "linux_app",
         true,
-        "crates/gui builds `beast-gui`, a native egui window for the local `beast` CLI (no web view). It finds `beast` through BEAST_BIN, its own directory, /usr/local/bin, then PATH, spawns it for subscriptions, connect and run, and lists and follows sessions from .beast/beast.db read-only. It reads no tokens and uses no network. Its library is tested against the real `beast` binary, and the window ran once under Xvfb with software GL. Not verified: Wayland, a window manager, HiDPI, accessibility, other distros; it needs libxkbcommon-x11 on X11 and an OpenGL driver; there is no packaging. The macOS app has no session or watch view, so the two are not equal",
+        "crates/gui builds `beast-gui`, a native egui window for the local `beast` CLI (no web view), laid out like a chat app for code: a session sidebar grouped by day, a centred conversation with the task as a bubble and BEAST's reply as plain sentences with tool-call cards (shell, read, edit, test) and a folded details view, a rounded composer, and a git-backed Changes panel with a coloured diff. It shows human status sentences from the session events, has dark and light palettes with a WCAG AA contrast test, a Browse folder dialog (rfd xdg-portal, zenity fallback; run only through zenity), a remembered last workspace under XDG config, and an accesskit tree checked by tests. It finds `beast` through BEAST_BIN, its own directory, /usr/local/bin, then PATH, spawns it for subscriptions, connect and run, and reads sessions from .beast/beast.db read-only. It reads no tokens and uses no network, and runs read-only `git` in the workspace for the Changes panel on the UI thread. Verified under Xvfb with software GL and screenshots only. Not verified: Wayland, a real window manager or desktop, a real HiDPI output, the light theme on screen, a screen reader, the portal path, other distros. No syntax colouring. It needs libxkbcommon-x11 on X11 and an OpenGL driver. The macOS app has no session or watch view, so the two are not equal",
+    ));
+    reports.push(report(
+        "desktop_launch_and_install",
+        true,
+        "`beast app` starts the desktop app (`beast-gui`, found beside `beast` and then on PATH) on the workspace, with BEAST_BIN set so the window drives this same binary; with no DISPLAY or WAYLAND_DISPLAY it exits 1 and says so, and with no app installed it exits 1 and says how to build it. `scripts/install.sh [--from DIR] [--prefix DIR]` copies `beast` and `beast-gui` into PREFIX/bin (default ~/.local, no root) and writes a menu entry whose Exec is the installed path. Tested by running the real binaries: the missing display and missing app errors, a real window opened under Xvfb, and an install into a temp prefix. Limits: Linux only, no root install, no package manager package, `beast package` still archives only the `beast` binary, and the window was only opened under Xvfb",
+    ));
+    reports.push(report(
+        "linux_app_tools",
+        true,
+        "The Linux window can run 20 beast commands from forms in its sidebar (code search, impact, tests-for, callers, genome, merge, conflicts, intent, review, compete, bisect, task graphs, workers, bench, debug script, debug, sbom, package, extensions, lessons) and any other subcommand, read from `beast --help`, from a free-text arguments line under More commands. Each page builds the exact argv, runs the real `beast` process with streamed output and a Stop button, and shows a summary card with the raw output folded; a `/` palette in the composer and Ctrl+Shift+P open any of them. Tested by 22 tests that run the real binary on temp git workspaces, argv and summary unit tests, and a test that every command in `beast --help` has a page or is listed under More. Limits: one job at a time, shared with chat runs, so starting a tool cancels a running chat task; summary sentences are written for known output shapes and fall back to a generic line; commands needing a model or key show the CLI's own refusal; workers serve, register and submit have no form; Browse, Wayland, the light theme and a screen reader were not checked; Stop was tested through the model, not clicked",
     ));
     reports.push(report(
         "mutation_testing",
@@ -1039,7 +1099,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "debug_tool",
         true,
-        "The model can call debug (start, set_breakpoint, continue, step_over, step_into, step_out, stack, locals, evaluate, stop) to run an ELF program in the workspace under gdb -i dap and read real stack frames and variable values. It needs the exec capability and runs under shell's confinement: the bubblewrap sandbox when filesystem_sandbox = true (refused if bwrap cannot start), otherwise the network cut off and the debugger on the host. Only gdb 15.1 on Linux was tested. There is no attach, remote debugging, watchpoints or conditions, and no perf. start stops at the start of main. evaluate can call the program's functions, so it runs arbitrary code in the debuggee. The beast dap server still refuses every request",
+        "The model can call debug (start, set_breakpoint, continue, step_over, step_into, step_out, stack, locals, evaluate, stop) to run an ELF program in the workspace under gdb -i dap and read real stack frames and variable values. It needs the exec capability and runs under shell's confinement: the bubblewrap sandbox when filesystem_sandbox = true (refused if bwrap cannot start), otherwise the network cut off and the debugger on the host. Only gdb 15.1 on Linux was tested. It supports conditional breakpoints and watch/rwatch/awatch watchpoints (hardware watchpoints worked here; the software fallback was not tried). `beast debug-script FILE` drives the same tool without a model, one call per line, under the same policy. There is no attach, remote debugging or perf, and no lldb-dap or debugpy adapter was written or run. start stops at the start of main. evaluate can call the program's functions, so it runs arbitrary code in the debuggee. The beast dap server still refuses every request",
     ));
     reports.push(report(
         "bench_suites",
@@ -1054,7 +1114,7 @@ pub fn doctor(workspace: &Path) -> Vec<CapabilityReport> {
     reports.push(report(
         "self_improvement_sweep",
         true,
-        "beast improve sweep tries values of a few settings that bench --ablate allows (budgets, max_escalations, token and output limits, model) on a train suite, checks the best on a different validate suite, and with --apply writes a strict-improvement winner to .beast/config.toml only, recording an event. It is exhaustive grid search over at most 16 combinations. It does not use a model to write changes and does not touch prompts, code, policy, security paths, suites, fixtures or scorers. The shipped suites are scripted, so a win is mostly about budgets and is narrow. No live suite has been run",
+        "beast improve sweep tries values of a few settings that bench --ablate allows (budgets, max_escalations, token and output limits, model) on a train suite, checks the best on a different validate suite, and with --apply writes a strict-improvement winner to .beast/config.toml only, recording an event. It is exhaustive grid search over at most 16 combinations. It does not use a model to write changes and does not touch prompts, code, policy, security paths, suites, fixtures or scorers. The shipped suites are scripted, so a win is mostly about budgets and is narrow. No live suite has been run. `beast improve revert SESSION` restores the config from the text an applied sweep stored (it refuses if the config changed since or the sweep was already reverted; sweeps applied before it cannot be reverted)",
     ));
     reports.push(report(
         "escalate_on_rejection",

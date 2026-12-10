@@ -1210,6 +1210,74 @@ fn go_imports_resolve_through_go_mod_for_callers_impact_and_tests_for() {
     );
 }
 
+/// Write `files` under `root` and return a function that lists, sorted, the
+/// files `beast graph --impact <file>` reports.
+fn impact_of(root: &std::path::Path, files: &[(&str, &str)]) -> impl Fn(&str) -> Vec<String> {
+    for (path, text) in files {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+    let root = root.to_path_buf();
+    move |file: &str| {
+        let mut found: Vec<String> = json_of(&beast(&root, &["graph", "--impact", file, "--json"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect();
+        found.sort();
+        found
+    }
+}
+
+#[test]
+fn go_replace_go_work_and_build_tags_decide_which_files_an_import_reaches() {
+    let dir = tempfile::tempdir().unwrap();
+    let import = |paths: &[&str]| {
+        let imports: String = paths.iter().map(|path| format!("\t\"{path}\"\n")).collect();
+        format!("package main\n\nimport (\n{imports})\n")
+    };
+    let util = "package util\n\nfunc F() {}\n";
+    let impact = impact_of(
+        dir.path(),
+        &[
+            (
+                "go.work",
+                "go 1.22\nuse (\n\t./app\n\t./lib\n)\nreplace example.com/ext => ./third/ext\n",
+            ),
+            ("app/go.mod", "module example.com/app\n"),
+            (
+                "app/main.go",
+                &import(&[
+                    "example.com/lib/util",
+                    "example.com/other/util",
+                    "example.com/ext/util",
+                ]),
+            ),
+            ("lib/go.mod", "module example.com/lib\n"),
+            ("lib/util/util.go", util),
+            ("lib/util/gen.go", "//go:build ignore\n\npackage util\n\nfunc Gen() {}\n"),
+            ("other/go.mod", "module example.com/other\n"),
+            ("other/util/util.go", util),
+            ("third/ext/util/util.go", util),
+            ("svc/go.mod", "module example.com/svc\n\nreplace example.com/dep => ../dep\n"),
+            ("svc/main.go", &import(&["example.com/dep/util"])),
+            ("dep/util/util.go", util),
+        ],
+    );
+    // The workspace module, a `go.work` replace, and a `go.mod` replace each resolve.
+    assert_eq!(impact("lib/util/util.go"), vec!["app/main.go"]);
+    assert_eq!(impact("third/ext/util/util.go"), vec!["app/main.go"]);
+    assert_eq!(impact("dep/util/util.go"), vec!["svc/main.go"]);
+    // A module the workspace does not `use` does not resolve from inside it.
+    assert_eq!(impact("other/util/util.go"), Vec::<String>::new());
+    // A file the build tags leave out is not part of the package, and a note says so.
+    assert_eq!(impact("lib/util/gen.go"), Vec::<String>::new());
+    let notes = stderr_of(&beast(dir.path(), &["graph", "--impact", "lib/util/gen.go", "--json"]));
+    assert!(notes.contains("lib/util/gen.go: left out of its Go package"), "{notes}");
+}
+
 #[test]
 fn graph_impact_ignores_a_python_import_that_only_contains_the_stem_in_its_text() {
     let dir = tempfile::tempdir().unwrap();
@@ -1278,6 +1346,36 @@ fn rust_cfg_gated_use_and_mod_are_skipped_only_when_a_default_feature_decides_it
     // The enabled variant is still followed.
     let on = beast(dir.path(), &["graph", "--impact", "src/on.rs", "--json"]);
     assert_eq!(json_of(&on), serde_json::json!(["src/user.rs"]));
+}
+
+#[test]
+fn rust_cfg_follows_a_dependents_features_and_an_enclosing_inline_mod() {
+    let dir = tempfile::tempdir().unwrap();
+    let impact = impact_of(
+        dir.path(),
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"core\", \"app\"]\n"),
+            ("core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\n\n[features]\ndefault = []\nextra = []\nnever = []\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[features]\nunused = []\n\n[dependencies]\ncore = { path = \"../core\", features = [\"extra\"] }\n"),
+            (
+                "core/src/lib.rs",
+                "#[cfg(feature = \"extra\")]\nmod extra;\n#[cfg(feature = \"never\")]\nmod never;\n#[cfg(feature = \"never\")]\nmod wrapped {\n    use crate::extra::e;\n}\n",
+            ),
+            ("core/src/extra.rs", "pub fn e() {}\n"),
+            ("core/src/never.rs", "pub fn n() {}\n"),
+        ],
+    );
+    // `extra` is not a default feature of `core`, but `app` turns it on.
+    assert_eq!(impact("core/src/extra.rs"), vec!["core/src/lib.rs"]);
+    assert_eq!(impact("core/src/never.rs"), Vec::<String>::new());
+    // The `use` inside the inline `mod` that `never` gates off does not reach `extra.rs`.
+    let notes =
+        stderr_of(&beast(dir.path(), &["graph", "--impact", "core/src/extra.rs", "--json"]));
+    assert!(
+        notes.contains("core/src/lib.rs:7: skipped use under #[cfg(feature = \"never\")]"),
+        "{notes}"
+    );
+    assert!(!notes.contains("lib.rs:2: skipped"), "{notes}");
 }
 
 /// A workspace with a Python package, a TypeScript directory and a Rust crate
@@ -2169,6 +2267,8 @@ fn context_prints_the_selection_and_diagnostics_and_contradict_removes_a_memory(
 #[test]
 fn graph_prints_impact_definitions_and_cycles() {
     let dir = tempfile::tempdir().unwrap();
+    // `crate::b` resolves through the crate root, so the files need one.
+    std::fs::write(dir.path().join("lib.rs"), "mod a;\nmod b;\n").unwrap();
     std::fs::write(dir.path().join("a.rs"), "use crate::b;\npub fn alpha() {}\n").unwrap();
     std::fs::write(dir.path().join("b.rs"), "use crate::a;\npub fn beta() {}\n").unwrap();
     let impact = json_of(&beast(dir.path(), &["graph", "--impact", "b.rs", "--json"]));
@@ -2883,6 +2983,55 @@ fn genome_snapshots_an_npm_workspace_and_reports_drift_by_section() {
     let broken = beast(dir.path(), &["genome", "drift"]);
     assert_eq!(broken.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&broken.stderr).contains("not valid JSON"));
+}
+
+#[test]
+fn genome_reads_pnpm_workspace_yaml_and_dependency_features_enabled_by_features() {
+    let dir = tempfile::tempdir().unwrap();
+    // pnpm ignores `workspaces` in package.json, so only the yaml decides.
+    std::fs::write(
+        dir.path().join("package.json"),
+        "{\"name\":\"root\",\"workspaces\":[\"elsewhere/*\"]}",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("pnpm-workspace.yaml"),
+        "packages:\n  - 'web/*'\n  - '!web/old'\n",
+    )
+    .unwrap();
+    write_package_json(dir.path(), "web/a", "{\"name\":\"a\"}");
+    write_package_json(dir.path(), "web/b", "{\"name\":\"b\"}");
+    write_package_json(dir.path(), "web/old", "{\"name\":\"old\"}");
+    write_crate(dir.path(), "lib", "\n[features]\nfast = []\nslow = []\n");
+    write_crate(
+        dir.path(),
+        "app",
+        "\n[features]\nturbo = [\"lib/fast\"]\n[dependencies]\nlib = { path = \"../lib\", optional = true }\n",
+    );
+    let info = json_of(&beast(dir.path(), &["genome", "snapshot", "--json"]));
+    assert_eq!(strings(&info["ecosystems"]), ["cargo", "npm"]);
+    // `root`, `a` and `b`; `old` is excluded.
+    assert_eq!(info["npm_packages"].as_u64(), Some(3));
+    let file = std::fs::read_to_string(dir.path().join(".beast/genome.json")).unwrap();
+    assert!(!file.contains("\"old\"") && !file.contains("elsewhere"), "{file}");
+    assert!(file.contains("\"fast\""), "the feature lib/fast enables is recorded: {file}");
+
+    // Drift in either shows up: a new pnpm member, and a feature the edge stops enabling.
+    write_package_json(
+        dir.path(),
+        "web/c",
+        "{\"name\":\"c\",\"dependencies\":{\"a\":\"workspace:*\"}}",
+    );
+    write_crate(
+        dir.path(),
+        "app",
+        "\n[features]\nturbo = [\"lib/slow\"]\n[dependencies]\nlib = { path = \"../lib\", optional = true }\n",
+    );
+    let drift = json_of(&beast(dir.path(), &["genome", "drift", "--json"]));
+    assert_eq!(strings(&drift["npm"]["packages_added"]), ["c"]);
+    let change = &drift["edge_features_changed"][0];
+    assert_eq!(strings(&change["before"]["features"]), ["fast"]);
+    assert_eq!(strings(&change["after"]["features"]), ["slow"]);
 }
 
 #[test]
@@ -3886,9 +4035,18 @@ fn a_task_graph_run_finds_the_same_work_in_an_earlier_sessions_graph() {
         ]),
         "{third}"
     );
-    // The tasks still ran: the duplicate is reported, not skipped.
+    // The duplicate is reported, and it is not run again: an identical task ended
+    // verified before and its contract still passes, so that result is reused.
     assert_eq!(third["complete"], true, "{third}");
     assert_eq!(third["tasks"].as_array().unwrap().len(), 2);
+    let reused = |report: &serde_json::Value, id: &str| {
+        let tasks = report["tasks"].as_array().unwrap();
+        tasks.iter().find(|task| task["id"] == id).unwrap()["reused_from"].clone()
+    };
+    assert!(reused(&first, "look").is_null() && reused(&second, "fresh").is_null());
+    assert_eq!(reused(&second, "copy"), format!("{first_session}:look").as_str());
+    assert_eq!(reused(&third, "again"), format!("{second_session}:copy").as_str());
+    assert_eq!(reused(&third, "fresh"), format!("{second_session}:fresh").as_str());
 
     // It is in the session, so reading the session later shows it, and so does `debug`.
     let session = third["session_id"].as_str().unwrap();
@@ -3903,6 +4061,66 @@ fn a_task_graph_run_finds_the_same_work_in_an_earlier_sessions_graph() {
     );
     let debug = json_of(&beast(dir.path(), &["debug", session, "--json"]));
     assert_eq!(debug["task_graph"]["earlier_sessions_with_the_same_work"], third["earlier"]);
+}
+
+#[test]
+fn a_task_graph_can_carry_one_contract_for_every_task_and_name_a_contract_by_file() {
+    let dir = task_graph_workspace(4);
+    std::fs::create_dir_all(dir.path().join("checks")).unwrap();
+    std::fs::write(
+        dir.path().join("checks/has-two.toml"),
+        "id = \"has-two\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"two\"\n\
+         path = \"a.txt\"\ntext = \"two\"\n",
+    )
+    .unwrap();
+    // `shared` and `second` take the graph's contract; `own` names one by file.
+    let task = |id: &str, extra: &str| {
+        format!(
+            "[[task]]\nid = \"{id}\"\nrole = \"reviewer\"\ntask = \"read a.txt as {id}\"\n{extra}\n\
+             [[task.script]]\ntype = \"text\"\ntext = \"{id} done\"\n"
+        )
+    };
+    let graph = format!(
+        "[contract]\nid = \"has-one\"\n[[contract.requirements]]\ntype = \"file_contains\"\n\
+         id = \"one\"\npath = \"a.txt\"\ntext = \"one\"\n\n{}{}{}",
+        task("shared", ""),
+        task("second", "after = [\"shared\"]"),
+        task("own", "contract_file = \"checks/has-two.toml\"")
+    );
+    let file = dir.path().join("g.toml");
+    std::fs::write(&file, graph).unwrap();
+    let out = beast(dir.path(), &["tasks", "run", file.to_str().unwrap(), "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = json_of(&out);
+    assert_eq!(report["complete"], true, "{report}");
+    let contract = |id: &str| {
+        report["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap()["contract"]
+            .clone()
+    };
+    assert_eq!(contract("shared"), "has-one");
+    assert_eq!(contract("second"), "has-one");
+    assert_eq!(contract("own"), "has-two");
+
+    // A path outside the workspace, and a task that names two contracts, are refused at submit.
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("x.toml"), "id = \"x\"\n").unwrap();
+    for (name, extra, expected) in [
+        (
+            "out.toml",
+            format!("contract_file = \"{}\"", outside.path().join("x.toml").display()),
+            "refused",
+        ),
+        (
+            "both.toml",
+            "contract_file = \"checks/has-two.toml\"\n[task.contract]\nid = \"i\"".to_string(),
+            "has both a contract and a contract_file",
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), task("bad", &extra)).unwrap();
+        let plan = beast(dir.path(), &["tasks", "plan", dir.path().join(name).to_str().unwrap()]);
+        assert!(!plan.status.success(), "{name}");
+        assert!(String::from_utf8_lossy(&plan.stderr).contains(expected), "{name}: {plan:?}");
+    }
 }
 
 #[test]
@@ -4385,6 +4603,117 @@ fn compete_repeat_marks_a_candidate_whose_runs_disagree_as_flaky() {
     assert!(!refused.status.success());
 }
 
+/// Whether bubblewrap can start here; the tests that need it say so and stop when it cannot.
+fn bubblewrap_works() -> bool {
+    let works = Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "true"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !works {
+        eprintln!("skipping: bubblewrap cannot start here");
+    }
+    works
+}
+
+#[test]
+fn compete_can_run_each_test_command_in_bubblewrap_with_its_own_build_directory() {
+    if !bubblewrap_works() {
+        return;
+    }
+    let dir = compete_repo();
+    let outside = tempfile::tempdir().unwrap();
+    write_candidate(dir.path(), "right", "42");
+    write_candidate(dir.path(), "wrong", "41");
+    // Tries to write outside its worktree and records the build directory it was given.
+    let command = format!(
+        "touch '{o}/escaped' 2>/dev/null; echo \"$CARGO_TARGET_DIR\" >> '{o}/dirs' 2>/dev/null; \
+         [ \"$(cat answer.txt)\" = 42 ]",
+        o = outside.path().display()
+    );
+    let run = |extra: &[&str]| {
+        let mut args = vec!["--json", "compete", "--jobs", "2", "--test-command", command.as_str()];
+        args.extend(extra);
+        args.extend(["right.diff", "wrong.diff"]);
+        json_of(&beast(dir.path(), &args))
+    };
+
+    // Without the sandbox the command reaches the host, and each worktree has its own build directory.
+    let open = run(&[]);
+    assert_eq!(
+        (open["sandboxed"].as_bool(), open["winner"].as_str()),
+        (Some(false), Some("right"))
+    );
+    assert!(outside.path().join("escaped").exists());
+    let dirs = std::fs::read_to_string(outside.path().join("dirs")).unwrap();
+    let distinct: std::collections::BTreeSet<&str> = dirs.lines().collect();
+    assert_eq!((dirs.lines().count(), distinct.len()), (3, 3), "{dirs}");
+    assert!(distinct.iter().all(|d| d.ends_with("/.compete-build")), "{dirs}");
+    std::fs::remove_file(outside.path().join("escaped")).unwrap();
+    std::fs::remove_file(outside.path().join("dirs")).unwrap();
+
+    // With `--sandbox` the verdict is the same and nothing outside the worktree is reached.
+    let boxed = run(&["--sandbox"]);
+    assert_eq!(
+        (boxed["sandboxed"].as_bool(), boxed["winner"].as_str()),
+        (Some(true), Some("right"))
+    );
+    assert!(!outside.path().join("escaped").exists(), "the sandbox let a write escape");
+    assert!(!outside.path().join("dirs").exists());
+    // The configuration turns it on too.
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("filesystem_sandbox = false"), "{text}");
+    std::fs::write(
+        &config,
+        text.replace("filesystem_sandbox = false", "filesystem_sandbox = true"),
+    )
+    .unwrap();
+    assert_eq!(run(&[])["sandboxed"], true);
+    assert!(!outside.path().join("escaped").exists());
+    std::fs::write(&config, text).unwrap();
+
+    // A command still running at the limit is killed and fails, in both modes.
+    for extra in [vec!["--sandbox", "--timeout-secs", "1"], vec!["--timeout-secs", "1"]] {
+        let mut args = vec!["--json", "compete", "--test-command", "sleep 30"];
+        args.extend(extra.iter());
+        args.extend(["right.diff", "wrong.diff"]);
+        let began = std::time::Instant::now();
+        let output = beast(dir.path(), &args);
+        assert!(began.elapsed() < std::time::Duration::from_secs(25), "{extra:?}: not killed");
+        assert_eq!(output.status.code(), Some(1), "{extra:?}: {output:?}");
+        let report = json_of(&output);
+        assert!(report["ranking"].as_array().unwrap().iter().all(|r| r["timed_out"] == true));
+    }
+    let text = beast(
+        dir.path(),
+        &[
+            "compete",
+            "--timeout-secs",
+            "1",
+            "--test-command",
+            "sleep 30",
+            "right.diff",
+            "wrong.diff",
+        ],
+    );
+    assert!(String::from_utf8_lossy(&text.stdout).contains("killed at the time limit"), "{text:?}");
+    // A worker runs the command on its own terms: these flags do not go with `--worker`.
+    let refused = beast(
+        dir.path(),
+        &[
+            "compete",
+            "--sandbox",
+            "--worker",
+            "w",
+            "--test-command",
+            "true",
+            "right.diff",
+            "wrong.diff",
+        ],
+    );
+    assert!(!refused.status.success());
+}
+
 #[test]
 fn conflicts_exits_zero_for_disjoint_diffs_and_names_the_collision_otherwise() {
     let dir = tempfile::tempdir().unwrap();
@@ -4695,6 +5024,231 @@ fn merge_verify_builds_the_merged_tree_and_calls_it_clean_only_when_the_check_pa
     assert_eq!(left, 0);
 }
 
+/// Merge `base` with the branches `ours` and `theirs`, each made by `change` on a checkout of it.
+fn merge_repo_with(
+    files: &[(&str, &str)],
+    ours: impl Fn(&std::path::Path),
+    theirs: impl Fn(&std::path::Path),
+) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+    for (name, body) in files {
+        std::fs::write(dir.path().join(name), body).unwrap();
+    }
+    commit_all(dir.path(), "base");
+    let base = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+    for (branch, change) in [("ours", &ours as &dyn Fn(&std::path::Path)), ("theirs", &theirs)] {
+        git_ok(dir.path(), &["checkout", "-q", "-b", branch, &base]);
+        change(dir.path());
+        commit_all(dir.path(), branch);
+    }
+    git_ok(dir.path(), &["checkout", "-q", &base]);
+    (dir, base)
+}
+
+#[test]
+fn merge_follows_a_renamed_file_and_orders_insertions_at_one_point() {
+    // A rename on one side and an edit on the other used to be a delete/modify conflict.
+    let padded = format!("{MERGE_BASE_LIB}{}", "// padding so git sees the rename\n".repeat(8));
+    let rename = |repo: &std::path::Path| {
+        git_ok(repo, &["mv", "lib.rs", "core.rs"]);
+        std::fs::write(repo.join("core.rs"), padded.replace("    1\n", "    10\n")).unwrap();
+    };
+    let edit = |repo: &std::path::Path| {
+        std::fs::write(repo.join("lib.rs"), padded.replace("    3\n", "    30\n")).unwrap();
+    };
+    for (ours, theirs, branch) in
+        [(&rename as &dyn Fn(&_), &edit as &dyn Fn(&_), "a"), (&edit, &rename, "b")]
+    {
+        let (dir, base) = merge_repo_with(&[("lib.rs", &padded)], ours, theirs);
+        let output =
+            beast(dir.path(), &["--json", "merge", &base, "ours", "theirs", "--branch", branch]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let report = json_of(&output);
+        let moved = report["files"].as_array().unwrap().iter().find(|f| f["path"] == "core.rs");
+        let moved = moved.unwrap_or_else(|| panic!("{report}"));
+        assert_eq!((&moved["how"], &moved["renamed_from"]), (&"renamed".into(), &"lib.rs".into()));
+        let tree = git_stdout(dir.path(), &["ls-tree", "-r", "--name-only", branch]);
+        assert!(tree.lines().any(|name| name == "core.rs") && !tree.contains("lib.rs"), "{tree}");
+        let core = git_stdout(dir.path(), &["show", &format!("{branch}:core.rs")]);
+        assert!(core.contains("    10\n") && core.contains("    30"), "{core}");
+        let text = beast(dir.path(), &["merge", &base, "ours", "theirs"]);
+        let text = String::from_utf8_lossy(&text.stdout);
+        assert!(text.contains("- core.rs: renamed (from lib.rs)"), "{text}");
+    }
+    // Both editing one function of the renamed file is a conflict, reported at the new path.
+    let both = |repo: &std::path::Path| {
+        std::fs::write(repo.join("lib.rs"), padded.replace("    1\n", "    11\n")).unwrap();
+    };
+    let (dir, base) = merge_repo_with(&[("lib.rs", &padded)], rename, both);
+    let output = beast(dir.path(), &["--json", "merge", &base, "ours", "theirs"]);
+    assert_eq!(output.status.code(), Some(1));
+    let report = json_of(&output);
+    assert_eq!(report["conflicts"][0]["file"], "core.rs", "{report}");
+    assert_eq!(report["conflicts"][0]["symbol"], "one", "{report}");
+
+    // Two functions appended at the end of one file are both kept, in the same order from
+    // whichever side they come.
+    let append = |name: &'static str| {
+        move |repo: &std::path::Path| {
+            let text = format!("{MERGE_BASE_LIB}pub fn {name}() {{}}\n");
+            std::fs::write(repo.join("lib.rs"), text).unwrap();
+        }
+    };
+    let (dir, base) =
+        merge_repo_with(&[("lib.rs", MERGE_BASE_LIB)], append("beta"), append("alpha"));
+    let report = json_of(&beast(dir.path(), &["--json", "merge", &base, "ours", "theirs"]));
+    assert_eq!(report["clean"], true, "{report}");
+    let swapped = json_of(&beast(dir.path(), &["--json", "merge", &base, "theirs", "ours"]));
+    assert_eq!(report["merged_tree"], swapped["merged_tree"], "{report} {swapped}");
+    let merged = git_stdout(
+        dir.path(),
+        &["show", &format!("{}:lib.rs", report["merged_tree"].as_str().unwrap())],
+    );
+    assert!(merged.ends_with("pub fn alpha() {}\npub fn beta() {}"), "{merged}");
+}
+
+#[test]
+fn merge_verify_with_a_task_contract_checks_its_other_requirements_on_the_merged_tree() {
+    let ours = MERGE_BASE_LIB.replace("    1\n", "    10\n");
+    let theirs = MERGE_BASE_LIB.replace("    3\n", "    30\n");
+    let (dir, base) = merge_repo(&ours, &theirs);
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let contracts = tempfile::tempdir().unwrap();
+    let contract = |name: &str, requirements: &str| {
+        let path = contracts.path().join(name);
+        std::fs::write(&path, format!("id = \"task\"\n{requirements}")).unwrap();
+        path.display().to_string()
+    };
+    let command = "[[requirements]]\ntype = \"command\"\nid = \"both\"\ncommand = \"grep -q '    10' lib.rs && grep -q '    30' lib.rs\"\nexpect_exit = 0\n";
+    let contains = |text: &str| {
+        format!("[[requirements]]\ntype = \"file_contains\"\nid = \"has\"\npath = \"lib.rs\"\ntext = \"{text}\"\n")
+    };
+
+    // The command and the file requirement are both checked on the merged tree: ours' edit and
+    // theirs' edit are only together there.
+    let both = contract("ok.toml", &format!("{command}{}", contains("    30")));
+    let (code, report) = merge_verify(dir.path(), &base, &["--contract", &both]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["verify"]["status"], "verified", "{report}");
+    assert_eq!(report["verify"]["commands"][0]["source"], "task/both");
+    assert_eq!(report["verify"]["checks"][0]["id"], "has");
+    assert_eq!(report["verify"]["checks"][0]["status"], "satisfied");
+    let text =
+        beast(dir.path(), &["merge", &base, "ours", "theirs", "--verify", "--contract", &both]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("check has: Satisfied"), "{text}");
+
+    // A file requirement the merged tree does not meet fails the check; nothing is written.
+    let unmet = contract("unmet.toml", &contains("    99"));
+    let (code, report) =
+        merge_verify(dir.path(), &base, &["--contract", &unmet, "--branch", "never"]);
+    assert_eq!((code, report["verify"]["status"].as_str()), (Some(1), Some("failed")), "{report}");
+    assert!(report["verify"]["reason"].as_str().unwrap().contains("has:"), "{report}");
+    assert!(report["not_written"].as_str().unwrap().contains("not verified"), "{report}");
+    assert!(git_stdout(dir.path(), &["branch", "--list", "never"]).is_empty());
+
+    // An intent requirement needs a recorded session, so it is unchecked, not satisfied.
+    let intent = contract("intent.toml", "[[requirements]]\ntype = \"intent\"\nid = \"scope\"\n");
+    let (code, report) = merge_verify(dir.path(), &base, &["--contract", &intent]);
+    assert_eq!(
+        (code, report["verify"]["status"].as_str()),
+        (Some(1), Some("unchecked")),
+        "{report}"
+    );
+    assert_eq!(report["verify"]["checks"][0]["status"], "blocked");
+
+    // A failing command still ends the check first, and `--contract` needs `--verify`.
+    let failing = contract("fail.toml", "[[requirements]]\ntype = \"command\"\nid = \"bad\"\ncommand = \"exit 4\"\nexpect_exit = 0\n");
+    let (code, report) = merge_verify(dir.path(), &base, &["--contract", &failing]);
+    assert_eq!((code, report["verify"]["status"].as_str()), (Some(1), Some("failed")), "{report}");
+    assert_eq!(report["verify"]["commands"][0]["exit_code"], 4);
+    assert!(!beast(dir.path(), &["merge", &base, "ours", "theirs", "--contract", &both])
+        .status
+        .success());
+}
+
+#[test]
+fn verify_runs_contract_commands_under_the_policy_and_judges_symbols_the_task_never_names() {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+    std::fs::write(dir.path().join("lib.rs"), MERGE_BASE_LIB).unwrap();
+    commit_all(dir.path(), "base");
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let contracts = tempfile::tempdir().unwrap();
+    let write = |name: &str, body: &str| {
+        let path = contracts.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        path.display().to_string()
+    };
+    let verify = |args: &[&str]| {
+        let mut all = vec!["verify", "--json"];
+        all.extend_from_slice(args);
+        let output = beast(dir.path(), &all);
+        (output.status.code(), json_of(&output))
+    };
+
+    // A contract command runs through the guarded shell. With exec denied it is refused, which
+    // is a blocked verdict; a bare spawn would have run it and verified.
+    let command = write("c.toml", "id = \"cmd\"\n[[requirements]]\ntype = \"command\"\nid = \"ok\"\ncommand = \"true\"\nexpect_exit = 0\n");
+    let (code, report) = verify(&["--contract", &command]);
+    assert_eq!((code, report["verdict"].as_str()), (Some(0), Some("verified")), "{report}");
+    let config = dir.path().join(".beast/config.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, before.replace("deny = []", "deny = [\"exec\"]")).unwrap();
+    let (code, report) = verify(&["--contract", &command]);
+    assert_eq!(report["verdict"], "blocked", "{report}");
+    assert_ne!(code, Some(0));
+    assert!(
+        report["checks"][0]["detail"].as_str().unwrap().contains("Exec is not granted"),
+        "{report}"
+    );
+    std::fs::write(&config, before).unwrap();
+
+    // The task names `one` in lib.rs. A change to `two` is in an in-scope file, and is flagged
+    // as `lib.rs::two`; a change to `one` is not flagged.
+    let script = write("script.json", r#"[{"type":"text","text":"done"}]"#);
+    let intent = write(
+        "intent.toml",
+        "id = \"scope\"\n[[requirements]]\ntype = \"intent\"\nid = \"stays\"\n",
+    );
+    let run = beast(
+        dir.path(),
+        &[
+            "run",
+            "--task",
+            "fix `one` in lib.rs",
+            "--script",
+            &script,
+            "--contract",
+            &intent,
+            "--json",
+        ],
+    );
+    let session = json_of(&run)["session_id"].as_str().unwrap().to_string();
+    let diff_of = |from: &str, to: &str| {
+        std::fs::write(dir.path().join("lib.rs"), MERGE_BASE_LIB.replace(from, to)).unwrap();
+        let diff = git_stdout(dir.path(), &["diff", "-U0"]);
+        git_ok(dir.path(), &["checkout", "--", "lib.rs"]);
+        write("change.diff", &format!("{diff}\n"))
+    };
+    let on_two = diff_of("    2\n", "    20\n");
+    let (code, report) = verify(&["--session", &session, "--diff", &on_two]);
+    assert_eq!(report["verdict"], "rejected", "{report}");
+    assert_ne!(code, Some(0));
+    let detail = report["checks"].as_array().unwrap().iter().find(|c| c["id"] == "stays").unwrap()
+        ["detail"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(detail.contains("lib.rs::two") && !detail.contains("lib.rs::one"), "{detail}");
+    let on_one = diff_of("    1\n", "    10\n");
+    let (code, report) = verify(&["--session", &session, "--diff", &on_one]);
+    assert_eq!((code, report["verdict"].as_str()), (Some(0), Some("verified")), "{report}");
+}
+
 #[test]
 fn compete_says_which_candidates_can_be_merged_and_which_collide_in_a_definition() {
     let dir = tempfile::tempdir().unwrap();
@@ -4843,7 +5397,8 @@ fn verify_session_judges_the_intent_requirement_against_a_stored_sessions_change
 }
 
 #[test]
-fn compete_is_blocked_by_a_merge_conflict_only_when_the_setting_is_turned_on() {
+fn compete_is_blocked_by_a_merge_conflict_only_when_the_setting_is_on_and_the_candidates_are_combined(
+) {
     let dir = tempfile::tempdir().unwrap();
     git_ok(dir.path(), &["init", "-q"]);
     std::fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
@@ -4859,14 +5414,16 @@ fn compete_is_blocked_by_a_merge_conflict_only_when_the_setting_is_turned_on() {
         )
         .unwrap();
     }
-    let compete = |pair: [&str; 2]| {
-        let output =
-            beast(dir.path(), &["--json", "compete", "--test-command", "true", pair[0], pair[1]]);
+    let compete = |pair: [&str; 2], combine: bool| {
+        let mut args = vec!["--json", "compete", "--test-command", "true"];
+        args.extend(combine.then_some("--combine"));
+        args.extend(pair);
+        let output = beast(dir.path(), &args);
         (output.status.code(), json_of(&output))
     };
 
     // Default: the conflict is reported and the run is still accepted.
-    let (code, report) = compete(["first.diff", "third.diff"]);
+    let (code, report) = compete(["first.diff", "third.diff"], true);
     assert_eq!(code, Some(0), "{report}");
     assert_eq!(report["merge_check"]["pairs"][0]["clean"], false);
     assert!(report["blocked"].is_null(), "{report}");
@@ -4880,20 +5437,30 @@ fn compete_is_blocked_by_a_merge_conflict_only_when_the_setting_is_turned_on() {
     )
     .unwrap();
 
-    let (code, report) = compete(["first.diff", "third.diff"]);
+    // With the setting on, candidates that are alternatives are still only reported: they
+    // are meant to edit the same code.
+    let (code, report) = compete(["first.diff", "third.diff"], false);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["merge_check"]["pairs"][0]["clean"], false, "{report}");
+    assert!(report["blocked"].is_null(), "{report}");
+
+    // Declared to be combined, they are blocked.
+    let (code, report) = compete(["first.diff", "third.diff"], true);
     assert_eq!(code, Some(1), "{report}");
     assert!(
         report["blocked"].as_str().unwrap().contains("first and third conflict in lib.rs"),
         "{report}"
     );
     assert!(report["winner"].is_string(), "a candidate still verified: {report}");
-    let text =
-        beast(dir.path(), &["compete", "--test-command", "true", "first.diff", "third.diff"]);
+    let text = beast(
+        dir.path(),
+        &["compete", "--combine", "--test-command", "true", "first.diff", "third.diff"],
+    );
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("blocked by [agents] block_on_merge_conflict:"), "{text}");
 
     // Candidates that merge cleanly are not blocked.
-    let (code, report) = compete(["first.diff", "second.diff"]);
+    let (code, report) = compete(["first.diff", "second.diff"], true);
     assert_eq!(code, Some(0), "{report}");
     assert!(report["blocked"].is_null(), "{report}");
 }
@@ -5113,6 +5680,160 @@ fn bisect_says_when_skipped_commits_leave_the_culprit_ambiguous() {
     assert!(body.contains("one of these 2 commits"), "{body}");
     assert!(body.contains("skip"), "{body}");
     assert_eq!(checkout_state(dir.path()), before);
+}
+
+/// `c0` (fine); on a side branch `b1`, `b2` (breaks `state.txt`), `b3`; on the main
+/// line `m1`, then the merge `M` of the side branch, then `after`.
+fn merged_branch_repo() -> (tempfile::TempDir, std::collections::HashMap<String, String>) {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    std::fs::write(dir.path().join(".git/info/exclude"), ".beast/\n").unwrap();
+    std::fs::write(
+        dir.path().join("check.sh"),
+        "grep -q BROKEN state.txt && { echo 'FAILED state'; exit 1; }; exit 0\n",
+    )
+    .unwrap();
+    let commit = |name: &str, file: &str, text: &str| -> (String, String) {
+        std::fs::write(dir.path().join(file), text).unwrap();
+        commit_all(dir.path(), name);
+        (name.to_string(), git_stdout(dir.path(), &["rev-parse", "HEAD"]))
+    };
+    let mut hashes = std::collections::HashMap::new();
+    hashes.extend([commit("c0", "state.txt", "fine\n")]);
+    let main = git_stdout(dir.path(), &["rev-parse", "--abbrev-ref", "HEAD"]);
+    git_ok(dir.path(), &["checkout", "-q", "-b", "side"]);
+    hashes.extend([commit("b1", "side.txt", "one\n")]);
+    hashes.extend([commit("b2", "state.txt", "BROKEN\n")]);
+    hashes.extend([commit("b3", "side.txt", "three\n")]);
+    git_ok(dir.path(), &["checkout", "-q", &main]);
+    hashes.extend([commit("m1", "main.txt", "one\n")]);
+    git_ok(
+        dir.path(),
+        &[
+            "-c",
+            "user.email=beast@example.com",
+            "-c",
+            "user.name=BEAST",
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "M",
+            "side",
+        ],
+    );
+    hashes.insert("M".into(), git_stdout(dir.path(), &["rev-parse", "HEAD"]));
+    hashes.extend([commit("after", "main.txt", "two\n")]);
+    (dir, hashes)
+}
+
+#[test]
+fn bisect_can_descend_into_a_merge_and_record_its_result_as_an_experiment() {
+    let (dir, hashes) = merged_branch_repo();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let state = || {
+        [
+            git_stdout(dir.path(), &["rev-parse", "HEAD"]),
+            git_stdout(dir.path(), &["status", "--porcelain", "--untracked-files=all"]),
+            git_stdout(dir.path(), &["worktree", "list", "--porcelain"]),
+            git_stdout(dir.path(), &["branch", "-a", "-v"]),
+        ]
+    };
+    let before = state();
+    let run = |extra: &[&str]| {
+        let mut args = vec!["--json", "bisect", "--good", hashes["c0"].as_str(), "--bad", "HEAD"];
+        args.extend(["--test-command", "sh check.sh"]);
+        args.extend(extra);
+        beast(dir.path(), &args)
+    };
+
+    // On first-parent history alone the answer is the merge.
+    let report = json_of(&run(&[]));
+    assert_eq!(report["culprit"]["commit"], hashes["M"].as_str(), "{report}");
+    // With the mode on it is the commit on the merged branch, and the merge is named.
+    let output = run(&["--descend-merges", "--record-session", "bisect-rec"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["culprit"]["commit"], hashes["b2"].as_str(), "{report}");
+    assert_eq!(report["culprit"]["files"], serde_json::json!(["state.txt"]));
+    assert_eq!(report["merge_path"][0]["commit"], hashes["M"].as_str());
+    let text = beast(
+        dir.path(),
+        &[
+            "bisect",
+            "--good",
+            &hashes["c0"],
+            "--bad",
+            "HEAD",
+            "--test-command",
+            "sh check.sh",
+            "--descend-merges",
+        ],
+    );
+    let body = String::from_utf8_lossy(&text.stdout);
+    assert!(body.contains(&hashes["b2"]) && body.contains("through merge"), "{body}");
+
+    // The result is an `experiment_result` event of the session, with the report in it.
+    let replay = beast(dir.path(), &["replay", "bisect-rec"]);
+    let stored = String::from_utf8_lossy(&replay.stdout);
+    assert!(stored.contains("experiment_result"), "{stored}");
+    assert!(
+        stored.contains(&hashes["b2"]) && stored.contains("inside the branch merged by"),
+        "{stored}"
+    );
+    assert_eq!(stored.matches("experiment_result").count(), 1, "{stored}");
+    assert_eq!(state(), before);
+}
+
+#[test]
+fn a_sigint_stops_bisect_and_kills_a_test_command_running_under_bubblewrap() {
+    if !bubblewrap_works() {
+        return;
+    }
+    let (dir, hashes) = bisect_repo(|index| if index >= 6 { "BROKEN" } else { "fine" });
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("filesystem_sandbox = false"), "{text}");
+    std::fs::write(
+        &config,
+        text.replace("filesystem_sandbox = false", "filesystem_sandbox = true"),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_beast"))
+        .arg("--workspace")
+        .arg(dir.path())
+        .args(["bisect", "--good", &hashes[0], "--bad", "HEAD", "--timeout-secs", "120"])
+        .args(["--test-command", "sleep 6173"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait until the command is running in the scratch worktree.
+    let worktrees = dir.path().join(".beast/worktrees");
+    for _ in 0..200 {
+        if std::fs::read_dir(&worktrees).is_ok_and(|entries| entries.count() == 1) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let signalled = Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap();
+    assert!(signalled.success());
+    let began = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(began.elapsed() < std::time::Duration::from_secs(20), "bisect ignored SIGINT");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(!status.success(), "{status:?}");
+    assert!(std::fs::read_dir(&worktrees).map_or(0, Iterator::count) == 0, "worktree left");
+    // The command inside the sandbox is gone too.
+    if let Ok(found) = Command::new("pgrep").args(["-f", "sleep 6173"]).output() {
+        assert!(String::from_utf8_lossy(&found.stdout).trim().is_empty(), "sleep still runs");
+    }
 }
 
 const MUTATE_SOURCE: &str =
@@ -5985,6 +6706,48 @@ fn improve_sweep_apply_writes_only_the_config_and_logs_what_changed() {
 }
 
 #[test]
+fn improve_revert_restores_the_config_an_applied_sweep_changed() {
+    let dir = improve_workspace();
+    let path = dir.path().join(".beast/config.toml");
+    let config_before = std::fs::read_to_string(&path).unwrap();
+    let run = sweep(dir.path(), &["--param", "budget.max_requests=1,4", "--apply"]);
+    assert!(run.status.success(), "{}", stderr_of(&run));
+    let session = json_of(&run)["applied"]["session_id"].as_str().unwrap().to_string();
+    let config_after = std::fs::read_to_string(&path).unwrap();
+    assert_ne!(config_after, config_before);
+
+    // A session that applied nothing is refused and the config stays.
+    let unknown = beast(dir.path(), &["improve", "revert", "improve-nothing"]);
+    assert!(!unknown.status.success());
+    assert!(stderr_of(&unknown).contains("no config_improvement event"), "{}", stderr_of(&unknown));
+
+    // A later edit of the config is not overwritten.
+    std::fs::write(&path, format!("{config_after}# edited later\n")).unwrap();
+    let edited = beast(dir.path(), &["improve", "revert", &session]);
+    assert!(!edited.status.success());
+    assert!(stderr_of(&edited).contains("has changed since"), "{}", stderr_of(&edited));
+    std::fs::write(&path, &config_after).unwrap();
+
+    let reverted = beast(dir.path(), &["improve", "revert", &session, "--json"]);
+    assert!(reverted.status.success(), "{}", stderr_of(&reverted));
+    let body = json_of(&reverted);
+    assert_eq!(body["reverted_session_id"], session.as_str());
+    assert_eq!(body["changes"][0]["key"], "budget.max_requests");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), config_before);
+    // The revert is an event, and the sweep is not reverted twice.
+    let replay = String::from_utf8(
+        beast(dir.path(), &["replay", body["session_id"].as_str().unwrap()]).stdout,
+    )
+    .unwrap();
+    assert!(replay.contains("config_revert"), "{replay}");
+    assert!(replay.contains(&session), "{replay}");
+    let twice = beast(dir.path(), &["improve", "revert", &session]);
+    assert!(!twice.status.success());
+    assert!(stderr_of(&twice).contains("already reverted"), "{}", stderr_of(&twice));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), config_before);
+}
+
+#[test]
 fn improve_sweep_refuses_same_suite_and_overlapping_suites() {
     let dir = improve_workspace();
     let before = tree_snapshot(dir.path());
@@ -6819,6 +7582,95 @@ fn require_signature_refuses_one_skill_alone_and_a_revoked_key_refuses_its_skill
 
 #[cfg(unix)]
 #[test]
+fn ext_revokes_one_manifest_with_signatures_optional_and_expires_and_rotates_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let skills = dir.path().join(".beast/skills");
+    std::fs::create_dir_all(&skills).unwrap();
+    for name in ["good", "bad"] {
+        std::fs::write(
+            skills.join(format!("{name}.toml")),
+            format!("name = \"{name}\"\ninstructions = \"x\"\nrequested = [\"read_file\"]\n"),
+        )
+        .unwrap();
+    }
+    // `require_signature` is off: both unsigned skills load.
+    let listed = json_of(&beast(dir.path(), &["skills", "--json"]));
+    assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
+    // Revoking one manifest refuses it alone, and `ext verify` and `ext list` say why.
+    let bad = skills.join("bad.toml");
+    let revoke = beast(
+        dir.path(),
+        &["ext", "revoke-manifest", bad.to_str().unwrap(), "--reason", "wrong", "--json"],
+    );
+    assert!(revoke.status.success(), "{}", String::from_utf8_lossy(&revoke.stderr));
+    let listed = json_of(&beast(dir.path(), &["skills", "--json"]));
+    assert_eq!(listed[0]["name"], "good", "{listed}");
+    assert!(listed.to_string().contains("this manifest is revoked (wrong)"), "{listed}");
+    let (ok, body) = ext_state(dir.path(), &bad, &[]);
+    assert!(!ok && body.contains("manifest_revoked"), "{body}");
+    let state = json_of(&beast(dir.path(), &["ext", "list", "--json"]));
+    assert_eq!(state["revoked_manifests"][0]["reason"], "wrong");
+
+    // A key trusted until a past day is refused with that day once signatures are required.
+    let key = dir.path().join("a.key");
+    let public =
+        json_of(&beast(dir.path(), &["ext", "keygen", "--out", key.to_str().unwrap(), "--json"]))
+            ["public_key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let good = skills.join("good.toml");
+    let sign = |key: &std::path::Path| {
+        assert!(beast(
+            dir.path(),
+            &["ext", "sign", good.to_str().unwrap(), "--key-file", key.to_str().unwrap()]
+        )
+        .status
+        .success());
+    };
+    sign(&key);
+    assert!(!beast(dir.path(), &["ext", "trust", &public, "--expires", "soon"]).status.success());
+    assert!(beast(dir.path(), &["ext", "trust", &public, "--expires", "2000-01-01"])
+        .status
+        .success());
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("require_signature = false", "require_signature = true"))
+        .unwrap();
+    let listed = json_of(&beast(dir.path(), &["skills", "--json"]));
+    assert!(listed.to_string().contains("trust expired on 2000-01-01"), "{listed}");
+    let (ok, body) = ext_state(dir.path(), &good, &[]);
+    assert!(!ok && body.contains("expired"), "{body}");
+
+    // Trusting it again with a later day works; rotating it out refuses it, naming the new key.
+    assert!(beast(dir.path(), &["ext", "trust", &public, "--expires", "2999-12-31"])
+        .status
+        .success());
+    assert!(ext_state(dir.path(), &good, &[]).0);
+    let new_key = dir.path().join("b.key");
+    let new_public = json_of(&beast(
+        dir.path(),
+        &["ext", "keygen", "--out", new_key.to_str().unwrap(), "--json"],
+    ))["public_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rotated = json_of(&beast(dir.path(), &["ext", "rotate", &public, &new_public, "--json"]));
+    let new_id = rotated["trusted"].as_str().unwrap().to_string();
+    let (ok, body) = ext_state(dir.path(), &good, &[]);
+    assert!(!ok && body.contains("rotated_out") && body.contains(&new_id), "{body}");
+    let listed = json_of(&beast(dir.path(), &["skills", "--json"]));
+    assert!(listed.to_string().contains("rotated out in favour of key"), "{listed}");
+    // Signing again with the new key is trusted.
+    sign(&new_key);
+    assert!(ext_state(dir.path(), &good, &[]).0);
+    let state = json_of(&beast(dir.path(), &["ext", "list", "--json"]));
+    assert_eq!(state["trusted_keys"].as_array().unwrap().len(), 2, "{state}");
+}
+
+#[cfg(unix)]
+#[test]
 fn ext_import_previews_then_writes_and_the_server_runs_with_its_env() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
@@ -7009,4 +7861,165 @@ fn init_can_write_a_real_provider_and_turn_the_mock_off_in_one_step() {
             saved.contains("allow_mock = true")
         }
     );
+}
+
+/// True when `tool --version` runs; a debug test that needs it prints why it
+/// is skipped when it does not.
+fn tool_present(tool: &str) -> bool {
+    let present =
+        Command::new(tool).arg("--version").output().is_ok_and(|output| output.status.success());
+    if !present {
+        println!("skipped: {tool} is not installed");
+    }
+    present
+}
+
+const DEBUG_LOOP_C: &str = "#include <stdio.h>\n\
+int main(void) {\n\
+    int total = 0;\n\
+    for (int i = 0; i < 5; i++) {\n\
+        total += i;\n\
+    }\n\
+    printf(\"total %d\\n\", total);\n\
+    return 0;\n\
+}\n";
+
+#[test]
+fn debug_script_drives_gdb_with_breakpoints_conditions_and_watchpoints() {
+    if !tool_present("gdb") || !tool_present("gcc") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    std::fs::write(dir.path().join("loop.c"), DEBUG_LOOP_C).unwrap();
+    let built = Command::new("gcc")
+        .args(["-g", "-O0", "-o", "loop", "loop.c"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let script = dir.path().join("session.dbg");
+    std::fs::write(
+        &script,
+        "# conditional breakpoint, then a watchpoint, then run to the end\n\
+         launch loop\n\
+         break loop.c:5 if i == 3\n\
+         continue\n\
+         expect #0 main at loop.c:5\n\
+         locals\n\
+         expect total=3\n\
+         print total + i\n\
+         expect total + i = 6\n\
+         watch total\n\
+         continue\n\
+         expect [watchpoint on total]\n\
+         print total\n\
+         expect total = 6\n\
+         stack\n\
+         next\n\
+         expect loop.c:\n\
+         stop\n",
+    )
+    .unwrap();
+    let output = beast(dir.path(), &["--json", "debug-script", script.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["passed"], true, "{report}");
+    let steps = report["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 17, "{report}");
+    assert!(steps.iter().all(|step| step["ran"] == true && step["ok"] == true), "{report}");
+    assert!(
+        steps[1]["output"].as_str().unwrap().contains("if i == 3"),
+        "the condition is reported: {}",
+        steps[1]
+    );
+
+    // A script that expects what did not happen fails, skips the rest, exits 1,
+    // and the text form says which line.
+    std::fs::write(
+        &script,
+        "launch loop\nbreak loop.c:5 if i == 99\ncontinue\nexpect stopped: breakpoint\nstack\n",
+    )
+    .unwrap();
+    let failed = beast(dir.path(), &["debug-script", script.to_str().unwrap()]);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let body = String::from_utf8_lossy(&failed.stdout);
+    assert!(body.contains("[FAILED] line 4: expect stopped: breakpoint"), "{body}");
+    assert!(body.contains("[skipped] line 5: stack"), "{body}");
+    assert!(body.contains("the program exited with code 0"), "{body}");
+    assert!(body.contains("debug script failed"), "{body}");
+
+    // A syntax error is refused before gdb starts; a missing file likewise.
+    std::fs::write(&script, "launch loop\nfly\n").unwrap();
+    let bad = beast(dir.path(), &["debug-script", script.to_str().unwrap()]);
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("line 2: unknown command fly"));
+    let missing = beast(dir.path(), &["debug-script", "nothing.dbg"]);
+    assert!(!missing.status.success());
+}
+
+#[test]
+fn debug_script_refuses_to_run_without_the_exec_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    std::fs::write(dir.path().join("prog"), "\x7fELFx").unwrap();
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("deny = []"), "{text}");
+    std::fs::write(&config, text.replace("deny = []", "deny = [\"exec\"]")).unwrap();
+    let script = dir.path().join("session.dbg");
+    std::fs::write(&script, "launch prog\n").unwrap();
+    let output = beast(dir.path(), &["--json", "debug-script", script.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["passed"], false, "{report}");
+    assert!(report["steps"][0]["output"].as_str().unwrap().contains("Exec is not granted"));
+}
+
+#[test]
+fn http_request_extra_root_comes_only_from_the_configured_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let (port, requests) = counting_server();
+    // A file the config will list. It is not a certificate, so a listed entry
+    // gets past the list check and fails at reading it.
+    let root = certs.path().join("internal-ca.pem");
+    std::fs::write(&root, "not a certificate").unwrap();
+    let script = dir.path().join("script.json");
+    let call = |name: &str| {
+        format!(
+            r#"[{{"type":"tool","name":"http_request","arguments":{{"url":"http://127.0.0.1:{port}/","extra_root":"{name}"}}}}]"#
+        )
+    };
+    let run_with = |name: &str, task: &str| {
+        std::fs::write(&script, call(name)).unwrap();
+        let run = beast(
+            dir.path(),
+            &["run", "--task", task, "--script", script.to_str().unwrap(), "--json"],
+        );
+        let session = json_of(&run)["session_id"].as_str().unwrap().to_string();
+        tool_results(dir.path(), &session)[0]["output"].as_str().unwrap().to_string()
+    };
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("allow = []", "allow = [\"network\"]\nnetwork_hosts = [\"127.0.0.1\"]");
+    std::fs::write(&config, &text).unwrap();
+
+    // Nothing is listed: the model's path is refused as a capability denial.
+    let output = run_with(root.to_str().unwrap(), "unlisted root");
+    assert!(output.contains("denied") && output.contains("network_roots"), "{output}");
+    // The config lists it: the same name now reaches the file, which is not a certificate.
+    let listed = text.replace(
+        "allow = [\"network\"]",
+        &format!("allow = [\"network\"]\nnetwork_roots = [\"{}\"]", root.display()),
+    );
+    std::fs::write(&config, listed).unwrap();
+    let output = run_with(root.to_str().unwrap(), "listed root");
+    assert!(output.contains("no certificate") || output.contains("not a PEM"), "{output}");
+    // A path the config does not list is still refused.
+    let output = run_with("/etc/ssl/certs/ca-certificates.crt", "other root");
+    assert!(output.contains("denied") && output.contains("network_roots"), "{output}");
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

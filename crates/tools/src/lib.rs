@@ -14,7 +14,9 @@ pub use sandbox::{probe_filesystem_sandbox, run_sandboxed, spawn_sandboxed, Sand
 
 pub mod dap_client;
 mod debug;
+mod debug_script;
 pub use debug::{debug_session_count, end_debug_sessions};
+pub use debug_script::{run_debug_script, ScriptStep};
 
 mod hooks;
 pub use hooks::{load_hooks, run_hook, Hook};
@@ -456,9 +458,9 @@ fn shell(context: &ToolContext, arguments: &serde_json::Value) -> ToolOutput {
 /// `Err` means the command was refused or could not be started, so no exit
 /// code of it exists; the text says why. `Ok` carries what the tool call
 /// returns, with `exit_code` 124 when the time limit ended it. When `stop` is
-/// set while the command runs without the filesystem sandbox, its process group
-/// is killed and the result is `Err("interrupted")`; under the sandbox the flag
-/// is not watched and the command runs to its limit.
+/// set while the command runs, its process group is killed (under the sandbox
+/// that is bubblewrap, whose sandboxed processes die with it) and the result is
+/// `Err("interrupted")`.
 pub fn run_guarded_shell(
     context: &ToolContext,
     command: &str,
@@ -509,7 +511,21 @@ pub fn run_guarded_shell(
             .filter(|(_, holder)| **holder != context.session_id)
             .map(|(path, _)| path.clone())
             .collect();
-        run_sandboxed("bwrap", &context.policy.workspace, &held, &wrapped)
+        // The host watches the process group too, so a stop request kills a
+        // command inside the sandbox, and a limit that `timeout` fails to
+        // enforce still ends it a few seconds later.
+        sandbox::sandbox_invocation("bwrap", &context.policy.workspace, &held, &wrapped).and_then(
+            |(program, args)| {
+                let mut sandboxed = Command::new(program);
+                sandboxed.args(args);
+                run_command_stoppable(
+                    sandboxed,
+                    &context.policy.workspace,
+                    timeout + Duration::from_secs(5),
+                    stop,
+                )
+            },
+        )
     } else {
         run_shell_stoppable(
             &limited,
@@ -1210,19 +1226,21 @@ pub fn tool_specs(include_extended: bool) -> Vec<serde_json::Value> {
             "Run a program under a real debugger (gdb) and inspect it: start it stopped at main, \
              set breakpoints by file and line or by function, continue or step, then read the \
              stack, local variables, and expressions. The program must be built with debug info \
-             (gcc -g, or a cargo debug build). Needs the exec capability and runs under the same \
-             confinement as shell. evaluate runs an expression in the program and may call its \
-             functions.",
+             (gcc -g, or a cargo debug build). A breakpoint may carry a condition, and watch \
+             stops the program when an expression changes. Needs the exec capability and runs \
+             under the same confinement as shell. evaluate runs an expression in the program and \
+             may call its functions.",
             object_schema(
                 json!({
                     "action": {
                         "type": "string",
                         "enum": [
-                            "start", "set_breakpoint", "continue", "step_over", "step_into",
-                            "step_out", "stack", "locals", "evaluate", "stop",
+                            "start", "set_breakpoint", "watch", "continue", "step_over",
+                            "step_into", "step_out", "stack", "locals", "evaluate", "stop",
                         ],
                         "description": "What to do. start needs program; set_breakpoint needs \
-                                        file and line, or function; evaluate needs expression.",
+                                        file and line, or function; watch and evaluate need \
+                                        expression.",
                     },
                     "session": {
                         "type": "string",
@@ -1253,13 +1271,23 @@ pub fn tool_specs(include_extended: bool) -> Vec<serde_json::Value> {
                         "type": "string",
                         "description": "set_breakpoint: function name",
                     },
+                    "condition": {
+                        "type": "string",
+                        "description": "set_breakpoint: stop only when this expression is true",
+                    },
                     "frame": {
                         "type": "integer",
-                        "description": "locals, evaluate: frame number from stack, default 0",
+                        "description": "locals, evaluate, watch: frame number from stack, default 0",
                     },
                     "expression": {
                         "type": "string",
-                        "description": "evaluate: expression in the program's language",
+                        "description": "evaluate, watch: expression in the program's language",
+                    },
+                    "access": {
+                        "type": "string",
+                        "enum": ["write", "read", "access"],
+                        "description": "watch: stop when the value changes (write, default), is \
+                                        read, or either",
                     },
                     "max_frames": {
                         "type": "integer",
@@ -1301,6 +1329,12 @@ pub fn tool_specs(include_extended: bool) -> Vec<serde_json::Value> {
                     "max_redirects": {
                         "type": "integer",
                         "description": "Redirects to follow. Default 3, at most 5",
+                    },
+                    "extra_root": {
+                        "type": "string",
+                        "description": "A root certificate file to trust for this call, exactly \
+                                        as listed in the policy's network_roots; any other \
+                                        value is refused",
                     },
                 }),
                 &["url"],
@@ -2309,6 +2343,48 @@ diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-two\n+TWO\n"
             assert!(output.content.contains("shell_cpu_seconds = 1"), "{}", output.content);
             assert!(output.content.contains("SIGXCPU"), "{}", output.content);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_flag_kills_a_command_and_its_children_inside_the_filesystem_sandbox() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        if !crate::sandbox::probe_filesystem_sandbox("bwrap").available {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let mut context = limited_context(&root, 0, 0, 0);
+        context.filesystem_sandbox = true;
+        // A background child that would write a file after the stop, then a long wait.
+        let command = "(sleep 4; touch survived) & sleep 60";
+        let stop = AtomicBool::new(false);
+        let began = Instant::now();
+        let stopped = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                crate::run_guarded_shell(&context, command, Duration::from_secs(60), Some(&stop))
+            });
+            std::thread::sleep(Duration::from_millis(800));
+            stop.store(true, Ordering::SeqCst);
+            handle.join().unwrap()
+        });
+        assert_eq!(stopped, Err("interrupted".to_string()));
+        assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(!root.join("survived").exists(), "a child outlived the stop");
+        // The time limit still ends a command that nobody stops, and a stop that is
+        // never set changes nothing.
+        let never = AtomicBool::new(false);
+        let slow =
+            crate::run_guarded_shell(&context, "sleep 30", Duration::from_secs(1), Some(&never))
+                .unwrap();
+        assert_eq!(slow.exit_code, Some(124), "{}", slow.content);
+        let fine =
+            crate::run_guarded_shell(&context, "echo ok", Duration::from_secs(20), Some(&never))
+                .unwrap();
+        assert_eq!((fine.exit_code, fine.content.trim()), (Some(0), "ok"), "{}", fine.content);
     }
 
     #[cfg(unix)]
