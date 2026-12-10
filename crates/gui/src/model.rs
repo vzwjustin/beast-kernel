@@ -835,7 +835,6 @@ pub struct Changes {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    Subscriptions,
     Connect,
     Run,
 }
@@ -1030,6 +1029,11 @@ pub struct Model {
     /// Where the last workspace is kept, or `None` to remember nothing.
     config_dir: Option<PathBuf>,
     job: Option<(Kind, Job)>,
+    /// The subscriptions read, in a slot of its own: a workspace change starts a
+    /// new read and must not stop the task that is running.
+    subscriptions_job: Option<Job>,
+    /// The folder the running task was started in.
+    task_workspace: Option<PathBuf>,
     /// Session ids that existed when a run started, so the run's own session can be found.
     before_run: Option<Vec<String>>,
     auto_selected: bool,
@@ -1097,6 +1101,8 @@ impl Model {
             config_dir: None,
             job: None,
             before_run: None,
+            subscriptions_job: None,
+            task_workspace: None,
             auto_selected: false,
             last_refresh: None,
             started: false,
@@ -1195,6 +1201,8 @@ impl Model {
         self.sessions.clear();
         self.titles.clear();
         self.pending_task = None;
+        // A task that goes on runs in the old folder: its session is not looked for here.
+        self.before_run = None;
         self.tool_run = None;
         self.changes = Changes::default();
         self.git_stale();
@@ -1501,11 +1509,21 @@ impl Model {
     /// The text that says what the process is doing, or `None` when idle.
     #[must_use]
     pub fn activity(&self) -> Option<&'static str> {
-        self.job.as_ref().map(|(kind, _)| match kind {
-            Kind::Subscriptions => "Reading subscriptions…",
-            Kind::Connect => "Running beast connect…",
-            Kind::Run => "Running beast run…",
-        })
+        self.job
+            .as_ref()
+            .map(|(kind, _)| match kind {
+                Kind::Connect => "Running beast connect…",
+                Kind::Run => "Running beast run…",
+            })
+            .or_else(|| self.subscriptions_job.as_ref().map(|_| "Reading subscriptions…"))
+    }
+
+    /// The folder a running task works in, when that is no longer the workspace shown.
+    #[must_use]
+    pub fn task_elsewhere(&self) -> Option<&Path> {
+        self.task_workspace
+            .as_deref()
+            .filter(|folder| self.running() && *folder != self.workspace.as_path())
     }
 
     fn begin(&mut self, kind: Kind, args: &[String]) {
@@ -1530,7 +1548,11 @@ impl Model {
         self.subscription_status = "Reading subscriptions…".into();
         let mut args = self.global();
         args.extend(["subscriptions".into(), "--json".into()]);
-        self.begin(Kind::Subscriptions, &args);
+        let Some(binary) = self.located.path.clone() else { return };
+        if let Some(old) = self.subscriptions_job.take() {
+            old.cancel();
+        }
+        self.subscriptions_job = Some(Job::spawn(&binary, &args, &self.workspace));
     }
 
     #[must_use]
@@ -1604,6 +1626,7 @@ impl Model {
             return;
         }
         self.before_run = Some(self.sessions.iter().map(|row| row.id.clone()).collect());
+        self.task_workspace = Some(self.workspace.clone());
         self.ran = true;
         self.run_status = None;
         let args = self.run_args();
@@ -1755,6 +1778,9 @@ impl Model {
     /// Ask the running task (or subscriptions read) to stop. A tool is left alone; see [`Model::cancel_tool`].
     pub fn cancel(&self) {
         if let Some((_, job)) = &self.job {
+            job.cancel();
+        }
+        if let Some(job) = &self.subscriptions_job {
             job.cancel();
         }
     }
@@ -1909,6 +1935,7 @@ impl Model {
     pub fn tick(&mut self) -> bool {
         self.poll_picker();
         self.poll_job();
+        self.poll_subscriptions();
         self.poll_tool();
         self.poll_git();
         if self.last_refresh.is_none_or(|at| at.elapsed() >= SESSION_REFRESH) {
@@ -1916,6 +1943,7 @@ impl Model {
         }
         self.poll_probes();
         let mut live = self.job.is_some()
+            || self.subscriptions_job.is_some()
             || self.tool_job.is_some()
             || self.serve_job.is_some()
             || self.git_busy()
@@ -1961,11 +1989,6 @@ impl Model {
                     live_text(&output)
                 };
             }
-            Kind::Subscriptions => {
-                if finished {
-                    self.apply_subscriptions(&output);
-                }
-            }
         }
         if finished {
             self.job = None;
@@ -1974,6 +1997,17 @@ impl Model {
             self.before_run = None;
             self.git_stale();
         }
+    }
+
+    /// Apply the subscriptions read when it ends. It never touches the task.
+    fn poll_subscriptions(&mut self) {
+        let Some(job) = &self.subscriptions_job else { return };
+        if !job.is_finished() {
+            return;
+        }
+        let output = job.snapshot();
+        self.subscriptions_job = None;
+        self.apply_subscriptions(&output);
     }
 
     /// Read the tool's output so far, or its end. The secret, if the tool had one,
@@ -3823,6 +3857,38 @@ mod tests {
         model.cancel_serve();
         tick_until(&mut model, "the worker did not stop", |m| m.running_serve().is_none());
         assert!(!alive(serve_pid));
+    }
+
+    #[test]
+    fn a_workspace_change_reads_subscriptions_without_stopping_the_running_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut model = Model::new(dir.path().to_path_buf(), sleeping_beast(dir.path()));
+        model.task_text = "keep going".into();
+        model.run_task();
+        let run_pid = pid_of(&mut model, dir.path(), "run");
+        assert_eq!(model.task_elsewhere(), None, "the task runs in the workspace shown");
+
+        // Switching folder starts a subscriptions read for the new one, in its own slot.
+        model.workspace_text = other.path().display().to_string();
+        model.apply_workspace();
+        assert!(model.subscriptions_job.is_some(), "the read started");
+        assert!(alive(run_pid), "the workspace change stopped the task");
+        assert!(model.running());
+        assert_eq!(model.activity(), Some("Running beast run…"));
+        assert_eq!(model.task_elsewhere(), Some(dir.path()));
+        assert!(model.before_run.is_none(), "the old folder's session snapshot is dropped");
+
+        // A new read replaces the last read, not the task.
+        model.load_subscriptions();
+        assert!(alive(run_pid) && model.running());
+
+        // Stop asks both to end; the task's process goes.
+        model.cancel();
+        tick_until(&mut model, "the task did not stop", |m| !m.running());
+        tick_until(&mut model, "the read did not stop", |m| m.activity().is_none());
+        assert!(!alive(run_pid));
+        assert_eq!(model.task_elsewhere(), None);
     }
 
     #[test]
