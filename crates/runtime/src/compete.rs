@@ -135,11 +135,12 @@ pub struct CompeteReport {
     /// changed no common file are not listed. A clean pair can be combined as
     /// text; this does not build or test the combination.
     pub merge_check: DiffMergeCheck,
-    /// Set when `[agents] block_on_merge_conflict` is on and a pair of
-    /// candidates conflicts: the candidates were meant to be combined and
-    /// cannot be, so the run is not accepted (`beast compete` exits 1). The
-    /// `winner` is still the first verified candidate; this says why that is
-    /// not enough. Unset when the setting is off, which is the default.
+    /// Set when `[agents] block_on_merge_conflict` is on, the candidates were
+    /// declared to be combined (`CompeteOptions::combine`), and a pair of them
+    /// conflicts: they cannot be combined, so the run is not accepted (`beast
+    /// compete` exits 1). The `winner` is still the first verified candidate;
+    /// this says why that is not enough. Unset when the setting is off (the
+    /// default) or the candidates are alternatives, which are expected to collide.
     pub blocked: Option<String>,
     /// The first verified candidate in the ranking, if there is one.
     pub winner: Option<String>,
@@ -162,11 +163,16 @@ pub struct CompeteOptions {
     pub stop_at_first_verified: bool,
     /// Runs of the test command for each candidate that verifies; at least 1.
     pub repeat: usize,
+    /// The candidates are parts of one change, to be combined, not alternatives
+    /// to choose between. Only then can `[agents] block_on_merge_conflict` block
+    /// the run for a conflict between two of them: alternatives change the same
+    /// code on purpose.
+    pub combine: bool,
 }
 
 impl Default for CompeteOptions {
     fn default() -> Self {
-        Self { jobs: 1, stop_at_first_verified: false, repeat: 1 }
+        Self { jobs: 1, stop_at_first_verified: false, repeat: 1, combine: false }
     }
 }
 
@@ -677,8 +683,9 @@ fn compete_core(
     // change with the measured durations that reorder the ranking.
     let overlaps = overlaps(&results);
     let merge_check = check_diffs(workspace, &config.policy_for(workspace), &revision, candidates);
-    let blocked =
-        config.agents.block_on_merge_conflict.then(|| blocking_conflicts(&merge_check)).flatten();
+    let blocked = (config.agents.block_on_merge_conflict && options.combine)
+        .then(|| blocking_conflicts(&merge_check))
+        .flatten();
     let ranking = rank(results, options.stop_at_first_verified);
     let named = |status: CandidateStatus| -> Vec<String> {
         ranking.iter().filter(|r| r.status == status).map(|r| r.name.clone()).collect()
@@ -1503,7 +1510,8 @@ mod tests {
             candidate("later", "pass:1"),
             candidate("last", "pass:1"),
         ];
-        let options = CompeteOptions { jobs: 2, stop_at_first_verified: true, repeat: 1 };
+        let options =
+            CompeteOptions { jobs: 2, stop_at_first_verified: true, repeat: 1, combine: false };
         let began = std::time::Instant::now();
         let (report, dir) = run_fake(&candidates, options);
         assert!(
@@ -1537,7 +1545,8 @@ mod tests {
         // `quick` verifies first by the clock. Both finished verified, and the
         // earlier one in the input order wins even though `quick` was first.
         let candidates = [candidate("early", "pass:400"), candidate("quick", "pass:10")];
-        let options = CompeteOptions { jobs: 2, stop_at_first_verified: true, repeat: 1 };
+        let options =
+            CompeteOptions { jobs: 2, stop_at_first_verified: true, repeat: 1, combine: false };
         let (report, _dir) = run_fake(&candidates, options);
         assert_eq!(report.winner.as_deref(), Some("early"), "{report:?}");
         assert_eq!(status_of(&report, "quick"), CandidateStatus::Verified);
@@ -1548,7 +1557,8 @@ mod tests {
     fn one_job_with_stop_skips_everything_after_the_first_verified_candidate() {
         let candidates =
             [candidate("bad", "x"), candidate("good", "pass:1"), candidate("never", "pass:1")];
-        let options = CompeteOptions { jobs: 1, stop_at_first_verified: true, repeat: 1 };
+        let options =
+            CompeteOptions { jobs: 1, stop_at_first_verified: true, repeat: 1, combine: false };
         let (report, _dir) = run_fake(&candidates, options);
         assert_eq!(report.winner.as_deref(), Some("good"));
         assert_eq!(status_of(&report, "bad"), CandidateStatus::Failed);
@@ -1606,7 +1616,8 @@ mod tests {
     fn a_candidate_whose_repeats_disagree_is_flaky_ranks_below_verified_and_never_wins() {
         // The counter alternates pass and fail, so the first run verifies and the second does not.
         let candidates = [candidate("flaky", "flaky"), candidate("steady", "pass:1")];
-        let options = CompeteOptions { jobs: 1, stop_at_first_verified: false, repeat: 3 };
+        let options =
+            CompeteOptions { jobs: 1, stop_at_first_verified: false, repeat: 3, combine: false };
         let (report, _dir) = run_fake(&candidates, options);
         let flaky = report.ranking.iter().find(|r| r.name == "flaky").unwrap();
         assert_eq!(flaky.status, CandidateStatus::Flaky, "{flaky:?}");
@@ -1632,7 +1643,8 @@ mod tests {
     #[test]
     fn a_failing_candidate_is_not_repeated_and_a_zero_repeat_is_refused() {
         let candidates = [candidate("bad", "x"), candidate("good", "pass:1")];
-        let options = CompeteOptions { jobs: 1, stop_at_first_verified: false, repeat: 4 };
+        let options =
+            CompeteOptions { jobs: 1, stop_at_first_verified: false, repeat: 4, combine: false };
         let (report, _dir) = run_fake(&candidates, options);
         let bad = report.ranking.iter().find(|r| r.name == "bad").unwrap();
         assert_eq!((bad.runs, bad.status), (1, CandidateStatus::Failed), "{bad:?}");

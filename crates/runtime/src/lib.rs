@@ -371,6 +371,39 @@ impl BeastConfig {
         policy
     }
 
+    /// A runner for a contract's command requirements that goes through the same
+    /// guarded shell as the `shell` tool: the Exec check under `policy`, network
+    /// isolation, this configuration's limits and filesystem sandbox, and the
+    /// undo of changes to protected files. A refusal is the `Err` of the call.
+    /// `limit` is the longest the command may run; with none the guarded shell
+    /// still needs one, so it is an hour.
+    pub fn command_runner(
+        &self,
+        policy: Policy,
+    ) -> impl Fn(&str, Option<std::time::Duration>) -> std::result::Result<Option<i32>, String>
+    {
+        const NO_LIMIT: std::time::Duration = std::time::Duration::from_secs(3600);
+        let context = beast_tools::ToolContext {
+            policy,
+            session_id: "verify".into(),
+            claims: std::collections::HashMap::new(),
+            network_isolation: beast_tools::network_isolation_available(),
+            filesystem_sandbox: self.filesystem_sandbox,
+            shell_limits: self.shell_limits(),
+            stop: None,
+        };
+        move |command, limit| {
+            let limit = limit.unwrap_or(NO_LIMIT);
+            let started = std::time::Instant::now();
+            let output = beast_tools::run_guarded_shell(&context, command, limit, None)?;
+            // The guarded shell reports a command it killed at the limit as exit 124.
+            Ok(match output.exit_code {
+                Some(124) if started.elapsed() >= limit => None,
+                code => Some(code.unwrap_or(1)),
+            })
+        }
+    }
+
     /// Why a run may not use the mock provider, when `allow_mock` is off and the
     /// run would: the configured provider is `mock`, or a script was given.
     #[must_use]

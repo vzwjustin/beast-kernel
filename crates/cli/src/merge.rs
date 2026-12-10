@@ -13,6 +13,7 @@ pub(crate) struct MergeArgs {
     pub verify: bool,
     pub test_command: Option<String>,
     pub timeout_secs: u64,
+    pub contract: Option<std::path::PathBuf>,
     pub json: bool,
 }
 
@@ -22,9 +23,11 @@ pub(crate) struct MergeArgs {
 pub(crate) fn merge_command(workspace: &Path, args: &MergeArgs) -> beast_kernel::Result<u8> {
     // A plain merge needs no configuration, so it still runs in a workspace never initialized.
     let config = args.verify.then(|| beast_runtime::BeastConfig::load(workspace)).transpose()?;
+    let contract = args.contract.as_deref().map(beast_runtime::load_contract_file).transpose()?;
     let verify = config.as_ref().map(|config| MergeCheck {
         config,
         command: args.test_command.as_deref(),
+        contract: contract.as_ref(),
         timeout: std::time::Duration::from_secs(args.timeout_secs.max(1)),
     });
     let options =
@@ -53,7 +56,9 @@ fn render(report: &MergeReport) -> Vec<String> {
         short(&report.base)
     )];
     for file in &report.files {
-        lines.push(format!("- {}: {}", file.path, file.how));
+        let from =
+            file.renamed_from.as_ref().map(|old| format!(" (from {old})")).unwrap_or_default();
+        lines.push(format!("- {}: {}{from}", file.path, file.how));
     }
     for found in &report.conflicts {
         lines.extend(render_conflict(found));
@@ -71,6 +76,9 @@ fn render(report: &MergeReport) -> Vec<String> {
             if let Some(output) = &run.output_tail {
                 lines.extend(output.lines().map(|line| format!("    | {line}")));
             }
+        }
+        for check in &verify.checks {
+            lines.push(format!("check {}: {:?}: {}", check.id, check.status, check.detail));
         }
         lines.push(format!("merged tree check: {}: {}", verify.status, verify.reason));
     }

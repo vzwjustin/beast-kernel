@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use beast_kernel::{redact, BeastError, Event, Result};
-use beast_verify::{mentioned_paths, Contract, IntentRecord, IntentVersion};
+use beast_verify::{mentioned_paths, mentioned_symbols, Contract, IntentRecord, IntentVersion};
 use serde_json::{json, Value};
 
 use crate::engine::{
@@ -61,6 +61,7 @@ pub(crate) fn intent_record(events: &[Event]) -> IntentRecord {
             version: index + 1,
             mandatory: event.payload["mandatory"] == true,
             paths: mentioned_paths(event.payload["text"].as_str().unwrap_or("")),
+            symbols: mentioned_symbols(event.payload["text"].as_str().unwrap_or("")),
         })
         .collect();
     let changed = events

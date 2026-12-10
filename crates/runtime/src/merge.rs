@@ -15,9 +15,11 @@
 //! two different functions of one file merge cleanly, even on adjacent lines
 //! git would stop at. Edits to two different lines of the same function do not:
 //! they are reported with the file, the symbol and both hunks. A definition
-//! with no recorded end (a file type the index does not parse, or text that
-//! only the line parser read) has no extent, so there only the same lines
-//! conflict. A file with a conflict is left as `ours` has it, and nothing is
+//! the line parser found has no recorded end; [`line_extents`] gives it one that
+//! reaches to the next definition, so it can only over-report. Where no
+//! definition holds them, insertions at one point are both kept, ordered by
+//! their text. A file one side renamed and the other edited is merged at its new
+//! path. A file with a conflict is left as `ours` has it, and nothing is
 //! written to a directory or branch.
 //!
 //! [`check_diffs`] is the same merge for diffs against one revision, for work
@@ -25,9 +27,11 @@
 //! applies each diff alone to a scratch worktree and merges the pairs that
 //! changed a common file; it writes no tree.
 //!
-//! Not handled: renames (a rename is a delete plus an add), binary files (a
-//! file both sides changed is a conflict), symlinks and submodules (changed by
-//! both sides is a conflict). A clean merge is a text and extent check only,
+//! Not handled: a file both sides renamed to different names (a `rename_rename`
+//! conflict) and a rename git's similarity does not find (it is a delete plus an
+//! add), binary files (a file both sides changed is a conflict), symlinks and
+//! submodules (changed by both sides is a conflict). The diffs `check_diffs`
+//! reads name no renames. A clean merge is a text and extent check only,
 //! unless [`MergeOptions::verify`] asks for a build or test of the merged tree:
 //! then [`MergeReport::accepted`] is true only when that check passed.
 
@@ -202,19 +206,53 @@ struct Def {
     end: usize,
 }
 
-/// The definitions of `text` whose extent the index knows. A definition the
-/// line parser found has no end and is left out, so its lines belong to no
-/// definition.
+/// The definitions of `text`. Tree-sitter gives each an extent. A definition the
+/// line parser found has none; [`line_extents`] gives it one.
 fn definitions(path: &str, text: &str) -> Vec<Def> {
-    beast_index::index_text(path, text)
+    let symbols: Vec<_> = beast_index::index_text(path, text)
         .symbols
         .into_iter()
-        .filter(|symbol| symbol.kind != "call" && symbol.end_line > 0)
-        .filter(|symbol| symbol.end_line >= symbol.line)
-        .map(|symbol| Def {
-            name: symbol.name,
-            start: symbol.line as usize,
-            end: symbol.end_line as usize,
+        .filter(|symbol| symbol.kind != "call")
+        .collect();
+    line_extents(text, symbols)
+}
+
+/// `symbols` as definitions. One with no recorded end (the line parser's) runs
+/// to the line before the next such definition that is indented no more than it
+/// is, or to the end of the text, less trailing blank lines. That reaches past
+/// the definition's own end when other code follows it, which makes more
+/// conflicts and never fewer; no brace or indent count is trusted to find an end.
+fn line_extents(text: &str, symbols: Vec<beast_index::Symbol>) -> Vec<Def> {
+    let lines: Vec<&str> = text.lines().collect();
+    let indent = |line: u32| {
+        let text = lines.get(line as usize - 1).copied().unwrap_or("");
+        text.len() - text.trim_start().len()
+    };
+    let open: Vec<(u32, usize)> = symbols
+        .iter()
+        .filter(|symbol| symbol.end_line == 0 && symbol.line > 0)
+        .map(|symbol| (symbol.line, indent(symbol.line)))
+        .collect();
+    symbols
+        .into_iter()
+        .filter(|symbol| symbol.line > 0)
+        .filter_map(|symbol| {
+            let end = if symbol.end_line > 0 {
+                symbol.end_line
+            } else {
+                let own = indent(symbol.line);
+                let next = open.iter().filter(|(line, at)| *line > symbol.line && *at <= own);
+                let mut end = next.map(|(line, _)| line - 1).min().unwrap_or(lines.len() as u32);
+                while end > symbol.line && lines[end as usize - 1].trim().is_empty() {
+                    end -= 1;
+                }
+                end
+            };
+            (end >= symbol.line).then_some(Def {
+                name: symbol.name,
+                start: symbol.line as usize,
+                end: end as usize,
+            })
         })
         .collect()
 }
@@ -250,8 +288,7 @@ fn region_defs(defs: &[Def], owner: &[Option<usize>], region: &Region<'_>) -> BT
 }
 
 fn lines_overlap(a: &Region<'_>, b: &Region<'_>) -> bool {
-    (a.start < b.end && b.start < a.end)
-        || (a.start == a.end && b.start == b.end && a.start == b.start)
+    a.start < b.end && b.start < a.end
 }
 
 // ---- hunks and conflicts ----
@@ -304,14 +341,24 @@ fn merge_text(
     ours: &str,
     theirs: &str,
 ) -> std::result::Result<String, Vec<Conflict>> {
+    merge_with_defs(path, &definitions(path, base), base, ours, theirs)
+}
+
+/// [`merge_text`] with the definitions of `base` given.
+fn merge_with_defs(
+    path: &str,
+    defs: &[Def],
+    base: &str,
+    ours: &str,
+    theirs: &str,
+) -> std::result::Result<String, Vec<Conflict>> {
     let (base_lines, our_lines, their_lines) =
         (split_lines(base), split_lines(ours), split_lines(theirs));
     let our_regions = diff_regions(&base_lines, &our_lines);
     let their_regions = diff_regions(&base_lines, &their_lines);
-    let defs = definitions(path, base);
-    let owner = owners(&defs, base_lines.len());
-    let our_defs: Vec<_> = our_regions.iter().map(|r| region_defs(&defs, &owner, r)).collect();
-    let their_defs: Vec<_> = their_regions.iter().map(|r| region_defs(&defs, &owner, r)).collect();
+    let owner = owners(defs, base_lines.len());
+    let our_defs: Vec<_> = our_regions.iter().map(|r| region_defs(defs, &owner, r)).collect();
+    let their_defs: Vec<_> = their_regions.iter().map(|r| region_defs(defs, &owner, r)).collect();
 
     let mut conflicts = Vec::new();
     // A region both sides made the same way is taken once.
@@ -365,8 +412,10 @@ fn merge_text(
 
     let mut all: Vec<&Region<'_>> = our_regions.iter().collect();
     all.extend(their_regions.iter().zip(&same_as_ours).filter(|(_, same)| !**same).map(|(r, _)| r));
-    // An insertion at a line goes before a change that starts there.
-    all.sort_by_key(|region| (region.start, region.end));
+    // An insertion at a line goes before a change that starts there. Insertions
+    // at one point, which no shared definition holds, go in the order of their
+    // text, so the result does not depend on which side is `ours`.
+    all.sort_by(|a, b| (a.start, a.end, &a.new).cmp(&(b.start, b.end, &b.new)));
     let mut merged = String::new();
     let mut at = 0;
     for region in all {
@@ -491,6 +540,7 @@ fn git_with_input(repo: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// One path's change between two revisions, from `git diff --raw`.
+#[derive(Clone)]
 struct Raw {
     old_mode: String,
     new_mode: String,
@@ -550,6 +600,39 @@ fn raw_changes(repo: &Path, from: &str, to: &str) -> Result<BTreeMap<String, Raw
     Ok(changes)
 }
 
+/// The files `to` renamed from `from`, as `(old, new)` paths, by git's rename
+/// detection (a file moved and edited a little still counts).
+fn renames(repo: &Path, from: &str, to: &str) -> Result<Vec<(String, String)>> {
+    let args = [
+        "diff",
+        "--raw",
+        "-z",
+        "-M",
+        "--diff-filter=R",
+        "--no-abbrev",
+        "--no-ext-diff",
+        "--no-textconv",
+        from,
+        to,
+        "--",
+    ];
+    let out = git_bytes(repo, &args)?;
+    let mut tokens = out.split(|byte| *byte == 0).filter(|token| !token.is_empty());
+    let mut found = Vec::new();
+    while tokens.next().is_some() {
+        let (Some(old), Some(new)) = (tokens.next(), tokens.next()) else {
+            return Err(BeastError::Other("git diff --raw gave an unreadable rename".into()));
+        };
+        let text = |bytes: &[u8]| {
+            String::from_utf8(bytes.to_vec()).map_err(|_| {
+                BeastError::Invalid("a renamed path is not UTF-8; it cannot be merged".into())
+            })
+        };
+        found.push((text(old)?, text(new)?));
+    }
+    Ok(found)
+}
+
 fn blob(repo: &Path, sha: &str) -> Result<Vec<u8>> {
     git_bytes(repo, &["cat-file", "blob", sha])
 }
@@ -597,6 +680,11 @@ pub struct MergeCheck<'a> {
     /// The command to run with `sh -c`. Without one, the command requirements
     /// of the workspace's standing contracts (`contracts/protected/`) are run.
     pub command: Option<&'a str>,
+    /// A task contract. Its command requirements run with the others, and its
+    /// other requirements are checked on the merged tree: `file_contains`
+    /// against its files, and `intent`, which needs a recorded session this
+    /// merge does not have, so it leaves the check `Unchecked`.
+    pub contract: Option<&'a beast_verify::Contract>,
     /// The longest one command may run before it is killed. A contract
     /// requirement's own `max_seconds` replaces it.
     pub timeout: Duration,
@@ -645,11 +733,18 @@ pub struct MergeVerify {
     pub status: VerifyStatus,
     pub reason: String,
     pub commands: Vec<MergeCommand>,
+    /// The contract's requirements other than commands, as `beast verify` reports them.
+    pub checks: Vec<beast_kernel::CheckResult>,
 }
 
 impl MergeVerify {
     fn unchecked(reason: impl Into<String>) -> Self {
-        Self { status: VerifyStatus::Unchecked, reason: reason.into(), commands: Vec::new() }
+        Self {
+            status: VerifyStatus::Unchecked,
+            reason: reason.into(),
+            commands: Vec::new(),
+            checks: Vec::new(),
+        }
     }
 }
 
@@ -661,8 +756,13 @@ const OUTPUT_TAIL: usize = 1500;
 pub struct MergedFile {
     pub path: String,
     /// `ours_only`, `theirs_only`, `same` (both made the same change),
-    /// `merged` (both changed it and the changes were combined) or `conflict`.
+    /// `merged` (both changed it and the changes were combined), `renamed`
+    /// (one side renamed it, the other changed it, and the changes were
+    /// combined at the new path) or `conflict`.
     pub how: &'static str,
+    /// The old path, for a `renamed` file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
 }
 
 /// The result of merging three revisions.
@@ -702,9 +802,9 @@ impl MergeReport {
 const MERGE_NOTE: &str = "a scratch worktree of `ours` was used and the checkout, its index and \
                           HEAD were not touched. Two edits conflict when they share lines or fall \
                           in one definition (by the Tree-sitter index); a clean merge is not proof \
-                          the result builds or passes tests. Renames are read as a delete and an \
-                          add; binary files, symlinks and submodules changed on both sides are \
-                          conflicts";
+                          the result builds or passes tests. A rename git detects is followed; a \
+                          rewrite is read as a delete and an add; binary files, symlinks and \
+                          submodules changed on both sides are conflicts";
 
 /// Where `--write-to` may write: a new or empty directory that is not inside
 /// `.git`, and inside the workspace only under `.beast/`.
@@ -785,7 +885,8 @@ fn tail(text: &str) -> String {
 /// same guarded path as the `shell` tool (the Exec check, network isolation,
 /// the configured limits and sandbox). A command the policy refuses leaves the
 /// merge `Unchecked`; it is not a failure of the merged code. The commands run
-/// in order and the first one that does not pass ends the check.
+/// in order and the first one that does not pass ends the check. When they all
+/// pass, the task contract's other requirements are checked on the tree.
 fn check_merged_tree(
     workspace: &Path,
     scratch: &Path,
@@ -799,35 +900,34 @@ fn check_merged_tree(
             return Err(BeastError::Invalid("the merge check needs a non-empty command".into()));
         }
         plan.push(("--test-command".into(), command.to_string(), 0, check.timeout));
+    }
+    // The workspace's standing contracts stand in for a command that was not given.
+    let standing = if check.command.is_none() {
+        beast_verify::load_standing_contracts(workspace).map_err(BeastError::Invalid)?
     } else {
-        // shortcut: only the standing contracts count as "the workspace's contract"; a task
-        // contract lives in a file the user names, which `merge` is not given.
-        let standing =
-            beast_verify::load_standing_contracts(workspace).map_err(BeastError::Invalid)?;
-        for contract in &standing {
-            for requirement in &contract.requirements {
-                if let beast_verify::Requirement::Command {
-                    id,
-                    command,
-                    expect_exit,
-                    max_seconds,
-                } = requirement
-                {
-                    let limit = max_seconds.map_or(check.timeout, Duration::from_secs);
-                    plan.push((
-                        format!("{}/{id}", contract.id),
-                        command.clone(),
-                        *expect_exit,
-                        limit,
-                    ));
-                }
+        Vec::new()
+    };
+    for contract in standing.iter().chain(check.contract) {
+        for requirement in &contract.requirements {
+            if let beast_verify::Requirement::Command { id, command, expect_exit, max_seconds } =
+                requirement
+            {
+                let limit = max_seconds.map_or(check.timeout, Duration::from_secs);
+                plan.push((format!("{}/{id}", contract.id), command.clone(), *expect_exit, limit));
             }
         }
     }
-    if plan.is_empty() {
+    let others: Vec<beast_verify::Requirement> = check
+        .contract
+        .into_iter()
+        .flat_map(|contract| &contract.requirements)
+        .filter(|requirement| !matches!(requirement, beast_verify::Requirement::Command { .. }))
+        .cloned()
+        .collect();
+    if plan.is_empty() && others.is_empty() {
         return Ok(MergeVerify::unchecked(
-            "no --test-command was given and contracts/protected holds no command requirement, \
-             so nothing was built or tested",
+            "no --test-command was given and neither contracts/protected nor a --contract holds \
+             a requirement to run, so nothing was built or tested",
         ));
     }
 
@@ -852,6 +952,7 @@ fn check_merged_tree(
                     status: VerifyStatus::Unchecked,
                     reason: format!("{source}: the command did not run: {reason}"),
                     commands,
+                    checks: Vec::new(),
                 });
             }
         };
@@ -869,23 +970,127 @@ fn check_merged_tree(
             break;
         }
     }
-    let (status, reason) = match commands.last() {
-        Some(last) if !last.passed => (
-            VerifyStatus::Failed,
+    if let Some(last) = commands.last().filter(|last| !last.passed) {
+        let reason = format!(
+            "{} exited {} (expected {}){}",
+            last.source,
+            last.exit_code.map_or("by a signal".into(), |code| code.to_string()),
+            last.expect_exit,
+            if last.timed_out { " after the time limit" } else { "" }
+        );
+        return Ok(MergeVerify { status: VerifyStatus::Failed, reason, commands, checks: vec![] });
+    }
+
+    // The contract's other requirements, judged by the same code `beast verify` uses. No diff
+    // and no recorded intent are given, so the test-integrity scans do not run.
+    let checks = if others.is_empty() {
+        Vec::new()
+    } else {
+        let contract = beast_verify::Contract {
+            id: check.contract.map_or_else(String::new, |contract| contract.id.clone()),
+            protect_tests: false,
+            requirements: others,
+            paths: Vec::new(),
+            budget: beast_kernel::ContractBudget::default(),
+            standing: Vec::new(),
+        };
+        beast_verify::verify(beast_verify::VerifyRequest {
+            commands: None,
+            contract: &contract,
+            workspace: scratch,
+            baseline_failures: &[],
+            current_failures: &[],
+            diff: None,
+            intent: None,
+        })
+        .checks
+    };
+    let unmet = checks.iter().find(|check| check.status == beast_kernel::CheckStatus::Unmet);
+    let blocked = checks.iter().find(|check| check.status == beast_kernel::CheckStatus::Blocked);
+    let (status, reason) = match (unmet, blocked) {
+        (Some(unmet), _) => (VerifyStatus::Failed, format!("{}: {}", unmet.id, unmet.detail)),
+        (None, Some(blocked)) => {
+            (VerifyStatus::Unchecked, format!("{}: {}", blocked.id, blocked.detail))
+        }
+        (None, None) => (
+            VerifyStatus::Verified,
             format!(
-                "{} exited {} (expected {}){}",
-                last.source,
-                last.exit_code.map_or("by a signal".into(), |code| code.to_string()),
-                last.expect_exit,
-                if last.timed_out { " after the time limit" } else { "" }
+                "{} command(s) gave the expected exit code and {} other requirement(s) held on the merged tree",
+                commands.len(),
+                checks.len()
             ),
         ),
-        _ => (
-            VerifyStatus::Verified,
-            format!("{} command(s) gave the expected exit code on the merged tree", commands.len()),
-        ),
     };
-    Ok(MergeVerify { status, reason, commands })
+    Ok(MergeVerify { status, reason, commands, checks })
+}
+
+/// Add a line to `index_info`: `mode` `0` removes the path.
+fn set_entry(index_info: &mut Vec<u8>, mode: &str, sha: &str, path: &str) {
+    index_info.extend_from_slice(format!("{mode} {sha}\t{path}").as_bytes());
+    index_info.push(0);
+}
+
+/// Merge one path that both sides changed, `o` and `t` being their changes
+/// against the base. Sets the entry for the result, adds any conflicts, and says
+/// how it came out (`merged` or `conflict`).
+fn merge_changed(
+    workspace: &Path,
+    scratch: &Path,
+    path: &str,
+    o: &Raw,
+    t: &Raw,
+    index_info: &mut Vec<u8>,
+    conflicts: &mut Vec<Conflict>,
+) -> Result<&'static str> {
+    if ![&o.old_mode, &o.new_mode, &t.new_mode].into_iter().all(|m| is_blob_mode(m)) {
+        conflicts.push(conflict(
+            path,
+            "unsupported_entry",
+            "a symlink or submodule was changed on both sides; it is not merged".into(),
+            (None, None),
+        ));
+        return Ok("conflict");
+    }
+    let content = |raw_gone: bool, sha: &str| -> Result<Option<Vec<u8>>> {
+        if raw_gone {
+            Ok(None)
+        } else {
+            blob(workspace, sha).map(Some)
+        }
+    };
+    let base_text = if o.absent_before() { None } else { Some(blob(workspace, &o.old_sha)?) };
+    let our_text = content(o.gone(), &o.new_sha)?;
+    let their_text = content(t.gone(), &t.new_sha)?;
+    let merged = merge_file(path, base_text.as_deref(), our_text.as_deref(), their_text.as_deref());
+    let mode = if o.new_mode == t.new_mode || t.new_mode == o.old_mode {
+        Some(o.new_mode.as_str())
+    } else if o.new_mode == o.old_mode {
+        Some(t.new_mode.as_str())
+    } else {
+        None
+    };
+    conflicts.extend(merged.conflicts.iter().cloned());
+    if !merged.conflicts.is_empty() {
+        return Ok("conflict");
+    }
+    match (&merged.content, mode) {
+        (Some(bytes), Some(mode)) => {
+            let sha =
+                git_with_input(scratch, &["hash-object", "-w", "--no-filters", "--stdin"], bytes)?;
+            set_entry(index_info, mode, String::from_utf8_lossy(&sha).trim(), path);
+        }
+        (Some(_), None) => {
+            conflicts.push(conflict(
+                path,
+                "mode",
+                "both sides changed the file mode, differently".into(),
+                (None, None),
+            ));
+            return Ok("conflict");
+        }
+        (None, _) => set_entry(index_info, "0", &o.new_sha, path),
+    }
+    Ok("merged")
 }
 
 /// Merge `ours` and `theirs`, two revisions in `workspace`, against `base`.
@@ -917,95 +1122,86 @@ pub fn merge_refs(
 
     let ours_changes = raw_changes(workspace, &base, &ours)?;
     let their_changes = raw_changes(workspace, &base, &theirs)?;
-    let paths: BTreeSet<&String> = ours_changes.keys().chain(their_changes.keys()).collect();
-
     let mut files = Vec::new();
     let mut conflicts = Vec::new();
     // Lines of `git update-index --index-info -z` that turn ours' tree into the result.
     let mut index_info = Vec::new();
-    let mut set_entry = |mode: &str, sha: &str, path: &str| {
-        index_info.extend_from_slice(format!("{mode} {sha}\t{path}").as_bytes());
-        index_info.push(0);
-    };
+
+    // A file one side renamed and the other edited is merged at its new path.
+    let (our_renames, their_renames) =
+        (renames(workspace, &base, &ours)?, renames(workspace, &base, &theirs)?);
+    let mut followed = Vec::new();
+    for by_theirs in [false, true] {
+        let (own, own_changes, other, other_changes) = if by_theirs {
+            (&their_renames, &their_changes, &our_renames, &ours_changes)
+        } else {
+            (&our_renames, &ours_changes, &their_renames, &their_changes)
+        };
+        for (from, to) in own {
+            if let Some((_, other_to)) = other.iter().find(|(other_from, _)| other_from == from) {
+                if !by_theirs && other_to != to {
+                    conflicts.push(conflict(
+                        from,
+                        "rename_rename",
+                        format!("ours renamed it to {to} and theirs renamed it to {other_to}"),
+                        (None, None),
+                    ));
+                }
+                continue;
+            }
+            let (Some(gone), Some(added), Some(edited)) =
+                (own_changes.get(from), own_changes.get(to), other_changes.get(from))
+            else {
+                continue;
+            };
+            if other_changes.contains_key(to) {
+                continue;
+            }
+            let moved = Raw {
+                old_mode: gone.old_mode.clone(),
+                old_sha: gone.old_sha.clone(),
+                new_mode: added.new_mode.clone(),
+                new_sha: added.new_sha.clone(),
+            };
+            let (o, t) = if by_theirs { (edited.clone(), moved) } else { (moved, edited.clone()) };
+            followed.push((from.clone(), to.clone(), o, t, by_theirs));
+        }
+    }
+    let mut paths: BTreeSet<&String> = ours_changes.keys().chain(their_changes.keys()).collect();
+    for (from, to, o, t, by_theirs) in &followed {
+        paths.remove(from);
+        paths.remove(to);
+        let mut how = merge_changed(workspace, scratch, to, o, t, &mut index_info, &mut conflicts)?;
+        if how == "merged" {
+            how = "renamed";
+            if *by_theirs {
+                // ours still has the file under its old name.
+                set_entry(&mut index_info, "0", &t.old_sha, from);
+            }
+        }
+        files.push(MergedFile { path: to.clone(), how, renamed_from: Some(from.clone()) });
+    }
+
     for path in paths {
         let how = match (ours_changes.get(path), their_changes.get(path)) {
             (Some(_), None) => "ours_only",
             (None, Some(theirs)) => {
-                set_entry(
-                    if theirs.gone() { "0" } else { &theirs.new_mode },
-                    &theirs.new_sha,
-                    path,
-                );
+                let mode = if theirs.gone() { "0" } else { &theirs.new_mode };
+                set_entry(&mut index_info, mode, &theirs.new_sha, path);
                 "theirs_only"
             }
             (Some(o), Some(t)) => {
                 if (&o.new_mode, &o.new_sha) == (&t.new_mode, &t.new_sha) {
                     "same"
-                } else if ![&o.old_mode, &o.new_mode, &t.new_mode]
-                    .into_iter()
-                    .all(|m| is_blob_mode(m))
-                {
-                    conflicts.push(conflict(
-                        path,
-                        "unsupported_entry",
-                        "a symlink or submodule was changed on both sides; it is not merged".into(),
-                        (None, None),
-                    ));
-                    "conflict"
                 } else {
-                    let content = |raw_gone: bool, sha: &str| -> Result<Option<Vec<u8>>> {
-                        if raw_gone {
-                            Ok(None)
-                        } else {
-                            blob(workspace, sha).map(Some)
-                        }
-                    };
-                    let base_text =
-                        if o.absent_before() { None } else { Some(blob(workspace, &o.old_sha)?) };
-                    let our_text = content(o.gone(), &o.new_sha)?;
-                    let their_text = content(t.gone(), &t.new_sha)?;
-                    let merged = merge_file(
-                        path,
-                        base_text.as_deref(),
-                        our_text.as_deref(),
-                        their_text.as_deref(),
-                    );
-                    let mode = if o.new_mode == t.new_mode || t.new_mode == o.old_mode {
-                        Some(o.new_mode.as_str())
-                    } else if o.new_mode == o.old_mode {
-                        Some(t.new_mode.as_str())
-                    } else {
-                        None
-                    };
-                    let mut how = "merged";
-                    conflicts.extend(merged.conflicts.iter().cloned());
-                    if !merged.conflicts.is_empty() {
-                        how = "conflict";
-                    } else if let (Some(bytes), Some(mode)) = (&merged.content, mode) {
-                        let sha = git_with_input(
-                            scratch,
-                            &["hash-object", "-w", "--no-filters", "--stdin"],
-                            bytes,
-                        )?;
-                        set_entry(mode, String::from_utf8_lossy(&sha).trim(), path);
-                    } else if merged.content.is_some() {
-                        conflicts.push(conflict(
-                            path,
-                            "mode",
-                            "both sides changed the file mode, differently".into(),
-                            (None, None),
-                        ));
-                        how = "conflict";
-                    } else {
-                        set_entry("0", &o.new_sha, path);
-                    }
-                    how
+                    merge_changed(workspace, scratch, path, o, t, &mut index_info, &mut conflicts)?
                 }
             }
             (None, None) => continue,
         };
-        files.push(MergedFile { path: path.clone(), how });
+        files.push(MergedFile { path: path.clone(), how, renamed_from: None });
     }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
     if !index_info.is_empty() {
         git_with_input(scratch, &["update-index", "-z", "--index-info"], &index_info)?;
     }
@@ -1370,9 +1566,91 @@ mod tests {
         // The same change on both sides is taken once.
         let twice = merge("n.txt", base, "1\nTWO\n3\n4\n5\n", "1\nTWO\n3\n4\n5\nsix\n");
         assert_eq!(text(&twice), "1\nTWO\n3\n4\n5\nsix\n");
-        // Two insertions at one point cannot be ordered: a conflict.
-        let inserts = merge("n.txt", base, "1\nx\n2\n3\n4\n5\n", "1\ny\n2\n3\n4\n5\n");
-        assert_eq!(inserts.conflicts[0].kind, "same_lines");
+        // Two insertions at one point outside any definition are both kept, in the order of
+        // their text, whichever side is ours.
+        let (x, y) = ("1\nx\n2\n3\n4\n5\n", "1\ny\n2\n3\n4\n5\n");
+        let inserts = merge("n.txt", base, x, y);
+        assert!(inserts.conflicts.is_empty(), "{:?}", inserts.conflicts);
+        assert_eq!(text(&inserts), "1\nx\ny\n2\n3\n4\n5\n");
+        assert_eq!(text(&merge("n.txt", base, y, x)), text(&inserts));
+    }
+
+    #[test]
+    fn two_functions_appended_at_the_end_merge_in_a_fixed_order_but_two_edits_in_one_body_conflict()
+    {
+        let ours = format!("{RUST}pub fn beta() {{}}\n");
+        let theirs = format!("{RUST}pub fn alpha() {{}}\n");
+        let merged = merge("lib.rs", RUST, &ours, &theirs);
+        assert!(merged.conflicts.is_empty(), "{:?}", merged.conflicts);
+        assert_eq!(text(&merged), format!("{RUST}pub fn alpha() {{}}\npub fn beta() {{}}\n"));
+        assert_eq!(text(&merge("lib.rs", RUST, &theirs, &ours)), text(&merged));
+        // Both inserting a line at one point inside `two` is still two edits to one definition.
+        let a = RUST.replace("    2\n", "    let a = 1;\n    2\n");
+        let b = RUST.replace("    2\n", "    let b = 1;\n    2\n");
+        let clash = merge("lib.rs", RUST, &a, &b);
+        assert_eq!(clash.conflicts.len(), 1, "{:?}", clash.conflicts);
+        assert_eq!(clash.conflicts[0].symbol.as_deref(), Some("two"));
+    }
+
+    fn line_symbol(name: &str, line: u32) -> beast_index::Symbol {
+        beast_index::Symbol {
+            name: name.into(),
+            kind: "fn".into(),
+            path: "x.rs".into(),
+            line,
+            end_line: 0,
+            relationship: beast_index::Relationship::Parsed,
+            parser: beast_index::ParserKind::Line,
+            call_form: None,
+        }
+    }
+
+    #[test]
+    fn a_definition_the_line_parser_found_gets_an_extent_to_the_next_one() {
+        // The line parser records no end. Tree-sitter always gives a tree for the file types
+        // the index reads, so this is tested on the parser's symbols directly.
+        let text = "fn one() {
+    1
+}
+
+fn two() {
+    let x = {
+        2
+    };
+}
+
+fn three() {}
+";
+        let defs = line_extents(
+            text,
+            vec![line_symbol("one", 1), line_symbol("two", 5), line_symbol("three", 11)],
+        );
+        let extents: Vec<(&str, usize, usize)> =
+            defs.iter().map(|d| (d.name.as_str(), d.start, d.end)).collect();
+        assert_eq!(extents, [("one", 1, 3), ("two", 5, 9), ("three", 11, 11)]);
+        // A method indented under a type ends at the next definition no more indented.
+        let nested = "impl S {
+    fn a() {
+        1
+    }
+    fn b() {}
+}
+";
+        let defs = line_extents(nested, vec![line_symbol("a", 2), line_symbol("b", 5)]);
+        assert_eq!((defs[0].start, defs[0].end, defs[1].end), (2, 4, 6));
+
+        // Two edits in different lines of `two` conflict; edits to `one` and `two` do not.
+        let one = text.replace("    1\n", "    10\n");
+        let two_a = text.replace("    let x = {", "    let y = {");
+        let two_b = text.replace("        2\n", "        20\n");
+        let defs = line_extents(
+            text,
+            vec![line_symbol("one", 1), line_symbol("two", 5), line_symbol("three", 11)],
+        );
+        let clash = merge_with_defs("x.rs", &defs, text, &two_a, &two_b).unwrap_err();
+        assert_eq!((clash.len(), clash[0].symbol.as_deref()), (1, Some("two")));
+        let apart = merge_with_defs("x.rs", &defs, text, &one, &two_b).unwrap();
+        assert!(apart.contains("    10\n") && apart.contains("        20\n"));
     }
 
     #[test]
@@ -1706,5 +1984,66 @@ mod tests {
         // A revision that does not exist is reported, not raised.
         let broken = check_diffs(dir.path(), &policy, "no-such-rev", &items[..2]);
         assert!(broken.error.is_some() && !broken.clean());
+    }
+    #[test]
+    fn a_file_renamed_on_one_side_and_edited_on_the_other_merges_at_the_new_path() {
+        let big = format!(
+            "{RUST}// padding so the rename is found by similarity\n{}",
+            "// pad\n".repeat(6)
+        );
+        let rename = |repo: &Path| {
+            git(repo, &["mv", "lib.rs", "core.rs"]);
+            fs::write(repo.join("core.rs"), big.replace("    1\n", "    10\n")).unwrap();
+        };
+        let edit = |repo: &Path| {
+            fs::write(repo.join("lib.rs"), big.replace("    3\n", "    30\n")).unwrap()
+        };
+        for (ours_renames, expected_from) in [(true, "lib.rs"), (false, "lib.rs")] {
+            let dir = if ours_renames {
+                repo_with_branches(&[("lib.rs", &big)], rename, edit)
+            } else {
+                repo_with_branches(&[("lib.rs", &big)], edit, rename)
+            };
+            let report =
+                merge_refs(dir.path(), "main", "ours", "theirs", &MergeOptions::default()).unwrap();
+            assert!(report.clean, "{:?}", report.conflicts);
+            let renamed = report.files.iter().find(|f| f.path == "core.rs").unwrap();
+            assert_eq!(
+                (renamed.how, renamed.renamed_from.as_deref()),
+                ("renamed", Some(expected_from))
+            );
+            let listing = git(dir.path(), &["ls-tree", "-r", "--name-only", &report.merged_tree]);
+            assert!(
+                listing.lines().any(|l| l == "core.rs") && !listing.contains("lib.rs"),
+                "{listing}"
+            );
+            let core = git(dir.path(), &["show", &format!("{}:core.rs", report.merged_tree)]);
+            assert!(core.contains("    10\n") && core.contains("    30"), "{core}");
+        }
+
+        // Both edit the renamed function: a conflict at the new path.
+        let clash = |repo: &Path| {
+            fs::write(repo.join("lib.rs"), big.replace("    1\n", "    11\n")).unwrap()
+        };
+        let dir = repo_with_branches(&[("lib.rs", &big)], rename, clash);
+        let report =
+            merge_refs(dir.path(), "main", "ours", "theirs", &MergeOptions::default()).unwrap();
+        assert!(!report.clean);
+        assert_eq!(
+            (report.conflicts[0].file.as_str(), report.conflicts[0].symbol.as_deref()),
+            ("core.rs", Some("one"))
+        );
+
+        // Renamed to two different names: a conflict, not two copies.
+        let to_a = |repo: &Path| {
+            git(repo, &["mv", "lib.rs", "a.rs"]);
+        };
+        let to_b = |repo: &Path| {
+            git(repo, &["mv", "lib.rs", "b.rs"]);
+        };
+        let dir = repo_with_branches(&[("lib.rs", &big)], to_a, to_b);
+        let report =
+            merge_refs(dir.path(), "main", "ours", "theirs", &MergeOptions::default()).unwrap();
+        assert!(report.conflicts.iter().any(|c| c.kind == "rename_rename" && c.file == "lib.rs"));
     }
 }
