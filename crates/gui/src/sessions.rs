@@ -8,6 +8,7 @@
 
 use std::path::Path;
 
+use beast_kernel::Event;
 use beast_store::{db_path, SessionRow, Store};
 use beast_tui::{Follower, WatchLimits, WatchState};
 
@@ -26,10 +27,30 @@ pub fn list(workspace: &Path) -> Result<Vec<SessionRow>, String> {
     Ok(rows)
 }
 
+/// The task each session in `ids` started with, as `(id, text)`. A session
+/// with no instruction event yet is left out.
+#[must_use]
+pub fn instructions(workspace: &Path, ids: &[String]) -> Vec<(String, String)> {
+    let Ok(store) = Store::open_read_only(&db_path(workspace)) else { return Vec::new() };
+    ids.iter()
+        .filter_map(|id| {
+            let events = store.events(id).ok()?;
+            let first = events.iter().find(|event| event.kind == "user_instruction")?;
+            let text = first.payload.get("text")?.as_str()?;
+            Some((id.clone(), text.to_string()))
+        })
+        .collect()
+}
+
+/// Events kept for the conversation view. A longer session shows its first ones.
+const EVENT_CAP: usize = 5000;
+
 /// A session being followed.
 pub struct Watch {
     follower: Follower,
     pub state: WatchState,
+    /// The stored events, in order, for the conversation and the Changes panel.
+    pub events: Vec<Event>,
 }
 
 impl Watch {
@@ -40,7 +61,7 @@ impl Watch {
             Store::open_read_only(&db_path(workspace)).map_err(|error| error.to_string())?;
         // shortcut: no budget limits, so the meters show usage without a bar until a `run_budget` event arrives.
         let state = WatchState::new(session_id, WatchLimits::default());
-        Ok(Self { follower: Follower::new(store, session_id), state })
+        Ok(Self { follower: Follower::new(store, session_id), state, events: Vec::new() })
     }
 
     /// Fold in what was written since the last poll. Returns whether the session ended.
@@ -51,6 +72,9 @@ impl Watch {
         let batch = self.follower.poll().map_err(|error| error.to_string())?;
         for event in &batch.events {
             self.state.apply_event(event);
+            if self.events.len() < EVENT_CAP {
+                self.events.push(event.clone());
+            }
         }
         self.state.apply_session(&batch.session);
         Ok(batch.ended())

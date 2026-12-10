@@ -607,6 +607,7 @@ dependencies = [
 name = "beast-gui"
 version = "0.1.0"
 dependencies = [
+ "beast-kernel",
  "beast-store",
  "beast-tui",
  "eframe",

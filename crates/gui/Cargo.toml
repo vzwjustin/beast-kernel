@@ -12,6 +12,7 @@ name = "beast-gui"
 path = "src/main.rs"
 
 [dependencies]
+beast-kernel.workspace = true
 beast-store.workspace = true
 beast-tui.workspace = true
 eframe.workspace = true

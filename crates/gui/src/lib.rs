@@ -7,6 +7,7 @@
 //! directory ([`remember`]); the `beast` child it starts writes under the
 //! workspace's `.beast/`, and session reads are read-only.
 
+pub mod git;
 pub mod locate;
 pub mod model;
 pub mod picker;
@@ -16,4 +17,9 @@ pub mod sessions;
 pub mod subscriptions;
 
 pub use locate::{locate, Located};
-pub use model::{Model, Tab};
+pub use model::{
+    changed_files, contract_chip, contrast_ratio, conversation, describe_exit,
+    describe_missing_beast, describe_session, group_sessions, meter_summary, status_tone,
+    status_word, today_number, Card, CardKind, CardStatus, ChangeState, Changes, Day, Diff,
+    DiffKind, Human, Item, Model, Tab, Tone, Welcome,
+};
