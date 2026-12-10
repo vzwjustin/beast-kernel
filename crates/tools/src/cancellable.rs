@@ -25,13 +25,16 @@ pub struct CancellableRun {
     /// The command was killed because `cancel` was set while it ran. A command
     /// that had already exited when the flag was set is not cancelled.
     pub cancelled: bool,
+    /// The command was killed because it was still running at the time limit.
+    pub timed_out: bool,
     /// Wall time from the start of the command to its end or its kill.
     pub elapsed: Duration,
 }
 
 /// Run `command` with `sh -c` in `cwd`, in its own process group, and kill the
-/// group if `cancel` becomes true before it exits. When `cancel` is already
-/// set nothing is started.
+/// group if `cancel` becomes true before it exits, or if it is still running
+/// after `timeout` (`None` sets no limit). When `cancel` is already set nothing
+/// is started.
 ///
 /// # Errors
 /// The command could not be started or waited for.
@@ -39,6 +42,7 @@ pub fn run_shell_cancellable(
     command: &str,
     cwd: &Path,
     cancel: &AtomicBool,
+    timeout: Option<Duration>,
 ) -> Result<CancellableRun, String> {
     let started = Instant::now();
     if cancel.load(Ordering::SeqCst) {
@@ -46,6 +50,7 @@ pub fn run_shell_cancellable(
             exit_code: None,
             output: String::new(),
             cancelled: true,
+            timed_out: false,
             elapsed: started.elapsed(),
         });
     }
@@ -79,13 +84,18 @@ pub fn run_shell_cancellable(
     let collect = |receiver: std::sync::mpsc::Receiver<String>| {
         receiver.recv_timeout(Duration::from_millis(500)).unwrap_or_default()
     };
-    let (status, cancelled) = loop {
+    let (status, cancelled, timed_out) = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break (Some(status), false),
+            Ok(Some(status)) => break (Some(status), false, false),
             Ok(None) if cancel.load(Ordering::SeqCst) => {
                 kill_tree(pid);
                 let _ = child.wait();
-                break (None, true);
+                break (None, true, false);
+            }
+            Ok(None) if timeout.is_some_and(|limit| started.elapsed() > limit) => {
+                kill_tree(pid);
+                let _ = child.wait();
+                break (None, false, true);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(error) => {
@@ -103,6 +113,7 @@ pub fn run_shell_cancellable(
         exit_code: status.and_then(|status| status.code()),
         output: format!("{stdout}\n{stderr}"),
         cancelled,
+        timed_out,
         elapsed,
     })
 }
@@ -118,7 +129,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cancel = AtomicBool::new(false);
         let run =
-            run_shell_cancellable("echo out; echo err >&2; exit 3", dir.path(), &cancel).unwrap();
+            run_shell_cancellable("echo out; echo err >&2; exit 3", dir.path(), &cancel, None)
+                .unwrap();
         assert!(!run.cancelled);
         assert_eq!(run.exit_code, Some(3));
         assert!(run.output.contains("out") && run.output.contains("err"), "{run:?}");
@@ -138,7 +150,7 @@ mod tests {
                 cancel.store(true, Ordering::SeqCst);
             })
         };
-        let run = run_shell_cancellable(&command, dir.path(), &cancel).unwrap();
+        let run = run_shell_cancellable(&command, dir.path(), &cancel, None).unwrap();
         setter.join().unwrap();
         assert!(run.cancelled, "{run:?}");
         assert!(run.elapsed < Duration::from_secs(5), "{run:?}");
@@ -150,8 +162,28 @@ mod tests {
     fn a_flag_already_set_starts_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let cancel = AtomicBool::new(true);
-        let run = run_shell_cancellable("touch started", dir.path(), &cancel).unwrap();
+        let run = run_shell_cancellable("touch started", dir.path(), &cancel, None).unwrap();
         assert!(run.cancelled);
         assert!(!dir.path().join("started").exists());
+    }
+
+    #[test]
+    fn a_command_still_running_at_the_limit_is_killed_with_its_group_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild-survived");
+        let command = format!("(sleep 3; touch '{}') & sleep 30", marker.display());
+        let cancel = AtomicBool::new(false);
+        let run =
+            run_shell_cancellable(&command, dir.path(), &cancel, Some(Duration::from_millis(300)))
+                .unwrap();
+        assert!(run.timed_out && !run.cancelled, "{run:?}");
+        assert!(run.elapsed < Duration::from_secs(5), "{run:?}");
+        std::thread::sleep(Duration::from_millis(3500));
+        assert!(!marker.exists(), "a grandchild outlived the time limit");
+        // A command that ends in time is not timed out.
+        let run =
+            run_shell_cancellable("exit 0", dir.path(), &cancel, Some(Duration::from_secs(30)))
+                .unwrap();
+        assert!(!run.timed_out && run.exit_code == Some(0), "{run:?}");
     }
 }

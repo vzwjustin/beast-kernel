@@ -31,6 +31,7 @@ use crate::compete::Candidate as CompeteCandidate;
 use crate::engine::{execute, keep_lease, workspace_diff_with, RunReport, RunRequest};
 use crate::extensions::{claim_before_write, run_with_hooks, Extensions, PreClaim};
 use crate::merge::check_diffs;
+use crate::taskgraph::{contract_hash, earlier_verified, instruction_hash, Reusable};
 use crate::{BeastConfig, RoleConfig};
 
 pub(crate) const SPAWN_AGENT: &str = "spawn_agent";
@@ -750,6 +751,12 @@ async fn run_ready(
             }
             waiting.remove(at);
             let Some(detail) = why else {
+                if let Some(earlier) = reusable(&parent, &children[c]).await? {
+                    let (output, outcome) = settle_reused(parent, &children[c], &earlier)?;
+                    results[c] = Some(output);
+                    settled[c] = Some(outcome);
+                    continue;
+                }
                 children[c].worktree =
                     create_experiment_worktree(parent.workspace, &children[c].agent);
                 prepare(parent, children, c, &settled, &applied_diffs).await?;
@@ -810,6 +817,96 @@ async fn run_ready(
             halted = Some(breach.join(", "));
         }
     }
+}
+
+/// The verified result of an earlier session's identical task that `child` may
+/// reuse instead of running, or `None`.
+///
+/// Identical means the same role and task text (with its files) and the same
+/// contract. The earlier task must have ended verified, and the contract must
+/// pass now against the parent workspace: a result is reused only while the
+/// check that made it verified still holds, so reverted or changed work is run
+/// again. A task with no contract is never reused, as it cannot end verified.
+async fn reusable(parent: &Parent<'_>, child: &Child) -> Result<Option<Reusable>> {
+    let Some(contract) = child.contract.clone() else { return Ok(None) };
+    let Some(earlier) = earlier_verified(
+        parent.store,
+        &parent.workspace.display().to_string(),
+        parent.session_id,
+        &instruction_hash(child.role, &child.task),
+        &contract_hash(&contract),
+    )?
+    else {
+        return Ok(None);
+    };
+    let dir = parent.workspace.to_path_buf();
+    let checking = tokio::task::spawn_blocking(move || {
+        let standing = beast_verify::load_standing_contracts(&dir).ok()?;
+        let contract = beast_verify::with_standing(Some(contract), standing)?;
+        let outcome = beast_verify::verify(beast_verify::VerifyRequest {
+            contract: &contract,
+            workspace: &dir,
+            baseline_failures: &[],
+            current_failures: &[],
+            diff: None,
+            intent: None,
+        });
+        Some(outcome.verdict == beast_kernel::Verdict::Verified)
+    });
+    let holds = keep_lease(parent.store, parent.session_id, parent.lease_owner, checking).await?;
+    Ok(matches!(holds, Ok(Some(true))).then_some(earlier))
+}
+
+/// End `child` without running it, because `earlier` is its verified result
+/// from before. The row ends done and `agent_finished` says verified and where
+/// the result came from; nothing is applied, so what the earlier run changed is
+/// only there if it is still in the workspace, which the contract check says.
+fn settle_reused(
+    parent: Parent<'_>,
+    child: &Child,
+    earlier: &Reusable,
+) -> Result<(ToolOutput, Settled)> {
+    let (role, agent) = (child.role, child.agent.as_str());
+    let origin = format!("task `{}` of session {}", earlier.task, earlier.session);
+    parent.store.finish_agent(
+        agent,
+        AgentState::Done.as_str(),
+        &format!("not run: reused the verified result of {origin}"),
+    )?;
+    parent.store.append_event(
+        parent.session_id,
+        "agent_finished",
+        json!({
+            "agent": agent,
+            "role": role.as_str(),
+            "session": Value::Null,
+            "state": AgentState::Done.as_str(),
+            "status": "verified",
+            "verdict": "verified",
+            "applied": false,
+            "files": Vec::<String>::new(),
+            "summary": earlier.summary,
+            "reused_from": {"session": earlier.session, "task": earlier.task},
+            "usage": usage_json(&Usage::default()),
+        }),
+    )?;
+    let output = ToolOutput {
+        content: format!(
+            "sub-agent {role} (agent {agent}) was not run: an identical task ended verified              before ({origin}) and its contract still passes. Its final message then:\n{}",
+            earlier.summary
+        ),
+        is_error: false,
+        exit_code: Some(0),
+        files_touched: Vec::new(),
+    };
+    let outcome = Settled {
+        satisfied: true,
+        state: AgentState::Done.to_string(),
+        changes: format!("none now (reused the verified result of {origin})"),
+        summary: earlier.summary.clone(),
+        ..Settled::default()
+    };
+    Ok((output, outcome))
 }
 
 /// Why child `c` may not start, from what the children it waits for left:
@@ -1822,6 +1919,7 @@ fn finish(parent: Parent<'_>, ended: FinishedChild<'_>) -> Result<ToolOutput> {
             "verdict": verdict,
             "applied": applied,
             "files": files,
+            "summary": cap(&redact(&report.assistant_text), DEP_SUMMARY_CHARS),
             "merge_check": merge_note,
             "usage": usage_json(&report.usage),
         }),

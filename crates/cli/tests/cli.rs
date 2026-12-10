@@ -4035,9 +4035,18 @@ fn a_task_graph_run_finds_the_same_work_in_an_earlier_sessions_graph() {
         ]),
         "{third}"
     );
-    // The tasks still ran: the duplicate is reported, not skipped.
+    // The duplicate is reported, and it is not run again: an identical task ended
+    // verified before and its contract still passes, so that result is reused.
     assert_eq!(third["complete"], true, "{third}");
     assert_eq!(third["tasks"].as_array().unwrap().len(), 2);
+    let reused = |report: &serde_json::Value, id: &str| {
+        let tasks = report["tasks"].as_array().unwrap();
+        tasks.iter().find(|task| task["id"] == id).unwrap()["reused_from"].clone()
+    };
+    assert!(reused(&first, "look").is_null() && reused(&second, "fresh").is_null());
+    assert_eq!(reused(&second, "copy"), format!("{first_session}:look").as_str());
+    assert_eq!(reused(&third, "again"), format!("{second_session}:copy").as_str());
+    assert_eq!(reused(&third, "fresh"), format!("{second_session}:fresh").as_str());
 
     // It is in the session, so reading the session later shows it, and so does `debug`.
     let session = third["session_id"].as_str().unwrap();
@@ -4052,6 +4061,66 @@ fn a_task_graph_run_finds_the_same_work_in_an_earlier_sessions_graph() {
     );
     let debug = json_of(&beast(dir.path(), &["debug", session, "--json"]));
     assert_eq!(debug["task_graph"]["earlier_sessions_with_the_same_work"], third["earlier"]);
+}
+
+#[test]
+fn a_task_graph_can_carry_one_contract_for_every_task_and_name_a_contract_by_file() {
+    let dir = task_graph_workspace(4);
+    std::fs::create_dir_all(dir.path().join("checks")).unwrap();
+    std::fs::write(
+        dir.path().join("checks/has-two.toml"),
+        "id = \"has-two\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"two\"\n\
+         path = \"a.txt\"\ntext = \"two\"\n",
+    )
+    .unwrap();
+    // `shared` and `second` take the graph's contract; `own` names one by file.
+    let task = |id: &str, extra: &str| {
+        format!(
+            "[[task]]\nid = \"{id}\"\nrole = \"reviewer\"\ntask = \"read a.txt as {id}\"\n{extra}\n\
+             [[task.script]]\ntype = \"text\"\ntext = \"{id} done\"\n"
+        )
+    };
+    let graph = format!(
+        "[contract]\nid = \"has-one\"\n[[contract.requirements]]\ntype = \"file_contains\"\n\
+         id = \"one\"\npath = \"a.txt\"\ntext = \"one\"\n\n{}{}{}",
+        task("shared", ""),
+        task("second", "after = [\"shared\"]"),
+        task("own", "contract_file = \"checks/has-two.toml\"")
+    );
+    let file = dir.path().join("g.toml");
+    std::fs::write(&file, graph).unwrap();
+    let out = beast(dir.path(), &["tasks", "run", file.to_str().unwrap(), "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = json_of(&out);
+    assert_eq!(report["complete"], true, "{report}");
+    let contract = |id: &str| {
+        report["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap()["contract"]
+            .clone()
+    };
+    assert_eq!(contract("shared"), "has-one");
+    assert_eq!(contract("second"), "has-one");
+    assert_eq!(contract("own"), "has-two");
+
+    // A path outside the workspace, and a task that names two contracts, are refused at submit.
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("x.toml"), "id = \"x\"\n").unwrap();
+    for (name, extra, expected) in [
+        (
+            "out.toml",
+            format!("contract_file = \"{}\"", outside.path().join("x.toml").display()),
+            "refused",
+        ),
+        (
+            "both.toml",
+            "contract_file = \"checks/has-two.toml\"\n[task.contract]\nid = \"i\"".to_string(),
+            "has both a contract and a contract_file",
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), task("bad", &extra)).unwrap();
+        let plan = beast(dir.path(), &["tasks", "plan", dir.path().join(name).to_str().unwrap()]);
+        assert!(!plan.status.success(), "{name}");
+        assert!(String::from_utf8_lossy(&plan.stderr).contains(expected), "{name}: {plan:?}");
+    }
 }
 
 #[test]
@@ -4531,6 +4600,117 @@ fn compete_repeat_marks_a_candidate_whose_runs_disagree_as_flaky() {
     assert_eq!(report["ranking"][0]["status"], "verified", "{report}");
     assert_eq!(report["repeat"], 1);
     let refused = run(&["--repeat", "0"], &["flaky.diff", "wrong.diff"]);
+    assert!(!refused.status.success());
+}
+
+/// Whether bubblewrap can start here; the tests that need it say so and stop when it cannot.
+fn bubblewrap_works() -> bool {
+    let works = Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "true"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !works {
+        eprintln!("skipping: bubblewrap cannot start here");
+    }
+    works
+}
+
+#[test]
+fn compete_can_run_each_test_command_in_bubblewrap_with_its_own_build_directory() {
+    if !bubblewrap_works() {
+        return;
+    }
+    let dir = compete_repo();
+    let outside = tempfile::tempdir().unwrap();
+    write_candidate(dir.path(), "right", "42");
+    write_candidate(dir.path(), "wrong", "41");
+    // Tries to write outside its worktree and records the build directory it was given.
+    let command = format!(
+        "touch '{o}/escaped' 2>/dev/null; echo \"$CARGO_TARGET_DIR\" >> '{o}/dirs' 2>/dev/null; \
+         [ \"$(cat answer.txt)\" = 42 ]",
+        o = outside.path().display()
+    );
+    let run = |extra: &[&str]| {
+        let mut args = vec!["--json", "compete", "--jobs", "2", "--test-command", command.as_str()];
+        args.extend(extra);
+        args.extend(["right.diff", "wrong.diff"]);
+        json_of(&beast(dir.path(), &args))
+    };
+
+    // Without the sandbox the command reaches the host, and each worktree has its own build directory.
+    let open = run(&[]);
+    assert_eq!(
+        (open["sandboxed"].as_bool(), open["winner"].as_str()),
+        (Some(false), Some("right"))
+    );
+    assert!(outside.path().join("escaped").exists());
+    let dirs = std::fs::read_to_string(outside.path().join("dirs")).unwrap();
+    let distinct: std::collections::BTreeSet<&str> = dirs.lines().collect();
+    assert_eq!((dirs.lines().count(), distinct.len()), (3, 3), "{dirs}");
+    assert!(distinct.iter().all(|d| d.ends_with("/.compete-build")), "{dirs}");
+    std::fs::remove_file(outside.path().join("escaped")).unwrap();
+    std::fs::remove_file(outside.path().join("dirs")).unwrap();
+
+    // With `--sandbox` the verdict is the same and nothing outside the worktree is reached.
+    let boxed = run(&["--sandbox"]);
+    assert_eq!(
+        (boxed["sandboxed"].as_bool(), boxed["winner"].as_str()),
+        (Some(true), Some("right"))
+    );
+    assert!(!outside.path().join("escaped").exists(), "the sandbox let a write escape");
+    assert!(!outside.path().join("dirs").exists());
+    // The configuration turns it on too.
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("filesystem_sandbox = false"), "{text}");
+    std::fs::write(
+        &config,
+        text.replace("filesystem_sandbox = false", "filesystem_sandbox = true"),
+    )
+    .unwrap();
+    assert_eq!(run(&[])["sandboxed"], true);
+    assert!(!outside.path().join("escaped").exists());
+    std::fs::write(&config, text).unwrap();
+
+    // A command still running at the limit is killed and fails, in both modes.
+    for extra in [vec!["--sandbox", "--timeout-secs", "1"], vec!["--timeout-secs", "1"]] {
+        let mut args = vec!["--json", "compete", "--test-command", "sleep 30"];
+        args.extend(extra.iter());
+        args.extend(["right.diff", "wrong.diff"]);
+        let began = std::time::Instant::now();
+        let output = beast(dir.path(), &args);
+        assert!(began.elapsed() < std::time::Duration::from_secs(25), "{extra:?}: not killed");
+        assert_eq!(output.status.code(), Some(1), "{extra:?}: {output:?}");
+        let report = json_of(&output);
+        assert!(report["ranking"].as_array().unwrap().iter().all(|r| r["timed_out"] == true));
+    }
+    let text = beast(
+        dir.path(),
+        &[
+            "compete",
+            "--timeout-secs",
+            "1",
+            "--test-command",
+            "sleep 30",
+            "right.diff",
+            "wrong.diff",
+        ],
+    );
+    assert!(String::from_utf8_lossy(&text.stdout).contains("killed at the time limit"), "{text:?}");
+    // A worker runs the command on its own terms: these flags do not go with `--worker`.
+    let refused = beast(
+        dir.path(),
+        &[
+            "compete",
+            "--sandbox",
+            "--worker",
+            "w",
+            "--test-command",
+            "true",
+            "right.diff",
+            "wrong.diff",
+        ],
+    );
     assert!(!refused.status.success());
 }
 
@@ -5500,6 +5680,160 @@ fn bisect_says_when_skipped_commits_leave_the_culprit_ambiguous() {
     assert!(body.contains("one of these 2 commits"), "{body}");
     assert!(body.contains("skip"), "{body}");
     assert_eq!(checkout_state(dir.path()), before);
+}
+
+/// `c0` (fine); on a side branch `b1`, `b2` (breaks `state.txt`), `b3`; on the main
+/// line `m1`, then the merge `M` of the side branch, then `after`.
+fn merged_branch_repo() -> (tempfile::TempDir, std::collections::HashMap<String, String>) {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    std::fs::write(dir.path().join(".git/info/exclude"), ".beast/\n").unwrap();
+    std::fs::write(
+        dir.path().join("check.sh"),
+        "grep -q BROKEN state.txt && { echo 'FAILED state'; exit 1; }; exit 0\n",
+    )
+    .unwrap();
+    let commit = |name: &str, file: &str, text: &str| -> (String, String) {
+        std::fs::write(dir.path().join(file), text).unwrap();
+        commit_all(dir.path(), name);
+        (name.to_string(), git_stdout(dir.path(), &["rev-parse", "HEAD"]))
+    };
+    let mut hashes = std::collections::HashMap::new();
+    hashes.extend([commit("c0", "state.txt", "fine\n")]);
+    let main = git_stdout(dir.path(), &["rev-parse", "--abbrev-ref", "HEAD"]);
+    git_ok(dir.path(), &["checkout", "-q", "-b", "side"]);
+    hashes.extend([commit("b1", "side.txt", "one\n")]);
+    hashes.extend([commit("b2", "state.txt", "BROKEN\n")]);
+    hashes.extend([commit("b3", "side.txt", "three\n")]);
+    git_ok(dir.path(), &["checkout", "-q", &main]);
+    hashes.extend([commit("m1", "main.txt", "one\n")]);
+    git_ok(
+        dir.path(),
+        &[
+            "-c",
+            "user.email=beast@example.com",
+            "-c",
+            "user.name=BEAST",
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "M",
+            "side",
+        ],
+    );
+    hashes.insert("M".into(), git_stdout(dir.path(), &["rev-parse", "HEAD"]));
+    hashes.extend([commit("after", "main.txt", "two\n")]);
+    (dir, hashes)
+}
+
+#[test]
+fn bisect_can_descend_into_a_merge_and_record_its_result_as_an_experiment() {
+    let (dir, hashes) = merged_branch_repo();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let state = || {
+        [
+            git_stdout(dir.path(), &["rev-parse", "HEAD"]),
+            git_stdout(dir.path(), &["status", "--porcelain", "--untracked-files=all"]),
+            git_stdout(dir.path(), &["worktree", "list", "--porcelain"]),
+            git_stdout(dir.path(), &["branch", "-a", "-v"]),
+        ]
+    };
+    let before = state();
+    let run = |extra: &[&str]| {
+        let mut args = vec!["--json", "bisect", "--good", hashes["c0"].as_str(), "--bad", "HEAD"];
+        args.extend(["--test-command", "sh check.sh"]);
+        args.extend(extra);
+        beast(dir.path(), &args)
+    };
+
+    // On first-parent history alone the answer is the merge.
+    let report = json_of(&run(&[]));
+    assert_eq!(report["culprit"]["commit"], hashes["M"].as_str(), "{report}");
+    // With the mode on it is the commit on the merged branch, and the merge is named.
+    let output = run(&["--descend-merges", "--record-session", "bisect-rec"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_of(&output);
+    assert_eq!(report["culprit"]["commit"], hashes["b2"].as_str(), "{report}");
+    assert_eq!(report["culprit"]["files"], serde_json::json!(["state.txt"]));
+    assert_eq!(report["merge_path"][0]["commit"], hashes["M"].as_str());
+    let text = beast(
+        dir.path(),
+        &[
+            "bisect",
+            "--good",
+            &hashes["c0"],
+            "--bad",
+            "HEAD",
+            "--test-command",
+            "sh check.sh",
+            "--descend-merges",
+        ],
+    );
+    let body = String::from_utf8_lossy(&text.stdout);
+    assert!(body.contains(&hashes["b2"]) && body.contains("through merge"), "{body}");
+
+    // The result is an `experiment_result` event of the session, with the report in it.
+    let replay = beast(dir.path(), &["replay", "bisect-rec"]);
+    let stored = String::from_utf8_lossy(&replay.stdout);
+    assert!(stored.contains("experiment_result"), "{stored}");
+    assert!(
+        stored.contains(&hashes["b2"]) && stored.contains("inside the branch merged by"),
+        "{stored}"
+    );
+    assert_eq!(stored.matches("experiment_result").count(), 1, "{stored}");
+    assert_eq!(state(), before);
+}
+
+#[test]
+fn a_sigint_stops_bisect_and_kills_a_test_command_running_under_bubblewrap() {
+    if !bubblewrap_works() {
+        return;
+    }
+    let (dir, hashes) = bisect_repo(|index| if index >= 6 { "BROKEN" } else { "fine" });
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let config = dir.path().join(".beast/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("filesystem_sandbox = false"), "{text}");
+    std::fs::write(
+        &config,
+        text.replace("filesystem_sandbox = false", "filesystem_sandbox = true"),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_beast"))
+        .arg("--workspace")
+        .arg(dir.path())
+        .args(["bisect", "--good", &hashes[0], "--bad", "HEAD", "--timeout-secs", "120"])
+        .args(["--test-command", "sleep 6173"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait until the command is running in the scratch worktree.
+    let worktrees = dir.path().join(".beast/worktrees");
+    for _ in 0..200 {
+        if std::fs::read_dir(&worktrees).is_ok_and(|entries| entries.count() == 1) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let signalled = Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap();
+    assert!(signalled.success());
+    let began = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(began.elapsed() < std::time::Duration::from_secs(20), "bisect ignored SIGINT");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(!status.success(), "{status:?}");
+    assert!(std::fs::read_dir(&worktrees).map_or(0, Iterator::count) == 0, "worktree left");
+    // The command inside the sandbox is gone too.
+    if let Ok(found) = Command::new("pgrep").args(["-f", "sleep 6173"]).output() {
+        assert!(String::from_utf8_lossy(&found.stdout).trim().is_empty(), "sleep still runs");
+    }
 }
 
 const MUTATE_SOURCE: &str =

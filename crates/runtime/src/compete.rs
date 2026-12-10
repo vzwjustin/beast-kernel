@@ -22,10 +22,15 @@
 //!
 //! That is the whole of the ranking: maintainability, performance, and
 //! security are not scored, and "smaller" and "faster" are preferences, not
-//! measures of quality. Test commands run directly on this machine, in git
-//! worktrees: there is no container or VM, so a test command can reach
-//! anything the user can. The candidates run one after another unless more
-//! than one job is asked for.
+//! measures of quality. Test commands run in git worktrees, directly on this
+//! machine unless `sandbox` is set (or `filesystem_sandbox = true` is in the
+//! configuration): then each runs through the shell tool's guarded path inside
+//! bubblewrap, with its worktree as the only writable directory and the network
+//! cut, and the run fails closed when bubblewrap cannot start. Without it a test
+//! command can reach anything the user can. Either way a command that is still
+//! running at `timeout` is killed with its process group and counts as a failure,
+//! and each candidate builds into its own `CARGO_TARGET_DIR` inside its worktree.
+//! The candidates run one after another unless more than one job is asked for.
 //!
 //! With `stop_at_first_verified`, the first candidate to finish verified (and,
 //! with `repeat`, not flaky) stops the run: candidates still running have the
@@ -48,7 +53,7 @@ use beast_provider::ScriptStep;
 use beast_store::Store;
 use beast_tools::{
     apply_unified_diff, create_experiment_worktree_at, patch_target_paths,
-    remove_experiment_worktree, run_shell_cancellable,
+    remove_experiment_worktree, run_guarded_shell, run_shell_cancellable, ToolContext,
 };
 use serde::Serialize;
 
@@ -100,6 +105,8 @@ pub struct CandidateResult {
     pub touches: Vec<String>,
     /// The exit code of the first run of the test command.
     pub exit_code: Option<i32>,
+    /// A run of the test command was still going at the time limit and was killed.
+    pub timed_out: bool,
     /// Tests that failed here and passed on the base (first run).
     pub new_failures: Vec<String>,
     /// Applied, exit 0, no new failure, and not flaky.
@@ -147,6 +154,8 @@ pub struct CompeteReport {
     pub stop_at_first_verified: bool,
     /// How many times each verified candidate's test command was run.
     pub repeat: usize,
+    /// Whether the test commands ran inside the bubblewrap filesystem sandbox.
+    pub sandboxed: bool,
     /// Candidates whose test command was killed by `stop_at_first_verified`.
     pub cancelled: Vec<String>,
     /// Candidates never started because of `stop_at_first_verified`.
@@ -168,11 +177,28 @@ pub struct CompeteOptions {
     /// the run for a conflict between two of them: alternatives change the same
     /// code on purpose.
     pub combine: bool,
+    /// Run each test command inside the bubblewrap filesystem sandbox, as the
+    /// shell tool does with `filesystem_sandbox = true`; also on when the
+    /// configuration says so. Refused, not run unconfined, when it cannot start.
+    pub sandbox: bool,
+    /// The most one run of the test command may take before its process group
+    /// is killed. The run then counts as a failure.
+    pub timeout: Duration,
 }
+
+/// The default for [`CompeteOptions::timeout`].
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 
 impl Default for CompeteOptions {
     fn default() -> Self {
-        Self { jobs: 1, stop_at_first_verified: false, repeat: 1, combine: false }
+        Self {
+            jobs: 1,
+            stop_at_first_verified: false,
+            repeat: 1,
+            combine: false,
+            sandbox: false,
+            timeout: DEFAULT_TIMEOUT,
+        }
     }
 }
 
@@ -186,9 +212,10 @@ pub struct Overlap {
 
 const NOTE: &str = "ranked by test result, then change size, then measured test duration only; \
                     maintainability, performance and security were not scored, and nothing was \
-                    applied. Test commands ran directly on this machine in git worktrees, not in a \
-                    container or VM. Touched symbols are the nearest definition above each \
-                    changed line, an approximation";
+                    applied. Test commands ran in git worktrees: inside bubblewrap when \
+                    `sandboxed` is true, otherwise directly on this machine (never in a container \
+                    or VM). Touched symbols are the nearest definition above each changed line, \
+                    an approximation";
 
 /// One meaningful line of a unified diff.
 enum Row {
@@ -429,18 +456,82 @@ pub(crate) struct Measured {
     pub run: TestRun,
     pub elapsed: Duration,
     pub cancelled: bool,
+    /// The command was killed at the time limit.
+    pub timed_out: bool,
 }
 
 /// Runs a test command in a directory until it ends or the flag is set.
 type Runner<'a> = &'a (dyn Fn(&Path, &str, &AtomicBool) -> Result<Measured> + Sync);
 
-/// The runner `beast compete` uses: `sh -c` in its own process group, killed as
-/// a group when the flag is set.
-fn shell_runner(dir: &Path, command: &str, cancel: &AtomicBool) -> Result<Measured> {
-    let run = run_shell_cancellable(command, dir, cancel).map_err(BeastError::Other)?;
+/// `command` with its own build directory: a cargo build writes under `dir`, not
+/// into a target directory the environment names, which candidates would share.
+fn in_own_build_dir(dir: &Path, command: &str) -> String {
+    let build = dir.join(".compete-build").display().to_string().replace('\'', "'\\''");
+    format!("export CARGO_TARGET_DIR='{build}'; {command}")
+}
+
+/// The runner `beast compete` uses: the command in `dir` with its own build
+/// directory, killed as a process group when the flag is set or after `timeout`.
+/// With `sandbox` it runs through the shell tool's guarded path inside
+/// bubblewrap instead of `sh -c` on the host.
+fn local_runner(
+    config: &BeastConfig,
+    sandbox: bool,
+    timeout: Duration,
+) -> impl Fn(&Path, &str, &AtomicBool) -> Result<Measured> + Sync + '_ {
+    move |dir, command, cancel| {
+        let command = in_own_build_dir(dir, command);
+        if !sandbox {
+            return shell_runner(dir, &command, cancel, timeout);
+        }
+        let started = Instant::now();
+        let context = ToolContext {
+            policy: config.policy_for(dir),
+            session_id: "compete".into(),
+            claims: HashMap::new(),
+            // The sandbox always unshares the network.
+            network_isolation: true,
+            filesystem_sandbox: true,
+            shell_limits: config.shell_limits(),
+            stop: None,
+        };
+        let (exit_code, passed, output, cancelled) =
+            match run_guarded_shell(&context, &command, timeout, Some(cancel)) {
+                Ok(done) => (
+                    done.exit_code,
+                    done.exit_code == Some(0) && !done.is_error,
+                    done.content,
+                    false,
+                ),
+                Err(error) if error == "interrupted" => (None, false, String::new(), true),
+                Err(error) => return Err(BeastError::PermissionDenied(error)),
+            };
+        Ok(Measured {
+            elapsed: started.elapsed(),
+            cancelled,
+            timed_out: exit_code == Some(124),
+            run: TestRun {
+                exit_code,
+                passed,
+                failures: beast_verify::failing_tests(&output),
+                output,
+            },
+        })
+    }
+}
+
+fn shell_runner(
+    dir: &Path,
+    command: &str,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<Measured> {
+    let run =
+        run_shell_cancellable(command, dir, cancel, Some(timeout)).map_err(BeastError::Other)?;
     Ok(Measured {
         elapsed: run.elapsed,
         cancelled: run.cancelled,
+        timed_out: run.timed_out,
         run: TestRun {
             exit_code: run.exit_code,
             passed: run.exit_code == Some(0),
@@ -458,7 +549,9 @@ pub fn compete_with_options(
     test_command: &str,
     options: &CompeteOptions,
 ) -> Result<CompeteReport> {
-    compete_core(workspace, config, candidates, test_command, options, &shell_runner)
+    let sandbox = options.sandbox || config.filesystem_sandbox;
+    let runner = local_runner(config, sandbox, options.timeout);
+    compete_core(workspace, config, candidates, test_command, options, sandbox, &runner)
 }
 
 /// Where [`compete_on_worker`] runs each test command.
@@ -522,6 +615,7 @@ pub fn compete_on_worker(
         Ok(Measured {
             elapsed: started.elapsed(),
             cancelled: false,
+            timed_out: false,
             run: TestRun {
                 exit_code: Some(i32::from(!passed)),
                 passed,
@@ -533,7 +627,7 @@ pub fn compete_on_worker(
             },
         })
     };
-    compete_core(workspace, config, candidates, test_command, options, &runner)
+    compete_core(workspace, config, candidates, test_command, options, false, &runner)
 }
 
 /// The mean of `durations` in whole milliseconds, `None` when there are none.
@@ -549,6 +643,7 @@ fn compete_core(
     candidates: &[Candidate],
     test_command: &str,
     options: &CompeteOptions,
+    sandboxed: bool,
     runner: Runner,
 ) -> Result<CompeteReport> {
     if candidates.len() < 2 {
@@ -605,6 +700,7 @@ fn compete_core(
             lines_removed,
             touches: touches(&candidate.diff, &base_index),
             exit_code: None,
+            timed_out: false,
             new_failures: Vec::new(),
             verified: false,
             status: CandidateStatus::Skipped,
@@ -647,6 +743,7 @@ fn compete_core(
                 result.exit_code = measured.run.exit_code;
                 result.new_failures = new_failures;
             }
+            result.timed_out |= measured.timed_out;
             durations.push(measured.elapsed);
             verdicts.push(verdict);
             result.runs = durations.len();
@@ -706,6 +803,7 @@ fn compete_core(
         winner,
         stop_at_first_verified: options.stop_at_first_verified,
         repeat,
+        sandboxed,
         cancelled,
         skipped,
         note: NOTE,
@@ -1291,6 +1389,7 @@ mod tests {
             lines_removed: 0,
             touches: Vec::new(),
             exit_code: None,
+            timed_out: false,
             new_failures: Vec::new(),
             verified: status == CandidateStatus::Verified,
             status,
@@ -1451,6 +1550,7 @@ mod tests {
                     },
                     elapsed: begun.elapsed(),
                     cancelled,
+                    timed_out: false,
                 })
             };
             let nap = |ms: u64, interruptible: bool| {
@@ -1492,9 +1592,16 @@ mod tests {
         let dir = repo();
         let counter = AtomicUsize::new(0);
         let runner = fake_runner(&counter);
-        let report =
-            compete_core(dir.path(), &config(dir.path()), candidates, "fake", &options, &runner)
-                .unwrap();
+        let report = compete_core(
+            dir.path(),
+            &config(dir.path()),
+            candidates,
+            "fake",
+            &options,
+            false,
+            &runner,
+        )
+        .unwrap();
         (report, dir)
     }
 
@@ -1510,8 +1617,12 @@ mod tests {
             candidate("later", "pass:1"),
             candidate("last", "pass:1"),
         ];
-        let options =
-            CompeteOptions { jobs: 2, stop_at_first_verified: true, repeat: 1, combine: false };
+        let options = CompeteOptions {
+            jobs: 2,
+            stop_at_first_verified: true,
+            repeat: 1,
+            ..CompeteOptions::default()
+        };
         let began = std::time::Instant::now();
         let (report, dir) = run_fake(&candidates, options);
         assert!(
@@ -1545,8 +1656,12 @@ mod tests {
         // `quick` verifies first by the clock. Both finished verified, and the
         // earlier one in the input order wins even though `quick` was first.
         let candidates = [candidate("early", "pass:400"), candidate("quick", "pass:10")];
-        let options =
-            CompeteOptions { jobs: 2, stop_at_first_verified: true, repeat: 1, combine: false };
+        let options = CompeteOptions {
+            jobs: 2,
+            stop_at_first_verified: true,
+            repeat: 1,
+            ..CompeteOptions::default()
+        };
         let (report, _dir) = run_fake(&candidates, options);
         assert_eq!(report.winner.as_deref(), Some("early"), "{report:?}");
         assert_eq!(status_of(&report, "quick"), CandidateStatus::Verified);
@@ -1557,8 +1672,12 @@ mod tests {
     fn one_job_with_stop_skips_everything_after_the_first_verified_candidate() {
         let candidates =
             [candidate("bad", "x"), candidate("good", "pass:1"), candidate("never", "pass:1")];
-        let options =
-            CompeteOptions { jobs: 1, stop_at_first_verified: true, repeat: 1, combine: false };
+        let options = CompeteOptions {
+            jobs: 1,
+            stop_at_first_verified: true,
+            repeat: 1,
+            ..CompeteOptions::default()
+        };
         let (report, _dir) = run_fake(&candidates, options);
         assert_eq!(report.winner.as_deref(), Some("good"));
         assert_eq!(status_of(&report, "bad"), CandidateStatus::Failed);
@@ -1616,8 +1735,12 @@ mod tests {
     fn a_candidate_whose_repeats_disagree_is_flaky_ranks_below_verified_and_never_wins() {
         // The counter alternates pass and fail, so the first run verifies and the second does not.
         let candidates = [candidate("flaky", "flaky"), candidate("steady", "pass:1")];
-        let options =
-            CompeteOptions { jobs: 1, stop_at_first_verified: false, repeat: 3, combine: false };
+        let options = CompeteOptions {
+            jobs: 1,
+            stop_at_first_verified: false,
+            repeat: 3,
+            ..CompeteOptions::default()
+        };
         let (report, _dir) = run_fake(&candidates, options);
         let flaky = report.ranking.iter().find(|r| r.name == "flaky").unwrap();
         assert_eq!(flaky.status, CandidateStatus::Flaky, "{flaky:?}");
@@ -1643,8 +1766,12 @@ mod tests {
     #[test]
     fn a_failing_candidate_is_not_repeated_and_a_zero_repeat_is_refused() {
         let candidates = [candidate("bad", "x"), candidate("good", "pass:1")];
-        let options =
-            CompeteOptions { jobs: 1, stop_at_first_verified: false, repeat: 4, combine: false };
+        let options = CompeteOptions {
+            jobs: 1,
+            stop_at_first_verified: false,
+            repeat: 4,
+            ..CompeteOptions::default()
+        };
         let (report, _dir) = run_fake(&candidates, options);
         let bad = report.ranking.iter().find(|r| r.name == "bad").unwrap();
         assert_eq!((bad.runs, bad.status), (1, CandidateStatus::Failed), "{bad:?}");
@@ -1652,11 +1779,133 @@ mod tests {
         let counter = AtomicUsize::new(0);
         let runner = fake_runner(&counter);
         let zero = CompeteOptions { repeat: 0, ..CompeteOptions::default() };
-        let error =
-            compete_core(dir.path(), &config(dir.path()), &candidates, "fake", &zero, &runner)
-                .unwrap_err()
-                .to_string();
+        let error = compete_core(
+            dir.path(),
+            &config(dir.path()),
+            &candidates,
+            "fake",
+            &zero,
+            false,
+            &runner,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("repeat"), "{error}");
         assert!(!dir.path().join(".beast/worktrees").exists());
+    }
+
+    /// `check` for the real runner: passes when `answer.txt` is `42`, and first
+    /// records the build directory it was given and tries to write outside its
+    /// worktree.
+    fn probing_command(outside: &Path) -> String {
+        format!(
+            "echo \"$CARGO_TARGET_DIR\" >> '{out}/dirs'; touch '{out}/escaped' 2>/dev/null; \
+             mkdir -p \"$CARGO_TARGET_DIR\" && echo built > \"$CARGO_TARGET_DIR/x\"; \
+             [ \"$(grep -c : /proc/net/dev)\" = 1 ] || echo 'network is reachable'; \
+             sh check.sh",
+            out = outside.display()
+        )
+    }
+
+    #[test]
+    fn each_candidate_builds_in_its_own_directory_inside_its_worktree() {
+        let dir = repo();
+        let outside = tempfile::tempdir().unwrap();
+        let candidates = [candidate("a", "42"), candidate("b", "42"), candidate("c", "41")];
+        let options = CompeteOptions { jobs: 3, ..CompeteOptions::default() };
+        let report = compete_with_options(
+            dir.path(),
+            &config(dir.path()),
+            &candidates,
+            &probing_command(outside.path()),
+            &options,
+        )
+        .unwrap();
+        assert!(!report.sandboxed);
+        let dirs = fs::read_to_string(outside.path().join("dirs")).unwrap();
+        let dirs: BTreeSet<&str> = dirs.lines().collect();
+        // The base and the three candidates each had a directory of their own.
+        assert_eq!(dirs.len(), 4, "{dirs:?}");
+        for build in dirs {
+            assert!(build.contains(".beast/worktrees/compete-"), "{build}");
+            assert!(build.ends_with("/.compete-build"), "{build}");
+        }
+        // Without the sandbox the command reached outside its worktree.
+        assert!(outside.path().join("escaped").exists());
+    }
+
+    #[test]
+    fn the_sandbox_confines_a_candidates_test_command_to_its_worktree_and_cuts_the_network() {
+        let dir = repo();
+        let outside = tempfile::tempdir().unwrap();
+        let candidates = [candidate("right", "42"), candidate("wrong", "41")];
+        let options = CompeteOptions { sandbox: true, ..CompeteOptions::default() };
+        let report = compete_with_options(
+            dir.path(),
+            &config(dir.path()),
+            &candidates,
+            &probing_command(outside.path()),
+            &options,
+        )
+        .unwrap();
+        assert!(report.sandboxed, "{report:?}");
+        assert_eq!(report.winner.as_deref(), Some("right"), "{report:?}");
+        assert_eq!(status_of(&report, "wrong"), CandidateStatus::Failed);
+        // Nothing reached the host outside the worktree, and the network was off:
+        // the command prints the line below when it could see a network device.
+        assert!(!outside.path().join("escaped").exists(), "the sandbox let a write escape");
+        assert!(!outside.path().join("dirs").exists());
+        assert!(report.ranking[0].exit_code == Some(0));
+        assert_eq!(fs::read_to_string(dir.path().join("answer.txt")).unwrap(), "0\n");
+        assert_eq!(fs::read_dir(dir.path().join(".beast/worktrees")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_test_command_still_running_at_the_limit_is_killed_and_fails_with_or_without_the_sandbox() {
+        let dir = repo();
+        let candidates = [candidate("a", "42"), candidate("b", "41")];
+        for sandbox in [false, true] {
+            let options = CompeteOptions {
+                sandbox,
+                timeout: Duration::from_secs(1),
+                ..CompeteOptions::default()
+            };
+            let began = Instant::now();
+            let report = compete_with_options(
+                dir.path(),
+                &config(dir.path()),
+                &candidates,
+                "sleep 30",
+                &options,
+            )
+            .unwrap();
+            assert!(began.elapsed() < Duration::from_secs(20), "sandbox={sandbox}: not killed");
+            assert!(report.winner.is_none(), "{report:?}");
+            for result in &report.ranking {
+                assert!(result.timed_out, "sandbox={sandbox}: {result:?}");
+                assert_eq!(result.status, CandidateStatus::Failed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stop_request_kills_a_candidate_running_in_the_sandbox() {
+        let dir = repo();
+        let candidates = [candidate("slow", "slow"), candidate("quick", "42")];
+        let options = CompeteOptions {
+            jobs: 2,
+            stop_at_first_verified: true,
+            sandbox: true,
+            ..CompeteOptions::default()
+        };
+        // `slow` would pass after 25 seconds; `quick` passes once check.sh does.
+        let command = "case \"$(cat answer.txt)\" in slow) sleep 25;; esac; sh check.sh";
+        let began = Instant::now();
+        let report =
+            compete_with_options(dir.path(), &config(dir.path()), &candidates, command, &options)
+                .unwrap();
+        assert!(began.elapsed() < Duration::from_secs(20), "the sandboxed command was not killed");
+        assert_eq!(report.winner.as_deref(), Some("quick"), "{report:?}");
+        assert_eq!(report.cancelled, ["slow"], "{report:?}");
     }
 }
