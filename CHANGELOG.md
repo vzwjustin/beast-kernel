@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `beast-gui`, a native Linux desktop app (egui, no web view) that spawns the local `beast` CLI for subscriptions, connect and run, and lists and follows sessions read-only. It is a workspace member but not a default member, and `beast` does not link it. See `apps/linux/README.md`.
 - Provider loop: a failover rebuilds the provider from the new card's adapter. `beast run` takes `--image`, `--schema` and `--schema-name`, sent only to cards that declare vision or structured output, with recorded notes, one repair, and a failing run on a bad final answer.
 - `beast workers apply|jobs|cancel` apply a returned diff under the coordinator's own policy, claims and protected-path checks, list remote jobs and stop one (the worker kills the command's process group). `beast compete --worker NAME` runs each candidate's test command on a registered worker.
 - `beast merge --verify` builds or tests the merged tree and calls it clean only when the check passes. `[agents] block_on_merge_conflict` (off by default) makes the sub-agent and compete merge checks block. `beast verify --session` judges the intent requirement against a stored session's change.
