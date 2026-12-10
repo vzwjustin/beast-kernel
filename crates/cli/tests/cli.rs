@@ -4286,6 +4286,105 @@ fn compete_says_which_candidates_can_be_merged_and_which_collide_in_a_definition
 }
 
 #[test]
+fn verify_session_judges_the_intent_requirement_against_a_stored_sessions_change() {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join(".gitignore"), ".beast/\n").unwrap();
+    std::fs::write(dir.path().join("README"), "one\n").unwrap();
+    commit_all(dir.path(), "first");
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let contract = dir.path().join("../intent-contract.toml");
+    std::fs::write(
+        &contract,
+        "id = \"scope\"\n[[requirements]]\ntype = \"intent\"\nid = \"stays-in-scope\"\n",
+    )
+    .unwrap();
+    let write = |path: &str| {
+        format!(
+            r#"{{"type":"tool","name":"write_file","arguments":{{"path":"{path}","content":"x\n"}}}}"#
+        )
+    };
+    let run = |task: &str, files: &[&str]| {
+        let steps: Vec<String> = files.iter().map(|path| write(path)).collect();
+        let script = dir.path().join("../script.json");
+        std::fs::write(
+            &script,
+            format!("[{},{{\"type\":\"text\",\"text\":\"done\"}}]", steps.join(",")),
+        )
+        .unwrap();
+        let output = beast(
+            dir.path(),
+            &[
+                "run",
+                "--task",
+                task,
+                "--script",
+                script.to_str().unwrap(),
+                "--contract",
+                contract.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        json_of(&output)["session_id"].as_str().unwrap().to_string()
+    };
+    let verify = |args: &[&str]| {
+        let mut all = vec!["verify", "--json"];
+        all.extend_from_slice(args);
+        let output = beast(dir.path(), &all);
+        (output.status.code(), json_of(&output))
+    };
+    let check_of = |report: &serde_json::Value| {
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["id"] == "stays-in-scope")
+            .unwrap_or_else(|| panic!("{report}"))
+            .clone()
+    };
+
+    // The task names notes/a.txt; the run also wrote stray.txt. Outside a run the
+    // requirement used to be blocked, because there was no session to read.
+    let stray = run("create notes/a.txt with one line", &["notes/a.txt", "stray.txt"]);
+    let (code, report) = verify(&["--contract", contract.to_str().unwrap()]);
+    assert_eq!(report["verdict"], "blocked", "{report}");
+    assert_ne!(code, Some(0), "{report}");
+
+    // With the session the same contract (the one the session was bound to) is judged.
+    let (code, report) = verify(&["--session", &stray]);
+    assert_eq!(report["verdict"], "rejected", "{report}");
+    assert_ne!(code, Some(0));
+    let check = check_of(&report);
+    assert_eq!(check["status"], "unmet", "{report}");
+    assert!(check["detail"].as_str().unwrap().contains("stray.txt"), "{report}");
+
+    // The next run starts from a clean tree, so its change is read from git.
+    commit_all(dir.path(), "after the stray run");
+    let tidy = run("create notes/b.txt with one line", &["notes/b.txt"]);
+    let (code, report) = verify(&["--session", &tidy]);
+    assert_eq!(report["session"]["change_source"], "git", "{report}");
+    assert_eq!((code, report["verdict"].as_str()), (Some(0), Some("verified")), "{report}");
+    assert_eq!(check_of(&report)["status"], "satisfied");
+
+    // The change is read from the workspace now, so a file added by hand after the run, which
+    // no tool reported, is part of what is judged.
+    std::fs::write(dir.path().join("by_hand.txt"), "y\n").unwrap();
+    let (_, report) = verify(&["--session", &tidy]);
+    assert_eq!(report["verdict"], "rejected", "{report}");
+    assert!(check_of(&report)["detail"].as_str().unwrap().contains("by_hand.txt"), "{report}");
+
+    // Reading a session changes nothing in it, a session that does not exist is an error,
+    // and without `--session` a contract file is still required.
+    let events =
+        |id: &str| json_of(&beast(dir.path(), &["export", id]))["events"].as_array().unwrap().len();
+    let before = events(&tidy);
+    let _ = verify(&["--session", &tidy]);
+    assert_eq!(events(&tidy), before);
+    assert!(!beast(dir.path(), &["verify", "--session", "no-such-session"]).status.success());
+    assert!(!beast(dir.path(), &["verify"]).status.success());
+}
+
+#[test]
 fn compete_is_blocked_by_a_merge_conflict_only_when_the_setting_is_turned_on() {
     let dir = tempfile::tempdir().unwrap();
     git_ok(dir.path(), &["init", "-q"]);

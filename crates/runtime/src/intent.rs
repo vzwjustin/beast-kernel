@@ -9,10 +9,15 @@
 
 use std::collections::BTreeSet;
 
+use std::path::PathBuf;
+
 use beast_kernel::{redact, BeastError, Event, Result};
-use beast_verify::{mentioned_paths, IntentRecord, IntentVersion};
+use beast_verify::{mentioned_paths, Contract, IntentRecord, IntentVersion};
 use serde_json::{json, Value};
 
+use crate::engine::{
+    resolve_contract, restore_verification_inputs, workspace_diff_against, RunRequest,
+};
 use crate::App;
 
 const CUT: usize = 300;
@@ -69,7 +74,74 @@ pub(crate) fn intent_record(events: &[Event]) -> IntentRecord {
     IntentRecord { versions, changed }
 }
 
+/// What a stored session holds for a verification run outside the run: the
+/// contract it was bound to, its intent record, and the failure sets and the
+/// change it was verified with.
+#[derive(Clone, Debug)]
+pub struct SessionVerification {
+    /// The bound contract, standing contracts included; `None` when the
+    /// session never had one.
+    pub contract: Option<Contract>,
+    pub intent: IntentRecord,
+    pub baseline_failures: Vec<String>,
+    pub current_failures: Vec<String>,
+    /// The session's final change; `None` when none was recorded and git could not give one.
+    pub diff: Option<String>,
+    /// Where `diff` came from: `git` (the workspace against the revision the run started
+    /// at, read now), `recorded` (a diff the run was given) or `none`.
+    pub diff_source: &'static str,
+}
+
 impl App {
+    /// Read what `beast verify --session` checks, from the stored session and
+    /// the workspace it was recorded in. Nothing is written.
+    ///
+    /// The change is the workspace's difference from the revision the run
+    /// started at, read now, so edits made after the run are part of it. The
+    /// current failure set is the last one a test run recorded for the session,
+    /// else the one it was given.
+    pub fn session_verification(&self, session_id: &str) -> Result<SessionVerification> {
+        let session = self.store.session(session_id)?;
+        let workspace = PathBuf::from(&self.config.workspace);
+        if session.workspace != workspace.display().to_string() {
+            return Err(BeastError::Invalid(format!(
+                "session {session_id} was recorded in {}; refusing to verify it against {}",
+                session.workspace,
+                workspace.display()
+            )));
+        }
+        let events = self.store.events(session_id)?;
+        let contract =
+            resolve_contract(&self.store, session_id, &events, None, &self.config.budget)?;
+        let mut inputs = RunRequest::task("");
+        restore_verification_inputs(&self.store, session_id, &mut inputs)?;
+        let measured = events
+            .iter()
+            .rev()
+            .find(|event| event.kind == "tests_measured" && event.payload["phase"] == "current")
+            .and_then(|event| {
+                serde_json::from_value::<Vec<String>>(event.payload["failures"].clone()).ok()
+            });
+        let from_git = inputs
+            .diff_base
+            .as_deref()
+            .filter(|_| inputs.diff_from_git)
+            .and_then(|base| workspace_diff_against(&workspace, base));
+        let (diff, diff_source) = match (from_git, inputs.diff) {
+            (Some(diff), _) => (Some(diff), "git"),
+            (None, Some(diff)) => (Some(diff), "recorded"),
+            (None, None) => (None, "none"),
+        };
+        Ok(SessionVerification {
+            contract,
+            intent: intent_record(&events),
+            baseline_failures: inputs.baseline_failures,
+            current_failures: measured.unwrap_or(inputs.current_failures),
+            diff,
+            diff_source,
+        })
+    }
+
     /// What changed between two intent versions, from the stored record.
     ///
     /// Versions are cumulative: every instruction stays mandatory, so version

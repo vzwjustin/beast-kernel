@@ -41,6 +41,7 @@ pub use improve::{
 };
 mod ext;
 mod intent;
+pub use intent::SessionVerification;
 mod mcp;
 mod mcp_server;
 mod merge;

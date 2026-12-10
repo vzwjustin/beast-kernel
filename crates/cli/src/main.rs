@@ -274,9 +274,19 @@ enum Commands {
         action: Option<worker::WorkerAction>,
     },
     /// Check a contract file.
+    ///
+    /// With `--session <id>` the check is run on a stored session's final change: the contract
+    /// the session was bound to (or `--contract`), the failure sets and the change it was
+    /// verified with, and its intent record, so an `intent` requirement can be judged outside
+    /// the run. The change is the workspace against the revision the run started at, read now.
+    /// Nothing is written to the session. Contract commands run directly in the workspace.
     Verify {
+        /// The contract file. Required unless `--session` names a session bound to a contract.
+        #[arg(long, required_unless_present = "session")]
+        contract: Option<PathBuf>,
+        /// Check this stored session's change, with its recorded intent.
         #[arg(long)]
-        contract: PathBuf,
+        session: Option<String>,
         /// Unified diff of the change. Enables the test-weakening and not-a-fix checks.
         #[arg(long)]
         diff: Option<PathBuf>,
@@ -1405,23 +1415,49 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
             );
             Ok(u8::from(report.state != "succeeded"))
         }
-        Commands::Verify { contract, diff, baseline_failures, current_failures } => {
-            // The workspace's standing contracts are checked with the file's.
-            let standing = beast_verify::load_standing_contracts(&workspace)
-                .map_err(beast_kernel::BeastError::Invalid)?;
-            let loaded =
-                beast_verify::with_standing(Some(load_contract_file(&contract)?), standing)
-                    .ok_or_else(|| {
-                        beast_kernel::BeastError::Invalid("no contract to verify".into())
-                    })?;
-            let diff = diff.map(std::fs::read_to_string).transpose()?;
+        Commands::Verify { contract, session, diff, baseline_failures, current_failures } => {
+            // A stored session supplies what its run was verified with: the bound contract,
+            // the intent record, the failure sets and the change. Flags given here replace them.
+            let stored = session
+                .as_deref()
+                .map(|id| App::open(&workspace)?.session_verification(id))
+                .transpose()?;
+            let intent = stored.as_ref().map(|stored| stored.intent.clone());
+            let contract = match contract {
+                Some(file) => {
+                    // The workspace's standing contracts are checked with the file's.
+                    let standing = beast_verify::load_standing_contracts(&workspace)
+                        .map_err(beast_kernel::BeastError::Invalid)?;
+                    beast_verify::with_standing(Some(load_contract_file(&file)?), standing)
+                }
+                None => stored.as_ref().and_then(|stored| stored.contract.clone()),
+            };
+            let loaded = contract.ok_or_else(|| {
+                beast_kernel::BeastError::Invalid(if session.is_some() {
+                    "the session was not bound to a contract; pass --contract".into()
+                } else {
+                    "no contract to verify".into()
+                })
+            })?;
+            let diff = match diff {
+                Some(path) => Some(std::fs::read_to_string(path)?),
+                None => stored.as_ref().and_then(|stored| stored.diff.clone()),
+            };
+            let (stored_baseline, stored_current) = stored
+                .as_ref()
+                .map(|stored| (stored.baseline_failures.clone(), stored.current_failures.clone()))
+                .unwrap_or_default();
+            let baseline_failures =
+                if baseline_failures.is_empty() { stored_baseline } else { baseline_failures };
+            let current_failures =
+                if current_failures.is_empty() { stored_current } else { current_failures };
             let request = beast_verify::VerifyRequest {
                 contract: &loaded,
                 workspace: &workspace,
                 baseline_failures: &baseline_failures,
                 current_failures: &current_failures,
                 diff: diff.as_deref(),
-                intent: None,
+                intent: intent.as_ref(),
             };
             let outcome = match diff.as_deref() {
                 Some(diff) => beast_verify::verify_with_counterfactual(
@@ -1444,6 +1480,11 @@ async fn run(cli: Cli) -> beast_kernel::Result<u8> {
                 cli.json,
                 &serde_json::json!({
                     "verdict": outcome.verdict.to_string(),
+                    // Where the change checked came from, when a session was named.
+                    "session": stored.as_ref().map(|stored| serde_json::json!({
+                        "id": session,
+                        "change_source": stored.diff_source,
+                    })),
                     "checks": outcome.checks,
                     "cheating": outcome.cheating,
                     // How the failure sets moved against the diff. Never an accepting value.
