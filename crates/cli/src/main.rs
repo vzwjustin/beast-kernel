@@ -341,8 +341,9 @@ enum Commands {
     },
     /// Run the workspace's tests and name the failures that are not in the baseline.
     Test {
-        /// The test command, run with `sh -c` in the workspace. Without it the
-        /// command is chosen from the manifest found there.
+        /// The test command, run with `sh -c` in the workspace through the guarded
+        /// shell (the policy's Exec check applies). Without it the command is
+        /// chosen from the manifest found there.
         #[arg(long)]
         command: Option<String>,
         /// A file with one known failing test per line.
@@ -3026,7 +3027,18 @@ fn run_tests(
             .collect(),
         None => Vec::new(),
     };
-    let run = beast_runtime::run_test_command(workspace, &command)?;
+    // The command runs through the guarded shell under the workspace's policy, as a run's does.
+    let config = if workspace.join(".beast/config.toml").exists() {
+        beast_runtime::BeastConfig::load(workspace)?
+    } else {
+        beast_runtime::BeastConfig::for_workspace(workspace)
+    };
+    let run = beast_runtime::run_test_command(&config, &config.policy_for(workspace), &command)
+        .map_err(|reason| {
+            beast_kernel::BeastError::PermissionDenied(format!(
+                "the test command did not run: {reason}"
+            ))
+        })?;
     let (text, failures, passed) = (run.output, run.failures, run.passed);
     let (preexisting, new_failures) = beast_verify::classify_failures(&known, &failures);
     let fixed: Vec<&String> = known.iter().filter(|name| !failures.contains(name)).collect();

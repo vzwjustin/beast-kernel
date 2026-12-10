@@ -5170,6 +5170,72 @@ fn merge_verify_with_a_task_contract_checks_its_other_requirements_on_the_merged
 }
 
 #[test]
+fn merge_verify_runs_the_standing_contracts_file_and_intent_requirements_on_the_merged_tree() {
+    let ours = MERGE_BASE_LIB.replace("    1\n", "    10\n");
+    let theirs = MERGE_BASE_LIB.replace("    3\n", "    30\n");
+    let (dir, base) = merge_repo(&ours, &theirs);
+    assert!(beast(dir.path(), &["init"]).status.success());
+    std::fs::create_dir_all(dir.path().join("contracts/protected")).unwrap();
+    let gate = |requirements: &str| {
+        std::fs::write(
+            dir.path().join("contracts/protected/gate.toml"),
+            format!("id = \"gate\"\n{requirements}"),
+        )
+        .unwrap();
+    };
+    let contains = |text: &str| {
+        format!("[[requirements]]\ntype = \"file_contains\"\nid = \"has\"\npath = \"lib.rs\"\ntext = \"{text}\"\n")
+    };
+    let intent =
+        |scope: &str| format!("[[requirements]]\ntype = \"intent\"\nid = \"scope\"\n{scope}");
+
+    // Standing requirements with no command run, on the tree that has both sides' edits. The
+    // intent is judged from what the merge changes from the base, and names the definitions
+    // the lines sit in: `one` and `three`, which a hunk header would have read as nothing.
+    gate(&format!("{}{}", contains("    30"), intent("scope = [\"lib.rs\"]\n")));
+    let (code, report) = merge_verify(dir.path(), &base, &[]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["verify"]["status"], "verified", "{report}");
+    let checks = report["verify"]["checks"].as_array().unwrap();
+    let ids: Vec<&str> = checks.iter().map(|check| check["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["gate/has", "gate/scope"], "{report}");
+    let detail = checks[1]["detail"].as_str().unwrap();
+    assert!(detail.contains("lib.rs::one") && detail.contains("lib.rs::three"), "{detail}");
+    assert!(!detail.contains("lib.rs::two"), "{detail}");
+    let text = beast(dir.path(), &["merge", &base, "ours", "theirs", "--verify"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("check gate/has: Satisfied"));
+
+    // A standing file requirement the merged tree misses fails the check.
+    gate(&contains("    99"));
+    let (code, report) = merge_verify(dir.path(), &base, &["--branch", "never"]);
+    assert_eq!((code, report["verify"]["status"].as_str()), (Some(1), Some("failed")), "{report}");
+    assert!(report["verify"]["reason"].as_str().unwrap().contains("gate/has:"), "{report}");
+    assert!(git_stdout(dir.path(), &["branch", "--list", "never"]).is_empty());
+
+    // An intent whose scope does not hold a changed file is unmet, and names the file.
+    gate(&intent("scope = [\"other.rs\"]\n"));
+    let (code, report) = merge_verify(dir.path(), &base, &[]);
+    assert_eq!((code, report["verify"]["status"].as_str()), (Some(1), Some("failed")), "{report}");
+    assert!(report["verify"]["reason"].as_str().unwrap().contains("lib.rs"), "{report}");
+
+    // An intent with no scope names no task: unchecked, with the reason stated.
+    gate(&intent(""));
+    let (code, report) = merge_verify(dir.path(), &base, &[]);
+    assert_eq!(
+        (code, report["verify"]["status"].as_str()),
+        (Some(1), Some("unchecked")),
+        "{report}"
+    );
+    assert_eq!(report["verify"]["checks"][0]["status"], "blocked", "{report}");
+    assert!(report["verify"]["reason"].as_str().unwrap().contains("no `scope`"), "{report}");
+
+    // An explicit `--test-command` replaces the standing contracts, as it did for their commands.
+    let (code, report) = merge_verify(dir.path(), &base, &["--test-command", "true"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert!(report["verify"]["checks"].as_array().unwrap().is_empty(), "{report}");
+}
+
+#[test]
 fn verify_runs_contract_commands_under_the_policy_and_judges_symbols_the_task_never_names() {
     let dir = tempfile::tempdir().unwrap();
     git_ok(dir.path(), &["init", "-q"]);
@@ -5932,6 +5998,86 @@ fn mutate_with_a_failing_baseline_exits_2_and_runs_no_mutant() {
     assert!(text.contains("exited 3 on the unmodified src.rs"), "{text}");
     assert!(!text.contains("KILLED") && !text.contains("SURVIVED"), "{text}");
     assert_restored(dir.path());
+}
+
+#[test]
+fn mutate_refuses_when_the_policy_denies_exec_and_runs_when_it_allows() {
+    let dir = mutate_repo();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    let config = dir.path().join(".beast/config.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, before.replace("deny = []", "deny = [\"exec\"]")).unwrap();
+    // A bare `sh -c` would have run the command; the guarded shell refuses it, and the file
+    // was never mutated.
+    let output = beast(dir.path(), &["mutate", "src.rs", "--test-command", "true"]);
+    let text = text_of(&output);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(text.contains("Exec is not granted") && text.contains("no mutant was run"), "{text}");
+    assert!(!text.contains("KILLED") && !text.contains("SURVIVED"), "{text}");
+    assert_restored(dir.path());
+
+    std::fs::write(&config, before).unwrap();
+    let output = beast(dir.path(), &["mutate", "src.rs", "--test-command", "true"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text_of(&output));
+    assert_restored(dir.path());
+}
+
+#[test]
+fn a_run_whose_test_command_the_policy_refuses_is_blocked_and_not_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(beast(dir.path(), &["init"]).status.success());
+    std::fs::write(dir.path().join("ok.txt"), "ready\n").unwrap();
+    let script = dir.path().join("script.json");
+    std::fs::write(&script, r#"[{"type":"text","text":"done"}]"#).unwrap();
+    let contract = dir.path().join("contract.toml");
+    std::fs::write(
+        &contract,
+        "id = \"file\"\n[[requirements]]\ntype = \"file_contains\"\nid = \"ok\"\npath = \"ok.txt\"\ntext = \"ready\"\n",
+    )
+    .unwrap();
+    let run = |dir: &std::path::Path| {
+        let output = beast(
+            dir,
+            &[
+                "run",
+                "--task",
+                "check the file",
+                "--script",
+                script.to_str().unwrap(),
+                "--contract",
+                contract.to_str().unwrap(),
+                "--test-command",
+                "true",
+                "--json",
+            ],
+        );
+        (output.status.code(), json_of(&output))
+    };
+    // The same run verifies when the command may run.
+    let (code, report) = run(dir.path());
+    assert_eq!((code, report["verdict"].as_str()), (Some(0), Some("verified")), "{report}");
+
+    let config = dir.path().join(".beast/config.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, before.replace("deny = []", "deny = [\"exec\"]")).unwrap();
+    let (code, report) = run(dir.path());
+    assert_eq!(report["verdict"], "blocked", "{report}");
+    assert_ne!(code, Some(0), "{report}");
+    let limitations = report["limitations"].to_string();
+    assert!(limitations.contains("Exec is not granted"), "{limitations}");
+    let session = report["session_id"].as_str().unwrap();
+    let replay = String::from_utf8(beast(dir.path(), &["replay", session]).stdout).unwrap();
+    assert!(replay.contains("tests_blocked") && !replay.contains("tests_measured"), "{replay}");
+    // `beast test` runs its command the same way.
+    let tested = beast(dir.path(), &["test", "--command", "true"]);
+    assert!(!tested.status.success());
+    assert!(text_of(&tested).contains("Exec is not granted"), "{}", text_of(&tested));
+    // No failure set was measured, so the session cannot be verified against one later.
+    std::fs::write(&config, before).unwrap();
+    assert!(beast(dir.path(), &["test", "--command", "true"]).status.success());
+    let again = beast(dir.path(), &["verify", "--session", session]);
+    assert!(!again.status.success());
+    assert!(text_of(&again).contains("did not run"), "{}", text_of(&again));
 }
 
 #[test]

@@ -12,10 +12,9 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use crate::run_command;
+use crate::CommandRunner;
 
 /// What a test command did with one mutant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,34 +101,34 @@ impl MutationGuard {
         &self.original
     }
 
-    /// Run `command` on the unmutated file. `Ok(Some(exit))` when it
-    /// finished, `Ok(None)` when it was killed at `limit`.
+    /// Run the test command on the unmutated file through `run`, the runner a
+    /// contract `command` requirement uses (the policy's Exec check, limits and
+    /// sandbox, when it is the guarded one). `Ok(Some(exit))` when it finished,
+    /// `Ok(None)` when it was killed at `limit`, `Err` when it was refused or
+    /// stopped.
     pub fn baseline(
         &self,
-        workspace: &Path,
+        run: CommandRunner<'_>,
         command: &str,
         limit: Duration,
-        stop: &AtomicBool,
     ) -> Result<Option<i32>, String> {
         self.restore()?;
-        run_command(workspace, command, Some(limit), Some(stop))
+        run(command, Some(limit))
     }
 
-    /// Write `mutant` to the file, run `command` in `workspace` with the
-    /// same runner, limit, and process-group kill as a contract `command`
-    /// check, then restore the original. The restore runs, and is checked,
-    /// whether or not the command ran. An error from the restore wins.
+    /// Write `mutant` to the file, run `command` through `run` with `limit` as
+    /// for [`Self::baseline`], then restore the original. The restore runs, and
+    /// is checked, whether or not the command ran. An error from the restore wins.
     pub fn try_mutant(
         &self,
-        workspace: &Path,
+        run: CommandRunner<'_>,
         command: &str,
         limit: Duration,
-        stop: &AtomicBool,
         mutant: &[u8],
     ) -> Result<MutantOutcome, String> {
         let ran = fs::write(&self.file, mutant)
             .map_err(|error| format!("could not write mutant to {}: {error}", self.file.display()))
-            .and_then(|()| run_command(workspace, command, Some(limit), Some(stop)));
+            .and_then(|()| run(command, Some(limit)));
         self.restore()?;
         Ok(match ran? {
             Some(0) => MutantOutcome::Survived,
@@ -180,10 +179,19 @@ impl Drop for MutationGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     use super::{MutantOutcome, MutationGuard};
+
+    /// The crate's unguarded runner in `dir`, stopped by `stop`.
+    fn runner<'a>(
+        dir: &'a Path,
+        stop: &'a AtomicBool,
+    ) -> impl Fn(&str, Option<Duration>) -> Result<Option<i32>, String> + 'a {
+        move |command, limit| crate::run_command(dir, command, limit, Some(stop))
+    }
 
     const ORIGINAL: &[u8] = b"fn add(a: i32, b: i32) -> i32 { a + b }\n";
 
@@ -249,21 +257,23 @@ mod tests {
         let stop = AtomicBool::new(false);
         let limit = Duration::from_secs(5);
         let check = "grep -q 'a + b' src.rs";
-        assert_eq!(guard.baseline(dir.path(), check, limit, &stop).unwrap(), Some(0));
+        assert_eq!(guard.baseline(&runner(dir.path(), &stop), check, limit).unwrap(), Some(0));
         let minus = b"fn add(a: i32, b: i32) -> i32 { a - b }\n";
         assert_eq!(
-            guard.try_mutant(dir.path(), check, limit, &stop, minus).unwrap(),
+            guard.try_mutant(&runner(dir.path(), &stop), check, limit, minus).unwrap(),
             MutantOutcome::Killed { exit: 1 }
         );
         assert_eq!(std::fs::read(&file).unwrap(), ORIGINAL);
         assert_eq!(
-            guard.try_mutant(dir.path(), "true", limit, &stop, minus).unwrap(),
+            guard.try_mutant(&runner(dir.path(), &stop), "true", limit, minus).unwrap(),
             MutantOutcome::Survived
         );
         assert_eq!(std::fs::read(&file).unwrap(), ORIGINAL);
         let hang = "grep -q 'a + b' src.rs || sleep 30";
         assert_eq!(
-            guard.try_mutant(dir.path(), hang, Duration::from_secs(1), &stop, minus).unwrap(),
+            guard
+                .try_mutant(&runner(dir.path(), &stop), hang, Duration::from_secs(1), minus)
+                .unwrap(),
             MutantOutcome::Timeout
         );
         assert_eq!(std::fs::read(&file).unwrap(), ORIGINAL);
@@ -277,7 +287,7 @@ mod tests {
         let guard = MutationGuard::arm(&file, &backup).unwrap();
         let stop = AtomicBool::new(true);
         let error = guard
-            .try_mutant(dir.path(), "sleep 30", Duration::from_secs(60), &stop, b"mutant")
+            .try_mutant(&runner(dir.path(), &stop), "sleep 30", Duration::from_secs(60), b"mutant")
             .unwrap_err();
         assert_eq!(error, "interrupted");
         assert_eq!(std::fs::read(&file).unwrap(), ORIGINAL);
@@ -291,7 +301,12 @@ mod tests {
         let guard = MutationGuard::arm(&file, &backup).unwrap();
         let stop = AtomicBool::new(false);
         let outcome = guard
-            .try_mutant(dir.path(), "echo junk > src.rs", Duration::from_secs(5), &stop, b"x")
+            .try_mutant(
+                &runner(dir.path(), &stop),
+                "echo junk > src.rs",
+                Duration::from_secs(5),
+                b"x",
+            )
             .unwrap();
         assert_eq!(outcome, MutantOutcome::Survived);
         assert_eq!(std::fs::read(&file).unwrap(), ORIGINAL);

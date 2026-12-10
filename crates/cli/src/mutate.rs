@@ -7,6 +7,11 @@
 //! mutant, on an error, on a panic, and on SIGINT or SIGTERM. The backup is
 //! deleted only after a restore that read back the same bytes. This is a
 //! report, not a gate: survivors do not change the exit code.
+//!
+//! The test command runs through the guarded shell path that `beast verify`
+//! uses for a contract command: the workspace policy's Exec check (a policy
+//! that denies exec makes this command refuse before any mutant is written),
+//! network isolation, the configured limits and filesystem sandbox.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -45,7 +50,7 @@ pub(crate) async fn mutate_command(workspace: &Path, args: MutateArgs) -> beast_
         });
     }
     let workspace = workspace.to_path_buf();
-    tokio::task::spawn_blocking(move || run_mutations(&workspace, &args, &stop))
+    tokio::task::spawn_blocking(move || run_mutations(&workspace, &args, stop))
         .await
         .map_err(|error| BeastError::Other(format!("mutation run stopped: {error}")))?
 }
@@ -70,7 +75,7 @@ fn run_failure(error: String) -> BeastError {
 fn run_mutations(
     workspace: &Path,
     args: &MutateArgs,
-    stop: &AtomicBool,
+    stop: Arc<AtomicBool>,
 ) -> beast_kernel::Result<u8> {
     if args.test_command.trim().is_empty() {
         return Err(invalid("--test-command must not be empty"));
@@ -96,14 +101,27 @@ fn run_mutations(
     let found = sites.len();
     let sites = beast_index::sample_sites(sites, args.max);
 
+    // A workspace that was never initialized has the default policy.
+    let config = if workspace.join(".beast/config.toml").exists() {
+        beast_runtime::BeastConfig::load(workspace)?
+    } else {
+        beast_runtime::BeastConfig::for_workspace(workspace)
+    };
+    let runner = config.stoppable_command_runner(config.policy_for(workspace), Some(stop));
     let guard = MutationGuard::arm(&path, &backup).map_err(invalid)?;
     if guard.original() != source.as_bytes() {
         guard.finish().map_err(BeastError::Other)?;
         return Err(invalid(format!("{relative} changed while mutate was starting")));
     }
     let limit = Duration::from_secs(args.timeout_secs);
-    let baseline =
-        guard.baseline(workspace, &args.test_command, limit, stop).map_err(run_failure)?;
+    let baseline = guard.baseline(&runner, &args.test_command, limit).map_err(|error| {
+        if error == "interrupted" {
+            BeastError::Interrupted
+        } else {
+            // The guard restores the file as it drops; no mutant was written.
+            invalid(format!("the test command did not run: {error}; no mutant was run"))
+        }
+    })?;
     if baseline != Some(0) {
         guard.finish().map_err(BeastError::Other)?;
         let how = baseline.map_or_else(
@@ -127,9 +145,8 @@ fn run_mutations(
     let mut results = Vec::new();
     for site in &sites {
         let mutant = site.apply(guard.original());
-        let outcome = guard
-            .try_mutant(workspace, &args.test_command, limit, stop, &mutant)
-            .map_err(run_failure)?;
+        let outcome =
+            guard.try_mutant(&runner, &args.test_command, limit, &mutant).map_err(run_failure)?;
         if !args.json {
             out(&format!(
                 "{relative}:{} {} -> {}  {}",
